@@ -876,7 +876,7 @@ impl VeloDbApp {
                                 "约束与外键".into(),
                                 StructTab::Constraints,
                             ))
-                            .child(seg_btn("st-ddl", "DDL".into(), StructTab::Ddl)),
+                            .when(self.active_driver().supports_ddl(), |d| d.child(seg_btn("st-ddl", "DDL".into(), StructTab::Ddl))),
                     )
                     .child(
                         div()

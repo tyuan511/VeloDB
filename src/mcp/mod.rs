@@ -144,7 +144,8 @@ impl McpSession {
                 Ok(json!(connections))
             }
             Tool::ListDatabases => {
-                let config = self.connection(args)?;
+                let mut config = self.connection(args)?;
+                config.read_only |= self.read_only;
                 if self.pinned {
                     return Ok(json!([config.database]));
                 }
@@ -154,6 +155,10 @@ impl McpSession {
                 let mut config = self.connection(args)?;
                 if args.get("database").is_some() {
                     let database = required_string(args, "database")?;
+                    ensure!(
+                        config.driver.can_switch_database() || database == config.database,
+                        "This connection uses its saved database"
+                    );
                     ensure!(
                         !self.pinned || config.database == database,
                         "This --connection configuration is pinned to its original database"
@@ -180,7 +185,9 @@ impl McpSession {
                 let adapter = self.selected()?;
                 let schema = match args.get("schema") {
                     Some(_) => required_string(args, "schema")?,
-                    None if adapter.driver() == DbDriver::Mysql => &adapter.config().database,
+                    None if adapter.driver().uses_worker() => "",
+                    None if adapter.driver() == DbDriver::Sqlite => "main",
+                    None if adapter.driver().is_mysql_family() => &adapter.config().database,
                     None => "public",
                 };
                 Ok(json!(
@@ -268,7 +275,7 @@ fn tool_catalog() -> Value {
         "tools": [
             {
                 "name": "list_connections",
-                "description": "List saved PostgreSQL and MySQL connections and their IDs. No database is contacted.",
+                "description": "List supported saved database connections and their IDs. No database is contacted.",
                 "inputSchema": { "type": "object", "properties": {} }
             },
             {
@@ -302,7 +309,7 @@ fn tool_catalog() -> Value {
                 "inputSchema": {
                     "type": "object",
                     "properties": {
-                        "schema": { "type": "string", "description": "Defaults to public for PostgreSQL or the selected database for MySQL" },
+                        "schema": { "type": "string", "description": "Defaults to the driver’s default schema or selected database" },
                         "table": { "type": "string" }
                     },
                     "required": ["table"]
@@ -310,7 +317,7 @@ fn tool_catalog() -> Value {
             },
             {
                 "name": "run_read_query",
-                "description": "Execute a SQL query (enforces read-only lock when enabled)",
+                "description": "Execute SQL, or a serialized JSON query for document, key-value, search, graph and wide-column drivers. JSON supports collection, filter, limit and offset.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -321,7 +328,7 @@ fn tool_catalog() -> Value {
             },
             {
                 "name": "explain_query",
-                "description": "Run EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) on a SQL query",
+                "description": "Return the database-specific execution plan for a SQL query",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -422,6 +429,22 @@ mod tests {
         ] {
             assert!(session.call(Tool::ConnectDatabase, &args).await.is_err());
         }
+    }
+
+    #[tokio::test]
+    async fn sqlite_mcp_uses_the_saved_file_and_main_schema() -> anyhow::Result<()> {
+        let file = tempfile::NamedTempFile::new()?;
+        rusqlite::Connection::open(file.path())?.execute("CREATE TABLE notes(id INTEGER PRIMARY KEY)", [])?;
+        let cfg = ConnectionConfig::from_uri(&format!("sqlite://{}", file.path().display()))?;
+        let id = cfg.id.clone();
+        let mut session = McpSession { active: Some(create_adapter(cfg)?), pinned: true, read_only: true };
+        session.call(Tool::ConnectDatabase, &json!({"connection_id": id})).await?;
+        assert_eq!(session.call(Tool::ListSchemas, &json!({})).await?, json!(["main"]));
+        assert_eq!(session.call(Tool::DescribeTable, &json!({"table":"notes"})).await?["schema"], "main");
+        assert_eq!(session.call(Tool::RunReadQuery, &json!({"sql":"SELECT count(*) FROM notes"})).await?["rows"], json!([["0"]]));
+        assert!(session.call(Tool::RunReadQuery, &json!({"sql":"INSERT INTO notes DEFAULT VALUES"})).await.is_err());
+        assert!(session.call(Tool::ConnectDatabase, &json!({"connection_id":id, "database":"/other.db"})).await.is_err());
+        Ok(())
     }
 
     #[tokio::test]

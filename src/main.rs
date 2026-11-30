@@ -4,7 +4,7 @@ use gpui::{
 };
 use gpui_component::Root;
 use tokio::runtime::Handle;
-use velodb::ui::app::VeloDbApp;
+use velodb::ui::{app::VeloDbApp, menus};
 
 fn main() -> anyhow::Result<()> {
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--mcp-stdio")) {
@@ -29,6 +29,14 @@ fn main() -> anyhow::Result<()> {
     let rt_handle = rt.handle().clone();
     application.run(move |cx| {
         gpui_component::init(cx);
+        let menu_rt = rt_handle.clone();
+        menus::init(cx, move |cx| {
+            if let Some(window) = cx.windows().first() {
+                let _ = window.update(cx, |_, window, _| window.activate_window());
+            } else if let Err(err) = open_main_window(cx, menu_rt.clone()) {
+                eprintln!("Failed to open VeloDB main window: {err}");
+            }
+        });
         open_main_window(cx, rt_handle).expect("Failed to open VeloDB main window");
     });
     Ok(())

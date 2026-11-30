@@ -576,12 +576,7 @@ impl VeloDbApp {
     }
 
     pub fn render_sidebar(&mut self, t: &VeloTheme, cx: &mut Context<Self>) -> AnyElement {
-        let is_mysql = self
-            .data
-            .active_conn
-            .as_ref()
-            .map(|c| c.driver == crate::adapter::DbDriver::Mysql)
-            .unwrap_or(false);
+        let has_schema_picker = self.active_driver().is_postgres() || (self.active_driver().uses_worker() && !self.active_driver().uses_json());
         let has_selected_db = !self.data.current_db.trim().is_empty();
 
         let sidebar_w = self.data.settings.sidebar_width.clamp(180.0, 520.0);
@@ -707,7 +702,7 @@ impl VeloDbApp {
                                     .child(hgi("refresh", 14.0, t.text_2)),
                             ),
                     )
-                    .when(!is_mysql && has_selected_db, |d| {
+                    .when(has_schema_picker && has_selected_db, |d| {
                         d.child(
                             div()
                                 .id("schema-dropdown-btn")
@@ -1102,7 +1097,7 @@ impl VeloDbApp {
                 )
             })
             // Schema Dropdown Popover (PostgreSQL)
-            .when(self.data.schema_dropdown_open && !is_mysql, |d| {
+            .when(self.data.schema_dropdown_open && has_schema_picker, |d| {
                 d.child(
                     deferred(
                         div()
@@ -1599,7 +1594,7 @@ impl VeloDbApp {
                         );
                     })),
                 ))
-                .child(menu_item(
+                .when(self.active_driver().supports_ddl(), |d| d.child(menu_item(
                     "sb-ctx-open-ddl",
                     "file-code",
                     t.text_2,
@@ -1610,7 +1605,7 @@ impl VeloDbApp {
                         this.data.sidebar_ctx_menu.open = false;
                         this.open_table_ddl_tab(&s_ddl, &n_ddl, window, cx);
                     })),
-                ))
+                )))
             })
             .child(menu_item(
                 "sb-ctx-toggle-fav",
@@ -1630,7 +1625,7 @@ impl VeloDbApp {
                         "sb-ctx-select-sql",
                         "play",
                         t.text_2,
-                        "新建 SELECT 查询",
+                        if self.active_driver().uses_json() { "新建 JSON 查询" } else { "新建 SELECT 查询" },
                         false,
                         false,
                         Box::new(cx.listener(move |this, _, window, cx| {
@@ -1638,7 +1633,7 @@ impl VeloDbApp {
                             this.open_table_select_sql(&s_sel, &n_sel, window, cx);
                         })),
                     ))
-                    .child(menu_item(
+                    .when(!self.active_driver().uses_json(), |d| d.child(menu_item(
                         "sb-ctx-count-sql",
                         "activity",
                         t.text_2,
@@ -1649,7 +1644,7 @@ impl VeloDbApp {
                             this.data.sidebar_ctx_menu.open = false;
                             this.open_table_count_sql(&s_cnt, &n_cnt, window, cx);
                         })),
-                    ))
+                    )))
             })
             .child(div().h(px(1.0)).bg(t.border).my(px(4.0)))
             .child(menu_item(
@@ -1679,7 +1674,7 @@ impl VeloDbApp {
                 })),
             ))
             .when(can_open, |d| {
-                d.child(menu_item(
+                d.when(self.active_driver().supports_ddl(), |d| d.child(menu_item(
                     "sb-ctx-copy-ddl",
                     "code",
                     t.text_2,
@@ -1690,7 +1685,7 @@ impl VeloDbApp {
                         this.data.sidebar_ctx_menu.open = false;
                         this.copy_table_ddl(&s_copy_ddl, &n_copy_ddl, cx);
                     })),
-                ))
+                )))
                 .child(menu_item(
                     "sb-ctx-export",
                     "download",
@@ -1704,7 +1699,7 @@ impl VeloDbApp {
                     })),
                 ))
             })
-            .when(is_table, |d| {
+            .when(is_table && !self.active_driver().uses_worker(), |d| {
                 d.child(div().h(px(1.0)).bg(t.border).my(px(4.0)))
                     .child(menu_item(
                         "sb-ctx-rename",
@@ -1722,7 +1717,7 @@ impl VeloDbApp {
                         "sb-ctx-truncate",
                         "alert",
                         t.red,
-                        "清空表 (TRUNCATE)...",
+                        "清空表数据...",
                         true,
                         read_only,
                         Box::new(cx.listener(move |this, _, _, cx| {

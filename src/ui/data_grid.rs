@@ -360,7 +360,7 @@ impl VeloDbApp {
                                 .text_size(t.fs_xs())
                                 .font_weight(gpui::FontWeight::SEMIBOLD)
                                 .text_color(t.purple)
-                                .child("WHERE"),
+                                .child(if self.active_driver().uses_json() { "JSON" } else { "WHERE" }),
                         )
                         .child(
                             div().flex_1().min_w_0().h_full().flex().items_center().child(
@@ -455,7 +455,7 @@ impl VeloDbApp {
                                 cx.notify();
                             }),
                         ))
-                        .child(self.toolbar_btn(
+                        .when(!self.active_driver().uses_worker(), |d| d.child(self.toolbar_btn(
                             "add-row-btn",
                             "+ 新增行",
                             t,
@@ -472,12 +472,6 @@ impl VeloDbApp {
                                     .map(|c| c.default_expr.clone())
                                     .collect();
                                 let row_idx = ts.rows.len();
-                                let mut values = BTreeMap::new();
-                                for (i, col) in ts.columns.iter().enumerate() {
-                                    if !col.is_pk {
-                                        values.insert(col.name.clone(), new_row[i].clone());
-                                    }
-                                }
                                 let schema = ts.schema.clone();
                                 let table = ts.table.clone();
                                 ts.rows.push(new_row);
@@ -489,7 +483,7 @@ impl VeloDbApp {
                                     row_idx,
                                     pk_col: "id".into(),
                                     pk_val: None,
-                                    kind: StagedChangeKind::Insert { values },
+                                    kind: StagedChangeKind::Insert { values: BTreeMap::new() },
                                 });
                                 cx.notify();
                             }),
@@ -561,7 +555,7 @@ impl VeloDbApp {
                                     ActiveModal::ExportImport { is_import: true };
                                 cx.notify();
                             }),
-                        ))
+                        )))
                         .child(self.toolbar_btn(
                             "export-btn",
                             "导出",
@@ -1249,7 +1243,8 @@ impl VeloDbApp {
                                 else {
                                     return;
                                 };
-                                let where_expr = format!("{fk_col} = '{value}'");
+                                let driver = this.active_driver();
+                                let where_expr = format!("{} = {}", driver.quote_ident(&fk_col), driver.sql_literal(&Some(value.clone())));
                                 let sch = this.data.current_schema.clone();
                                 this.open_table_tab(&sch, &target, Some(where_expr), window, cx);
                                 this.show_toast(
@@ -1610,7 +1605,7 @@ impl VeloDbApp {
                     }
                 })),
             ))
-            .when(!is_sql, |d| {
+            .when(!is_sql && !self.active_driver().uses_worker(), |d| {
                 d.child(div().h(px(1.0)).bg(t.border).my(px(4.0)))
                     .child(item(
                         "ctx-set-null",

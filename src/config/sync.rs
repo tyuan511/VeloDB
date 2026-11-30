@@ -832,6 +832,7 @@ mod tests {
             username: "postgres".to_string(),
             password: "secret".to_string(),
             file_path: None,
+            driver_uri: None,
             ssl_mode: SslMode::Prefer,
             ssh: None,
             read_only: false,

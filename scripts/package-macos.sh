@@ -37,10 +37,13 @@ cp "$repo_root/macos/Info.plist" "$contents/Info.plist"
 /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $version" "$contents/Info.plist"
 /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $version" "$contents/Info.plist"
 
+python3 "$repo_root/scripts/bundle-driver-runtime.py" "$contents"
 plutil -lint "$contents/Info.plist"
 if [[ -n "${APPLE_SIGNING_IDENTITY:-}" ]]; then
-  codesign --force --deep --options runtime --timestamp --sign "$APPLE_SIGNING_IDENTITY" "$app"
+  codesign --force --options runtime --timestamp --sign "$APPLE_SIGNING_IDENTITY" "$contents/Helpers/uv"
+  codesign --force --options runtime --timestamp --sign "$APPLE_SIGNING_IDENTITY" "$app"
 else
+  codesign --force --sign - "$contents/Helpers/uv"
   codesign --force --sign - "$app"
 fi
 codesign --verify --deep --strict "$app"

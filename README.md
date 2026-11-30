@@ -3,7 +3,7 @@
 </p>
 
 <h1 align="center">VeloDB</h1>
-<p align="center"><strong>为 macOS 打造的原生 PostgreSQL 与 MySQL 工作台</strong></p>
+<p align="center"><strong>为 macOS 打造的原生数据库工作台，支持 24 种数据库与云服务</strong></p>
 <p align="center">
   <a href="https://github.com/tyuan511/VeloDB/releases/latest">下载 Mac 版（Apple Silicon）</a> ·
   <a href="#快速上手">快速上手</a> ·
@@ -20,10 +20,44 @@ VeloDB 用 Rust 和 GPUI 构建。你可以沿外键找到关联记录，在右�
 ## 快速上手
 
 1. 在 Apple 芯片 Mac 上下载以 `macos-arm64.dmg` 结尾的安装包，打开后将 VeloDB 拖入「应用程序」。[获取最新版本](https://github.com/tyuan511/VeloDB/releases/latest)
-2. 打开 VeloDB，选择 **新建数据库连接**，填写连接信息后点 **保存并连接**。已有 `postgresql://` 或 `mysql://` 连接串时，也可以粘贴到启动页，点击 **直连**。
-3. 从左侧打开一张表浏览数据，或按 **⌘T** 新建查询。输入 `SELECT version();` 并按 **⌘↩**，即可在结果区看到当前数据库的版本。
+2. 打开 **新建数据库连接**，按类别浏览，或输入名称、别名（如 `mssql`、`atlas`）或类别（如「文档」）。选择数据库后填写连接信息，点击 **测试连接** 或 **保存并连接**。SQLite 和 DuckDB 可以直接选择已有文件。
+3. 从侧栏打开表、集合、索引或键空间。按 **⌘T** 新建查询，按 **⌘↩** 执行。SQL 数据库可运行 `SELECT 1`，MongoDB 可运行 `{"collection":"orders","filter":{"status":"paid"},"limit":20}`，Redis 和 Valkey 可运行 `{"command":["GET","sample"]}`。
 
 VeloDB 默认在启动时检查更新。点击标题栏的 **发现新版**，或进入 **偏好设置 → 软件更新**，即可下载新版。保存当前工作后，点击 **重启并安装** 完成升级。也可以在这里关闭启动检查，或手动检查更新。
+
+### 从其他应用导入连接
+
+在启动页或「数据库连接管理」点 **导入连接**，从下拉菜单选择来源应用。找到连接后，在预览中勾选需要的条目，再点 **导入**。如果该应用没有已保存的连接，VeloDB 会在当前页面提示。
+
+| 来源 | VeloDB 读取的位置 |
+| --- | --- |
+| DBeaver | 工作区各项目的连接配置。支持默认工作区及通过 `DBEAVER_WORKSPACE` 或 `DBEAVER_DATA` 指定的位置。[DBeaver 工作区说明](https://dbeaver.com/docs/dbeaver/Workspace-Location/) |
+| DataGrip / JetBrains IDE | IDE 全局数据源、DataGrip 项目目录，以及 IDE 最近打开的项目。[JetBrains 数据源说明](https://www.jetbrains.com/help/datagrip/managing-data-sources.html) |
+| Navicat | macOS 本地连接资料库 `conn.plist` 和旧版应用的连接偏好设置。[Navicat 存储说明](https://help.navicat.com/hc/en-us/articles/219566088-How-secure-is-Navicat) |
+| TablePlus | macOS 独立版和 Setapp 版的本地 `Connections.plist`。数据库和 SSH 密码保存在系统钥匙串中。[TablePlus 连接说明](https://tableplus.com/docs/gui-tools/manage-connections) |
+| MySQL Workbench | `~/Library/Application Support/MySQL/Workbench/connections.xml` 中的标准 TCP/IP 连接。[Workbench 配置文件说明](https://dev.mysql.com/doc/workbench/en/wb-configuring-files.html) |
+| pgAdmin 4 | 桌面版默认配置库 `~/.pgadmin/pgadmin4.db` 中为默认桌面用户注册的服务器。[pgAdmin 配置说明](https://www.pgadmin.org/docs/pgadmin4/latest/config_py.html) |
+| Sequel Ace | macOS 沙盒内的 `Sequel Ace/Data/Favorites.plist`，包含子文件夹里的收藏。[Sequel Ace 收藏位置](https://sequel-ace.com/get-started/migrating-from-sequel-pro.html) |
+| Sequel Pro | `~/Library/Application Support/Sequel Pro/Data/Favorites.plist`，包含子文件夹里的收藏。[Sequel Pro 收藏位置](https://sequel-ace.com/get-started/migrating-from-sequel-pro.html) |
+
+可迁移 PostgreSQL、MySQL、MariaDB、SQLite 和 DuckDB 的基本连接设置。预览只列出可直接导入的新连接。首次连接前，在「编辑连接」中补全用户名和密码。
+
+## 数据库类型
+
+| 类别 | 数据库与服务 |
+| --- | --- |
+| 关系型 | PostgreSQL、MySQL、MariaDB、Microsoft SQL Server、Oracle Database、CockroachDB、Supabase（Postgres） |
+| 嵌入式 | SQLite、DuckDB |
+| 分析与数仓 | ClickHouse、Google BigQuery、Snowflake、Databricks SQL、Amazon Redshift |
+| 文档 | MongoDB（含 Atlas）、Cloud Firestore、Azure Cosmos DB for NoSQL |
+| 键值 | Redis、Valkey、Amazon DynamoDB |
+| 搜索 | Elasticsearch、OpenSearch |
+| 图数据库 | Neo4j |
+| 宽列 | Apache Cassandra |
+
+PostgreSQL、Supabase、MySQL、MariaDB 和 SQLite 使用内置驱动，支持网格暂存编辑。其他连接支持对象浏览、分页和查询，网格为只读。扩展 SQL 驱动在可写连接上可以直接执行写入语句。文档、键值、搜索、图和宽列驱动使用只读 JSON 查询。MongoDB 的 `filter` 接受查询条件，Elasticsearch 和 OpenSearch 接受 Query DSL，Firestore、Cosmos DB、Neo4j 和 DynamoDB 可按字段等值筛选。Redis 和 Valkey 支持键模式筛选和常用读取命令。
+
+扩展驱动首次使用时会联网下载 Python 和所选数据库的驱动包，安装包内附 uv，源码运行为这些驱动准备 [uv](https://docs.astral.sh/uv/getting-started/installation/) 即可。连接表单展示对应的 URI 示例，并保留驱动参数。BigQuery 和 Firestore 使用 Google 应用默认凭据，DynamoDB 使用 AWS SDK 凭据链，Cosmos DB 使用 Azure 默认凭据。Elasticsearch 和 OpenSearch 默认使用 HTTPS，本地 HTTP 服务可用 `elasticsearch+http://localhost:9200` 或 `opensearch+http://localhost:9200`。
 
 ## 工作区功能
 
@@ -63,7 +97,7 @@ url = "http://127.0.0.1:7332/mcp"
 
 关闭「HTTP 本地监听」即可复制 stdio 启动配置。原有的 `--mcp-stdio` 和 `--read-only` 参数继续有效。
 
-客户端先用 `list_connections` 获取连接 ID，再用 `list_databases` 查看该连接上的数据库。例如，调用 `connect_database` 并传入 `{"connection_id":"<连接 ID>","database":"analytics"}` 后，本次会话的 `list_schemas`、`describe_table`、`run_read_query` 和 `explain_query` 都使用 `analytics`。省略 `database` 会使用连接中保存的默认库。
+客户端先用 `list_connections` 获取连接 ID，再用 `list_databases` 查看该连接上的数据库。例如，调用 `connect_database` 并传入 `{"connection_id":"<连接 ID>","database":"analytics"}` 后，本次会话的 `list_schemas`、`describe_table`、`run_read_query` 和 `explain_query` 都使用 `analytics`。省略 `database` 会使用连接中保存的默认库。SQLite 连接固定使用所选文件，默认 schema 为 `main`。
 
 原有的独立命令 `velodb-mcp` 也支持这套流程。旧配置中的 `--connection` 会继续将访问范围限定到原来的数据库，移除该参数并重启 MCP 客户端即可启用多连接模式。
 

@@ -9,6 +9,8 @@ use gpui_component::scroll::ScrollableElement;
 impl VeloDbApp {
     pub fn render_monitor_view(&self, t: &VeloTheme, cx: &mut Context<Self>) -> AnyElement {
         let m = self.data.monitor_metrics.as_ref();
+        let driver = self.active_driver();
+        let mysql = driver.is_mysql_family();
 
         let card = |label: &'static str, val: String, sub: String, color: gpui::Hsla| {
             div()
@@ -57,13 +59,13 @@ impl VeloDbApp {
                                 div()
                                     .text_size(t.fs_xl())
                                     .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .child("PostgreSQL 实时监控"),
+                                    .child(format!("{} 实时监控", driver.display_name())),
                             )
                             .child(
                                 div()
                                     .text_size(t.fs_md())
                                     .text_color(t.text_3)
-                                    .child("pg_stat_activity 与 pg_stat_database 实时采样"),
+                                    .child(if mysql { "PROCESSLIST 与服务器状态采样" } else { "pg_stat_activity 与 pg_stat_database 实时采样" }),
                             ),
                     )
                     .child(
@@ -111,17 +113,17 @@ impl VeloDbApp {
                         "缓存命中率",
                         m.map(|x| format!("{:.2}%", x.cache_hit_ratio))
                             .unwrap_or_else(|| "-".into()),
-                        "共享缓冲区健康".into(),
+                        if mysql { "InnoDB 缓冲池" } else { "共享缓冲区健康" }.into(),
                         t.green,
                     ))
                     .child(card(
                         "数据库体积",
                         m.map(|x| x.db_size.clone()).unwrap_or_else(|| "-".into()),
-                        "pg_database_size".into(),
+                        if mysql { "采样表的数据与索引" } else { "pg_database_size" }.into(),
                         t.text_1,
                     ))
                     .child(card(
-                        "累计事务数",
+                        if mysql { "平均查询数 / 秒" } else { "累计事务数" },
                         m.map(|x| format!("{}", x.tps)).unwrap_or_else(|| "-".into()),
                         m.map(|x| format!("平均延迟 {:.1}ms", x.avg_latency_ms))
                             .unwrap_or_default(),
@@ -132,7 +134,7 @@ impl VeloDbApp {
                 div()
                     .text_size(t.fs_lg())
                     .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .child("活跃会话 (pg_stat_activity)"),
+                    .child("活跃会话"),
             )
             .child(
                 div()

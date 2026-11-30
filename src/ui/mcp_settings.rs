@@ -467,7 +467,7 @@ impl VeloDbApp {
         let tools = [
             (
                 "list_connections",
-                "列出 VeloDB 中已保存的 PostgreSQL 和 MySQL 连接。",
+                "列出 VeloDB 中已保存的数据库连接。",
             ),
             ("list_databases", "查看指定连接上的数据库。"),
             (

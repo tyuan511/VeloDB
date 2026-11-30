@@ -67,6 +67,11 @@ impl PostgresAdapter {
             recycling_method: RecyclingMethod::Fast,
         });
 
+        pg_cfg.ssl_mode = Some(match config.ssl_mode {
+            SslMode::Disable => deadpool_postgres::SslMode::Disable,
+            SslMode::Prefer => deadpool_postgres::SslMode::Prefer,
+            SslMode::Require | SslMode::VerifyFull => deadpool_postgres::SslMode::Require,
+        });
         let pool = match config.ssl_mode {
             SslMode::Disable => pg_cfg.create_pool(Some(Runtime::Tokio1), NoTls),
             SslMode::Prefer | SslMode::Require => {
@@ -166,47 +171,61 @@ pub fn sql_literal(val: &Option<String>) -> String {
 
 pub fn generate_staged_sql(changes: &[StagedChange]) -> String {
     let mut lines = vec!["BEGIN;".to_string()];
-    for ch in changes {
-        let fq = format!("{}.{}", quote_ident(&ch.schema), quote_ident(&ch.table));
-        match &ch.kind {
-            StagedChangeKind::Update { col, new_val, .. } => {
-                let pk_cond = match &ch.pk_val {
-                    Some(v) => format!("{} = {}", quote_ident(&ch.pk_col), sql_literal(&Some(v.clone()))),
-                    None => "ctid = NULL /* missing PK */".to_string(),
-                };
-                lines.push(format!(
-                    "UPDATE {fq} SET {} = {} WHERE {pk_cond};",
-                    quote_ident(col),
-                    sql_literal(new_val)
-                ));
-            }
-            StagedChangeKind::Insert { values } => {
-                if values.is_empty() {
-                    lines.push(format!("INSERT INTO {fq} DEFAULT VALUES;"));
-                } else {
-                    let cols: Vec<String> = values.keys().map(|k| quote_ident(k)).collect();
-                    let vals: Vec<String> = values.values().map(sql_literal).collect();
-                    lines.push(format!(
-                        "INSERT INTO {fq} ({}) VALUES ({});",
-                        cols.join(", "),
-                        vals.join(", ")
-                    ));
-                }
-            }
-            StagedChangeKind::Delete => {
-                let pk_cond = match &ch.pk_val {
-                    Some(v) => format!("{} = {}", quote_ident(&ch.pk_col), sql_literal(&Some(v.clone()))),
-                    None => "FALSE".to_string(),
-                };
-                lines.push(format!("DELETE FROM {fq} WHERE {pk_cond};"));
-            }
-        }
-    }
+    lines.extend(changes.iter().map(staged_statement));
     lines.push("COMMIT;".to_string());
     lines.join("\n")
 }
 
+/// PostgreSQL and SQLite share this SQL syntax for row edits.
+pub(super) fn staged_statement(ch: &StagedChange) -> String {
+    let fq = format!("{}.{}", quote_ident(&ch.schema), quote_ident(&ch.table));
+    match &ch.kind {
+        StagedChangeKind::Update { col, new_val, .. } => {
+            let pk_cond = match &ch.pk_val {
+                Some(v) => format!("{} = {}", quote_ident(&ch.pk_col), sql_literal(&Some(v.clone()))),
+                None => "FALSE /* missing PK */".to_string(),
+            };
+            format!(
+                "UPDATE {fq} SET {} = {} WHERE {pk_cond};",
+                quote_ident(col),
+                sql_literal(new_val)
+            )
+        }
+        StagedChangeKind::Insert { values } => {
+            if values.is_empty() {
+                format!("INSERT INTO {fq} DEFAULT VALUES;")
+            } else {
+                let cols: Vec<String> = values.keys().map(|k| quote_ident(k)).collect();
+                let vals: Vec<String> = values.values().map(sql_literal).collect();
+                format!(
+                    "INSERT INTO {fq} ({}) VALUES ({});",
+                    cols.join(", "),
+                    vals.join(", ")
+                )
+            }
+        }
+        StagedChangeKind::Delete => {
+            let pk_cond = match &ch.pk_val {
+                Some(v) => format!("{} = {}", quote_ident(&ch.pk_col), sql_literal(&Some(v.clone()))),
+                None => "FALSE".to_string(),
+            };
+            format!("DELETE FROM {fq} WHERE {pk_cond};")
+        }
+    }
+}
+
 pub fn export_rows(
+    columns: &[String],
+    rows: &[Vec<Option<String>>],
+    schema: &str,
+    table: &str,
+    fmt: ExportFormat,
+) -> String {
+    export_rows_for_driver(DbDriver::Postgres, columns, rows, schema, table, fmt)
+}
+
+pub fn export_rows_for_driver(
+    driver: DbDriver,
     columns: &[String],
     rows: &[Vec<Option<String>>],
     schema: &str,
@@ -254,11 +273,11 @@ pub fn export_rows(
             serde_json::to_string_pretty(&json_rows).unwrap_or_else(|_| "[]".to_string())
         }
         ExportFormat::SqlInsert => {
-            let fq = format!("{}.{}", quote_ident(schema), quote_ident(table));
-            let col_list = columns.iter().map(|c| quote_ident(c)).collect::<Vec<_>>().join(", ");
+            let fq = format!("{}.{}", driver.quote_ident(schema), driver.quote_ident(table));
+            let col_list = columns.iter().map(|c| driver.quote_ident(c)).collect::<Vec<_>>().join(", ");
             rows.iter()
                 .map(|r| {
-                    let vals = r.iter().map(sql_literal).collect::<Vec<_>>().join(", ");
+                    let vals = r.iter().map(|cell| driver.sql_literal(cell)).collect::<Vec<_>>().join(", ");
                     format!("INSERT INTO {fq} ({col_list}) VALUES ({vals});")
                 })
                 .collect::<Vec<_>>()
@@ -464,7 +483,7 @@ fn parse_explain_node(
 #[async_trait]
 impl DatabaseAdapter for PostgresAdapter {
     fn driver(&self) -> DbDriver {
-        DbDriver::Postgres
+        self.config.driver
     }
 
     fn config(&self) -> &ConnectionConfig {
@@ -1292,12 +1311,7 @@ mod tests {
         assert_eq!(cfg.ssl_mode, SslMode::Require);
         assert!(create_adapter(cfg).is_ok());
 
-        let mut sqlite_cfg = ConnectionConfig::from_postgres_uri("postgresql://localhost/db").unwrap();
-        sqlite_cfg.driver = DbDriver::Sqlite;
-        assert!(matches!(
-            create_adapter(sqlite_cfg),
-            Err(AdapterError::UnsupportedDriver(_))
-        ));
+        assert!(ConnectionConfig::from_uri("unknown://localhost/db").is_err());
     }
 
     #[test]

@@ -1,5 +1,5 @@
 use crate::adapter::{
-    create_adapter, ConnectionConfig, DbDriver, ExportFormat, SchemaObjects, SshTunnelConfig,
+    create_adapter, ConnectionConfig, DbDriver, ExportFormat, SchemaObjects, SshTunnelConfig, SslMode,
     StagedChange, StagedChangeKind, TableDataQuery, TablePage, TableStructure,
 };
 use crate::config::sync::{
@@ -65,6 +65,8 @@ enum TableContent {
 }
 
 pub struct VeloDbApp {
+    pub(super) connection_import: super::connection_import::ImportDialog,
+    pub(super) recent_drivers: crate::config::recent_drivers::RecentDrivers,
     pub(super) update_state: super::updates::UpdateState,
     pub(super) mcp_page: super::mcp_settings::McpPage,
     window_cx: gpui::AsyncWindowContext,
@@ -91,11 +93,13 @@ pub struct VeloDbApp {
     pub rename_table_input: Entity<InputState>,
 
     // New connection form inputs
+    pub driver_search_input: Entity<InputState>,
     pub nc_uri_input: Entity<InputState>,
     pub nc_name_input: Entity<InputState>,
     pub nc_tag_input: Entity<InputState>,
     pub nc_host_input: Entity<InputState>,
     pub nc_port_input: Entity<InputState>,
+    pub nc_path_input: Entity<InputState>,
     pub nc_db_input: Entity<InputState>,
     pub nc_user_input: Entity<InputState>,
     pub nc_pass_input: Entity<InputState>,
@@ -135,13 +139,13 @@ impl VeloDbApp {
 
         let quick_uri_input = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("postgresql://user:pass@localhost:5432/postgres 或 mysql://...")
+                .placeholder("粘贴数据库连接 URI")
         });
         let sidebar_filter_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder("过滤表、视图、函数...")
         });
         let where_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("输入关键字或条件，如 status = 'active'...")
+            InputState::new(window, cx).placeholder("输入筛选条件…")
         });
         let sql_lsp_catalog = Arc::new(RwLock::new(SqlLspCatalog::default()));
         let inspector_editor_input = cx.new(|cx| {
@@ -164,14 +168,19 @@ impl VeloDbApp {
             InputState::new(window, cx).placeholder("输入新的表名...")
         });
 
+        let driver_search_input = cx.new(|cx| InputState::new(window, cx).placeholder("搜索数据库名称、别名或类别"));
+        cx.subscribe(&driver_search_input, |_, _, ev: &InputEvent, cx| {
+            if matches!(ev, InputEvent::Change) { cx.notify(); }
+        }).detach();
         let nc_uri_input = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("postgresql://user:pass@host:5432/dbname?sslmode=require")
+                .placeholder("粘贴数据库连接 URI")
         });
         let nc_name_input = cx.new(|cx| InputState::new(window, cx).default_value("local_postgres"));
         let nc_tag_input = cx.new(|cx| InputState::new(window, cx).default_value("本地"));
         let nc_host_input = cx.new(|cx| InputState::new(window, cx).default_value("127.0.0.1"));
         let nc_port_input = cx.new(|cx| InputState::new(window, cx).default_value("5432"));
+        let nc_path_input = cx.new(|cx| InputState::new(window, cx).placeholder("数据库文件的绝对路径"));
         let nc_db_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder("可选（留空连接整个实例）")
@@ -311,7 +320,10 @@ impl VeloDbApp {
         cx.subscribe_in(&nc_uri_input, window, |this, input, ev: &InputEvent, window, cx| {
             if matches!(ev, InputEvent::Change) {
                 let val = input.read(cx).value().to_string();
-                if let Ok(parsed) = ConnectionConfig::from_uri(&val) {
+                if let Ok(mut parsed) = ConnectionConfig::from_uri(&val) {
+                    if this.data.new_conn.driver == DbDriver::Supabase && parsed.driver == DbDriver::Postgres {
+                        parsed.driver = DbDriver::Supabase;
+                    }
                     this.data.new_conn.driver = parsed.driver;
                     if this.data.new_conn.editing_id.is_none() {
                         this.data.new_conn.name = parsed.name.clone();
@@ -326,6 +338,10 @@ impl VeloDbApp {
                     this.data.new_conn.username = parsed.username.clone();
                     this.data.new_conn.password = parsed.password.clone();
                     this.data.new_conn.ssl_mode = parsed.ssl_mode;
+                    if let Some(path) = parsed.file_path {
+                        this.data.new_conn.sqlite_path = path;
+                        this.data.new_conn.read_only |= parsed.read_only;
+                    }
                     this.sync_new_conn_inputs(window, cx);
                     cx.notify();
                 }
@@ -433,6 +449,8 @@ impl VeloDbApp {
 
         let mcp_page = super::mcp_settings::McpPage::new(&data.settings, &rt, window, cx);
         let app = Self {
+            connection_import: Default::default(),
+            recent_drivers: crate::config::recent_drivers::RecentDrivers::load(),
             update_state: Default::default(),
             rt,
             window_cx: window.to_async(cx),
@@ -455,12 +473,14 @@ impl VeloDbApp {
             snippet_name_input,
             inline_cell_input,
             rename_table_input,
+            driver_search_input,
             nc_uri_input,
             nc_name_input,
             nc_tag_input,
             nc_host_input,
             nc_port_input,
             nc_db_input,
+            nc_path_input,
             nc_user_input,
             nc_pass_input,
             nc_ssh_host_input,
@@ -480,6 +500,9 @@ impl VeloDbApp {
             sync_dav_path_input,
         };
         let mut app = app;
+        app.focus_handle.focus(window, cx);
+        cx.on_focus_lost(window, |app, window, cx| app.focus_handle.focus(window, cx))
+            .detach();
         if app.data.settings.auto_check_updates {
             app.check_updates(cx);
         }
@@ -578,11 +601,13 @@ impl VeloDbApp {
             || self.snippet_name_input.focus_handle(cx).is_focused(window)
             || self.inline_cell_input.focus_handle(cx).is_focused(window)
             || self.rename_table_input.focus_handle(cx).is_focused(window)
+            || self.driver_search_input.focus_handle(cx).is_focused(window)
             || self.nc_uri_input.focus_handle(cx).is_focused(window)
             || self.nc_name_input.focus_handle(cx).is_focused(window)
             || self.nc_tag_input.focus_handle(cx).is_focused(window)
             || self.nc_host_input.focus_handle(cx).is_focused(window)
             || self.nc_port_input.focus_handle(cx).is_focused(window)
+            || self.nc_path_input.focus_handle(cx).is_focused(window)
             || self.nc_db_input.focus_handle(cx).is_focused(window)
             || self.nc_user_input.focus_handle(cx).is_focused(window)
             || self.nc_pass_input.focus_handle(cx).is_focused(window)
@@ -792,7 +817,12 @@ impl VeloDbApp {
     ) {
         let qualified = self.qualified_table_sql(schema, table);
         let limit = self.data.settings.default_limit.max(1);
-        let sql = format!("SELECT *\nFROM {qualified}\nLIMIT {limit};");
+        let sql = match self.active_driver() {
+            d if d.uses_json() => serde_json::to_string_pretty(&serde_json::json!({"collection":table,"limit":limit})).unwrap(),
+            DbDriver::Sqlserver => format!("SELECT TOP ({limit}) * FROM {qualified};"),
+            DbDriver::Oracle => format!("SELECT * FROM {qualified} FETCH FIRST {limit} ROWS ONLY"),
+            _ => format!("SELECT *\nFROM {qualified}\nLIMIT {limit};"),
+        };
         self.add_sql_tab_with_sql(sql, window, cx);
         self.run_active_sql(cx);
     }
@@ -1048,6 +1078,19 @@ impl VeloDbApp {
             .detach();
     }
 
+    pub(super) fn toggle_sidebar(&mut self, cx: &mut Context<Self>) {
+        self.data.sidebar_open = !self.data.sidebar_open;
+        cx.notify();
+    }
+
+    pub(super) fn toggle_inspector(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.data.drawer_open = !self.data.drawer_open;
+        if self.data.drawer_open {
+            self.sync_inspector_for_active_cell(window, cx);
+        }
+        cx.notify();
+    }
+
     pub fn focus_sidebar_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.data.sidebar_open = true;
         self.sidebar_filter_input.focus_handle(cx).focus(window, cx);
@@ -1237,13 +1280,13 @@ impl VeloDbApp {
             let has_selected_db = !adapter.config().database.trim().is_empty();
             // MySQL's schema list is its database list. A database switch on the
             // same PostgreSQL server can reuse the already displayed database list.
-            let databases = if !switching && (adapter.driver() != DbDriver::Mysql || !has_selected_db) {
+            let databases = if !switching && (!adapter.driver().is_mysql_family() || !has_selected_db) {
                 adapter.list_databases().await.unwrap_or_default()
             } else {
                 Vec::new()
             };
             let objects = if has_selected_db {
-                let schema = if adapter.driver() == DbDriver::Mysql {
+                let schema = if adapter.driver().is_mysql_family() {
                     adapter.config().database.as_str()
                 } else {
                     ""
@@ -1268,7 +1311,7 @@ impl VeloDbApp {
                 app.session_generation += 1;
                 let cfg = adapter.config();
                 let has_selected_db = !cfg.database.trim().is_empty();
-                if cfg.driver == DbDriver::Mysql && has_selected_db {
+                if cfg.driver.is_mysql_family() && has_selected_db {
                     app.data.databases = objects.schemas.clone();
                 } else if !switching {
                     app.data.databases = databases;
@@ -1323,7 +1366,7 @@ impl VeloDbApp {
                 app.data.new_conn.return_to_manager = false;
                 let schema = if !has_selected_db {
                     String::new()
-                } else if cfg.driver == DbDriver::Mysql {
+                } else if cfg.driver.is_mysql_family() {
                     cfg.database.clone()
                 } else {
                     objects.schemas.first().cloned().unwrap_or_default()
@@ -1546,9 +1589,10 @@ impl VeloDbApp {
         let tab_id = format!("tab-{schema}-{table}-{}", uuid::Uuid::new_v4().simple());
         let where_clause = where_filter.unwrap_or_default();
         let show_lines = self.data.settings.show_line_numbers;
+        let json = self.active_driver().uses_json();
         let ddl_editor = cx.new(|cx| {
             EditorState::new(window, cx)
-                .language("sql")
+                .language(if json { "json" } else { "sql" })
                 .line_number(show_lines)
                 .folding(true)
                 .soft_wrap(false)
@@ -1788,7 +1832,11 @@ impl VeloDbApp {
     }
 
     pub fn add_sql_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.add_sql_tab_with_sql(String::new(), window, cx);
+        let content = if self.active_driver().uses_json() {
+            let table = self.data.schema_objects.values().flatten().next().map(|o| o.name.as_str()).unwrap_or("items");
+            serde_json::to_string_pretty(&serde_json::json!({"collection": table, "limit": 100})).unwrap()
+        } else { String::new() };
+        self.add_sql_tab_with_sql(content, window, cx);
     }
 
     pub fn add_sql_tab_with_sql(
@@ -1806,16 +1854,19 @@ impl VeloDbApp {
             .count()
             + 1;
         let id = format!("tab-sql-{}", uuid::Uuid::new_v4().simple());
+        let json = self.active_driver().uses_json();
         let provider = Rc::new(SqlLspProvider::new(Arc::clone(&self.sql_lsp_catalog)));
         let show_lines = self.data.settings.show_line_numbers;
         let editor = cx.new(|cx| {
             let mut state = EditorState::new(window, cx)
-                .language("sql")
+                .language(if json { "json" } else { "sql" })
                 .line_number(show_lines)
                 .soft_wrap(false)
                 .default_value(initial_sql);
-            state.lsp_mut().completion_provider = Some(provider.clone());
-            state.lsp_mut().hover_provider = Some(provider);
+            if !json {
+                state.lsp_mut().completion_provider = Some(provider.clone());
+                state.lsp_mut().hover_provider = Some(provider);
+            }
             state
         });
         self.data.tabs.push(TabItem {
@@ -1845,6 +1896,10 @@ impl VeloDbApp {
     }
 
     pub fn open_monitor_tab(&mut self, cx: &mut Context<Self>) {
+        if !self.active_driver().supports_monitor() {
+            self.show_toast("当前数据库没有服务器会话监控", cx);
+            return;
+        }
         if let Some(existing) = self.data.tabs.iter().find(|t| t.kind == TabKind::Monitor) {
             self.data.active_tab_id = existing.id.clone();
             self.refresh_monitor(cx);
@@ -2002,7 +2057,7 @@ impl VeloDbApp {
         self.window_cx.spawn(async move |cx| {
             let res = rt.spawn(async move {
                 let result = adapter.execute_sql(&sql, read_only).await?;
-                let explainable = crate::adapter::postgres::is_read_only_sql(&sql);
+                let explainable = adapter.driver().supports_explain() && crate::adapter::postgres::is_read_only_sql(&sql);
                 Ok::<_, crate::adapter::AdapterError>((result, Arc::<str>::from(sql), explainable))
             }).await;
 
@@ -2072,6 +2127,7 @@ impl VeloDbApp {
         new_val: Option<String>,
         cx: &mut Context<Self>,
     ) {
+        if self.active_driver().uses_worker() { self.show_toast("当前数据库的网格为只读", cx); return; }
         let Some(tab) = self.active_tab_mut() else {
             return;
         };
@@ -2083,7 +2139,8 @@ impl VeloDbApp {
         }
         let col_name = ts.columns[col_idx].name.clone();
         let old_val = ts.rows[row_idx][col_idx].clone();
-        if old_val == new_val {
+        let is_insert = ts.added_rows.contains(&row_idx);
+        if !is_insert && old_val == new_val {
             return;
         }
         let pk_idx = ts.columns.iter().position(|c| c.is_pk).unwrap_or(0);
@@ -2091,8 +2148,22 @@ impl VeloDbApp {
         let pk_val = ts.rows[row_idx][pk_idx].clone();
         let schema = ts.schema.clone();
         let table = ts.table.clone();
-
         ts.rows[row_idx][col_idx] = new_val.clone();
+
+        // Until the row is inserted it has no server-assigned key. Unedited
+        // columns are omitted so the database evaluates their defaults.
+        if is_insert {
+            for change in &mut self.data.staged_changes {
+                if change.schema == schema && change.table == table && change.row_idx == row_idx {
+                    if let StagedChangeKind::Insert { values } = &mut change.kind {
+                        values.insert(col_name, new_val);
+                        break;
+                    }
+                }
+            }
+            cx.notify();
+            return;
+        }
 
         if let Some(existing) = self.data.staged_changes.iter_mut().find(|s| {
             s.schema == schema
@@ -2135,6 +2206,10 @@ impl VeloDbApp {
     }
 
     pub fn commit_staged_changes(&mut self, cx: &mut Context<Self>) {
+        if self.data.active_conn.as_ref().is_some_and(|c| c.read_only) {
+            self.show_toast("当前连接为只读，无法提交修改", cx);
+            return;
+        }
         let Some(adapter) = self.data.adapter.clone() else {
             return;
         };
@@ -2189,6 +2264,8 @@ impl VeloDbApp {
             .update(cx, |s, cx| s.set_value(nc.host.clone(), window, cx));
         self.nc_port_input
             .update(cx, |s, cx| s.set_value(nc.port.clone(), window, cx));
+        self.nc_path_input
+            .update(cx, |s, cx| s.set_value(nc.sqlite_path.clone(), window, cx));
         self.nc_db_input
             .update(cx, |s, cx| s.set_value(nc.database.clone(), window, cx));
         self.nc_user_input
@@ -2215,6 +2292,8 @@ impl VeloDbApp {
 
     pub fn open_new_connection_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.data.new_conn = NewConnForm::default();
+        self.driver_search_input.update(cx, |s, cx| s.set_value("", window, cx));
+        self.driver_search_input.focus_handle(cx).focus(window, cx);
         self.data.open_dropdown = None;
         self.nc_uri_input
             .update(cx, |s, cx| s.set_value("", window, cx));
@@ -2277,7 +2356,7 @@ impl VeloDbApp {
             editing_id: Some(conn.id),
             return_to_manager,
             driver: conn.driver,
-            uri: String::new(),
+            uri: conn.driver_uri.unwrap_or_default(),
             name: conn.name,
             tag: conn.label,
             color: conn.color,
@@ -2299,7 +2378,7 @@ impl VeloDbApp {
         };
         self.data.open_dropdown = None;
         self.nc_uri_input
-            .update(cx, |s, cx| s.set_value("", window, cx));
+            .update(cx, |s, cx| s.set_value(self.data.new_conn.uri.clone(), window, cx));
         self.sync_new_conn_inputs(window, cx);
         self.sync_new_conn_ssh_inputs(window, cx);
         self.data.active_modal = ActiveModal::NewConnection { step: 2 };
@@ -2307,7 +2386,14 @@ impl VeloDbApp {
     }
 
     pub fn save_conn_from_form(&mut self, connect_after: bool, cx: &mut Context<Self>) {
-        let cfg = self.build_conn_from_form(cx);
+        let cfg = match self.build_conn_from_form(cx) {
+            Ok(cfg) => cfg,
+            Err(e) => { self.show_toast(e.to_string(), cx); return; }
+        };
+        if cfg.driver.is_file_based() && !cfg.file_path.as_deref().is_some_and(|p| std::path::Path::new(p).is_absolute()) {
+            self.show_toast("请选择数据库文件或输入绝对路径", cx);
+            return;
+        }
         if let Some(edit_id) = self.data.new_conn.editing_id.clone() {
             if let Some(pos) = self.data.connections.iter().position(|c| c.id == edit_id) {
                 self.data.connections[pos] = cfg.clone();
@@ -2336,6 +2422,9 @@ impl VeloDbApp {
                     || active.username != cfg.username
                     || active.password != cfg.password
                     || active.ssl_mode != cfg.ssl_mode
+                    || (active.driver.uses_worker() && active.read_only != cfg.read_only)
+                    || active.driver_uri != cfg.driver_uri
+                    || active.database != cfg.database
                     || active.file_path != cfg.file_path
                     || active.ssh != cfg.ssh;
                 active.name = cfg.name.clone();
@@ -2363,7 +2452,7 @@ impl VeloDbApp {
         }
     }
 
-    pub fn build_conn_from_form(&self, cx: &gpui::App) -> ConnectionConfig {
+    pub fn build_conn_from_form(&self, cx: &gpui::App) -> crate::adapter::AdapterResult<ConnectionConfig> {
         let nc = &self.data.new_conn;
         let host = self.nc_host_input.read(cx).value().to_string();
         let port: u16 = self
@@ -2387,7 +2476,8 @@ impl VeloDbApp {
                 .and_then(|c| c.ssh.as_ref())
         });
 
-        let ssh = if nc.ssh_enabled {
+        let file_based = nc.driver.is_file_based();
+        let ssh = if !file_based && nc.ssh_enabled {
             Some(SshTunnelConfig {
                 enabled: true,
                 host: self.nc_ssh_host_input.read(cx).value().to_string(),
@@ -2418,7 +2508,7 @@ impl VeloDbApp {
             "custom"
         };
 
-        ConnectionConfig {
+        let mut cfg = ConnectionConfig {
             id: nc
                 .editing_id
                 .clone()
@@ -2436,32 +2526,45 @@ impl VeloDbApp {
                 tag
             },
             color: nc.color.clone(),
-            host: if host.trim().is_empty() {
+            host: if file_based { String::new() } else if host.trim().is_empty() {
                 "127.0.0.1".to_string()
             } else {
                 host
             },
-            port,
-            database: database.trim().to_string(),
-            username: if username.trim().is_empty() {
+            port: if file_based { 0 } else { port },
+            database: if file_based { "main".into() } else { database.trim().to_string() },
+            username: if file_based { String::new() } else if username.trim().is_empty() {
                 nc.driver.default_user().to_string()
             } else {
                 username
             },
-            password,
-            file_path: if nc.driver.is_file_based() {
-                Some(nc.sqlite_path.clone())
-            } else {
-                None
-            },
-            ssl_mode: nc.ssl_mode,
+            password: if file_based { String::new() } else { password },
+            driver_uri: None,
+            file_path: file_based.then(|| self.nc_path_input.read(cx).value().to_string()),
+            ssl_mode: if file_based { SslMode::Disable } else { nc.ssl_mode },
             ssh,
             read_only: nc.read_only,
+        };
+        if nc.driver.uses_worker() && !file_based {
+            let uri = self.nc_uri_input.read(cx).value();
+            if uri.trim().is_empty() {
+                return Err(crate::adapter::AdapterError::InvalidConfig(format!("请输入 {} 连接 URI", nc.driver.display_name())));
+            }
+            let parsed = ConnectionConfig::from_uri(uri.trim())?;
+            if parsed.driver != nc.driver {
+                return Err(crate::adapter::AdapterError::InvalidConfig("URI 与数据库类型不匹配".into()));
+            }
+            cfg = ConnectionConfig { id: cfg.id, name: cfg.name, label: cfg.label, env: cfg.env,
+                color: cfg.color, read_only: cfg.read_only, ..parsed };
         }
+        Ok(cfg)
     }
 
     pub fn test_new_conn(&mut self, cx: &mut Context<Self>) {
-        let cfg = self.build_conn_from_form(cx);
+        let cfg = match self.build_conn_from_form(cx) {
+            Ok(cfg) => cfg,
+            Err(e) => { self.show_toast(e.to_string(), cx); return; }
+        };
         self.load_connection(
             format!("测试连接 {}", cfg.name),
             async move { create_adapter(cfg)?.test_connection().await },
@@ -2826,74 +2929,17 @@ impl VeloDbApp {
             }
         }
 
-        if ks.modifiers.platform {
-            match ks.key.as_str() {
-                "k" => {
-                    self.open_command_palette(window, cx);
-                    return;
-                }
-                "f" => {
-                    let in_code_editor = self
-                        .active_sql_editor()
-                        .is_some_and(|ed| ed.focus_handle(cx).is_focused(window))
-                        || self
-                            .active_ddl_editor()
-                            .is_some_and(|ed| ed.focus_handle(cx).is_focused(window))
-                        || self.inspector_editor_input.focus_handle(cx).is_focused(window);
-                    if self.data.is_connected
-                        && self.data.active_modal == ActiveModal::None
-                        && !in_code_editor
-                    {
-                        self.focus_sidebar_search(window, cx);
-                        return;
-                    }
-                }
-                "," => {
-                    self.data.active_modal = ActiveModal::Settings;
-                    cx.notify();
-                    return;
-                }
-                "enter" => {
-                    if self.data.is_connected
-                        && self.active_tab().map(|t| t.kind == TabKind::Sql).unwrap_or(false)
-                    {
-                        self.run_active_sql(cx);
-                    }
-                    return;
-                }
-                "t" => {
-                    if self.data.is_connected {
-                        self.add_sql_tab(window, cx);
-                    }
-                    return;
-                }
-                "w" => {
-                    if self.data.is_connected && !self.data.active_tab_id.is_empty() {
-                        let id = self.data.active_tab_id.clone();
-                        self.close_tab(&id, window, cx);
-                    }
-                    return;
-                }
-                "r" => {
-                    if self.data.is_connected {
-                        match self.active_tab().map(|t| t.kind) {
-                            Some(TabKind::Table) => self.reload_active_table(cx),
-                            Some(TabKind::Monitor) => self.refresh_monitor(cx),
-                            _ => {}
-                        }
-                    }
-                    return;
-                }
-                "c" => {
-                    if self.data.is_connected
-                        && self.data.active_modal == ActiveModal::None
-                        && !self.is_any_text_input_focused(window, cx)
-                    {
-                        self.copy_active_cell(cx);
-                        return;
-                    }
-                }
-                _ => {}
+        if ks.modifiers.platform && ks.key == "f" && !ks.modifiers.control {
+            let in_code_editor = self
+                .active_sql_editor()
+                .is_some_and(|ed| ed.focus_handle(cx).is_focused(window))
+                || self
+                    .active_ddl_editor()
+                    .is_some_and(|ed| ed.focus_handle(cx).is_focused(window))
+                || self.inspector_editor_input.focus_handle(cx).is_focused(window);
+            if self.data.is_connected && self.data.active_modal == ActiveModal::None && !in_code_editor {
+                self.focus_sidebar_search(window, cx);
+                return;
             }
         }
 
@@ -2913,8 +2959,7 @@ impl VeloDbApp {
                 return;
             }
             if self.data.active_modal != ActiveModal::None {
-                self.data.active_modal = ActiveModal::None;
-                cx.notify();
+                self.dismiss_active_modal(cx);
                 return;
             }
             if self.sidebar_filter_input.focus_handle(cx).is_focused(window) {
@@ -3019,8 +3064,7 @@ impl VeloDbApp {
                                         })
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             cx.stop_propagation();
-                                            this.data.sidebar_open = !this.data.sidebar_open;
-                                            cx.notify();
+                                            this.toggle_sidebar(cx);
                                         }))
                                         .child(hgi("sidebar-left", 15.0, sidebar_icon_color)),
                                 )
@@ -3080,7 +3124,7 @@ impl VeloDbApp {
                                         .items_center()
                                         .gap(px(4.0))
                                         .flex_shrink_0()
-                                        .child(
+                                        .when(self.active_driver().supports_monitor(), |d| d.child(
                                             div()
                                                 .id("open-monitor-btn")
                                                 .h(px(28.0))
@@ -3108,7 +3152,7 @@ impl VeloDbApp {
                                                     this.open_monitor_tab(cx);
                                                 }))
                                                 .child(hgi("activity", 15.0, t.text_2)),
-                                        )
+                                        ))
                                         .child(
                                             div()
                                                 .id("new-sql-tab-btn")
@@ -3221,11 +3265,7 @@ impl VeloDbApp {
                                         })
                                         .on_click(cx.listener(|this, _, window, cx| {
                                             cx.stop_propagation();
-                                            this.data.drawer_open = !this.data.drawer_open;
-                                            if this.data.drawer_open {
-                                                this.sync_inspector_for_active_cell(window, cx);
-                                            }
-                                            cx.notify();
+                                            this.toggle_inspector(window, cx);
                                         }))
                                         .child(hgi("sidebar-right", 15.0, inspector_icon_color)),
                                 )
@@ -3282,14 +3322,8 @@ impl VeloDbApp {
             .and_then(|c| c.ssh.as_ref())
             .filter(|s| s.enabled)
             .map(|_| "SSH")
-            .unwrap_or("Direct");
+            .unwrap_or(if self.active_driver().is_file_based() { "本地文件" } else { "Direct" });
 
-        let is_mysql = self
-            .data
-            .active_conn
-            .as_ref()
-            .map(|c| c.driver == crate::adapter::DbDriver::Mysql)
-            .unwrap_or(false);
         let table_info = self
             .active_tab()
             .and_then(|tab| tab.table_state.as_ref())
@@ -3297,7 +3331,7 @@ impl VeloDbApp {
             .unwrap_or_else(|| {
                 if self.data.current_db.is_empty() {
                     "未选择数据库".to_string()
-                } else if is_mysql {
+                } else if self.active_driver().is_mysql_family() || self.active_driver().is_file_based() {
                     format!("db: {}", self.data.current_db)
                 } else {
                     format!(
@@ -3494,6 +3528,7 @@ impl Render for VeloDbApp {
         div()
             .id("velodb-root")
             .track_focus(&self.focus_handle)
+            .map(|root| self.menu_actions(root, cx))
             .on_key_down(cx.listener(Self::on_key_down))
             .on_mouse_down(
                 MouseButton::Left,
@@ -3694,6 +3729,9 @@ impl Render for VeloDbApp {
             .when_some(self.data.toast.clone(), |d, msg| {
                 d.child(
                     div()
+                        .id("toast")
+                        .role(gpui::Role::Status)
+                        .aria_label(msg.clone())
                         .absolute()
                         .bottom(px(44.0))
                         .right(px(24.0))
@@ -3713,19 +3751,12 @@ impl Render for VeloDbApp {
     }
 }
 
-pub(crate) fn quote_ident_for_driver(driver: DbDriver, ident: &str) -> String {
-    match driver {
-        DbDriver::Mysql | DbDriver::Mariadb => crate::adapter::mysql::quote_ident(ident),
-        _ => crate::adapter::postgres::quote_ident(ident),
-    }
-}
-
 pub(crate) fn build_qualified_table_sql(driver: DbDriver, schema: &str, name: &str) -> String {
-    let q_name = quote_ident_for_driver(driver, name);
+    let q_name = driver.quote_ident(name);
     if schema.is_empty() {
         q_name
     } else {
-        format!("{}.{q_name}", quote_ident_for_driver(driver, schema))
+        format!("{}.{q_name}", driver.quote_ident(schema))
     }
 }
 
@@ -3742,7 +3773,7 @@ pub(crate) fn build_rename_table_sql(
             format!("RENAME TABLE {old_q} TO {new_q};")
         }
         _ => {
-            let new_ident = quote_ident_for_driver(driver, new_name);
+            let new_ident = driver.quote_ident(new_name);
             format!("ALTER TABLE {old_q} RENAME TO {new_ident};")
         }
     }
@@ -3756,6 +3787,7 @@ pub(crate) fn build_danger_table_sql(
 ) -> String {
     let qualified = build_qualified_table_sql(driver, schema, table);
     match action {
+        TableDangerAction::Truncate if driver == DbDriver::Sqlite => format!("DELETE FROM {qualified};"),
         TableDangerAction::Truncate => format!("TRUNCATE TABLE {qualified};"),
         TableDangerAction::Drop => format!("DROP TABLE {qualified};"),
     }

@@ -1,5 +1,6 @@
 pub mod mysql;
 pub mod postgres;
+pub mod sqlite;
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
@@ -23,78 +24,10 @@ pub enum AdapterError {
 
 pub type AdapterResult<T> = Result<T, AdapterError>;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum DbDriver {
-    Postgres,
-    Mysql,
-    Sqlite,
-    Redis,
-    Clickhouse,
-    Mariadb,
-}
-
-impl DbDriver {
-    pub fn display_name(&self) -> &'static str {
-        match self {
-            DbDriver::Postgres => "PostgreSQL",
-            DbDriver::Mysql => "MySQL",
-            DbDriver::Sqlite => "SQLite",
-            DbDriver::Redis => "Redis",
-            DbDriver::Clickhouse => "ClickHouse",
-            DbDriver::Mariadb => "MariaDB",
-        }
-    }
-
-    pub fn default_port(&self) -> u16 {
-        match self {
-            DbDriver::Postgres => 5432,
-            DbDriver::Mysql => 3306,
-            DbDriver::Sqlite => 0,
-            DbDriver::Redis => 6379,
-            DbDriver::Clickhouse => 8123,
-            DbDriver::Mariadb => 3306,
-        }
-    }
-
-    pub fn default_db(&self) -> &'static str {
-        match self {
-            DbDriver::Postgres => "postgres",
-            DbDriver::Mysql | DbDriver::Mariadb => "",
-            DbDriver::Sqlite => "app.sqlite3",
-            DbDriver::Redis => "0",
-            DbDriver::Clickhouse => "default",
-        }
-    }
-
-    pub fn uri_placeholder(&self) -> &'static str {
-        match self {
-            DbDriver::Postgres => "postgresql://user:pass@localhost:5432/postgres",
-            DbDriver::Mysql => "mysql://root:pass@localhost:3306/app_db",
-            DbDriver::Sqlite => "sqlite:///path/to/app.sqlite3",
-            DbDriver::Redis => "redis://default:pass@localhost:6379/0",
-            DbDriver::Clickhouse => "http://default@localhost:8123/default",
-            DbDriver::Mariadb => "mariadb://root:pass@localhost:3306/app_db",
-        }
-    }
-
-    pub fn default_user(&self) -> &'static str {
-        match self {
-            DbDriver::Postgres => "postgres",
-            DbDriver::Mysql | DbDriver::Mariadb => "root",
-            DbDriver::Sqlite => "",
-            DbDriver::Redis | DbDriver::Clickhouse => "default",
-        }
-    }
-
-    pub fn is_supported(&self) -> bool {
-        matches!(self, DbDriver::Postgres | DbDriver::Mysql)
-    }
-
-    pub fn is_file_based(&self) -> bool {
-        matches!(self, DbDriver::Sqlite)
-    }
-}
+mod catalog;
+mod managed;
+pub use catalog::DbDriver;
+pub(crate) use catalog::CATEGORIES;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -148,6 +81,8 @@ pub struct ConnectionConfig {
     pub username: String,
     pub password: String,
     pub file_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub driver_uri: Option<String>,
     pub ssl_mode: SslMode,
     pub ssh: Option<SshTunnelConfig>,
     pub read_only: bool,
@@ -190,17 +125,45 @@ impl ConnectionConfig {
     }
 
     pub fn from_uri(uri_str: &str) -> AdapterResult<Self> {
-        let parsed = url::Url::parse(uri_str.trim())
-            .map_err(|e| AdapterError::InvalidConfig(format!("Invalid URI: {e}")))?;
-        let scheme = parsed.scheme();
-        let driver = match scheme {
+        let raw = uri_str.trim();
+        let scheme = raw.split_once(':').map(|(s, _)| s.to_ascii_lowercase()).unwrap_or_default();
+        let driver = match scheme.as_str() {
             "postgres" | "postgresql" => DbDriver::Postgres,
-            "mysql" => DbDriver::Mysql,
-            other => return Err(AdapterError::UnsupportedDriver(other.to_string())),
+            "mongodb+srv" => DbDriver::Mongodb,
+            "rediss" => DbDriver::Redis,
+            "valkeys" => DbDriver::Valkey,
+            "bolt" | "bolt+s" | "neo4j+s" => DbDriver::Neo4j,
+            "sqlserver" => DbDriver::Sqlserver,
+            _ => DbDriver::ALL.into_iter().find(|d| {
+                let base = d.uri_placeholder().split(':').next().unwrap().split('+').next().unwrap();
+                scheme == base || (matches!(d, DbDriver::Elasticsearch | DbDriver::Opensearch | DbDriver::Clickhouse)
+                    && (scheme == format!("{base}+http") || scheme == format!("{base}+https")))
+            }).ok_or_else(|| AdapterError::UnsupportedDriver(scheme.clone()))?,
         };
+        // MongoDB seed lists may contain multiple host:port pairs. Parse just
+        // the first endpoint for the display fields and retain the full driver URI.
+        let mut display_uri = raw.to_string();
+        if driver == DbDriver::Mongodb {
+            let (_, rest) = raw.split_once("://").ok_or_else(|| AdapterError::InvalidConfig("MongoDB URI requires ://".into()))?;
+            let end = rest.find(['/', '?']).unwrap_or(rest.len());
+            let (auth, seeds) = rest[..end].rsplit_once('@').map_or(("", &rest[..end]), |(a, s)| (&rest[..a.len()+1], s));
+            display_uri = format!("{scheme}://{auth}{}{}", seeds.split(',').next().unwrap_or(""), &rest[end..]);
+        }
+        let parsed = url::Url::parse(&display_uri)
+            .map_err(|e| AdapterError::InvalidConfig(format!("Invalid URI: {e}")))?;
+        if driver.is_file_based() { return Self::from_file_uri(driver, &parsed); }
+        if driver.uses_worker() && parsed.host_str().is_none() {
+            return Err(AdapterError::InvalidConfig("连接 URI 需要主机或项目名".into()));
+        }
         let host = parsed.host_str().unwrap_or("localhost").to_string();
         let port = parsed.port().unwrap_or_else(|| driver.default_port());
         let database = percent_decode(parsed.path().trim_start_matches('/'));
+        let database = match driver {
+            DbDriver::Snowflake => database.split('/').next().unwrap_or_default().to_owned(),
+            DbDriver::Databricks => parsed.query_pairs().find(|(k, _)| k == "catalog")
+                .map_or(database, |(_, catalog)| catalog.into_owned()),
+            _ => database,
+        };
         let database = if database.is_empty() {
             driver.default_db().to_string()
         } else {
@@ -242,9 +205,49 @@ impl ConnectionConfig {
             username,
             password,
             file_path: None,
+            driver_uri: driver.uses_worker().then(|| raw.to_owned()),
             ssl_mode,
             ssh: None,
             read_only: false,
+        })
+    }
+
+    pub(crate) fn from_file_uri(driver: DbDriver, uri: &url::Url) -> AdapterResult<Self> {
+        let path = percent_decode(uri.path());
+        let file = std::path::Path::new(&path);
+        let name = file.file_name().ok_or_else(|| AdapterError::InvalidConfig("File URI requires a file name".into()))?;
+        if !file.is_absolute() || path.contains('\0')
+            || uri.host_str().is_some_and(|h| !h.eq_ignore_ascii_case("localhost"))
+            || !uri.username().is_empty() || uri.password().is_some() || uri.port().is_some()
+            || uri.fragment().is_some()
+        {
+            return Err(AdapterError::InvalidConfig("请输入本地数据库文件的绝对路径".into()));
+        }
+        let mut read_only = false;
+        for (key, value) in uri.query_pairs() {
+            match (key.as_ref(), value.as_ref()) {
+                ("mode", "ro") => read_only = true,
+                ("mode", "rw") => {}
+                _ => return Err(AdapterError::InvalidConfig(format!("Unsupported file URI option: {key}"))),
+            }
+        }
+        Ok(Self {
+            id: format!("conn-{}", uuid::Uuid::new_v4().simple()),
+            driver,
+            name: name.to_string_lossy().into_owned(),
+            env: "local".into(),
+            label: "本地".into(),
+            color: "#10b981".into(),
+            host: String::new(),
+            port: 0,
+            database: driver.default_db().into(),
+            username: String::new(),
+            password: String::new(),
+            file_path: Some(path),
+            driver_uri: None,
+            ssl_mode: SslMode::Disable,
+            ssh: None,
+            read_only,
         })
     }
 
@@ -349,6 +352,7 @@ pub struct TableDataResult {
     pub elapsed_ms: f64,
 }
 
+#[derive(serde::Deserialize)]
 pub struct TablePage {
     pub rows: Vec<Vec<Option<String>>>,
     pub has_more: bool,
@@ -453,8 +457,7 @@ pub enum ExportFormat {
 }
 
 /// Unified Database Adapter abstraction layer.
-/// Currently implemented by `PostgresAdapter`; future engines (MySQL, SQLite, Redis, ClickHouse, MariaDB)
-/// implement this trait to plug directly into VeloDB's workspace & MCP server.
+/// Shared by the native workspace and MCP sessions.
 #[async_trait]
 pub trait DatabaseAdapter: Send + Sync {
     fn driver(&self) -> DbDriver;
@@ -487,11 +490,9 @@ pub trait DatabaseAdapter: Send + Sync {
 /// Factory function creating the appropriate `DatabaseAdapter` for the given `ConnectionConfig`.
 pub fn create_adapter(config: ConnectionConfig) -> AdapterResult<Arc<dyn DatabaseAdapter>> {
     match config.driver {
-        DbDriver::Postgres => Ok(Arc::new(postgres::PostgresAdapter::new(config)?)),
-        DbDriver::Mysql => Ok(Arc::new(mysql::MySqlAdapter::new(config)?)),
-        other => Err(AdapterError::UnsupportedDriver(format!(
-            "{} adapter is not implemented yet (currently PostgreSQL & MySQL)",
-            other.display_name()
-        ))),
+        DbDriver::Postgres | DbDriver::Supabase => Ok(Arc::new(postgres::PostgresAdapter::new(config)?)),
+        DbDriver::Sqlite => Ok(Arc::new(sqlite::SqliteAdapter::new(config)?)),
+        DbDriver::Mysql | DbDriver::Mariadb => Ok(Arc::new(mysql::MySqlAdapter::new(config)?)),
+        _ => Ok(Arc::new(managed::ManagedAdapter::new(config)?)),
     }
 }

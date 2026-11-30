@@ -309,7 +309,7 @@ fn parse_mysql_enum_values(col_type: &str) -> Vec<String> {
     vals
 }
 
-fn parse_mysql_explain_json(raw: &str) -> ExplainPlan {
+fn parse_mysql_explain_json(raw: &str, driver: DbDriver) -> ExplainPlan {
     let mut nodes = Vec::new();
     let mut warnings = 0usize;
 
@@ -333,13 +333,14 @@ fn parse_mysql_explain_json(raw: &str) -> ExplainPlan {
                     let key = tbl.get("key").and_then(|x| x.as_str());
                     let rows = tbl
                         .get("rows_examined_per_scan")
+                        .or_else(|| tbl.get("rows"))
                         .and_then(|x| x.as_i64())
                         .unwrap_or(0);
                     let cost = tbl
                         .get("cost_info")
                         .and_then(|c| c.get("prefix_cost"))
-                        .and_then(|x| x.as_str())
-                        .unwrap_or("0");
+                        .and_then(|x| x.as_str()).map(str::to_owned)
+                        .or_else(|| tbl.get("cost").and_then(|n| n.as_f64()).map(|cost| cost.to_string()));
                     let is_warn = access_type.eq_ignore_ascii_case("ALL") && rows > 100;
                     if is_warn {
                         *warnings += 1;
@@ -354,7 +355,7 @@ fn parse_mysql_explain_json(raw: &str) -> ExplainPlan {
                         detail,
                         actual_rows: format!("{rows} rows"),
                         time_pct: 100.0,
-                        time_ms: format!("cost {cost}"),
+                        time_ms: cost.map(|cost| format!("cost {cost}")).unwrap_or_else(|| "-".into()),
                         is_warn,
                     });
                 }
@@ -403,7 +404,7 @@ fn parse_mysql_explain_json(raw: &str) -> ExplainPlan {
     if nodes.is_empty() {
         nodes.push(ExplainNode {
             depth: 0,
-            operation: "MySQL Query Plan".to_string(),
+            operation: format!("{} Query Plan", driver.display_name()),
             detail: "See raw EXPLAIN JSON".to_string(),
             actual_rows: "-".to_string(),
             time_pct: 100.0,
@@ -425,7 +426,7 @@ fn parse_mysql_explain_json(raw: &str) -> ExplainPlan {
 #[async_trait]
 impl DatabaseAdapter for MySqlAdapter {
     fn driver(&self) -> DbDriver {
-        DbDriver::Mysql
+        self.config.driver
     }
 
     fn config(&self) -> &ConnectionConfig {
@@ -441,8 +442,8 @@ impl DatabaseAdapter for MySqlAdapter {
             .map_err(|e| AdapterError::Query(e.to_string()))?;
         let rtt_ms = started.elapsed().as_millis() as u64;
         let server_version = match ver {
-            Some(v) => format!("MySQL {v}"),
-            None => "MySQL".to_string(),
+            Some(v) => format!("{} {v}", self.driver().display_name()),
+            None => self.driver().display_name().into(),
         };
         Ok(ConnectionTestInfo {
             server_version,
@@ -790,7 +791,7 @@ impl DatabaseAdapter for MySqlAdapter {
         let raw = row
             .and_then(|r| row_str(&r, 0))
             .unwrap_or_else(|| "{}".to_string());
-        Ok(parse_mysql_explain_json(&raw))
+        Ok(parse_mysql_explain_json(&raw, self.driver()))
     }
 
     async fn commit_staged_changes(&self, changes: &[StagedChange]) -> AdapterResult<u64> {
@@ -1030,6 +1031,39 @@ mod tests {
         assert_eq!(cfg.password, "pass123");
         assert_eq!(cfg.ssl_mode, SslMode::Disable);
         assert!(create_adapter(cfg).is_ok());
+    }
+
+    #[tokio::test]
+    #[ignore = "requires VELODB_TEST_MARIADB_URI with a writable test database"]
+    async fn mariadb_catalog_reads_and_edits() -> anyhow::Result<()> {
+        let config = ConnectionConfig::from_uri(&std::env::var("VELODB_TEST_MARIADB_URI")?)?;
+        let schema = config.database.clone();
+        let adapter = create_adapter(config)?;
+        assert_eq!(adapter.driver(), DbDriver::Mariadb);
+        assert!(adapter.test_connection().await?.server_version.starts_with("MariaDB "));
+        assert!(adapter.list_databases().await?.contains(&schema));
+        let name = format!("velodb_test_{}", uuid::Uuid::new_v4().simple());
+        adapter.execute_sql(&format!("CREATE TABLE {name}(id INT PRIMARY KEY, name VARCHAR(100))"), false).await?;
+        let result = async {
+            let catalog = adapter.list_schema_objects(&schema).await?;
+            assert!(catalog.groups["数据表"].iter().any(|t| t.name == name));
+            let structure = adapter.get_table_structure(&schema, &name).await?;
+            assert!(structure.columns[0].is_pk);
+            let change = StagedChange {
+                schema: schema.clone(), table: name.clone(), pk_col: "id".into(),
+                pk_val: None, row_idx: 0, kind: StagedChangeKind::Insert {
+                    values: BTreeMap::from([("id".into(), Some("1".into())), ("name".into(), Some("样例".into()))])
+                },
+            };
+            assert_eq!(adapter.commit_staged_changes(&[change]).await?, 1);
+            let sql = format!("SELECT name FROM {name}");
+            assert_eq!(adapter.execute_sql(&sql, true).await?.rows[0][0].as_deref(), Some("样例"));
+            assert!(!adapter.explain_sql(&sql).await?.nodes.is_empty());
+            assert!(adapter.execute_sql(&format!("DELETE FROM {name}"), true).await.is_err());
+            anyhow::Ok(())
+        }.await;
+        adapter.execute_sql(&format!("DROP TABLE {name}"), false).await?;
+        result
     }
 
     #[test]

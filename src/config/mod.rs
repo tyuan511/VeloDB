@@ -1,3 +1,5 @@
+pub(crate) mod connection_import;
+pub(crate) mod recent_drivers;
 pub mod sync;
 
 use crate::adapter::ConnectionConfig;
@@ -243,11 +245,14 @@ pub fn load_connections() -> Vec<ConnectionConfig> {
 }
 
 pub fn save_connections(conns: &[ConnectionConfig]) {
-    let path = config_dir().join("connections.json");
-    let _ = fs::write(
-        path,
-        serde_json::to_string_pretty(conns).unwrap_or_default(),
-    );
+    let _ = try_save_connections(&config_dir(), conns);
+}
+
+fn try_save_connections(dir: &std::path::Path, conns: &[ConnectionConfig]) -> anyhow::Result<()> {
+    let mut file = tempfile::NamedTempFile::new_in(dir)?;
+    serde_json::to_writer_pretty(file.as_file_mut(), conns)?;
+    file.persist(dir.join("connections.json"))?;
+    Ok(())
 }
 
 pub fn default_snippets() -> Vec<SqlSnippet> {

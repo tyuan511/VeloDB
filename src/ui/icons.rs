@@ -116,136 +116,82 @@ pub fn macos_icon(top_hex: u32, bottom_hex: u32, icon_name: &str) -> AnyElement 
         .into_any_element()
 }
 
-fn db_svg_image(driver: DbDriver, mono: bool) -> Arc<Image> {
-    match (driver, mono) {
-        (DbDriver::Postgres, true) => {
-            static IMG: OnceLock<Arc<Image>> = OnceLock::new();
-            IMG.get_or_init(|| {
-                Arc::new(Image::from_bytes(
-                    ImageFormat::Svg,
-                    br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none"><path d="M17.2 4.3c-1.4-.9-3.2-.8-4.5-.1-.8-.4-1.8-.6-2.8-.5-2.6.2-4.6 2.1-5.1 4.8-.5 2.5.4 5.5 2 7.2.7.8 1.6 1.1 2.4 1 .3 1.4.8 2.8 1.9 3.5.7.4 1.6.4 2.2-.1.5-.4.7-1.1.7-1.8 0-.4.2-.7.6-.7.6 0 1.4.2 2.1-.2 1.2-.7 1.7-2.2 1.8-3.5.1-1.3.1-2.7.5-3.9.5-1.5.7-3.4-.3-4.6-.4-.5-.9-.8-1.5-1.1z" fill="#ffffff"/><circle cx="9.6" cy="9.2" r="1" fill="#336791"/><path d="M12.8 11.4c.5 1.8.6 3.9.3 5.7" stroke="#336791" stroke-width="1.3" stroke-linecap="round"/><path d="M16.4 8.2c.6 1.2.4 3-.2 4.4" stroke="#336791" stroke-width="1.2" stroke-linecap="round"/></svg>"##.to_vec(),
-                ))
-            })
-            .clone()
-        }
-        (DbDriver::Postgres, false) => {
-            static IMG: OnceLock<Arc<Image>> = OnceLock::new();
-            IMG.get_or_init(|| {
-                Arc::new(Image::from_bytes(
-                    ImageFormat::Svg,
-                    br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none"><path d="M17.2 4.3c-1.4-.9-3.2-.8-4.5-.1-.8-.4-1.8-.6-2.8-.5-2.6.2-4.6 2.1-5.1 4.8-.5 2.5.4 5.5 2 7.2.7.8 1.6 1.1 2.4 1 .3 1.4.8 2.8 1.9 3.5.7.4 1.6.4 2.2-.1.5-.4.7-1.1.7-1.8 0-.4.2-.7.6-.7.6 0 1.4.2 2.1-.2 1.2-.7 1.7-2.2 1.8-3.5.1-1.3.1-2.7.5-3.9.5-1.5.7-3.4-.3-4.6-.4-.5-.9-.8-1.5-1.1z" fill="#336791"/><circle cx="9.6" cy="9.2" r="1" fill="#ffffff"/><path d="M12.8 11.4c.5 1.8.6 3.9.3 5.7" stroke="#ffffff" stroke-width="1.3" stroke-linecap="round"/><path d="M16.4 8.2c.6 1.2.4 3-.2 4.4" stroke="#ffffff" stroke-width="1.2" stroke-linecap="round"/></svg>"##.to_vec(),
-                ))
-            })
-            .clone()
-        }
-        (DbDriver::Mysql, true) => {
-            static IMG: OnceLock<Arc<Image>> = OnceLock::new();
-            IMG.get_or_init(|| {
-                Arc::new(Image::from_bytes(
-                    ImageFormat::Svg,
-                    br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none"><path d="M4.5 17.5c1.5-4.2 4.3-8.6 8.6-10.3 2.1-.8 4.4-.4 5.9 1.1.9.9 1.3 2.1 1 3.3-.4 1.5-1.7 2.4-3.1 2.7-1.8.4-3.4-.2-4.4-1.2-.5 1.3-1.4 2.6-2.7 3.4-.8.5-1.8.8-2.8.8" stroke="#ffffff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/><path d="M15.2 9.4l2.4-1.6" stroke="#ffffff" stroke-width="1.8" stroke-linecap="round"/><circle cx="15.8" cy="10.4" r="1" fill="#ffffff"/></svg>"##.to_vec(),
-                ))
-            })
-            .clone()
-        }
-        (DbDriver::Mysql, false) => {
-            static IMG: OnceLock<Arc<Image>> = OnceLock::new();
-            IMG.get_or_init(|| {
-                Arc::new(Image::from_bytes(
-                    ImageFormat::Svg,
-                    br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none"><path d="M4.5 17.5c1.5-4.2 4.3-8.6 8.6-10.3 2.1-.8 4.4-.4 5.9 1.1.9.9 1.3 2.1 1 3.3-.4 1.5-1.7 2.4-3.1 2.7-1.8.4-3.4-.2-4.4-1.2-.5 1.3-1.4 2.6-2.7 3.4-.8.5-1.8.8-2.8.8" stroke="#00758F" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/><path d="M15.2 9.4l2.4-1.6" stroke="#F29111" stroke-width="1.8" stroke-linecap="round"/><circle cx="15.8" cy="10.4" r="1" fill="#00758F"/></svg>"##.to_vec(),
-                ))
-            })
-            .clone()
-        }
-        (DbDriver::Sqlite, true) => {
-            static IMG: OnceLock<Arc<Image>> = OnceLock::new();
-            IMG.get_or_init(|| {
-                Arc::new(Image::from_bytes(
-                    ImageFormat::Svg,
-                    br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none"><rect x="3.5" y="4" width="13.5" height="16" rx="2.5" fill="rgba(255,255,255,0.22)" stroke="#ffffff" stroke-width="1.5"/><path d="M19.5 4.5c-3.8 2.2-6.8 6.4-8.2 12.2 2.4-2.5 5.4-4.3 8.4-5.2-.3-2.5-.2-4.8-.2-7z" fill="#ffffff"/><path d="M7 9h4M7 12.5h3" stroke="#ffffff" stroke-width="1.4" stroke-linecap="round"/></svg>"##.to_vec(),
-                ))
-            })
-            .clone()
-        }
-        (DbDriver::Sqlite, false) => {
-            static IMG: OnceLock<Arc<Image>> = OnceLock::new();
-            IMG.get_or_init(|| {
-                Arc::new(Image::from_bytes(
-                    ImageFormat::Svg,
-                    br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none"><rect x="3.5" y="4" width="13.5" height="16" rx="2.5" fill="#003B57" stroke="#0F80CC" stroke-width="1.5"/><path d="M19.5 4.5c-3.8 2.2-6.8 6.4-8.2 12.2 2.4-2.5 5.4-4.3 8.4-5.2-.3-2.5-.2-4.8-.2-7z" fill="#38BDF8"/><path d="M7 9h4M7 12.5h3" stroke="#93C5FD" stroke-width="1.4" stroke-linecap="round"/></svg>"##.to_vec(),
-                ))
-            })
-            .clone()
-        }
-        (DbDriver::Redis, true) => {
-            static IMG: OnceLock<Arc<Image>> = OnceLock::new();
-            IMG.get_or_init(|| {
-                Arc::new(Image::from_bytes(
-                    ImageFormat::Svg,
-                    br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none"><path d="M12 15.5l8.5-3.3v2.6L12 18.2 3.5 14.8v-2.6L12 15.5z" fill="rgba(255,255,255,0.65)"/><path d="M12 12.2l8.5-3.3v2.5L12 14.8 3.5 11.4V8.9L12 12.2z" fill="rgba(255,255,255,0.82)"/><path d="M12 5.4l8.5 3.4L12 12.2 3.5 8.8 12 5.4z" fill="#ffffff"/><circle cx="12" cy="8.5" r="1.2" fill="#DC382D"/></svg>"##.to_vec(),
-                ))
-            })
-            .clone()
-        }
-        (DbDriver::Redis, false) => {
-            static IMG: OnceLock<Arc<Image>> = OnceLock::new();
-            IMG.get_or_init(|| {
-                Arc::new(Image::from_bytes(
-                    ImageFormat::Svg,
-                    br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none"><path d="M12 15.5l8.5-3.3v2.6L12 18.2 3.5 14.8v-2.6L12 15.5z" fill="#A41E11"/><path d="M12 12.2l8.5-3.3v2.5L12 14.8 3.5 11.4V8.9L12 12.2z" fill="#C62828"/><path d="M12 5.4l8.5 3.4L12 12.2 3.5 8.8 12 5.4z" fill="#DC382D"/><circle cx="12" cy="8.5" r="1.2" fill="#ffffff"/></svg>"##.to_vec(),
-                ))
-            })
-            .clone()
-        }
-        (DbDriver::Clickhouse, true) => {
-            static IMG: OnceLock<Arc<Image>> = OnceLock::new();
-            IMG.get_or_init(|| {
-                Arc::new(Image::from_bytes(
-                    ImageFormat::Svg,
-                    br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none"><rect x="3.5" y="5" width="2.4" height="14" rx="1" fill="#ffffff"/><rect x="3.5" y="15.5" width="2.4" height="3.5" rx="0.8" fill="rgba(255,255,255,0.55)"/><rect x="7.6" y="5" width="2.4" height="14" rx="1" fill="#ffffff"/><rect x="11.7" y="5" width="2.4" height="14" rx="1" fill="#ffffff"/><rect x="15.8" y="5" width="2.4" height="14" rx="1" fill="#ffffff"/><rect x="19.9" y="9.5" width="2.2" height="5" rx="1" fill="#ffffff"/></svg>"##.to_vec(),
-                ))
-            })
-            .clone()
-        }
-        (DbDriver::Clickhouse, false) => {
-            static IMG: OnceLock<Arc<Image>> = OnceLock::new();
-            IMG.get_or_init(|| {
-                Arc::new(Image::from_bytes(
-                    ImageFormat::Svg,
-                    br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none"><rect x="3.5" y="5" width="2.4" height="14" rx="1" fill="#FFCC01"/><rect x="3.5" y="15.5" width="2.4" height="3.5" rx="0.8" fill="#EF4444"/><rect x="7.6" y="5" width="2.4" height="14" rx="1" fill="#FFCC01"/><rect x="11.7" y="5" width="2.4" height="14" rx="1" fill="#FFCC01"/><rect x="15.8" y="5" width="2.4" height="14" rx="1" fill="#FFCC01"/><rect x="19.9" y="9.5" width="2.2" height="5" rx="1" fill="#FFCC01"/></svg>"##.to_vec(),
-                ))
-            })
-            .clone()
-        }
-        (DbDriver::Mariadb, true) => {
-            static IMG: OnceLock<Arc<Image>> = OnceLock::new();
-            IMG.get_or_init(|| {
-                Arc::new(Image::from_bytes(
-                    ImageFormat::Svg,
-                    br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none"><path d="M3.5 16.5c2.2-1.2 4-3.8 5.8-6.4 1.4-2 3.3-3.2 5.4-2.8 1.7.3 3.1 1.6 4.8 1.5-1.1 1.7-2.6 2.6-4.1 3.2.8 1.3.7 3-.3 4.2-1.4 1.5-4.4 1.7-7.2 1.2-1.6-.3-3.1-.4-4.4-.9z" fill="#ffffff"/><circle cx="15.4" cy="9.6" r="0.9" fill="#003545"/></svg>"##.to_vec(),
-                ))
-            })
-            .clone()
-        }
-        (DbDriver::Mariadb, false) => {
-            static IMG: OnceLock<Arc<Image>> = OnceLock::new();
-            IMG.get_or_init(|| {
-                Arc::new(Image::from_bytes(
-                    ImageFormat::Svg,
-                    br##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none"><path d="M3.5 16.5c2.2-1.2 4-3.8 5.8-6.4 1.4-2 3.3-3.2 5.4-2.8 1.7.3 3.1 1.6 4.8 1.5-1.1 1.7-2.6 2.6-4.1 3.2.8 1.3.7 3-.3 4.2-1.4 1.5-4.4 1.7-7.2 1.2-1.6-.3-3.1-.4-4.4-.9z" fill="#003545"/><circle cx="15.4" cy="9.6" r="0.9" fill="#ffffff"/></svg>"##.to_vec(),
-                ))
-            })
-            .clone()
-        }
+fn db_driver_image(driver: DbDriver) -> Arc<Image> {
+    macro_rules! brand_image {
+        ($format:ident, $filename:literal) => {{
+            static IMAGE: OnceLock<Arc<Image>> = OnceLock::new();
+            IMAGE
+                .get_or_init(|| {
+                    Arc::new(Image::from_bytes(
+                        ImageFormat::$format,
+                        include_bytes!(concat!("../../assets/databases/", $filename)).to_vec(),
+                    ))
+                })
+                .clone()
+        }};
+    }
+
+    match driver {
+        DbDriver::Postgres => brand_image!(Svg, "postgresql.svg"),
+        DbDriver::Mysql => brand_image!(Svg, "mysql.svg"),
+        DbDriver::Sqlite => brand_image!(Gif, "sqlite.gif"),
+        DbDriver::Mariadb => brand_image!(Png, "mariadb.png"),
+        DbDriver::Supabase => brand_image!(Svg, "supabase.svg"),
+        DbDriver::Sqlserver => brand_image!(Svg, "sqlserver.svg"),
+        DbDriver::Oracle => brand_image!(Png, "oracle.png"),
+        DbDriver::Cockroachdb => brand_image!(Png, "cockroachdb.png"),
+        DbDriver::Duckdb => brand_image!(Png, "duckdb.png"),
+        DbDriver::Clickhouse => brand_image!(Svg, "clickhouse.svg"),
+        DbDriver::Bigquery => brand_image!(Svg, "bigquery.svg"),
+        DbDriver::Snowflake => brand_image!(Png, "snowflake.png"),
+        DbDriver::Databricks => brand_image!(Ico, "databricks.ico"),
+        DbDriver::Redshift => brand_image!(Svg, "redshift.svg"),
+        DbDriver::Mongodb => brand_image!(Png, "mongodb.png"),
+        DbDriver::Firestore => brand_image!(Png, "firestore.png"),
+        DbDriver::Cosmosdb => brand_image!(Svg, "cosmosdb.svg"),
+        DbDriver::Redis => brand_image!(Png, "redis.png"),
+        DbDriver::Valkey => brand_image!(Png, "valkey.png"),
+        DbDriver::Dynamodb => brand_image!(Svg, "dynamodb.svg"),
+        DbDriver::Elasticsearch => brand_image!(Svg, "elasticsearch.svg"),
+        DbDriver::Opensearch => brand_image!(Webp, "opensearch.webp"),
+        DbDriver::Neo4j => brand_image!(Png, "neo4j.png"),
+        DbDriver::Cassandra => brand_image!(Png, "cassandra.png"),
     }
 }
 
-/// Renders an official Database Brand SVG mark (mono white for colored squircles, or full brand colors).
-pub fn db_driver_icon(driver: DbDriver, size_px: f32, mono: bool) -> AnyElement {
-    img(db_svg_image(driver, mono))
-        .w(px(size_px))
-        .h(px(size_px))
+/// A white tile with a little more room for thin or wide brand marks.
+pub fn db_driver_icon(driver: DbDriver, border: Hsla) -> gpui::Div {
+    let mark_size = match driver {
+        DbDriver::Mysql | DbDriver::Oracle | DbDriver::Cassandra => 21.0,
+        DbDriver::Redshift | DbDriver::Dynamodb | DbDriver::Duckdb | DbDriver::Firestore => 17.0,
+        _ => 19.0,
+    };
+    div()
+        .size(px(32.0))
         .flex_shrink_0()
-        .into_any_element()
+        .rounded(px(8.0))
+        .bg(gpui::white())
+        .border_1()
+        .border_color(border)
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(img(db_driver_image(driver)).size(px(mark_size)).flex_shrink_0())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_database_icon_renders_in_gpui() {
+        let renderer = gpui::SvgRenderer::new(Arc::new(()));
+        for driver in DbDriver::ALL {
+            let frame = db_driver_image(driver)
+                .to_image_data(renderer.clone())
+                .unwrap_or_else(|error| panic!("{driver:?} icon: {error}"));
+            let pixels = frame.as_bytes(0).expect("missing first frame");
+            assert!(pixels.chunks_exact(4).any(|p| p[3] > 0), "{driver:?} icon is empty");
+        }
+    }
 }

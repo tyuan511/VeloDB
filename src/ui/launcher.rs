@@ -29,9 +29,9 @@ impl VeloDbApp {
         let has_conns = !self.data.connections.is_empty();
         let title = if has_conns { "VeloDB" } else { "连接到数据库" };
         let sub = if has_conns {
-            "选择一个已保存的 PostgreSQL / MySQL 连接，或新建连接开始工作。"
+            "选择一个已保存的数据库连接，或新建连接开始工作。"
         } else {
-            "尚未添加任何数据库连接。新建连接或直接粘贴 PostgreSQL / MySQL URI 即可开始浏览与查询。"
+            "尚未添加任何数据库连接。新建连接或直接粘贴数据库连接 URI 即可开始浏览与查询。"
         };
 
         div()
@@ -124,7 +124,7 @@ impl VeloDbApp {
                                         let target = uri.trim();
                                         if target.is_empty() {
                                             this.show_toast(
-                                                "请输入 PostgreSQL 或 MySQL 连接 URI",
+                                                "请输入数据库连接 URI",
                                                 cx,
                                             );
                                             return;
@@ -166,29 +166,7 @@ impl VeloDbApp {
                                     .child(hgi("plus", 15.0, gpui::white()))
                                     .child("新建数据库连接"),
                             )
-                            .child(
-                                div()
-                                    .id("launcher-import-conn-btn")
-                                    .h(px(36.0))
-                                    .px(px(14.0))
-                                    .rounded(px(9.0))
-                                    .bg(t.surface_2)
-                                    .border_1()
-                                    .border_color(t.border)
-                                    .text_color(t.text_1)
-                                    .text_size(t.fs_md())
-                                    .font_weight(gpui::FontWeight::MEDIUM)
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(6.0))
-                                    .cursor_pointer()
-                                    .hover(|s| s.bg(t.surface_3))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.show_toast("已扫描 ~/.pgpass 与本地连接配置", cx);
-                                    }))
-                                    .child(hgi("upload", 14.0, t.text_1))
-                                    .child("导入连接"),
-                            ),
+                            .child(self.import_menu("launcher-import-conn-btn", t, cx)),
                     )
                     // Saved Connections List OR Zero-Connection Empty State
                     .when(has_conns, |d| {
@@ -221,18 +199,7 @@ impl VeloDbApp {
                                             this.connect_with_config(cfg, cx);
                                         }
                                     }))
-                                    .child(
-                                        div()
-                                            .w(px(34.0))
-                                            .h(px(34.0))
-                                            .rounded(px(9.0))
-                                            .bg(c_color)
-                                            .shadow_sm()
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .child(db_driver_icon(conn.driver, 20.0, true)),
-                                    )
+                                    .child(db_driver_icon(conn.driver, c_color))
                                     .child(
                                         div()
                                             .flex_1()

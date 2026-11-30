@@ -1,7 +1,7 @@
 use crate::adapter::{
     mysql::generate_mysql_staged_sql,
-    postgres::{export_rows, generate_staged_sql},
-    DbDriver, ExportFormat, SchemaObjectType, SslMode,
+    postgres::{export_rows_for_driver, generate_staged_sql},
+    ExportFormat, SchemaObjectType, SslMode,
 };
 use crate::config::sync::{save_sync_config, SyncProvider, SyncPullStrategy};
 use crate::config::{save_connections, save_settings, save_snippets, AppSettings, SqlSnippet};
@@ -12,16 +12,44 @@ use crate::ui::state::{ActiveModal, SettingsCategory, TableDangerAction};
 use crate::ui::theme::{parse_hex, with_alpha, VeloTheme};
 use gpui::{
     deferred, div, prelude::*, px, AnyElement, Context, InteractiveElement, MouseButton,
-    ParentElement, Styled,
+    Focusable, ParentElement, Styled,
 };
 use gpui_component::input::Input;
 use gpui_component::scroll::ScrollableElement;
+
+pub(super) fn dialog_button(
+    id: impl Into<gpui::ElementId>,
+    label: impl Into<gpui::SharedString>,
+    primary: bool,
+    t: &VeloTheme,
+) -> gpui_base::Button {
+    let label = label.into();
+    gpui_base::Button::new(id)
+        .accessibility_label(label.clone())
+        .min_w(px(76.0))
+        .h(px(t.font_size + 23.0))
+        .px(px(16.0))
+        .rounded(px(8.0))
+        .border_1()
+        .border_color(if primary { t.accent } else { t.border_strong })
+        .bg(if primary { t.accent } else { t.panel_bg })
+        .text_color(if primary { gpui::white() } else { t.text_1 })
+        .text_size(t.fs_lg())
+        .font_weight(gpui::FontWeight::MEDIUM)
+        .flex().items_center().justify_center()
+        .cursor_pointer()
+        .hover(|s| if primary { s.opacity(0.88) } else { s.bg(t.surface_2) })
+        .focus_visible(|s| s.border_2().border_color(t.accent))
+        .styles(|s| s.disabled(|s| s.opacity(0.45)))
+        .child(label)
+}
 
 impl VeloDbApp {
     pub fn render_active_modal(&self, t: &VeloTheme, cx: &mut Context<Self>) -> AnyElement {
         let content: AnyElement = match &self.data.active_modal {
             ActiveModal::None => return div().into_any_element(),
             ActiveModal::CommandPalette => self.modal_cmd_palette(t, cx),
+            ActiveModal::ImportConnections => self.modal_connection_import(t, cx),
             ActiveModal::ConnectionManager => self.modal_conn_manager(t, cx),
             ActiveModal::NewConnection { step } => self.modal_new_conn(*step, t, cx),
             ActiveModal::ColumnsPicker => self.modal_columns_picker(t, cx),
@@ -49,14 +77,13 @@ impl VeloDbApp {
             .justify_center()
             .pt(px(56.0))
             .on_click(cx.listener(|this, _, _, cx| {
-                this.data.active_modal = ActiveModal::None;
-                cx.notify();
+                this.dismiss_active_modal(cx);
             }))
             .child(content)
             .into_any_element()
     }
 
-    fn modal_shell(
+    pub(super) fn modal_shell(
         &self,
         id: &'static str,
         width: f32,
@@ -109,8 +136,7 @@ impl VeloDbApp {
                             .text_color(t.text_2)
                             .hover(|s| s.bg(t.surface_2))
                             .on_click(cx.listener(|this, _, _, cx| {
-                                this.data.active_modal = ActiveModal::None;
-                                cx.notify();
+                                this.dismiss_active_modal(cx);
                             }))
                             .child(hgi("cancel", 14.0, t.text_2)),
                     ),
@@ -198,11 +224,13 @@ impl VeloDbApp {
             &'static str,
             Box<dyn Fn(&mut Self, &mut gpui::Window, &mut Context<Self>)>,
         )> = Vec::new();
-        cmd_items.push((
-            "打开实时监控 (pg_stat_activity)".into(),
-            "监控",
-            Box::new(|app, _, cx| app.open_monitor_tab(cx)),
-        ));
+        if self.active_driver().supports_monitor() {
+            cmd_items.push((
+                "打开实时监控".into(),
+                "监控",
+                Box::new(|app, _, cx| app.open_monitor_tab(cx)),
+            ));
+        }
         cmd_items.push((
             "新建 SQL 查询标签页".into(),
             "查询",
@@ -405,7 +433,7 @@ impl VeloDbApp {
             TableDangerAction::Truncate => (
                 format!("清空表 · {table}"),
                 format!("此操作将永久清空表 {schema}.{table} 中的所有数据行且不可撤销。"),
-                "确认清空 (TRUNCATE)",
+                "确认清空",
             ),
             TableDangerAction::Drop => (
                 format!("删除表 · {table}"),
@@ -691,18 +719,7 @@ impl VeloDbApp {
                             this.connect_with_config(cfg, cx);
                         }
                     }))
-                    .child(
-                        div()
-                            .w(px(28.0))
-                            .h(px(28.0))
-                            .rounded(px(7.0))
-                            .bg(c_color)
-                            .shadow_sm()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .child(db_driver_icon(c.driver, 16.0, true)),
-                    )
+                    .child(db_driver_icon(c.driver, c_color))
                     .child(
                         div()
                             .flex_1()
@@ -810,12 +827,12 @@ impl VeloDbApp {
             .child(
                 div()
                     .id("cm-disconnect-btn")
-                    .h(px(28.0))
-                    .px(px(10.0))
-                    .rounded(px(6.0))
+                    .h(px(t.font_size + 23.0))
+                    .px(px(16.0))
+                    .rounded(px(8.0))
                     .bg(t.red_soft)
                     .text_color(t.red)
-                    .text_size(t.fs_md())
+                    .text_size(t.fs_lg())
                     .flex()
                     .items_center()
                     .cursor_pointer()
@@ -826,22 +843,16 @@ impl VeloDbApp {
             )
             .child(
                 div()
-                    .id("cm-new-btn")
-                    .h(px(28.0))
-                    .px(px(12.0))
-                    .rounded(px(6.0))
-                    .bg(t.accent)
-                    .text_color(gpui::white())
-                    .text_size(t.fs_md())
                     .flex()
                     .items_center()
-                    .gap(px(5.0))
-                    .cursor_pointer()
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.open_new_connection_modal(window, cx);
-                    }))
-                    .child(hgi("plus", 14.0, gpui::white()))
-                    .child("新建连接"),
+                    .gap(px(10.0))
+                    .child(self.import_menu("cm-import-btn", t, cx))
+                    .child(
+                        dialog_button("cm-new-btn", "新建连接", true, t)
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.open_new_connection_modal(window, cx);
+                            })),
+                    ),
             )
             .into_any_element();
 
@@ -856,124 +867,98 @@ impl VeloDbApp {
         )
     }
 
+    fn database_picker(&self, t: &VeloTheme, cx: &mut Context<Self>) -> AnyElement {
+        let search = self.driver_search_input.read(cx).value();
+        let (recent, catalog) = self.recent_drivers.matching_choices(&search);
+        let mut list = div().id("driver-results").max_h(px(400.0)).overflow_y_scrollbar()
+            .flex().flex_col().gap(px(12.0));
+        if catalog.is_empty() {
+            list = list.child(div().py(px(16.0)).text_color(t.text_2).child("没有匹配的数据库"));
+        }
+        let categories = crate::adapter::CATEGORIES.iter().map(|&category| {
+            let drivers = catalog.iter().copied().filter(|d| d.profile().category == category).collect();
+            (Some(category), drivers)
+        });
+        for (category, drivers) in std::iter::once((None, recent)).chain(categories) {
+            if drivers.is_empty() { continue; }
+            let recent = category.is_none();
+            list = list.child(div().id(category.unwrap_or("recent-drivers")).flex().flex_col().flex_shrink_0().gap(px(5.0))
+                .when_some(category, |group, title| group.child(
+                    div().text_size(t.fs_sm()).font_weight(gpui::FontWeight::SEMIBOLD).text_color(t.text_2).child(title)
+                ))
+                .child(div().grid().grid_cols(2).gap(px(6.0)).children(drivers.into_iter().map(|drv| {
+                        let name = drv.display_name();
+                        div()
+                            .id(name)
+                            .role(gpui::Role::Button)
+                            .aria_label(name)
+                            .when(recent, |d| d.aria_description("最近选择"))
+                            .tab_stop(true)
+                            .focusable()
+                            .min_w_0()
+                            .h(px(44.0))
+                            .px(px(12.0))
+                            .rounded(px(9.0))
+                            .border_1()
+                            .border_color(t.border)
+                            .bg(t.surface_1)
+                            .flex()
+                            .items_center()
+                            .gap(px(10.0))
+                            .cursor_pointer()
+                            .hover(|s| s.border_color(t.accent).bg(t.accent_soft))
+                            .focus_visible(|s| s.border_color(t.accent))
+                            .active(|s| s.bg(t.surface_2))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.recent_drivers.record(drv);
+                                if this.data.new_conn.driver != drv || this.data.new_conn.editing_id.is_none() {
+                                    this.nc_uri_input.update(cx, |s, cx| s.set_value("", window, cx));
+                                    let nc = &mut this.data.new_conn;
+                                    nc.driver = drv;
+                                    nc.port = drv.default_port().to_string();
+                                    nc.database = drv.default_db().into();
+                                    nc.username = drv.default_user().into();
+                                    nc.password.clear();
+                                    nc.sqlite_path.clear();
+                                    nc.ssh_enabled = false;
+                                    if nc.editing_id.is_none() { nc.name = format!("local_{}", name.to_lowercase().replace(' ', "_")); }
+                                    this.sync_new_conn_inputs(window, cx);
+                                }
+                                this.data.active_modal = ActiveModal::NewConnection { step: 2 };
+                                cx.notify();
+                            }))
+                            .child(db_driver_icon(drv, t.border))
+                            .child(
+                                div()
+                                    .min_w_0().truncate()
+                                    .text_size(t.fs_md())
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(t.text_1)
+                                    .child(name),
+                            )
+                            .when(recent, |d| d.child(
+                                div()
+                                    .flex_shrink_0()
+                                    .rounded(px(4.0))
+                                    .px(px(5.0))
+                                    .py(px(2.0))
+                                    .bg(t.accent_soft)
+                                    .text_color(t.accent)
+                                    .text_size(t.fs_xs())
+                                    .child("最近选择"),
+                            ))
+
+                }))));
+        }
+        let body = div().p(px(16.0)).flex().flex_col().gap(px(10.0))
+            .child(Input::new(&self.driver_search_input)).child(list).into_any_element();
+
+        self.modal_shell("new-conn-step1", 560.0, "选择数据库类型".into(), body, None, t, cx)
+    }
+
     fn modal_new_conn(&self, step: u8, t: &VeloTheme, cx: &mut Context<Self>) -> AnyElement {
         if step == 1 {
-            let drivers = [
-                DbDriver::Postgres,
-                DbDriver::Mysql,
-                DbDriver::Sqlite,
-                DbDriver::Redis,
-                DbDriver::Clickhouse,
-                DbDriver::Mariadb,
-            ];
-            let body = div()
-                .p(px(16.0))
-                .flex()
-                .flex_col()
-                .gap(px(12.0))
-                .child(
-                    div()
-                        .text_size(t.fs_md())
-                        .text_color(t.text_3)
-                        .child("请选择要连接的数据库引擎（当前已支持 PostgreSQL 与 MySQL）"),
-                )
-                .child(
-                    div()
-                        .grid()
-                        .grid_cols(3)
-                        .gap(px(10.0))
-                        .children(drivers.into_iter().enumerate().map(|(i, drv)| {
-                            let supported = drv.is_supported();
-                            div()
-                                .id(("drv-card", i))
-                                .p(px(16.0))
-                                .rounded(px(9.0))
-                                .bg(t.surface_1)
-                                .border_1()
-                                .border_color(t.border)
-                                .flex()
-                                .flex_col()
-                                .items_center()
-                                .gap(px(8.0))
-                                .when(supported, |d| {
-                                    d.cursor_pointer()
-                                        .hover(|s| s.border_color(t.accent).bg(t.panel_bg))
-                                        .on_click(cx.listener(move |this, _, window, cx| {
-                                            this.data.new_conn.driver = drv;
-                                            this.data.new_conn.port =
-                                                drv.default_port().to_string();
-                                            this.data.new_conn.database =
-                                                drv.default_db().to_string();
-                                            this.data.new_conn.username =
-                                                drv.default_user().to_string();
-                                            this.data.new_conn.name = format!(
-                                                "local_{}",
-                                                drv.display_name().to_lowercase()
-                                            );
-                                            this.sync_new_conn_inputs(window, cx);
-                                            this.data.active_modal =
-                                                ActiveModal::NewConnection { step: 2 };
-                                            cx.notify();
-                                        }))
-                                })
-                                .when(!supported, |d| d.opacity(0.45).cursor_not_allowed())
-                                .child(
-                                    div()
-                                        .w(px(40.0))
-                                        .h(px(40.0))
-                                        .rounded(px(10.0))
-                                        .bg(if supported { t.panel_bg } else { t.surface_2 })
-                                        .border_1()
-                                        .border_color(t.border)
-                                        .when(supported, |d| d.shadow_sm())
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .child(db_driver_icon(drv, 26.0, false)),
-                                )
-                                .when(!supported, |d| {
-                                    d.child(
-                                        div()
-                                            .px(px(6.0))
-                                            .py(px(1.5))
-                                            .rounded(px(4.0))
-                                            .bg(t.surface_2)
-                                            .border_1()
-                                            .border_color(t.border)
-                                            .text_size(t.fs_xs())
-                                            .font_weight(gpui::FontWeight::MEDIUM)
-                                            .text_color(t.text_3)
-                                            .child("即将支持"),
-                                    )
-                                })
-                                .child(
-                                    div()
-                                        .text_size(t.fs_lg())
-                                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                                        .text_color(if supported { t.text_1 } else { t.text_3 })
-                                        .child(drv.display_name()),
-                                )
-                                .when(supported, |d| {
-                                    d.child(
-                                        div()
-                                            .text_size(t.fs_xs())
-                                            .text_color(t.green)
-                                            .child(format!("端口 {}", drv.default_port())),
-                                    )
-                                })
-                        })),
-                )
-                .into_any_element();
-
-            return self.modal_shell(
-                "new-conn-step1",
-                600.0,
-                "选择数据库类型".into(),
-                body,
-                None,
-                t,
-                cx,
-            );
+            return self.database_picker(t, cx);
         }
 
         let swatches = [
@@ -1006,88 +991,25 @@ impl VeloDbApp {
                 )
         };
 
-        let supported_drivers = [DbDriver::Postgres, DbDriver::Mysql];
         let body = div()
             .p(px(16.0))
             .flex()
             .flex_col()
             .gap(px(12.0))
-            .when(is_editing, |d| {
-                d.child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(4.0))
-                        .child(
-                            div()
-                                .text_size(t.fs_sm())
-                                .font_weight(gpui::FontWeight::MEDIUM)
-                                .text_color(t.text_2)
-                                .child("数据库类型"),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(px(8.0))
-                                .children(supported_drivers.into_iter().enumerate().map(
-                                    |(i, drv)| {
-                                        let active = nc.driver == drv;
-                                        div()
-                                            .id(("edit-drv-pill", i))
-                                            .h(px(30.0))
-                                            .px(px(10.0))
-                                            .rounded(px(7.0))
-                                            .bg(if active { t.accent_soft } else { t.surface_1 })
-                                            .border_1()
-                                            .border_color(if active { t.accent } else { t.border })
-                                            .text_size(t.fs_md())
-                                            .font_weight(if active {
-                                                gpui::FontWeight::SEMIBOLD
-                                            } else {
-                                                gpui::FontWeight::NORMAL
-                                            })
-                                            .text_color(if active { t.accent } else { t.text_2 })
-                                            .flex()
-                                            .items_center()
-                                            .gap(px(6.0))
-                                            .cursor_pointer()
-                                            .hover(|s| s.border_color(t.accent))
-                                            .on_click(cx.listener(move |this, _, window, cx| {
-                                                let old_drv = this.data.new_conn.driver;
-                                                if old_drv == drv {
-                                                    return;
-                                                }
-                                                this.data.new_conn.driver = drv;
-                                                let cur_port = this
-                                                    .nc_port_input
-                                                    .read(cx)
-                                                    .value()
-                                                    .trim()
-                                                    .to_string();
-                                                if cur_port.is_empty()
-                                                    || cur_port
-                                                        == old_drv.default_port().to_string()
-                                                {
-                                                    let next_port = drv.default_port().to_string();
-                                                    this.data.new_conn.port = next_port.clone();
-                                                    this.nc_port_input.update(cx, |s, cx| {
-                                                        s.set_value(next_port, window, cx)
-                                                    });
-                                                }
-                                                cx.notify();
-                                            }))
-                                            .child(db_driver_icon(drv, 15.0, false))
-                                            .child(drv.display_name())
-                                    },
-                                )),
-                        ),
-                )
-            })
+            .when(is_editing, |d| d.child(div().id("change-driver").cursor_pointer().text_color(t.accent)
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.data.new_conn.name = this.nc_name_input.read(cx).value().to_string();
+                    this.data.new_conn.tag = this.nc_tag_input.read(cx).value().to_string();
+                    this.driver_search_input.update(cx, |s, cx| s.set_value("", window, cx));
+                    this.driver_search_input.focus_handle(cx).focus(window, cx);
+                    this.data.active_modal = ActiveModal::NewConnection { step: 1 };
+                    cx.notify();
+                })).child("更改数据库类型…")))
             .child(field_box(
-                "快捷粘贴连接 URI（可选）",
+                if nc.driver.uses_worker() && !nc.driver.is_file_based() { "连接 URI" } else { "快捷粘贴连接 URI（可选）" },
                 Input::new(&self.nc_uri_input).appearance(false).px_0().py_0().h(t.control_h()).text_size(t.fs_md()).into_any_element(),
             ))
+            .when(nc.driver.uses_worker(), |d| d.child(div().text_size(t.fs_sm()).text_color(t.text_2).child(nc.driver.uri_placeholder())))
             .child(
                 div()
                     .grid()
@@ -1161,8 +1083,29 @@ impl VeloDbApp {
                             ),
                     ),
             )
-            // Network fields
-            .child(
+            .when(nc.driver.is_file_based(), |d| d.child(field_box(
+                "数据库文件",
+                div().flex().items_center().gap(px(8.0))
+                    .child(div().flex_1().min_w_0().child(Input::new(&self.nc_path_input)
+                        .appearance(false).px_0().py_0().h(t.control_h()).text_size(t.fs_md())))
+                    .child(div().id("choose-sqlite-file").cursor_pointer().text_color(t.accent)
+                        .on_click(cx.listener(|_, _, _, cx| {
+                            let picker = cx.prompt_for_paths(gpui::PathPromptOptions {
+                                files: true, directories: false, multiple: false, prompt: Some("选择数据库文件".into()),
+                            });
+                            cx.spawn(async move |this, cx| {
+                                if let Ok(Ok(Some(paths))) = picker.await {
+                                    if let Some(path) = paths.first() {
+                                        let _ = this.update_in(cx, |app, window, cx| {
+                                            app.nc_path_input.update(cx, |s, cx| s.set_value(path.to_string_lossy().into_owned(), window, cx));
+                                        });
+                                    }
+                                }
+                            }).detach();
+                        })).child("选择文件…"))
+                    .into_any_element(),
+            )))
+            .when(!nc.driver.is_file_based() && !nc.driver.uses_worker(), |d| d.child(
                 div()
                     .grid()
                     .grid_cols(2)
@@ -1246,7 +1189,6 @@ impl VeloDbApp {
                             )),
                     ),
             )
-            // SSH Tunnel Toggle
             .child(
                 div()
                     .rounded(px(9.0))
@@ -1340,7 +1282,7 @@ impl VeloDbApp {
                                 )),
                         )
                     }),
-            )
+            ))
             // Read-Only lock
             .child(
                 div()
@@ -1402,6 +1344,11 @@ impl VeloDbApp {
         } else {
             div()
                 .id("nc-back-step1")
+                .role(gpui::Role::Button)
+                .aria_label("返回选择类型")
+                .focusable()
+                .tab_stop(true)
+                .focus_visible(|s| s.border_color(t.accent))
                 .h(px(28.0))
                 .px(px(10.0))
                 .rounded(px(6.0))
@@ -1567,13 +1514,7 @@ impl VeloDbApp {
     }
 
     fn modal_preview_sql(&self, t: &VeloTheme, cx: &mut Context<Self>) -> AnyElement {
-        let is_mysql = self
-            .data
-            .active_conn
-            .as_ref()
-            .map(|c| c.driver == DbDriver::Mysql)
-            .unwrap_or(false);
-        let sql_text = if is_mysql {
+        let sql_text = if self.active_driver().is_mysql_family() {
             generate_mysql_staged_sql(&self.data.staged_changes)
         } else {
             generate_staged_sql(&self.data.staged_changes)
@@ -1701,7 +1642,7 @@ impl VeloDbApp {
         let preview = if let Some(ts) = self.active_tab().and_then(|tab| tab.table_state.as_ref()) {
             let cols: Vec<String> = ts.columns.iter().map(|c| c.name.clone()).collect();
             let sample_rows: Vec<Vec<Option<String>>> = ts.rows.iter().take(20).cloned().collect();
-            export_rows(&cols, &sample_rows, &ts.schema, &ts.table, self.data.export_fmt)
+            export_rows_for_driver(self.active_driver(), &cols, &sample_rows, &ts.schema, &ts.table, self.data.export_fmt)
         } else {
             String::new()
         };

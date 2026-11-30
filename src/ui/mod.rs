@@ -1,9 +1,11 @@
 pub mod app;
+mod connection_import;
 pub mod data_grid;
 pub mod icons;
 pub mod inspector;
 pub mod launcher;
 mod mcp_settings;
+pub mod menus;
 pub mod modals;
 pub mod monitor;
 pub mod sidebar;

@@ -37,6 +37,24 @@ impl SqlTabState {
 }
 
 impl VeloDbApp {
+    pub(super) fn format_active_sql(&mut self, window: &mut gpui::Window, cx: &mut Context<Self>) {
+        let Some(editor) = self.active_sql_editor() else { return };
+        if self.active_driver().uses_json() {
+            match serde_json::from_str::<serde_json::Value>(&editor.read(cx).text().to_string()) {
+                Ok(v) => editor.update(cx, |s, cx| s.set_value(serde_json::to_string_pretty(&v).unwrap(), window, cx)),
+                Err(e) => self.show_toast(format!("JSON 格式错误：{e}"), cx),
+            }
+            return;
+        }
+        let formatted = format_sql(
+            &editor.read(cx).text().to_string(),
+            self.data.settings.auto_uppercase,
+            self.data.settings.tab_size,
+        );
+        editor.update(cx, |state, cx| state.set_value(formatted, window, cx));
+        self.show_toast("SQL 已格式化", cx);
+    }
+
     fn sql_header_cells(
         &self,
         visible: VisibleColumns<'_>,
@@ -383,10 +401,11 @@ impl VeloDbApp {
                                 .justify_between()
                                 .text_size(t.fs_sm())
                                 .text_color(t.text_2)
-                                .child(format!(
-                                    "总耗时：{:.2} ms · 规划：{:.2} ms · 缓存命中：{}",
-                                    exp.total_time_ms, exp.planning_time_ms, exp.shared_hit_blocks
-                                ))
+                                .child(if self.active_driver().is_postgres() {
+                                    format!("总耗时：{:.2} ms · 规划：{:.2} ms · 缓存命中：{}", exp.total_time_ms, exp.planning_time_ms, exp.shared_hit_blocks)
+                                } else {
+                                    format!("{} 查询计划 · {} 个步骤", self.active_driver().display_name(), exp.nodes.len())
+                                })
                                 .when(exp.warnings > 0, |d| {
                                     d.child(
                                         div()
@@ -598,7 +617,7 @@ impl VeloDbApp {
                                         "运行 (⌘⏎)"
                                     }),
                             )
-                            .child(
+                            .when(self.active_driver().supports_explain(), |d| d.child(
                                 div()
                                     .id("explain-sql-btn")
                                     .h(px(28.0))
@@ -618,7 +637,7 @@ impl VeloDbApp {
                                     }))
                                     .child(hgi("flash", 13.0, t.text_2))
                                     .child("EXPLAIN"),
-                            )
+                            ))
                             .child(
                                 div()
                                     .id("format-sql-btn")
@@ -634,15 +653,7 @@ impl VeloDbApp {
                                     .gap(px(5.0))
                                     .cursor_pointer()
                                     .on_click(cx.listener(|this, _, window, cx| {
-                                        let Some(editor) = this.active_sql_editor() else { return };
-                                        let raw = editor.read(cx).text().to_string();
-                                        let formatted = format_sql(
-                                            &raw,
-                                            this.data.settings.auto_uppercase,
-                                            this.data.settings.tab_size,
-                                        );
-                                        editor.update(cx, |s, cx| s.set_value(formatted, window, cx));
-                                        this.show_toast("SQL 已格式化", cx);
+                                        this.format_active_sql(window, cx);
                                     }))
                                     .child(hgi("magic", 13.0, t.text_2))
                                     .child("格式化"),
@@ -788,11 +799,11 @@ impl VeloDbApp {
                                         format!("查询结果 ({res_count})"),
                                         SqlResultTab::Result,
                                     ))
-                                    .child(res_tab_btn(
+                                    .when(self.active_driver().supports_explain(), |d| d.child(res_tab_btn(
                                         "sqlres-exp",
                                         "执行计划".into(),
                                         SqlResultTab::Explain,
-                                    ))
+                                    )))
                                     .child(res_tab_btn(
                                         "sqlres-msg",
                                         "消息日志".into(),

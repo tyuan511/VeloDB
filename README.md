@@ -3,7 +3,7 @@
 </p>
 
 <h1 align="center">VeloDB</h1>
-<p align="center"><strong>为 macOS 打造的原生数据库工作台，支持 24 种数据库与云服务</strong></p>
+<p align="center"><strong>为 macOS 打造的原生数据库工作台，可连接 20 种数据库与云服务</strong></p>
 <p align="center">
   <a href="https://github.com/tyuan511/VeloDB/releases/latest">下载 Mac 版（Apple Silicon）</a> ·
   <a href="#快速上手">快速上手</a> ·
@@ -48,16 +48,16 @@ VeloDB 默认在启动时检查更新。点击标题栏的 **发现新版**，�
 | --- | --- |
 | 关系型 | PostgreSQL、MySQL、MariaDB、Microsoft SQL Server、Oracle Database、CockroachDB、Supabase（Postgres） |
 | 嵌入式 | SQLite、DuckDB |
-| 分析与数仓 | ClickHouse、Google BigQuery、Snowflake、Databricks SQL、Amazon Redshift |
-| 文档 | MongoDB（含 Atlas）、Cloud Firestore、Azure Cosmos DB for NoSQL |
+| 分析与数仓 | ClickHouse、Snowflake |
+| 文档 | MongoDB（含 Atlas）、Cloud Firestore |
 | 键值 | Redis、Valkey、Amazon DynamoDB |
 | 搜索 | Elasticsearch、OpenSearch |
 | 图数据库 | Neo4j |
 | 宽列 | Apache Cassandra |
 
-PostgreSQL、Supabase、MySQL、MariaDB 和 SQLite 使用内置驱动，支持网格暂存编辑。其他连接支持对象浏览、分页和查询，网格为只读。扩展 SQL 驱动在可写连接上可以直接执行写入语句。文档、键值、搜索、图和宽列驱动使用只读 JSON 查询。MongoDB 的 `filter` 接受查询条件，Elasticsearch 和 OpenSearch 接受 Query DSL，Firestore、Cosmos DB、Neo4j 和 DynamoDB 可按字段等值筛选。Redis 和 Valkey 支持键模式筛选和常用读取命令。
+PostgreSQL、Supabase、MySQL、MariaDB 和 SQLite 使用内置驱动，支持网格暂存编辑。其他连接支持对象浏览、分页和查询，网格为只读。扩展 SQL 驱动在可写连接上可以直接执行写入语句。文档、键值、搜索、图和宽列驱动使用只读 JSON 查询。MongoDB 的 `filter` 接受查询条件，Elasticsearch 和 OpenSearch 接受 Query DSL，Firestore、Neo4j 和 DynamoDB 可按字段等值筛选。Redis 和 Valkey 支持键模式筛选和常用读取命令。
 
-扩展驱动首次使用时会联网下载 Python 和所选数据库的驱动包，安装包内附 uv，源码运行为这些驱动准备 [uv](https://docs.astral.sh/uv/getting-started/installation/) 即可。连接表单展示对应的 URI 示例，并保留驱动参数。BigQuery 和 Firestore 使用 Google 应用默认凭据，DynamoDB 使用 AWS SDK 凭据链，Cosmos DB 使用 Azure 默认凭据。Elasticsearch 和 OpenSearch 默认使用 HTTPS，本地 HTTP 服务可用 `elasticsearch+http://localhost:9200` 或 `opensearch+http://localhost:9200`。
+扩展驱动首次使用时会联网下载 Python 和所选数据库的驱动包，安装包内附 uv，源码运行为这些驱动准备 [uv](https://docs.astral.sh/uv/getting-started/installation/) 即可。连接表单展示对应的 URI 示例，并保留驱动参数。Firestore 使用 Google 应用默认凭据，DynamoDB 使用 AWS SDK 凭据链。Elasticsearch 和 OpenSearch 默认使用 HTTPS，本地 HTTP 服务可用 `elasticsearch+http://localhost:9200` 或 `opensearch+http://localhost:9200`。
 
 ## 工作区功能
 

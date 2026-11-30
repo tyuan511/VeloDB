@@ -16,6 +16,8 @@ pub enum AdapterError {
     Query(String),
     #[error("Unsupported driver: {0}")]
     UnsupportedDriver(String),
+    #[error("暂不支持新建 {0} 连接")]
+    NewConnectionUnavailable(&'static str),
     #[error("Read-only mode enabled: write/DDL operations are blocked")]
     ReadOnlyViolation,
     #[error("Invalid configuration: {0}")]
@@ -125,6 +127,22 @@ impl ConnectionConfig {
     }
 
     pub fn from_uri(uri_str: &str) -> AdapterResult<Self> {
+        Self::parse_uri(uri_str, |_| Ok(()))
+    }
+
+    pub(crate) fn from_connection_uri(
+        uri_str: &str,
+        existing_driver: Option<DbDriver>,
+    ) -> AdapterResult<Self> {
+        Self::parse_uri(uri_str, |driver| {
+            driver.check_connection_availability(existing_driver)
+        })
+    }
+
+    fn parse_uri(
+        uri_str: &str,
+        check_driver: impl FnOnce(DbDriver) -> AdapterResult<()>,
+    ) -> AdapterResult<Self> {
         let raw = uri_str.trim();
         let scheme = raw.split_once(':').map(|(s, _)| s.to_ascii_lowercase()).unwrap_or_default();
         let driver = match scheme.as_str() {
@@ -140,6 +158,7 @@ impl ConnectionConfig {
                     && (scheme == format!("{base}+http") || scheme == format!("{base}+https")))
             }).ok_or_else(|| AdapterError::UnsupportedDriver(scheme.clone()))?,
         };
+        check_driver(driver)?;
         // MongoDB seed lists may contain multiple host:port pairs. Parse just
         // the first endpoint for the display fields and retain the full driver URI.
         let mut display_uri = raw.to_string();

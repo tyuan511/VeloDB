@@ -23,7 +23,7 @@ impl RecentDrivers {
     pub(crate) fn matching_choices(&self, search: &str) -> (Vec<DbDriver>, Vec<DbDriver>) {
         let catalog: Vec<_> = DbDriver::ALL
             .into_iter()
-            .filter(DbDriver::is_supported)
+            .filter(|driver| driver.allows_new_connections())
             .filter(|driver| driver.matches_search(search))
             .collect();
         let recent = self
@@ -76,17 +76,25 @@ mod tests {
         use DbDriver::*;
         let dir = tempfile::tempdir().unwrap();
         let initial = RecentDrivers::read_from(dir.path()).unwrap();
-        assert_eq!(
-            initial.matching_choices(""),
-            (vec![], DbDriver::ALL.to_vec())
-        );
-        for driver in [Sqlite, Mariadb, Sqlite] {
+        let (recent, catalog) = initial.matching_choices("");
+        assert!(recent.is_empty());
+        let retired = [Bigquery, Databricks, Redshift, Cosmosdb];
+        for driver in [Sqlite, Mariadb, Sqlite].into_iter().chain(retired) {
             RecentDrivers::save_choice(dir.path(), driver).unwrap();
         }
         let reopened = RecentDrivers::read_from(dir.path()).unwrap();
+        assert_eq!(catalog.len(), DbDriver::ALL.len() - retired.len());
+        assert!(catalog.contains(&Snowflake));
+        for driver in retired {
+            assert!(!catalog.contains(&driver));
+            assert_eq!(
+                reopened.matching_choices(driver.display_name()),
+                (vec![], vec![])
+            );
+        }
         assert_eq!(
             reopened.matching_choices(""),
-            (vec![Sqlite, Mariadb], DbDriver::ALL.to_vec())
+            (vec![Sqlite, Mariadb], catalog)
         );
         assert_eq!(
             reopened.matching_choices("sqlite3"),

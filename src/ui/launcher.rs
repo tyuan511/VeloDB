@@ -129,7 +129,7 @@ impl VeloDbApp {
                                             );
                                             return;
                                         }
-                                        match ConnectionConfig::from_uri(target) {
+                                        match ConnectionConfig::from_connection_uri(target, None) {
                                             Ok(cfg) => this.connect_with_config(cfg, cx),
                                             Err(e) => this.show_toast(format!("{e}"), cx),
                                         }

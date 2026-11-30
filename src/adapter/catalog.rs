@@ -86,6 +86,22 @@ impl DbDriver {
     pub fn is_supported(&self) -> bool {
         true
     }
+    pub(crate) fn allows_new_connections(self) -> bool {
+        !matches!(
+            self,
+            Self::Bigquery | Self::Cosmosdb | Self::Redshift | Self::Databricks
+        )
+    }
+    pub(crate) fn check_connection_availability(
+        self,
+        existing_driver: Option<Self>,
+    ) -> super::AdapterResult<()> {
+        // Saved connections can keep their current driver when edited.
+        if self.allows_new_connections() || existing_driver == Some(self) {
+            return Ok(());
+        }
+        Err(super::AdapterError::NewConnectionUnavailable(self.display_name()))
+    }
     pub fn is_file_based(self) -> bool {
         matches!(self, Self::Sqlite | Self::Duckdb)
     }

@@ -336,6 +336,49 @@ mod tests {
     use super::*;
 
     #[test]
+    fn saved_connections_can_keep_drivers_unavailable_for_creation() {
+        use crate::adapter::{AdapterError, DbDriver};
+
+        let dir = tempfile::tempdir().unwrap();
+        let uris = [
+            "postgresql://localhost/example",
+            "snowflake://user@account/demo/public",
+            "bigquery://project-id/dataset",
+            "cosmosdb://account.documents.azure.com/database",
+            "redshift://user@localhost:5439/dev",
+            "databricks://user@workspace.example?catalog=main",
+        ];
+        let connections = uris.map(|uri| ConnectionConfig::from_uri(uri).unwrap());
+        try_save_connections(dir.path(), &connections).unwrap();
+
+        let file = fs::File::open(dir.path().join("connections.json")).unwrap();
+        let loaded: Vec<ConnectionConfig> = serde_json::from_reader(file).unwrap();
+        assert_eq!(loaded.len(), connections.len());
+        for ((saved, original), uri) in loaded.iter().zip(&connections).zip(uris) {
+            assert_eq!(saved.id, original.id);
+            assert_eq!(saved.driver, original.driver);
+            assert_eq!(saved.driver_uri, original.driver_uri);
+            let from_edit = ConnectionConfig::from_connection_uri(uri, Some(saved.driver)).unwrap();
+            assert_eq!(from_edit.driver, saved.driver);
+            let new_connection = ConnectionConfig::from_connection_uri(uri, None);
+            match saved.driver {
+                DbDriver::Postgres | DbDriver::Snowflake => assert!(new_connection.is_ok()),
+                driver => {
+                    assert!(matches!(new_connection, Err(AdapterError::NewConnectionUnavailable(name)) if name == driver.display_name()));
+                    assert!(matches!(
+                        ConnectionConfig::from_connection_uri(uri, Some(DbDriver::Postgres)),
+                        Err(AdapterError::NewConnectionUnavailable(_))
+                    ));
+                }
+            }
+        }
+        assert!(matches!(
+            ConnectionConfig::from_connection_uri("  BIGQUERY:// ", None),
+            Err(AdapterError::NewConnectionUnavailable("Google BigQuery"))
+        ));
+    }
+
+    #[test]
     fn saved_queries_keep_the_existing_json_string_format() {
         let sql = "SELECT '雪';\nSELECT 2;";
         let history = serde_json::json!({"time": "09:00", "elapsed_ms": "1 ms", "sql": sql});

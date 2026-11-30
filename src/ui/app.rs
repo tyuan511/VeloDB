@@ -1,6 +1,7 @@
 use crate::adapter::{
-    create_adapter, ConnectionConfig, DbDriver, ExportFormat, SchemaObjects, SshTunnelConfig, SslMode,
-    StagedChange, StagedChangeKind, TableDataQuery, TablePage, TableStructure,
+    create_adapter, AdapterError, ConnectionConfig, DbDriver, ExportFormat, SchemaObjects,
+    SshTunnelConfig, SslMode, StagedChange, StagedChangeKind, TableDataQuery, TablePage,
+    TableStructure,
 };
 use crate::config::sync::{
     load_sync_config, merge_connections, merge_favorites, merge_snippets, pull_snapshot,
@@ -320,7 +321,8 @@ impl VeloDbApp {
         cx.subscribe_in(&nc_uri_input, window, |this, input, ev: &InputEvent, window, cx| {
             if matches!(ev, InputEvent::Change) {
                 let val = input.read(cx).value().to_string();
-                if let Ok(mut parsed) = ConnectionConfig::from_uri(&val) {
+                let existing_driver = this.edited_connection().map(|conn| conn.driver);
+                if let Ok(mut parsed) = ConnectionConfig::from_connection_uri(&val, existing_driver) {
                     if this.data.new_conn.driver == DbDriver::Supabase && parsed.driver == DbDriver::Postgres {
                         parsed.driver = DbDriver::Supabase;
                     }
@@ -2452,8 +2454,23 @@ impl VeloDbApp {
         }
     }
 
+    fn edited_connection(&self) -> Option<&ConnectionConfig> {
+        let id = self.data.new_conn.editing_id.as_deref()?;
+        self.data.connections.iter().find(|conn| conn.id == id)
+    }
+
     pub fn build_conn_from_form(&self, cx: &gpui::App) -> crate::adapter::AdapterResult<ConnectionConfig> {
         let nc = &self.data.new_conn;
+        let existing = self.edited_connection();
+        let existing_driver = existing.map(|conn| conn.driver);
+        nc.driver.check_connection_availability(existing_driver)?;
+        let uri = self.nc_uri_input.read(cx).value();
+        let parsed_uri = match (!uri.trim().is_empty())
+            .then(|| ConnectionConfig::from_connection_uri(&uri, existing_driver))
+        {
+            Some(Err(error @ AdapterError::NewConnectionUnavailable(_))) => return Err(error),
+            parsed => parsed,
+        };
         let host = self.nc_host_input.read(cx).value().to_string();
         let port: u16 = self
             .nc_port_input
@@ -2468,13 +2485,7 @@ impl VeloDbApp {
         let name = self.nc_name_input.read(cx).value().to_string();
         let tag = self.nc_tag_input.read(cx).value().to_string();
 
-        let existing_ssh = nc.editing_id.as_deref().and_then(|id| {
-            self.data
-                .connections
-                .iter()
-                .find(|c| c.id == id)
-                .and_then(|c| c.ssh.as_ref())
-        });
+        let existing_ssh = existing.and_then(|conn| conn.ssh.as_ref());
 
         let file_based = nc.driver.is_file_based();
         let ssh = if !file_based && nc.ssh_enabled {
@@ -2546,11 +2557,10 @@ impl VeloDbApp {
             read_only: nc.read_only,
         };
         if nc.driver.uses_worker() && !file_based {
-            let uri = self.nc_uri_input.read(cx).value();
-            if uri.trim().is_empty() {
+            let Some(parsed) = parsed_uri else {
                 return Err(crate::adapter::AdapterError::InvalidConfig(format!("请输入 {} 连接 URI", nc.driver.display_name())));
-            }
-            let parsed = ConnectionConfig::from_uri(uri.trim())?;
+            };
+            let parsed = parsed?;
             if parsed.driver != nc.driver {
                 return Err(crate::adapter::AdapterError::InvalidConfig("URI 与数据库类型不匹配".into()));
             }

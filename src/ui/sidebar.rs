@@ -386,6 +386,7 @@ impl VeloDbApp {
                 "sb-obj-{group_name}-{}-{idx}",
                 obj.name
             )))
+            .group("sidebar-object-row")
             .w_full()
             .min_w_0()
             .flex()
@@ -461,8 +462,9 @@ impl VeloDbApp {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .opacity(if is_fav { 0.95 } else { 0.35 })
-                    .hover(|s| s.opacity(1.0).bg(t.surface_3))
+                    .invisible()
+                    .group_hover("sidebar-object-row", |s| s.visible())
+                    .hover(|s| s.bg(t.surface_3))
                     .tooltip_show_delay(SIDEBAR_TOOLTIP_DELAY)
                     .tooltip(move |window, cx| {
                         build_sidebar_tooltip(
@@ -560,6 +562,9 @@ impl VeloDbApp {
             }),
         )
         .size_full()
+        .pl(px(6.0))
+        .pr(px(10.0))
+        .py(px(6.0))
         .track_scroll(&self.sidebar_scroll);
         div()
             .size_full()
@@ -569,7 +574,8 @@ impl VeloDbApp {
                 div().absolute().inset_0().child(
                     Scrollbar::vertical(&self.sidebar_scroll)
                         .id("schema-tree-scrollbar")
-                        .viewport_from_layout(),
+                        .viewport_from_layout()
+                        .styles(|styles| styles.thumb(|thumb| thumb.inset(px(0.0)))),
                 ),
             )
             .into_any_element()
@@ -871,7 +877,6 @@ impl VeloDbApp {
                     .min_w_0()
                     .min_h_0()
                     .overflow_hidden()
-                    .p(px(6.0))
                     .when(has_selected_db && !self.data.schema_objects.is_empty(), |d| {
                         d.child(self.render_object_tree(t, cx))
                     })

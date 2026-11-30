@@ -24,7 +24,6 @@ impl VeloDbApp {
             ActiveModal::CommandPalette => self.modal_cmd_palette(t, cx),
             ActiveModal::ConnectionManager => self.modal_conn_manager(t, cx),
             ActiveModal::NewConnection { step } => self.modal_new_conn(*step, t, cx),
-            ActiveModal::McpConfig => self.modal_mcp(t, cx),
             ActiveModal::ColumnsPicker => self.modal_columns_picker(t, cx),
             ActiveModal::PreviewSql => self.modal_preview_sql(t, cx),
             ActiveModal::ExportImport { is_import } => self.modal_export_import(*is_import, t, cx),
@@ -213,8 +212,7 @@ impl VeloDbApp {
             "查看本地 MCP 服务配置".into(),
             "MCP",
             Box::new(|app, _, cx| {
-                app.data.active_modal = ActiveModal::McpConfig;
-                cx.notify();
+                app.open_mcp_settings(cx);
             }),
         ));
         cmd_items.push((
@@ -1509,124 +1507,6 @@ impl VeloDbApp {
         )
     }
 
-    fn modal_mcp(&self, t: &VeloTheme, cx: &mut Context<Self>) -> AnyElement {
-        let conn_name = self
-            .data
-            .active_conn
-            .as_ref()
-            .map(|c| c.name.as_str())
-            .unwrap_or("local_postgres_dev");
-        let ro_flag = if self.data.settings.mcp_read_only {
-            ", \"--read-only\""
-        } else {
-            ""
-        };
-        let json_cfg = format!(
-            "{{\n  \"mcpServers\": {{\n    \"velodb\": {{\n      \"command\": \"velodb-mcp\",\n      \"args\": [\"--connection\", \"{conn_name}\"{ro_flag}]\n    }}\n  }}\n}}"
-        );
-        let json_copy = json_cfg.clone();
-
-        let body = div()
-            .p(px(16.0))
-            .flex()
-            .flex_col()
-            .gap(px(12.0))
-            .child(
-                div()
-                    .text_size(t.fs_md())
-                    .text_color(t.text_2)
-                    .child("VeloDB 将当前数据库连接与 Schema 能力通过标准 MCP (Model Context Protocol) 暴露给外部 Agent（Claude Code / Cursor / Antigravity）。"),
-            )
-            .child(
-                div()
-                    .p(px(12.0))
-                    .rounded(px(9.0))
-                    .bg(t.surface_1)
-                    .border_1()
-                    .border_color(t.border)
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(2.0))
-                            .child(
-                                div()
-                                    .text_size(t.fs_md())
-                                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .child("Agent 只读安全锁"),
-                            )
-                            .child(
-                                div()
-                                    .text_size(t.fs_sm())
-                                    .text_color(t.text_3)
-                                    .child("暴露 list_schemas / describe_table / run_read_query / explain_query"),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .px(px(6.0))
-                            .py(px(2.0))
-                            .rounded(px(4.0))
-                            .bg(t.green_soft)
-                            .text_color(t.green)
-                            .text_size(t.fs_xs())
-                            .child(if self.data.settings.mcp_read_only {
-                                "已启用"
-                            } else {
-                                "读写"
-                            }),
-                    ),
-            )
-            .child(
-                div()
-                    .p(px(12.0))
-                    .rounded(px(6.0))
-                    .bg(t.surface_1)
-                    .border_1()
-                    .border_color(t.border)
-                    .text_size(t.fs_sm())
-                    .child(json_cfg),
-            )
-            .into_any_element();
-
-        let footer = div()
-            .flex()
-            .gap(px(8.0))
-            .child(
-                div()
-                    .id("mcp-copy-btn")
-                    .h(px(28.0))
-                    .px(px(12.0))
-                    .rounded(px(6.0))
-                    .bg(t.accent)
-                    .text_color(gpui::white())
-                    .text_size(t.fs_md())
-                    .flex()
-                    .items_center()
-                    .cursor_pointer()
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        cx.write_to_clipboard(gpui::ClipboardItem::new_string(json_copy.clone()));
-                        this.data.active_modal = ActiveModal::None;
-                        this.show_toast("已复制 MCP 配置 JSON", cx);
-                    }))
-                    .child("复制配置 JSON"),
-            )
-            .into_any_element();
-
-        self.modal_shell(
-            "mcp-modal",
-            560.0,
-            "🔌 VeloDB 本地 MCP 服务".into(),
-            body,
-            Some(footer),
-            t,
-            cx,
-        )
-    }
-
     fn modal_columns_picker(&self, t: &VeloTheme, cx: &mut Context<Self>) -> AnyElement {
         let Some(ts) = self.active_tab().and_then(|tab| tab.table_state.as_ref()) else {
             return div().into_any_element();
@@ -2064,7 +1944,7 @@ impl VeloDbApp {
         let cat = self.data.settings_cat;
         let s = &self.data.settings;
 
-        let nav_items: [(SettingsCategory, u32, u32, &'static str, &'static str); 8] = [
+        let nav_items: [(SettingsCategory, u32, u32, &'static str, &'static str); 9] = [
             (SettingsCategory::General, 0x4da3ff, 0x0a7aff, "paint", "常规与外观"),
             (SettingsCategory::Grid, 0x7c83ff, 0x5856d6, "table", "数据网格与格式"),
             (SettingsCategory::Editor, 0xc084fc, 0x9333ea, "code", "SQL 编辑器"),
@@ -2072,6 +1952,7 @@ impl VeloDbApp {
             (SettingsCategory::Keys, 0xfb923c, 0xea580c, "keyboard", "快捷键"),
             (SettingsCategory::Mcp, 0x2dd4bf, 0x0d9488, "plug", "MCP 服务"),
             (SettingsCategory::Sync, 0x38bdf8, 0x0284c7, "cloud", "云端同步"),
+            (SettingsCategory::Updates, 0x60a5fa, 0x2563eb, "download", "软件更新"),
             (SettingsCategory::Advanced, 0x94a3b8, 0x475569, "sliders", "高级与配置"),
         ];
 
@@ -2479,69 +2360,27 @@ impl VeloDbApp {
                 }))
                 .into_any_element(),
 
-            SettingsCategory::Mcp => div()
-                .flex()
-                .flex_col()
-                .gap(px(12.0))
-                .child(
-                    div()
-                        .rounded(px(9.0))
-                        .bg(t.surface_1)
-                        .border_1()
-                        .border_color(t.border)
-                        .overflow_hidden()
-                        .child(row(
-                            "启用本地 MCP 服务",
-                            "允许外部 AI Agent（Claude Code / Cursor / Antigravity）接入",
-                            self.toggle_pill(
-                                "set-mcp-en",
-                                s.mcp_enabled,
-                                t,
-                                cx.listener(|this, _, _, cx| {
-                                    this.data.settings.mcp_enabled =
-                                        !this.data.settings.mcp_enabled;
-                                    save_settings(&this.data.settings);
-                                    this.maybe_auto_push_sync(cx);
-                                    cx.notify();
-                                }),
-                            ),
-                        ))
-                        .child(row(
-                            "Agent 只读安全锁",
-                            "禁止外部 Agent 执行 INSERT / UPDATE / DELETE / DDL",
-                            self.toggle_pill(
-                                "set-mcp-ro",
-                                s.mcp_read_only,
-                                t,
-                                cx.listener(|this, _, _, cx| {
-                                    this.data.settings.mcp_read_only =
-                                        !this.data.settings.mcp_read_only;
-                                    save_settings(&this.data.settings);
-                                    this.maybe_auto_push_sync(cx);
-                                    cx.notify();
-                                }),
-                            ),
-                        )),
-                )
-                .child(
-                    div()
-                        .id("open-mcp-json-btn")
-                        .self_end()
-                        .h(px(28.0))
-                        .px(px(12.0))
-                        .rounded(px(6.0))
-                        .bg(t.accent)
-                        .text_color(gpui::white())
-                        .text_size(t.fs_md())
-                        .flex()
-                        .items_center()
-                        .cursor_pointer()
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.data.active_modal = ActiveModal::McpConfig;
+            SettingsCategory::Mcp => self.render_mcp_settings(t, cx),
+
+            SettingsCategory::Updates => div()
+                .rounded(px(9.0))
+                .bg(t.surface_1)
+                .border_1()
+                .border_color(t.border)
+                .child(self.render_update_status(t, cx))
+                .child(row(
+                    "启动时自动检查更新",
+                    "发现新版本时在标题栏提示",
+                    self.toggle_pill(
+                        "set-auto-check-updates", s.auto_check_updates, t,
+                        cx.listener(|this, _, _, cx| {
+                            this.data.settings.auto_check_updates = !this.data.settings.auto_check_updates;
+                            save_settings(&this.data.settings);
+                            this.maybe_auto_push_sync(cx);
                             cx.notify();
-                        }))
-                        .child("查看并复制 mcp_config.json"),
-                )
+                        }),
+                    ),
+                ))
                 .into_any_element(),
 
             SettingsCategory::Sync => {
@@ -3227,6 +3066,11 @@ impl VeloDbApp {
                                 })
                                 .hover(|s| s.bg(t.surface_2))
                                 .on_click(cx.listener(move |this, _, _, cx| {
+                                    if c == SettingsCategory::Mcp {
+                                        this.open_mcp_settings(cx);
+                                        return;
+                                    }
+                                    this.data.open_dropdown = None;
                                     this.data.settings_cat = c;
                                     cx.notify();
                                 }))
@@ -3289,13 +3133,13 @@ impl VeloDbApp {
             .into_any_element()
     }
 
-    fn select_dropdown(
+    pub(super) fn select_dropdown<L: Into<gpui::SharedString>>(
         &self,
         id: &'static str,
         current_label: String,
         full_width: bool,
         options: Vec<(
-            &'static str,
+            L,
             bool,
             Box<dyn Fn(&gpui::MouseDownEvent, &mut gpui::Window, &mut gpui::App)>,
         )>,
@@ -3336,7 +3180,7 @@ impl VeloDbApp {
                             cx.notify();
                         }),
                     )
-                    .child(current_label)
+                    .child(div().flex_1().min_w_0().truncate().child(current_label))
                     .child(hgi("arrow-down", 12.0, t.text_3)),
             )
             .when(is_open, |d| {
@@ -3349,6 +3193,7 @@ impl VeloDbApp {
                             .left_0()
                             .when(full_width, |d| d.right_0())
                             .when(!full_width, |d| d.min_w(px(128.0)))
+                            .when(options.len() > 6, |menu| menu.max_h(px(210.0)).overflow_y_scroll())
                             .occlude()
                             .rounded(px(8.0))
                             .bg(t.panel_bg)
@@ -3391,7 +3236,7 @@ impl VeloDbApp {
                                             cx.stop_propagation();
                                             on_select(ev, window, cx);
                                         })
-                                        .child(label)
+                                        .child(div().min_w_0().truncate().child(label.into()))
                                         .when(active, |d| {
                                             d.child(div().text_size(t.fs_xs()).child("✓"))
                                         })
@@ -3404,7 +3249,7 @@ impl VeloDbApp {
             .into_any_element()
     }
 
-    fn toggle_pill(
+    pub(super) fn toggle_pill(
         &self,
         id: &'static str,
         checked: bool,

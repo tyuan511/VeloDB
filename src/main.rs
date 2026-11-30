@@ -5,7 +5,11 @@ use gpui::{
 use gpui_component::Root;
 use velodb::ui::app::VeloDbApp;
 
-fn main() {
+fn main() -> anyhow::Result<()> {
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--mcp-stdio")) {
+        return velodb::mcp::stdio_main();
+    }
+
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -39,4 +43,5 @@ fn main() {
 
         cx.activate(true);
     });
+    Ok(())
 }

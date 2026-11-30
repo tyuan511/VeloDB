@@ -57,6 +57,7 @@ pub enum SettingsCategory {
     Keys,
     Mcp,
     Sync,
+    Updates,
     Advanced,
 }
 
@@ -70,6 +71,7 @@ impl SettingsCategory {
             Self::Keys => "快捷键",
             Self::Mcp => "MCP 服务",
             Self::Sync => "云端配置同步",
+            Self::Updates => "软件更新",
             Self::Advanced => "高级与配置",
         }
     }
@@ -81,8 +83,9 @@ impl SettingsCategory {
             Self::Editor => "代码字号、行号、缩进与执行行为",
             Self::Safety => "安全模式策略、生产库保护与超时控制",
             Self::Keys => "快捷键方案、Vim 模式与常用快捷键一览",
-            Self::Mcp => "本地 MCP 服务端开关、只读安全锁与暴露工具",
+            Self::Mcp => "通过 stdio 将已保存的数据库连接接入 AI 客户端",
             Self::Sync => "基于 S3 兼容存储或 WebDAV 同步全部主机连接与偏好设置",
+            Self::Updates => "检查 VeloDB 的最新稳定版本并安装更新",
             Self::Advanced => "导出 settings.toml、重置偏好与清理本地缓存",
         }
     }
@@ -100,7 +103,6 @@ pub enum ActiveModal {
     CommandPalette,
     ConnectionManager,
     NewConnection { step: u8 },
-    McpConfig,
     ColumnsPicker,
     PreviewSql,
     ExportImport { is_import: bool },

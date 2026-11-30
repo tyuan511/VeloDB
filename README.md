@@ -23,6 +23,8 @@ VeloDB 用 Rust 和 GPUI 构建。你可以沿外键找到关联记录，在右�
 2. 打开 VeloDB，选择 **新建数据库连接**，填写连接信息后点 **保存并连接**。已有 `postgresql://` 或 `mysql://` 连接串时，也可以粘贴到启动页，点击 **直连**。
 3. 从左侧打开一张表浏览数据，或按 **⌘T** 新建查询。输入 `SELECT version();` 并按 **⌘↩**，即可在结果区看到当前数据库的版本。
 
+VeloDB 默认在启动时检查更新。点击标题栏的 **发现新版**，或进入 **偏好设置 → 软件更新**，即可下载新版。保存当前工作后，点击 **重启并安装** 完成升级。也可以在这里关闭启动检查，或手动检查更新。
+
 ## 工作区功能
 
 | 任务 | 在 VeloDB 中的操作 |
@@ -48,26 +50,22 @@ VeloDB 用 Rust 和 GPUI 构建。你可以沿外键找到关联记录，在右�
 
 ## 接入 MCP
 
-VeloDB 提供独立的 stdio 服务 `velodb-mcp`。MCP 客户端可以复用桌面端已保存的连接，通过 `list_schemas` 浏览对象、`describe_table` 查看表结构、`run_read_query` 执行查询、`explain_query` 获取执行计划。
-
-先在桌面端保存一个连接，然后在项目根目录安装服务端。
-
-```sh
-cargo install --locked --path . --bin velodb-mcp
-```
-
-在使用 `mcpServers` 格式的客户端中加入以下配置，将 `local-dev` 换成已保存的连接名称。如果客户端找不到命令，将 `command` 换成 `command -v velodb-mcp` 输出的绝对路径。
+在 **偏好设置 → MCP 服务** 选择客户端并复制配置。配置一次即可访问 VeloDB 中已保存的 PostgreSQL 和 MySQL 连接。安装在「应用程序」时，支持 `mcpServers` 的客户端可使用以下配置。
 
 ```json
 {
   "mcpServers": {
     "velodb": {
-      "command": "velodb-mcp",
-      "args": ["--connection", "local-dev", "--read-only"]
+      "command": "/Applications/VeloDB.app/Contents/MacOS/velodb",
+      "args": ["--mcp-stdio", "--read-only"]
     }
   }
 }
 ```
+
+客户端先用 `list_connections` 获取连接 ID，再用 `list_databases` 查看该连接上的数据库。例如，调用 `connect_database` 并传入 `{"connection_id":"<连接 ID>","database":"analytics"}` 后，本次会话的 `list_schemas`、`describe_table`、`run_read_query` 和 `explain_query` 都使用 `analytics`。省略 `database` 会使用连接中保存的默认库。
+
+原有的独立命令 `velodb-mcp` 也支持这套流程。旧配置中的 `--connection` 会继续将访问范围限定到原来的数据库，移除该参数并重启 MCP 客户端即可启用多连接模式。
 
 ## 从源码运行
 

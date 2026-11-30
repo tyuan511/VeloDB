@@ -1,6 +1,6 @@
 [package]
 name = "velodb"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 default-run = "velodb"
 description = "VeloDB — macOS Vibrant Native PostgreSQL Workbench built with Rust + GPUI"
@@ -43,5 +43,7 @@ sqlformat = "0.3"
 reqwest = { version = "0.12", default-features = false, features = ["native-tls", "charset", "http2"] }
 hmac = "0.12"
 sha2 = "0.10"
+semver = "1"
+tempfile = "3"
 hex = "0.4"
 base64 = "0.22"

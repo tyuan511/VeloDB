@@ -13,6 +13,10 @@ fn default_font_size() -> u16 {
     13
 }
 
+fn default_auto_check_updates() -> bool {
+    true
+}
+
 fn default_sidebar_width() -> f32 {
     256.0
 }
@@ -27,6 +31,8 @@ fn default_sql_editor_height() -> f32 {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppSettings {
+    #[serde(default = "default_auto_check_updates")]
+    pub auto_check_updates: bool,
     pub theme: String,        // "system" | "light" | "dark"
     pub font_family: String,
     #[serde(default = "default_font_size")]
@@ -66,6 +72,7 @@ pub struct AppSettings {
 impl Default for AppSettings {
     fn default() -> Self {
         Self {
+            auto_check_updates: default_auto_check_updates(),
             theme: "system".to_string(),
             font_family: "SF Mono".to_string(),
             font_size: default_font_size(),
@@ -143,7 +150,9 @@ impl AppSettings {
              [mcp]\n\
              enabled = {}\n\
              read_only = {}\n\
-             transport = \"{}\"\n",
+             transport = \"{}\"\n\n\
+             [updates]\n\
+             auto_check = {}\n",
             self.theme,
             self.font_family,
             self.font_size,
@@ -169,6 +178,7 @@ impl AppSettings {
             self.mcp_enabled,
             self.mcp_read_only,
             self.mcp_transport,
+            self.auto_check_updates,
         )
     }
 }

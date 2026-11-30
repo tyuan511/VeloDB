@@ -1109,8 +1109,28 @@ impl VeloDbApp {
             gpui::transparent_black()
         };
 
+        let box_size = (t.font_size + 2.0).clamp(14.0, 17.0);
+        let checkbox = div()
+            .size(px(box_size))
+            .rounded(px(4.0))
+            .flex()
+            .items_center()
+            .justify_center()
+            .when(is_checked, |d| {
+                d.bg(t.accent).child(hgi("check", box_size, gpui::white()))
+            })
+            .when(!is_checked, |d| {
+                d.border_1()
+                    .border_color(t.text_3)
+                    .opacity(0.0)
+                    .group_hover("table-data-row", |s| s.opacity(1.0))
+            });
         let mut cells: Vec<AnyElement> = vec![div()
             .id(("rn", ri))
+            .role(gpui::Role::CheckBox)
+            .aria_label(format!("选择第 {} 行", ri + 1))
+            .aria_toggled(is_checked.into())
+            .relative()
             .w(px(ROW_NUMBER_WIDTH))
             .h(layout.height)
             .flex_shrink_0()
@@ -1122,7 +1142,7 @@ impl VeloDbApp {
             .items_center()
             .justify_center()
             .text_size(t.fs_sm())
-            .text_color(if is_checked { t.accent } else { t.text_3 })
+            .text_color(t.text_3)
             .cursor_pointer()
             .on_click(cx.listener(move |this, _, _, cx| {
                 if let Some(ts) = this.active_tab_mut().and_then(|t| t.table_state.as_mut()) {
@@ -1134,10 +1154,18 @@ impl VeloDbApp {
                 }
                 cx.notify();
             }))
-            .child(if is_checked {
-                "☑".to_string()
-            } else {
-                format!("{}", ri + 1)
+            .child(checkbox)
+            .when(!is_checked, |d| {
+                d.child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .group_hover("table-data-row", |s| s.opacity(0.0))
+                        .child((ri + 1).to_string()),
+                )
             })
             .into_any_element()];
 
@@ -1372,6 +1400,7 @@ impl VeloDbApp {
         }
 
         div()
+            .group("table-data-row")
             .h(layout.height)
             .flex_shrink_0()
             .flex()
@@ -1379,7 +1408,9 @@ impl VeloDbApp {
             .bg(row_bg)
             .border_b_1()
             .border_color(t.border)
-            .hover(|s| s.bg(t.row_hover))
+            .when(!is_checked && !is_sel_row && !is_added && !is_deleted, |d| {
+                d.hover(|s| s.bg(t.row_hover))
+            })
             .children(cells)
             .into_any_element()
     }

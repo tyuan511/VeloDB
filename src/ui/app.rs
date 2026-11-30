@@ -60,6 +60,8 @@ impl Drop for ConnectionLoad {
 }
 
 pub struct VeloDbApp {
+    pub(super) update_state: super::updates::UpdateState,
+    pub(super) mcp_page: super::mcp_settings::McpPage,
     window_cx: gpui::AsyncWindowContext,
     pub(super) sidebar_tree: Option<Rc<super::sidebar::SidebarTree>>,
     pub(super) sidebar_scroll: gpui::UniformListScrollHandle,
@@ -425,11 +427,13 @@ impl VeloDbApp {
         };
 
         let app = Self {
+            update_state: Default::default(),
             rt,
             window_cx: window.to_async(cx),
             sidebar_tree: None,
             sidebar_scroll: gpui::UniformListScrollHandle::new(),
             pending_connection: None,
+            mcp_page: Default::default(),
             toast_timer: None,
             session_generation: 0,
             focus_handle: cx.focus_handle(),
@@ -470,6 +474,9 @@ impl VeloDbApp {
             sync_dav_path_input,
         };
         let mut app = app;
+        if app.data.settings.auto_check_updates {
+            app.check_updates(cx);
+        }
         if app.data.sync_config.enabled
             && app.data.sync_config.auto_sync_on_startup
             && app.data.sync_config.is_configured()
@@ -3163,6 +3170,20 @@ impl VeloDbApp {
                                 )
                                 .child(div().w(px(1.0)).h(px(16.0)).bg(t.border_strong).mx(px(4.0)))
                             })
+                            .when_some(self.update_state.badge(), |d, label| {
+                                d.child(
+                                    div().id("titlebar-update").h(px(28.0)).px(px(8.0))
+                                        .flex().items_center().gap(px(4.0)).rounded(px(6.0))
+                                        .text_size(t.fs_sm()).text_color(t.accent).bg(t.accent_soft)
+                                        .cursor_pointer()
+                                        .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            this.open_updates(cx);
+                                        }))
+                                        .child(hgi("download", 13.0, t.accent)).child(label),
+                                )
+                            })
                             .child(
                                 div()
                                     .id("open-settings-btn")
@@ -3324,8 +3345,7 @@ impl VeloDbApp {
                             })
                             .hover(|s| s.bg(t.surface_2))
                             .on_click(cx.listener(|this, _, _, cx| {
-                                this.data.active_modal = ActiveModal::McpConfig;
-                                cx.notify();
+                                this.open_mcp_settings(cx);
                             }))
                             .child(hgi(
                                 "plug",
@@ -3338,12 +3358,12 @@ impl VeloDbApp {
                             ))
                             .child(if self.data.settings.mcp_enabled {
                                 if self.data.settings.mcp_read_only {
-                                    "MCP: 只读"
+                                    "MCP · 只读配置"
                                 } else {
-                                    "MCP: 读写"
+                                    "MCP · 客户端接入"
                                 }
                             } else {
-                                "MCP: 已关闭"
+                                "MCP · 停止接入"
                             }),
                     )
                     .child(div().w(px(1.0)).h(px(11.0)).bg(t.border_strong))

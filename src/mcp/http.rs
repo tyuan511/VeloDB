@@ -136,6 +136,23 @@ async fn manage_listener(
     }
 }
 
+// On macOS, a concurrently spawned process can briefly retain the old listener's
+// file descriptor before exec. Give a restart on the same port time to acquire it.
+async fn bind_local(port: u16) -> std::io::Result<TcpListener> {
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(250);
+    loop {
+        match TcpListener::bind((Ipv4Addr::LOCALHOST, port)).await {
+            Err(err)
+                if err.kind() == std::io::ErrorKind::AddrInUse
+                    && tokio::time::Instant::now() < deadline =>
+            {
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+            result => return result,
+        }
+    }
+}
+
 async fn serve(
     config: ListenerConfig,
     requests: &mut watch::Receiver<Option<ListenerConfig>>,
@@ -147,7 +164,11 @@ async fn serve(
             "端口必须在 1024 到 65535 之间",
         ));
     }
-    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, config.port)).await?;
+    let listener = tokio::select! {
+        biased;
+        _ = requests.changed() => return Ok(()),
+        result = bind_local(config.port) => result?,
+    };
     let port = listener.local_addr()?.port();
     let http = StreamableHttpServerConfig::default()
         .with_allowed_hosts([format!("127.0.0.1:{port}"), format!("localhost:{port}")])
@@ -210,6 +231,17 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_brief_port_conflict_resolves_without_reconfiguring() {
+        let occupied = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let port = occupied.local_addr().unwrap().port();
+        let (listener, ()) = tokio::join!(bind_local(port), async move {
+            tokio::time::sleep(Duration::from_millis(35)).await;
+            drop(occupied);
+        });
+        assert_eq!(listener.unwrap().local_addr().unwrap().port(), port);
+    }
+
+    #[tokio::test]
     async fn listener_recovers_from_a_busy_port_and_invalidates_sessions_on_stop() {
         let occupied = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
         let port = occupied.local_addr().unwrap().port();
@@ -254,7 +286,7 @@ mod tests {
         assert_eq!(session.status(), StatusCode::OK);
         let id = session.headers()["mcp-session-id"].clone();
         assert!(session.text().await.unwrap().contains("velodb-mcp"));
-        let second = post(init).send().await.unwrap();
+        let second = post(init.clone()).send().await.unwrap();
         let second_id = second.headers()["mcp-session-id"].clone();
         assert_ne!(second_id, id);
         let _ = second.text().await.unwrap();
@@ -269,9 +301,19 @@ mod tests {
         settings.mcp_enabled = false;
         service.configure(&settings);
         wait_for(&mut status, |s| *s == ListenerStatus::Stopped).await;
-        assert!(tokio::net::TcpStream::connect((Ipv4Addr::LOCALHOST, port))
-            .await
-            .is_err());
+        // Closing a listening socket can race a local fork. Check both that
+        // MCP cannot serve a fresh handshake and that TCP stops accepting.
+        assert!(post(init).send().await.is_err());
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while tokio::net::TcpStream::connect((Ipv4Addr::LOCALHOST, port))
+                .await
+                .is_ok()
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("stopped listener still accepts TCP connections");
         settings.mcp_enabled = true;
         service.configure(&settings);
         wait_for(&mut status, |s| *s == ListenerStatus::Listening(port)).await;

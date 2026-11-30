@@ -1,6 +1,12 @@
+pub mod http;
+
 use crate::adapter::{create_adapter, ConnectionConfig, DatabaseAdapter, DbDriver};
 use crate::config::{load_connections, load_settings};
 use anyhow::{ensure, Context as _};
+use rmcp::{
+    model::{CallToolResult, ContentBlock, ErrorCode},
+    ErrorData,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::sync::Arc;
@@ -49,7 +55,9 @@ pub async fn stdio_main() -> anyhow::Result<()> {
             .find(|c| c.id == key)
             .or_else(|| saved.iter().find(|c| c.name == key))
             .context("Connection not found in VeloDB")?;
-        run_stdio_mcp(create_adapter(config.clone())?, read_only).await?;
+        let mut config = config.clone();
+        config.read_only |= read_only;
+        run_stdio_mcp(create_adapter(config)?, read_only).await?;
     } else {
         run_session(McpSession {
             active: None,
@@ -104,6 +112,22 @@ impl McpSession {
             .context("No database selected. Call list_connections, then connect_database first.")
     }
 
+    async fn invoke(&mut self, name: &str, args: &Value) -> Result<CallToolResult, ErrorData> {
+        let tool = Tool::deserialize(Value::String(name.to_owned())).map_err(|_| {
+            ErrorData::new(
+                ErrorCode::METHOD_NOT_FOUND,
+                format!("Unknown tool: {name}"),
+                None,
+            )
+        })?;
+        Ok(match self.call(tool, args).await {
+            Ok(value) => CallToolResult::success(vec![ContentBlock::text(
+                serde_json::to_string_pretty(&value).expect("JSON value"),
+            )]),
+            Err(err) => CallToolResult::error(vec![ContentBlock::text(err.to_string())]),
+        })
+    }
+
     async fn call(&mut self, tool: Tool, args: &Value) -> anyhow::Result<Value> {
         match tool {
             Tool::ListConnections => {
@@ -138,6 +162,7 @@ impl McpSession {
                 }
                 let result = json!({"connection_id": config.id, "database": config.database,
                                     "read_only": self.read_only || config.read_only});
+                config.read_only |= self.read_only;
                 let next = create_adapter(config)?;
                 next.test_connection().await?;
                 self.active = Some(next);
@@ -238,6 +263,77 @@ async fn run_session(mut session: McpSession) -> std::io::Result<()> {
     Ok(())
 }
 
+fn tool_catalog() -> Value {
+    json!({
+        "tools": [
+            {
+                "name": "list_connections",
+                "description": "List saved PostgreSQL and MySQL connections and their IDs. No database is contacted.",
+                "inputSchema": { "type": "object", "properties": {} }
+            },
+            {
+                "name": "list_databases",
+                "description": "List databases visible through a saved connection without changing the current selection.",
+                "inputSchema": { "type": "object", "properties": {
+                    "connection_id": { "type": "string", "description": "ID from list_connections" }
+                }, "required": ["connection_id"] }
+            },
+            {
+                "name": "connect_database",
+                "description": "Connect this MCP session to a saved connection and optional database. Subsequent schema, table and query tools use this selection.",
+                "inputSchema": { "type": "object", "properties": {
+                    "connection_id": { "type": "string", "description": "ID from list_connections" },
+                    "database": { "type": "string", "description": "Database name, defaults to the saved database" }
+                }, "required": ["connection_id"] }
+            },
+            {
+                "name": "list_schemas",
+                "description": "List all user schemas and database objects in the connected database",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "schema": { "type": "string", "description": "Optional schema name to list objects for" }
+                    }
+                }
+            },
+            {
+                "name": "describe_table",
+                "description": "Get columns, indexes, constraints, and DDL for a table",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "schema": { "type": "string", "description": "Defaults to public for PostgreSQL or the selected database for MySQL" },
+                        "table": { "type": "string" }
+                    },
+                    "required": ["table"]
+                }
+            },
+            {
+                "name": "run_read_query",
+                "description": "Execute a SQL query (enforces read-only lock when enabled)",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "sql": { "type": "string" }
+                    },
+                    "required": ["sql"]
+                }
+            },
+            {
+                "name": "explain_query",
+                "description": "Run EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) on a SQL query",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "sql": { "type": "string" }
+                    },
+                    "required": ["sql"]
+                }
+            }
+        ]
+    })
+}
+
 async fn handle_request(
     session: &mut McpSession,
     id: Value,
@@ -261,108 +357,22 @@ async fn handle_request(
         "tools/list" => JsonRpcResponse {
             jsonrpc: "2.0",
             id,
-            result: Some(json!({
-                "tools": [
-                    {
-                        "name": "list_connections",
-                        "description": "List saved PostgreSQL and MySQL connections and their IDs. No database is contacted.",
-                        "inputSchema": { "type": "object", "properties": {} }
-                    },
-                    {
-                        "name": "list_databases",
-                        "description": "List databases visible through a saved connection without changing the current selection.",
-                        "inputSchema": { "type": "object", "properties": {
-                            "connection_id": { "type": "string", "description": "ID from list_connections" }
-                        }, "required": ["connection_id"] }
-                    },
-                    {
-                        "name": "connect_database",
-                        "description": "Connect this MCP session to a saved connection and optional database. Subsequent schema, table and query tools use this selection.",
-                        "inputSchema": { "type": "object", "properties": {
-                            "connection_id": { "type": "string", "description": "ID from list_connections" },
-                            "database": { "type": "string", "description": "Database name, defaults to the saved database" }
-                        }, "required": ["connection_id"] }
-                    },
-                    {
-                        "name": "list_schemas",
-                        "description": "List all user schemas and database objects in the connected database",
-                        "inputSchema": {
-                            "type": "object",
-                            "properties": {
-                                "schema": { "type": "string", "description": "Optional schema name to list objects for" }
-                            }
-                        }
-                    },
-                    {
-                        "name": "describe_table",
-                        "description": "Get columns, indexes, constraints, and DDL for a table",
-                        "inputSchema": {
-                            "type": "object",
-                            "properties": {
-                                "schema": { "type": "string", "description": "Defaults to public for PostgreSQL or the selected database for MySQL" },
-                                "table": { "type": "string" }
-                            },
-                            "required": ["table"]
-                        }
-                    },
-                    {
-                        "name": "run_read_query",
-                        "description": "Execute a SQL query (enforces read-only lock when enabled)",
-                        "inputSchema": {
-                            "type": "object",
-                            "properties": {
-                                "sql": { "type": "string" }
-                            },
-                            "required": ["sql"]
-                        }
-                    },
-                    {
-                        "name": "explain_query",
-                        "description": "Run EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) on a SQL query",
-                        "inputSchema": {
-                            "type": "object",
-                            "properties": {
-                                "sql": { "type": "string" }
-                            },
-                            "required": ["sql"]
-                        }
-                    }
-                ]
-            })),
+            result: Some(tool_catalog()),
             error: None,
         },
         "tools/call" => {
             let params = params.unwrap_or(Value::Null);
             let name = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
-            let Ok(tool) = Tool::deserialize(params.get("name").unwrap_or(&Value::Null)) else {
-                return JsonRpcResponse {
-                    jsonrpc: "2.0",
-                    id,
-                    result: None,
-                    error: Some(
-                        json!({ "code": -32601, "message": format!("Unknown tool: {name}") }),
-                    ),
-                };
-            };
             let args = params.get("arguments").unwrap_or(&Value::Null);
-            match session.call(tool, args).await {
-                Ok(value) => JsonRpcResponse {
-                    jsonrpc: "2.0",
-                    id,
-                    result: Some(json!({
-                        "content": [{ "type": "text", "text": serde_json::to_string_pretty(&value).expect("JSON value") }]
-                    })),
-                    error: None,
-                },
-                Err(e) => JsonRpcResponse {
-                    jsonrpc: "2.0",
-                    id,
-                    result: Some(json!({
-                        "isError": true,
-                        "content": [{ "type": "text", "text": e.to_string() }]
-                    })),
-                    error: None,
-                },
+            let (result, error) = match session.invoke(name, args).await {
+                Ok(value) => (Some(json!(value)), None),
+                Err(err) => (None, Some(json!(err))),
+            };
+            JsonRpcResponse {
+                jsonrpc: "2.0",
+                id,
+                result,
+                error,
             }
         }
         _ => JsonRpcResponse {

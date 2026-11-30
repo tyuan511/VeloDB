@@ -174,6 +174,11 @@ fn percent_decode(input: &str) -> String {
 }
 
 impl ConnectionConfig {
+    pub fn display_label(&self) -> Option<&str> {
+        let label = self.label.trim();
+        (!label.is_empty()).then_some(label)
+    }
+
     pub fn display_host(&self) -> String {
         if self.driver.is_file_based() {
             self.file_path.clone().unwrap_or_else(|| self.database.clone())

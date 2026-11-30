@@ -313,13 +313,8 @@ impl VeloDbApp {
                                 gpui::transparent_black()
                             })
                             .text_color(if is_data { t.text_1 } else { t.text_2 })
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                if let Some(ts) =
-                                    this.active_tab_mut().and_then(|t| t.table_state.as_mut())
-                                {
-                                    ts.subview = TableSubview::Data;
-                                }
-                                cx.notify();
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.select_table_subview(TableSubview::Data, window, cx);
                             }))
                             .child("数据"),
                     )
@@ -338,13 +333,8 @@ impl VeloDbApp {
                                 gpui::transparent_black()
                             })
                             .text_color(if !is_data { t.text_1 } else { t.text_2 })
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                if let Some(ts) =
-                                    this.active_tab_mut().and_then(|t| t.table_state.as_mut())
-                                {
-                                    ts.subview = TableSubview::Structure;
-                                }
-                                cx.notify();
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.select_table_subview(TableSubview::Structure, window, cx);
                             }))
                             .child("表结构"),
                     ),
@@ -597,7 +587,7 @@ impl VeloDbApp {
             .flex_col()
             .min_h_0()
             .child(subtoolbar)
-            .when_some(ts.page_error.as_ref(), |d, error| {
+            .when_some(ts.load_error(), |d, error| {
                 d.child(
                     div()
                         .w_full()
@@ -706,9 +696,9 @@ impl VeloDbApp {
         .size_full()
         .track_scroll(&ts.vertical_scroll);
 
-        let row_summary = if ts.is_loading {
+        let row_summary = if ts.is_loading() {
             format!("正在加载第 {} 页…", ts.page + 1)
-        } else if ts.page_error.is_some() {
+        } else if ts.load_error().is_some() {
             if ts.rows.is_empty() { "查询失败" } else { "查询失败 · 保留上次结果" }.to_string()
         } else if ts.checked_rows.is_empty() {
             format!("显示 {} 行 · {:.1} ms", ts.rows.len(), ts.elapsed_ms)
@@ -719,7 +709,7 @@ impl VeloDbApp {
                 ts.rows.len()
             )
         };
-        let ready = !ts.is_loading && ts.page_error.is_none();
+        let ready = !ts.is_loading() && ts.load_error().is_none();
         let has_prev = ready && ts.page > 0;
         let has_next = ready && ts.has_next_page;
         let number = ts.page + 1;
@@ -748,9 +738,9 @@ impl VeloDbApp {
                         .text_center()
                         .text_size(t.fs_md())
                         .text_color(t.text_3)
-                        .child(if ts.is_loading {
+                        .child(if ts.is_loading() {
                             "正在加载数据..."
-                        } else if ts.page_error.is_some() {
+                        } else if ts.load_error().is_some() {
                             "未能加载数据"
                         } else if !ts.applied_where_clause.trim().is_empty() {
                             "没有符合筛选条件的行"
@@ -870,7 +860,7 @@ impl VeloDbApp {
         let Some(ts) = self.active_tab_mut().and_then(|tab| tab.table_state.as_mut()) else {
             return;
         };
-        if ts.is_loading || ts.page_error.is_some() {
+        if ts.is_loading() || ts.load_error().is_some() {
             return;
         }
         match forward {

@@ -202,6 +202,47 @@ fn row_str(row: &Row, idx: usize) -> Option<String> {
     row.as_ref(idx).cloned().and_then(mysql_value_to_string)
 }
 
+fn mysql_query_error(error: mysql_async::Error) -> AdapterError {
+    AdapterError::Query(error.to_string())
+}
+
+async fn collect_query_result<P: Protocol>(
+    mut result_set: mysql_async::QueryResult<'_, '_, P>,
+    started: Instant,
+) -> AdapterResult<QueryResult> {
+    let cols_arc = result_set.columns_ref();
+    let columns: Vec<String> = cols_arc
+        .iter()
+        .map(|c| c.name_str().to_string())
+        .collect();
+    let column_types: Vec<String> = cols_arc
+        .iter()
+        .map(|c| format!("{:?}", c.column_type()).to_lowercase())
+        .collect();
+
+    let affected_rows = result_set.affected_rows();
+    let rows = result_set
+        .map(into_cells)
+        .await
+        .map_err(|e| AdapterError::Query(e.to_string()))?;
+
+    let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
+    let message = if !columns.is_empty() {
+        format!("返回 {} 行，耗时 {:.1}ms", rows.len(), elapsed_ms)
+    } else {
+        format!("执行成功，影响 {affected_rows} 行，耗时 {:.1}ms", elapsed_ms)
+    };
+
+    Ok(QueryResult {
+        columns,
+        column_types,
+        rows,
+        affected_rows,
+        elapsed_ms,
+        message,
+    })
+}
+
 fn into_cells(row: Row) -> Vec<Option<String>> {
     row.unwrap().into_iter().map(mysql_value_to_string).collect()
 }
@@ -718,52 +759,33 @@ impl DatabaseAdapter for MySqlAdapter {
         let started = Instant::now();
         let mut conn = self.get_conn().await?;
 
-        let mut result_set = conn
-            .query_iter(sql)
-            .await
-            .map_err(|e| AdapterError::Query(e.to_string()))?;
-
-        let cols_arc = result_set.columns_ref();
-        let columns: Vec<String> = cols_arc
-            .iter()
-            .map(|c| c.name_str().to_string())
-            .collect();
-        let column_types: Vec<String> = cols_arc
-            .iter()
-            .map(|c| format!("{:?}", c.column_type()).to_lowercase())
-            .collect();
-
-        let affected_rows = result_set.affected_rows();
-        let rows = result_set
-            .map(into_cells)
-            .await
-            .map_err(|e| AdapterError::Query(e.to_string()))?;
-
-        let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
-        let message = if !columns.is_empty() {
-            format!("返回 {} 行，耗时 {:.1}ms", rows.len(), elapsed_ms)
-        } else {
-            format!("执行成功，影响 {affected_rows} 行，耗时 {:.1}ms", elapsed_ms)
-        };
-
-        Ok(QueryResult {
-            columns,
-            column_types,
-            rows,
-            affected_rows,
-            elapsed_ms,
-            message,
-        })
+        if enforce_ro {
+            let mut opts = TxOpts::default();
+            opts.with_readonly(true);
+            let mut tx = conn.start_transaction(opts).await.map_err(mysql_query_error)?;
+            let result = tx.exec_iter(sql, ()).await.map_err(mysql_query_error)?;
+            let rows = collect_query_result(result, started).await?;
+            tx.rollback().await.map_err(mysql_query_error)?;
+            return Ok(rows);
+        }
+        let result = conn.query_iter(sql).await.map_err(mysql_query_error)?;
+        collect_query_result(result, started).await
     }
 
     async fn explain_sql(&self, sql: &str) -> AdapterResult<ExplainPlan> {
         let mut conn = self.get_conn().await?;
         let trimmed = sql.trim().trim_end_matches(';');
         let explain_q = format!("EXPLAIN FORMAT=JSON {trimmed}");
-        let row: Option<Row> = conn
-            .query_first(&explain_q)
-            .await
-            .map_err(|e| AdapterError::Query(e.to_string()))?;
+        let row: Option<Row> = if self.config.read_only {
+            let mut opts = TxOpts::default();
+            opts.with_readonly(true);
+            let mut tx = conn.start_transaction(opts).await.map_err(mysql_query_error)?;
+            let row = tx.exec_first(&explain_q, ()).await.map_err(mysql_query_error)?;
+            tx.rollback().await.map_err(mysql_query_error)?;
+            row
+        } else {
+            conn.exec_first(&explain_q, ()).await.map_err(mysql_query_error)?
+        };
 
         let raw = row
             .and_then(|r| row_str(&r, 0))

@@ -1,6 +1,6 @@
 [package]
 name = "velodb"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2021"
 default-run = "velodb"
 description = "VeloDB — macOS Vibrant Native PostgreSQL Workbench built with Rust + GPUI"
@@ -18,6 +18,8 @@ name = "velodb-mcp"
 path = "src/bin/velodb_mcp.rs"
 
 [dependencies]
+axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
+rmcp = { version = "3.11", default-features = false, features = ["server", "transport-streamable-http-server"] }
 gpui = { package = "gpui-fast", version = "0.1.19" }
 gpui_platform = { package = "gpui-fast-platform", version = "0.1.19", features = ["font-kit"] }
 gpui-component = { version = "0.11.0", features = ["gpui-fast", "tree-sitter-sql"] }
@@ -47,3 +49,8 @@ semver = "1"
 tempfile = "3"
 hex = "0.4"
 base64 = "0.22"
+
+[patch.crates-io]
+# Backport AccessKit #835 to GPUI's 0.26 adapter so AppKit can remove its
+# Touch Bar observers when a window closes.
+accesskit_macos = { git = "https://github.com/sheprd-labs/accesskit", rev = "d7919c53f9a9667486ba61e946c44be57c3dabe7" }

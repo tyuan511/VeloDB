@@ -50,18 +50,18 @@ VeloDB 默认在启动时检查更新。点击标题栏的 **发现新版**，�
 
 ## 接入 MCP
 
-在 **偏好设置 → MCP 服务** 选择客户端并复制配置。配置一次即可访问 VeloDB 中已保存的 PostgreSQL 和 MySQL 连接。安装在「应用程序」时，支持 `mcpServers` 的客户端可使用以下配置。
+打开 **偏好设置 → MCP 服务 → 客户端接入**，开启 **HTTP 本地监听**。保持 VeloDB 运行，看到「正在监听」后即可复制地址或所选客户端的配置。默认地址为 `http://127.0.0.1:7332/mcp`，可以在同一页修改端口。下次启动 VeloDB 时会恢复监听。
 
-```json
-{
-  "mcpServers": {
-    "velodb": {
-      "command": "/Applications/VeloDB.app/Contents/MacOS/velodb",
-      "args": ["--mcp-stdio", "--read-only"]
-    }
-  }
-}
+例如，Codex 可使用以下配置。
+
+```toml
+[mcp_servers.velodb]
+url = "http://127.0.0.1:7332/mcp"
 ```
+
+每个 HTTP 会话单独选择数据库。在「访问与工具」中可以关闭接入或调整只读设置。更改端口或只读模式后，HTTP 客户端需要重新连接并选择数据库。
+
+关闭「HTTP 本地监听」即可复制 stdio 启动配置。原有的 `--mcp-stdio` 和 `--read-only` 参数继续有效。
 
 客户端先用 `list_connections` 获取连接 ID，再用 `list_databases` 查看该连接上的数据库。例如，调用 `connect_database` 并传入 `{"connection_id":"<连接 ID>","database":"analytics"}` 后，本次会话的 `list_schemas`、`describe_table`、`run_read_query` 和 `explain_query` 都使用 `analytics`。省略 `database` 会使用连接中保存的默认库。
 

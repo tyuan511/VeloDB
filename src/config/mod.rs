@@ -9,6 +9,10 @@ use std::sync::Arc;
 pub const MIN_FONT_SIZE: u16 = 11;
 pub const MAX_FONT_SIZE: u16 = 16;
 
+fn default_mcp_port() -> u16 {
+    7332
+}
+
 fn default_font_size() -> u16 {
     13
 }
@@ -66,7 +70,9 @@ pub struct AppSettings {
     pub keymap_preset: String, // "macos" | "datagrip"
     pub mcp_enabled: bool,
     pub mcp_read_only: bool,
-    pub mcp_transport: String, // "stdio" | "sse"
+    pub mcp_transport: String, // "stdio" | "http"
+    #[serde(default = "default_mcp_port")]
+    pub mcp_port: u16,
 }
 
 impl Default for AppSettings {
@@ -101,6 +107,7 @@ impl Default for AppSettings {
             mcp_enabled: true,
             mcp_read_only: true,
             mcp_transport: "stdio".to_string(),
+            mcp_port: default_mcp_port(),
         }
     }
 }
@@ -150,7 +157,8 @@ impl AppSettings {
              [mcp]\n\
              enabled = {}\n\
              read_only = {}\n\
-             transport = \"{}\"\n\n\
+             transport = \"{}\"\n\
+             port = {}\n\n\
              [updates]\n\
              auto_check = {}\n",
             self.theme,
@@ -178,6 +186,7 @@ impl AppSettings {
             self.mcp_enabled,
             self.mcp_read_only,
             self.mcp_transport,
+            self.mcp_port,
             self.auto_check_updates,
         )
     }

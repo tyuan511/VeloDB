@@ -83,7 +83,7 @@ impl SettingsCategory {
             Self::Editor => "代码字号、行号、缩进与执行行为",
             Self::Safety => "安全模式策略、生产库保护与超时控制",
             Self::Keys => "快捷键方案、Vim 模式与常用快捷键一览",
-            Self::Mcp => "通过 stdio 将已保存的数据库连接接入 AI 客户端",
+            Self::Mcp => "通过本机 HTTP 或 stdio 访问已保存的数据库连接",
             Self::Sync => "基于 S3 兼容存储或 WebDAV 同步全部主机连接与偏好设置",
             Self::Updates => "检查 VeloDB 的最新稳定版本并安装更新",
             Self::Advanced => "导出 settings.toml、重置偏好与清理本地缓存",
@@ -116,6 +116,18 @@ pub enum ActiveModal {
     },
 }
 
+#[derive(Debug)]
+pub(super) struct TableRead {
+    pub task: tokio::task::AbortHandle,
+    pub structure: bool,
+}
+
+impl Drop for TableRead {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct TableTabState {
     pub schema: String,
@@ -127,8 +139,11 @@ pub struct TableTabState {
     pub structure: Option<Arc<TableStructure>>,
     pub ddl_editor: gpui::Entity<gpui_component::input::EditorState>,
     pub ddl_formatted: bool,
+    pub(super) ddl_needs_update: bool,
     pub ddl_soft_wrap: bool,
-    pub query_generation: u64,
+    pub(super) pending_read: Option<std::rc::Rc<TableRead>>,
+    pub(super) page_loaded: bool,
+    pub(super) structure_error: Option<String>,
     pub total_estimate: i64,
     pub has_next_page: bool,
     pub page_error: Option<String>,
@@ -146,10 +161,28 @@ pub struct TableTabState {
     pub added_rows: HashSet<usize>,
     pub deleted_rows: HashSet<usize>,
     pub editing_cell: Option<(usize, usize)>,
-    pub is_loading: bool,
     pub col_widths: HashMap<String, f32>,
     pub vertical_scroll: gpui::UniformListScrollHandle,
     pub horizontal_scroll: gpui::ScrollHandle,
+}
+
+impl TableTabState {
+    pub fn is_loading(&self) -> bool {
+        self.pending_read.is_some()
+    }
+
+    pub(super) fn invalidate_page(&mut self) {
+        self.page_loaded = false;
+        self.page_error = None;
+        self.pending_read.take_if(|read| !read.structure);
+    }
+
+    pub(super) fn load_error(&self) -> Option<&String> {
+        match self.subview {
+            TableSubview::Data => self.structure_error.as_ref().or(self.page_error.as_ref()),
+            TableSubview::Structure => self.structure_error.as_ref(),
+        }
+    }
 }
 
 #[derive(Clone, Debug)]

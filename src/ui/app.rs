@@ -1,6 +1,6 @@
 use crate::adapter::{
     create_adapter, ConnectionConfig, DbDriver, ExportFormat, SchemaObjects, SshTunnelConfig,
-    StagedChange, StagedChangeKind, TableDataQuery,
+    StagedChange, StagedChangeKind, TableDataQuery, TablePage, TableStructure,
 };
 use crate::config::sync::{
     load_sync_config, merge_connections, merge_favorites, merge_snippets, pull_snapshot,
@@ -13,7 +13,7 @@ use crate::config::{
 use crate::ui::state::{
     ActiveModal, AppData, ContextMenuState, DrawerTab, InspectorViewMode, NewConnForm,
     SettingsCategory, SidebarContextMenu, SqlResultTab, SqlTabState, StructTab, TabContextMenu,
-    TabItem, TabKind, TableDangerAction, TableSubview, TableTabState,
+    TabItem, TabKind, TableDangerAction, TableRead, TableSubview, TableTabState,
 };
 use crate::ui::icons::hgi;
 use crate::ui::sidebar::{build_sidebar_tooltip, SIDEBAR_TOOLTIP_DELAY};
@@ -57,6 +57,11 @@ impl Drop for ConnectionLoad {
     fn drop(&mut self) {
         self.task.abort();
     }
+}
+
+enum TableContent {
+    Structure(TableStructure),
+    Page(TablePage),
 }
 
 pub struct VeloDbApp {
@@ -426,6 +431,7 @@ impl VeloDbApp {
             toast: None,
         };
 
+        let mcp_page = super::mcp_settings::McpPage::new(&data.settings, &rt, window, cx);
         let app = Self {
             update_state: Default::default(),
             rt,
@@ -433,7 +439,7 @@ impl VeloDbApp {
             sidebar_tree: None,
             sidebar_scroll: gpui::UniformListScrollHandle::new(),
             pending_connection: None,
-            mcp_page: Default::default(),
+            mcp_page,
             toast_timer: None,
             session_generation: 0,
             focus_handle: cx.focus_handle(),
@@ -1520,9 +1526,7 @@ impl VeloDbApp {
             .map(|t| t.id.clone())
         {
             self.data.active_tab_id = existing_id;
-            let mut should_query = false;
             if let Some(ts) = self.active_tab_mut().and_then(|t| t.table_state.as_mut()) {
-                ts.subview = subview;
                 if subview == TableSubview::Structure {
                     ts.struct_tab = struct_tab;
                 }
@@ -1531,15 +1535,11 @@ impl VeloDbApp {
                     ts.where_clause = w;
                     ts.page = 0;
                     ts.vertical_scroll.scroll_to_item(0, gpui::ScrollStrategy::Top);
-                    should_query = true;
+                    ts.invalidate_page();
                 }
             }
             self.sync_inputs_for_active_tab(window, cx);
-            if should_query {
-                self.query_active_table(cx);
-            } else {
-                cx.notify();
-            }
+            self.select_table_subview(subview, window, cx);
             return;
         }
 
@@ -1567,8 +1567,11 @@ impl VeloDbApp {
                 structure: None,
                 ddl_editor,
                 ddl_formatted: true,
+                ddl_needs_update: true,
                 ddl_soft_wrap: false,
-                query_generation: 0,
+                pending_read: None,
+                page_loaded: false,
+                structure_error: None,
                 total_estimate: 0,
                 has_next_page: false,
                 page_error: None,
@@ -1586,7 +1589,6 @@ impl VeloDbApp {
                 added_rows: HashSet::new(),
                 deleted_rows: HashSet::new(),
                 editing_cell: None,
-                is_loading: true,
                 col_widths: std::collections::HashMap::new(),
                 vertical_scroll: gpui::UniformListScrollHandle::new(),
                 horizontal_scroll: gpui::ScrollHandle::new(),
@@ -1609,122 +1611,180 @@ impl VeloDbApp {
         }
     }
 
+    pub(super) fn select_table_subview(
+        &mut self,
+        subview: TableSubview,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let tab_size = self.data.settings.tab_size;
+        let Some(ts) = self
+            .active_tab_mut()
+            .and_then(|tab| tab.table_state.as_mut())
+        else {
+            return;
+        };
+        ts.subview = subview;
+        ts.sync_ddl_editor(tab_size, window, cx);
+        if !ts.is_loading()
+            && (ts.structure.is_none()
+                || ts.structure_error.is_some()
+                || (subview == TableSubview::Data && !ts.page_loaded))
+        {
+            self.query_active_table(cx);
+        }
+        cx.notify();
+    }
+
     pub fn query_active_table(&mut self, cx: &mut Context<Self>) {
-        self.load_table_page(false, cx);
+        self.load_table_content(self.data.active_tab_id.clone(), false, cx);
     }
 
     pub fn reload_active_table(&mut self, cx: &mut Context<Self>) {
-        self.load_table_page(true, cx);
+        self.load_table_content(self.data.active_tab_id.clone(), true, cx);
     }
 
-    fn load_table_page(&mut self, reload_structure: bool, cx: &mut Context<Self>) {
+    fn load_table_content(
+        &mut self,
+        tab_id: String,
+        reload_structure: bool,
+        cx: &mut Context<Self>,
+    ) {
         let Some(adapter) = self.data.adapter.clone() else {
             return;
         };
-        let Some(tab) = self.active_tab_mut() else {
+        let Some(ts) = self
+            .data
+            .tabs
+            .iter_mut()
+            .find(|tab| tab.id == tab_id)
+            .and_then(|tab| tab.table_state.as_mut())
+        else {
             return;
         };
-        let Some(ts) = tab.table_state.as_mut() else {
+        ts.invalidate_page();
+        // The metadata request is independent of filters, sorting, and the selected subview.
+        // Its completion reads the latest tab state before deciding whether to fetch rows.
+        if ts.is_loading() {
             return;
-        };
-        ts.is_loading = true;
-        ts.page_error = None;
-        ts.query_generation += 1;
-        let generation = ts.query_generation;
-        let tab_id = tab.id.clone();
-        let cached = if reload_structure {
-            None
-        } else {
-            ts.structure.clone()
-        };
-        let query = TableDataQuery {
-            schema: ts.schema.clone(),
-            table: ts.table.clone(),
-            where_clause: (!ts.applied_where_clause.trim().is_empty())
-                .then(|| ts.applied_where_clause.clone()),
-            sort_col: ts.sort_col.clone(),
-            sort_asc: ts.sort_asc,
-            limit: ts.limit,
-            offset: ts.page.saturating_mul(ts.limit),
-        };
-        let task = self.rt.spawn(async move {
-            let started = std::time::Instant::now();
-            let structure = match cached {
-                Some(structure) => structure,
-                None => Arc::new(
-                    adapter
-                        .get_table_structure(&query.schema, &query.table)
-                        .await?,
-                ),
+        }
+        let structure = reload_structure || ts.structure.is_none() || ts.structure_error.is_some();
+        let task = if structure {
+            ts.structure_error = None;
+            let schema = ts.schema.clone();
+            let table = ts.table.clone();
+            self.rt.spawn(async move {
+                adapter
+                    .get_table_structure(&schema, &table)
+                    .await
+                    .map(TableContent::Structure)
+            })
+        } else if ts.subview == TableSubview::Data {
+            let query = TableDataQuery {
+                schema: ts.schema.clone(),
+                table: ts.table.clone(),
+                where_clause: (!ts.applied_where_clause.trim().is_empty())
+                    .then(|| ts.applied_where_clause.clone()),
+                sort_col: ts.sort_col.clone(),
+                sort_asc: ts.sort_asc,
+                limit: ts.limit,
+                offset: ts.page.saturating_mul(ts.limit),
             };
-            let mut page = adapter.query_table_page(&query, &structure.columns).await?;
-            page.elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
-            Ok::<_, crate::adapter::AdapterError>((page, structure))
-        });
+            let columns = Arc::clone(&ts.columns);
+            self.rt.spawn(async move {
+                adapter
+                    .query_table_page(&query, &columns)
+                    .await
+                    .map(TableContent::Page)
+            })
+        } else {
+            cx.notify();
+            return;
+        };
+        let id = task.id();
+        ts.pending_read = Some(Rc::new(TableRead {
+            task: task.abort_handle(),
+            structure,
+        }));
         cx.notify();
         let this = cx.weak_entity();
-        self.window_cx.spawn(async move |cx| {
-            let result = task.await;
-            let _ = this.update_in(cx, |app, window, cx| {
-                let Some(ts) = app
-                    .data
-                    .tabs
-                    .iter_mut()
-                    .find(|tab| tab.id == tab_id)
-                    .and_then(|tab| tab.table_state.as_mut())
-                else {
-                    return;
-                };
-                if ts.query_generation != generation {
-                    return;
-                }
-                ts.is_loading = false;
-                match result {
-                    Ok(Ok((page, structure))) => {
-                        if !ts
-                            .structure
-                            .as_ref()
-                            .is_some_and(|old| Arc::ptr_eq(old, &structure))
-                        {
-                            ts.columns = Arc::clone(&structure.columns);
+        self.window_cx
+            .spawn(async move |cx| {
+                let result = task
+                    .await
+                    .map_err(|e| e.to_string())
+                    .and_then(|r| r.map_err(|e| e.to_string()));
+                let _ = this.update_in(cx, |app, window, cx| {
+                    let Some(ts) = app
+                        .data
+                        .tabs
+                        .iter_mut()
+                        .find(|tab| tab.id == tab_id)
+                        .and_then(|tab| tab.table_state.as_mut())
+                    else {
+                        return;
+                    };
+                    if ts
+                        .pending_read
+                        .take_if(|read| read.task.id() == id)
+                        .is_none()
+                    {
+                        return;
+                    }
+                    match result {
+                        Ok(TableContent::Structure(st)) => {
+                            // Old rows may have a different column order after a schema refresh.
+                            let old_rows_invalid = !ts.rows.is_empty()
+                                && !ts
+                                    .columns
+                                    .iter()
+                                    .map(|c| (&c.name, &c.data_type))
+                                    .eq(st.columns.iter().map(|c| (&c.name, &c.data_type)));
+                            if old_rows_invalid {
+                                ts.rows.clear();
+                                ts.checked_rows.clear();
+                                ts.editing_cell = None;
+                                ts.has_next_page = false;
+                            }
+                            ts.columns = Arc::clone(&st.columns);
                             if ts.schema == app.data.current_schema {
                                 if let Ok(mut cat) = app.sql_lsp_catalog.write() {
                                     cat.update_table_columns(&ts.table, Arc::clone(&ts.columns));
                                 }
                             }
-                            let ddl_text = if ts.ddl_formatted {
-                                crate::ui::structure_view::format_ddl(
-                                    &structure.ddl,
-                                    app.data.settings.tab_size,
-                                )
-                            } else {
-                                structure.ddl.clone()
-                            };
-                            ts.ddl_editor.update(cx, |ed, cx| {
-                                ed.set_value(ddl_text, window, cx);
-                            });
-                            ts.structure = Some(structure);
+                            ts.structure = Some(Arc::new(st));
+                            ts.ddl_needs_update = true;
+                            ts.sync_ddl_editor(app.data.settings.tab_size, window, cx);
+                            let needs_page = ts.subview == TableSubview::Data;
+                            if old_rows_invalid && app.data.active_tab_id == tab_id {
+                                app.sync_inspector_for_active_cell(window, cx);
+                            }
+                            if needs_page {
+                                app.load_table_content(tab_id, false, cx);
+                            }
                         }
-                        ts.rows = page.rows;
-                        ts.has_next_page = page.has_more;
-                        ts.checked_rows.clear();
-                        ts.editing_cell = None;
-                        ts.total_estimate = page.total_estimate;
-                        ts.elapsed_ms = page.elapsed_ms;
-                        ts.selected_row = ts.selected_row.min(ts.rows.len().saturating_sub(1));
-                        ts.selected_col_idx =
-                            ts.selected_col_idx.min(ts.columns.len().saturating_sub(1));
-                        if app.data.active_tab_id == tab_id {
-                            app.sync_inspector_for_active_cell(window, cx);
+                        Ok(TableContent::Page(page)) => {
+                            ts.rows = page.rows;
+                            ts.has_next_page = page.has_more;
+                            ts.checked_rows.clear();
+                            ts.editing_cell = None;
+                            ts.total_estimate = page.total_estimate;
+                            ts.elapsed_ms = page.elapsed_ms;
+                            ts.page_loaded = true;
+                            ts.selected_row = ts.selected_row.min(ts.rows.len().saturating_sub(1));
+                            ts.selected_col_idx =
+                                ts.selected_col_idx.min(ts.columns.len().saturating_sub(1));
+                            if app.data.active_tab_id == tab_id {
+                                app.sync_inspector_for_active_cell(window, cx);
+                            }
                         }
+                        Err(e) if structure => ts.structure_error = Some(e),
+                        Err(e) => ts.page_error = Some(e),
                     }
-                    Ok(Err(e)) => ts.page_error = Some(e.to_string()),
-                    Err(e) => ts.page_error = Some(e.to_string()),
-                }
-                cx.notify();
-            });
-        })
-        .detach();
+                    cx.notify();
+                });
+            })
+            .detach();
     }
 
     pub fn add_sql_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -2684,6 +2744,7 @@ impl VeloDbApp {
 
         // 2. Settings
         self.data.settings = snapshot.settings;
+        self.reload_mcp_settings(window, cx);
         save_settings(&self.data.settings);
         self.sync_component_theme(window, cx);
         let show_lines = self.data.settings.show_line_numbers;
@@ -2904,6 +2965,7 @@ impl VeloDbApp {
 
     pub fn render_titlebar(&self, t: &VeloTheme, cx: &mut Context<Self>) -> AnyElement {
         let conn = self.data.active_conn.as_ref();
+        let conn_label = conn.map_or(Some("DB"), ConnectionConfig::display_label);
         let conn_color = conn
             .and_then(|c| crate::ui::theme::parse_hex(&c.color))
             .unwrap_or(t.accent);
@@ -2997,20 +3059,19 @@ impl VeloDbApp {
                                                         .unwrap_or_else(|| "velodb".into()),
                                                 ),
                                         )
-                                        .child(
-                                            div()
-                                                .px(px(5.0))
-                                                .py(px(1.0))
-                                                .rounded(px(4.0))
-                                                .bg(with_alpha(conn_color, 0.14))
-                                                .text_color(conn_color)
-                                                .text_size(t.fs_xs())
-                                                .font_weight(gpui::FontWeight::SEMIBOLD)
-                                                .child(
-                                                    conn.map(|c| c.label.clone())
-                                                        .unwrap_or_else(|| "DB".into()),
-                                                ),
-                                        )
+                                        .when_some(conn_label, |row, label| {
+                                            row.child(
+                                                div()
+                                                    .px(px(5.0))
+                                                    .py(px(1.0))
+                                                    .rounded(px(4.0))
+                                                    .bg(with_alpha(conn_color, 0.14))
+                                                    .text_color(conn_color)
+                                                    .text_size(t.fs_xs())
+                                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                    .child(label.to_owned()),
+                                            )
+                                        })
                                         .child(hgi("arrow-down", 12.0, t.text_3)),
                                 )
                                 .child(
@@ -3356,15 +3417,7 @@ impl VeloDbApp {
                                     t.text_3
                                 },
                             ))
-                            .child(if self.data.settings.mcp_enabled {
-                                if self.data.settings.mcp_read_only {
-                                    "MCP · 只读配置"
-                                } else {
-                                    "MCP · 客户端接入"
-                                }
-                            } else {
-                                "MCP · 停止接入"
-                            }),
+                            .child(self.mcp_status_label(cx)),
                     )
                     .child(div().w(px(1.0)).h(px(11.0)).bg(t.border_strong))
                     .child("UTF-8"),

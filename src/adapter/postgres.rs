@@ -15,6 +15,35 @@ fn query_error(error: tokio_postgres::Error) -> AdapterError {
     AdapterError::Query(message)
 }
 
+async fn query_rows(client: &tokio_postgres::Client, sql: &str, start: Instant) -> AdapterResult<QueryResult> {
+    let statement = client.prepare(sql).await.map_err(query_error)?;
+    let columns = statement.columns().iter().map(|c| c.name().to_owned()).collect();
+    let column_types = statement
+        .columns()
+        .iter()
+        .map(|c| c.type_().name().to_owned())
+        .collect();
+    let decoders = column_decoders(statement.columns());
+    let rows: Vec<_> = client
+        .query_raw(&statement, std::iter::empty::<&(dyn ToSql + Sync)>())
+        .await
+        .map_err(query_error)?
+        .map_ok(|row| pg_row_values(&row, &decoders))
+        .try_collect()
+        .await
+        .map_err(query_error)?;
+    let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
+    let count = rows.len() as u64;
+    Ok(QueryResult {
+        columns,
+        column_types,
+        rows,
+        affected_rows: count,
+        elapsed_ms,
+        message: format!("✓ Query returned {count} rows in {elapsed_ms:.1} ms."),
+    })
+}
+
 pub struct PostgresAdapter {
     config: ConnectionConfig,
     pool: Pool,
@@ -931,41 +960,23 @@ impl DatabaseAdapter for PostgresAdapter {
     }
 
     async fn execute_sql(&self, sql: &str, read_only_override: bool) -> AdapterResult<QueryResult> {
-        if (self.config.read_only || read_only_override) && !is_read_only_sql(sql) {
+        let enforce_ro = self.config.read_only || read_only_override;
+        if enforce_ro && !is_read_only_sql(sql) {
             return Err(AdapterError::ReadOnlyViolation);
         }
 
         let start = Instant::now();
-        let client = self.get_client().await?;
+        let mut client = self.get_client().await?;
         let trimmed = sql.trim();
 
         if is_read_only_sql(trimmed) {
-            let statement = client.prepare(trimmed).await.map_err(query_error)?;
-            let columns = statement.columns().iter().map(|c| c.name().to_owned()).collect();
-            let column_types = statement
-                .columns()
-                .iter()
-                .map(|c| c.type_().name().to_owned())
-                .collect();
-            let decoders = column_decoders(statement.columns());
-            let rows: Vec<_> = client
-                .query_raw(&statement, std::iter::empty::<&(dyn ToSql + Sync)>())
-                .await
-                .map_err(query_error)?
-                .map_ok(|row| pg_row_values(&row, &decoders))
-                .try_collect()
-                .await
-                .map_err(query_error)?;
-            let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
-            let count = rows.len() as u64;
-            Ok(QueryResult {
-                columns,
-                column_types,
-                rows,
-                affected_rows: count,
-                elapsed_ms,
-                message: format!("✓ Query returned {count} rows in {elapsed_ms:.1} ms."),
-            })
+            if enforce_ro {
+                let tx = client.build_transaction().read_only(true).start().await.map_err(query_error)?;
+                let result = query_rows(tx.client(), trimmed, start).await?;
+                tx.rollback().await.map_err(query_error)?;
+                return Ok(result);
+            }
+            query_rows(&client, trimmed, start).await
         } else {
             let affected = client
                 .execute(trimmed, &[])
@@ -992,17 +1003,18 @@ impl DatabaseAdapter for PostgresAdapter {
             format!("EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) {clean}")
         };
 
-        let tx = client
-            .transaction()
-            .await
-            .map_err(query_error)?;
+        let mut transaction = client.build_transaction();
+        if self.config.read_only {
+            transaction = transaction.read_only(true);
+        }
+        let tx = transaction.start().await.map_err(query_error)?;
         let row = tx
             .query_one(&explain_stmt, &[])
             .await
             .map_err(query_error)?;
         let _ = tx.rollback().await;
 
-        let json_val: serde_json::Value = row.get(0);
+        let json_val: serde_json::Value = row.try_get(0).map_err(query_error)?;
         let raw_json = serde_json::to_string_pretty(&json_val).unwrap_or_default();
         let top = json_val
             .as_array()

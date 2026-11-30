@@ -724,16 +724,18 @@ impl VeloDbApp {
                                     )),
                             ),
                     )
-                    .child(
-                        div()
-                            .px(px(6.0))
-                            .py(px(2.0))
-                            .rounded(px(4.0))
-                            .bg(with_alpha(c_color, 0.14))
-                            .text_color(c_color)
-                            .text_size(t.fs_xs())
-                            .child(c.label.clone()),
-                    )
+                    .when_some(c.display_label(), |row, label| {
+                        row.child(
+                            div()
+                                .px(px(6.0))
+                                .py(px(2.0))
+                                .rounded(px(4.0))
+                                .bg(with_alpha(c_color, 0.14))
+                                .text_color(c_color)
+                                .text_size(t.fs_xs())
+                                .child(label.to_owned()),
+                        )
+                    })
                     .child(
                         div()
                             .flex()
@@ -2991,8 +2993,9 @@ impl VeloDbApp {
                                     .flex()
                                     .items_center()
                                     .cursor_pointer()
-                                    .on_click(cx.listener(|this, _, _, cx| {
+                                    .on_click(cx.listener(|this, _, window, cx| {
                                         this.data.settings = AppSettings::default();
+                                        this.reload_mcp_settings(window, cx);
                                         save_settings(&this.data.settings);
                                     this.maybe_auto_push_sync(cx);
                                         this.show_toast("已恢复默认设置", cx);

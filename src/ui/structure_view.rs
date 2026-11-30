@@ -1,7 +1,7 @@
 use crate::adapter::postgres::format_sql;
 use crate::ui::app::VeloDbApp;
 use crate::ui::icons::hgi;
-use crate::ui::state::StructTab;
+use crate::ui::state::{StructTab, TableSubview, TableTabState};
 use crate::ui::theme::VeloTheme;
 use gpui::{
     div, prelude::*, px, AnyElement, Context, InteractiveElement, ParentElement, Styled,
@@ -472,6 +472,33 @@ pub fn format_ddl(raw: &str, indent_spaces: u8) -> String {
     formatted_stmts.join("\n\n")
 }
 
+impl TableTabState {
+    pub(super) fn sync_ddl_editor(
+        &mut self,
+        tab_size: u8,
+        window: &mut gpui::Window,
+        cx: &mut Context<VeloDbApp>,
+    ) {
+        if !self.ddl_needs_update
+            || self.subview != TableSubview::Structure
+            || self.struct_tab != StructTab::Ddl
+        {
+            return;
+        }
+        let Some(st) = &self.structure else {
+            return;
+        };
+        let text = if self.ddl_formatted {
+            format_ddl(&st.ddl, tab_size)
+        } else {
+            st.ddl.clone()
+        };
+        self.ddl_editor
+            .update(cx, |ed, cx| ed.set_value(text, window, cx));
+        self.ddl_needs_update = false;
+    }
+}
+
 impl VeloDbApp {
     pub fn render_structure_view(&self, t: &VeloTheme, cx: &mut Context<Self>) -> AnyElement {
         let Some(ts) = self.active_tab().and_then(|tab| tab.table_state.as_ref()) else {
@@ -511,9 +538,11 @@ impl VeloDbApp {
                     gpui::transparent_black()
                 })
                 .text_color(if active { t.text_1 } else { t.text_2 })
-                .on_click(cx.listener(move |this, _, _, cx| {
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    let tab_size = this.data.settings.tab_size;
                     if let Some(ts) = this.active_tab_mut().and_then(|t| t.table_state.as_mut()) {
                         ts.struct_tab = target;
+                        ts.sync_ddl_editor(tab_size, window, cx);
                     }
                     cx.notify();
                 }))
@@ -805,7 +834,11 @@ impl VeloDbApp {
             (None, _) => div()
                 .p(px(20.0))
                 .text_color(t.text_3)
-                .child("正在加载表结构...")
+                .child(if ts.structure_error.is_some() {
+                    "未能加载表结构"
+                } else {
+                    "正在加载表结构..."
+                })
                 .into_any_element(),
         };
 
@@ -873,20 +906,8 @@ impl VeloDbApp {
                                                 return;
                                             };
                                             ts.ddl_formatted = !ts.ddl_formatted;
-                                            let next_text = ts
-                                                .structure
-                                                .as_ref()
-                                                .map(|st| {
-                                                    if ts.ddl_formatted {
-                                                        format_ddl(&st.ddl, tab_size)
-                                                    } else {
-                                                        st.ddl.clone()
-                                                    }
-                                                })
-                                                .unwrap_or_default();
-                                            ts.ddl_editor.update(cx, |ed, cx| {
-                                                ed.set_value(next_text, window, cx);
-                                            });
+                                            ts.ddl_needs_update = true;
+                                            ts.sync_ddl_editor(tab_size, window, cx);
                                             cx.notify();
                                         }))
                                         .child(hgi("magic", 12.0, if ddl_formatted { t.accent } else { t.text_2 }))

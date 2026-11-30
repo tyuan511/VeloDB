@@ -252,17 +252,19 @@ impl VeloDbApp {
                                                             .text_color(t.text_1)
                                                             .child(conn.name.clone()),
                                                     )
-                                                    .child(
-                                                        div()
-                                                            .px(px(5.0))
-                                                            .py(px(1.0))
-                                                            .rounded(px(4.0))
-                                                            .bg(with_alpha(c_color, 0.13))
-                                                            .text_color(c_color)
-                                                            .text_size(t.fs_xs())
-                                                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                                                            .child(conn.label.clone()),
-                                                    )
+                                                    .when_some(conn.display_label(), |row, label| {
+                                                        row.child(
+                                                            div()
+                                                                .px(px(5.0))
+                                                                .py(px(1.0))
+                                                                .rounded(px(4.0))
+                                                                .bg(with_alpha(c_color, 0.13))
+                                                                .text_color(c_color)
+                                                                .text_size(t.fs_xs())
+                                                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                                .child(label.to_owned()),
+                                                        )
+                                                    })
                                                     .child(
                                                         div()
                                                             .px(px(5.0))

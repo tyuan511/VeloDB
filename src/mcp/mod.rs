@@ -198,7 +198,7 @@ impl McpSession {
                 let adapter = self.selected()?;
                 let schema = match args.get("schema") {
                     Some(_) => required_string(args, "schema")?,
-                    None if adapter.driver().uses_worker() => "",
+                    None if adapter.driver().uses_uri_form() => "",
                     None if adapter.driver() == DbDriver::Sqlite => "main",
                     None if adapter.driver().is_mysql_family() => &adapter.config().database,
                     None => "public",

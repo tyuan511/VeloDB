@@ -1,6 +1,14 @@
+pub mod cassandra;
+pub mod clickhouse;
+mod doc_common;
+pub mod mongo;
 pub mod mysql;
+pub mod neo4j;
 pub mod postgres;
+pub mod redis;
+pub mod search;
 pub mod sqlite;
+pub mod sqlserver;
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
@@ -27,7 +35,6 @@ pub enum AdapterError {
 pub type AdapterResult<T> = Result<T, AdapterError>;
 
 mod catalog;
-mod managed;
 pub use catalog::DbDriver;
 pub(crate) use catalog::CATEGORIES;
 
@@ -171,18 +178,12 @@ impl ConnectionConfig {
         let parsed = url::Url::parse(&display_uri)
             .map_err(|e| AdapterError::InvalidConfig(format!("Invalid URI: {e}")))?;
         if driver.is_file_based() { return Self::from_file_uri(driver, &parsed); }
-        if driver.uses_worker() && parsed.host_str().is_none() {
+        if driver.uses_uri_form() && parsed.host_str().is_none() {
             return Err(AdapterError::InvalidConfig("连接 URI 需要主机或项目名".into()));
         }
         let host = parsed.host_str().unwrap_or("localhost").to_string();
         let port = parsed.port().unwrap_or_else(|| driver.default_port());
         let database = percent_decode(parsed.path().trim_start_matches('/'));
-        let database = match driver {
-            DbDriver::Snowflake => database.split('/').next().unwrap_or_default().to_owned(),
-            DbDriver::Databricks => parsed.query_pairs().find(|(k, _)| k == "catalog")
-                .map_or(database, |(_, catalog)| catalog.into_owned()),
-            _ => database,
-        };
         let database = if database.is_empty() {
             driver.default_db().to_string()
         } else {
@@ -224,7 +225,7 @@ impl ConnectionConfig {
             username,
             password,
             file_path: None,
-            driver_uri: driver.uses_worker().then(|| raw.to_owned()),
+            driver_uri: driver.uses_uri_form().then(|| raw.to_owned()),
             ssl_mode,
             ssh: None,
             read_only: false,
@@ -509,9 +510,40 @@ pub trait DatabaseAdapter: Send + Sync {
 /// Factory function creating the appropriate `DatabaseAdapter` for the given `ConnectionConfig`.
 pub fn create_adapter(config: ConnectionConfig) -> AdapterResult<Arc<dyn DatabaseAdapter>> {
     match config.driver {
-        DbDriver::Postgres | DbDriver::Supabase => Ok(Arc::new(postgres::PostgresAdapter::new(config)?)),
+        DbDriver::Postgres | DbDriver::Supabase | DbDriver::Cockroachdb => {
+            Ok(Arc::new(postgres::PostgresAdapter::new(config)?))
+        }
         DbDriver::Sqlite => Ok(Arc::new(sqlite::SqliteAdapter::new(config)?)),
         DbDriver::Mysql | DbDriver::Mariadb => Ok(Arc::new(mysql::MySqlAdapter::new(config)?)),
-        _ => Ok(Arc::new(managed::ManagedAdapter::new(config)?)),
+        DbDriver::Sqlserver => Ok(Arc::new(sqlserver::SqlServerAdapter::new(config)?)),
+        DbDriver::Clickhouse => Ok(Arc::new(clickhouse::ClickHouseAdapter::new(config)?)),
+        DbDriver::Mongodb => Ok(Arc::new(mongo::MongoAdapter::new(config)?)),
+        DbDriver::Redis | DbDriver::Valkey => Ok(Arc::new(redis::RedisAdapter::new(config)?)),
+        DbDriver::Elasticsearch | DbDriver::Opensearch => {
+            Ok(Arc::new(search::SearchAdapter::new(config)?))
+        }
+        DbDriver::Neo4j => Ok(Arc::new(neo4j::Neo4jAdapter::new(config)?)),
+        DbDriver::Cassandra => Ok(Arc::new(cassandra::CassandraAdapter::new(config)?)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn catalog_examples_open_native_adapters_and_survive_storage() {
+        for driver in DbDriver::ALL {
+            let config = ConnectionConfig::from_uri(driver.uri_placeholder()).unwrap();
+            assert_eq!(config.driver, driver);
+            let restored: ConnectionConfig =
+                serde_json::from_value(serde_json::to_value(config).unwrap()).unwrap();
+            assert_eq!(create_adapter(restored).unwrap().driver(), driver);
+            assert!(CATEGORIES.contains(&driver.profile().category));
+        }
+        assert!(DbDriver::Sqlserver.matches_search("Azure SQL"));
+        assert!(DbDriver::Clickhouse.matches_search("olap ch"));
+        assert!(DbDriver::Mongodb.matches_search("ATLAS"));
+        assert!(!DbDriver::Mongodb.matches_search("键值"));
     }
 }

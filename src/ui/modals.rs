@@ -1006,10 +1006,10 @@ impl VeloDbApp {
                     cx.notify();
                 })).child("更改数据库类型…")))
             .child(field_box(
-                if nc.driver.uses_worker() && !nc.driver.is_file_based() { "连接 URI" } else { "快捷粘贴连接 URI（可选）" },
+                if nc.driver.uses_uri_form() && !nc.driver.is_file_based() { "连接 URI" } else { "快捷粘贴连接 URI（可选）" },
                 Input::new(&self.nc_uri_input).appearance(false).px_0().py_0().h(t.control_h()).text_size(t.fs_md()).into_any_element(),
             ))
-            .when(nc.driver.uses_worker(), |d| d.child(div().text_size(t.fs_sm()).text_color(t.text_2).child(nc.driver.uri_placeholder())))
+            .when(nc.driver.uses_uri_form(), |d| d.child(div().text_size(t.fs_sm()).text_color(t.text_2).child(nc.driver.uri_placeholder())))
             .child(
                 div()
                     .grid()
@@ -1105,7 +1105,7 @@ impl VeloDbApp {
                         })).child("选择文件…"))
                     .into_any_element(),
             )))
-            .when(!nc.driver.is_file_based() && !nc.driver.uses_worker(), |d| d.child(
+            .when(!nc.driver.is_file_based() && !nc.driver.uses_uri_form(), |d| d.child(
                 div()
                     .grid()
                     .grid_cols(2)

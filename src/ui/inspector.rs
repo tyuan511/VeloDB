@@ -555,7 +555,7 @@ impl VeloDbApp {
         let is_cell = self.data.drawer_tab == DrawerTab::Cell;
         let inspector_w = self.data.settings.inspector_width.clamp(260.0, 900.0);
         let resizing = self.data.inspector_resizing;
-        let conn_read_only = self.data.active_conn.as_ref().is_some_and(|c| c.read_only || c.driver.uses_worker());
+        let conn_read_only = self.data.active_conn.as_ref().is_some_and(|c| c.read_only || !c.driver.supports_grid_edit());
 
         let (header_label, col_type, sel_r, sel_c, can_stage, row_title, column_count, orig_val) =
             if is_table {

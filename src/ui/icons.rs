@@ -137,21 +137,12 @@ fn db_driver_image(driver: DbDriver) -> Arc<Image> {
         DbDriver::Sqlite => brand_image!(Gif, "sqlite.gif"),
         DbDriver::Mariadb => brand_image!(Png, "mariadb.png"),
         DbDriver::Supabase => brand_image!(Svg, "supabase.svg"),
-        DbDriver::Sqlserver => brand_image!(Svg, "sqlserver.svg"),
-        DbDriver::Oracle => brand_image!(Png, "oracle.png"),
         DbDriver::Cockroachdb => brand_image!(Png, "cockroachdb.png"),
-        DbDriver::Duckdb => brand_image!(Png, "duckdb.png"),
+        DbDriver::Sqlserver => brand_image!(Svg, "sqlserver.svg"),
         DbDriver::Clickhouse => brand_image!(Svg, "clickhouse.svg"),
-        DbDriver::Bigquery => brand_image!(Svg, "bigquery.svg"),
-        DbDriver::Snowflake => brand_image!(Png, "snowflake.png"),
-        DbDriver::Databricks => brand_image!(Ico, "databricks.ico"),
-        DbDriver::Redshift => brand_image!(Svg, "redshift.svg"),
         DbDriver::Mongodb => brand_image!(Png, "mongodb.png"),
-        DbDriver::Firestore => brand_image!(Png, "firestore.png"),
-        DbDriver::Cosmosdb => brand_image!(Svg, "cosmosdb.svg"),
         DbDriver::Redis => brand_image!(Png, "redis.png"),
         DbDriver::Valkey => brand_image!(Png, "valkey.png"),
-        DbDriver::Dynamodb => brand_image!(Svg, "dynamodb.svg"),
         DbDriver::Elasticsearch => brand_image!(Svg, "elasticsearch.svg"),
         DbDriver::Opensearch => brand_image!(Webp, "opensearch.webp"),
         DbDriver::Neo4j => brand_image!(Png, "neo4j.png"),
@@ -162,8 +153,7 @@ fn db_driver_image(driver: DbDriver) -> Arc<Image> {
 /// A white tile with a little more room for thin or wide brand marks.
 pub fn db_driver_icon(driver: DbDriver, border: Hsla) -> gpui::Div {
     let mark_size = match driver {
-        DbDriver::Mysql | DbDriver::Oracle | DbDriver::Cassandra => 21.0,
-        DbDriver::Redshift | DbDriver::Dynamodb | DbDriver::Duckdb | DbDriver::Firestore => 17.0,
+        DbDriver::Mysql | DbDriver::Cassandra => 21.0,
         _ => 19.0,
     };
     div()

@@ -822,7 +822,6 @@ impl VeloDbApp {
         let sql = match self.active_driver() {
             d if d.uses_json() => serde_json::to_string_pretty(&serde_json::json!({"collection":table,"limit":limit})).unwrap(),
             DbDriver::Sqlserver => format!("SELECT TOP ({limit}) * FROM {qualified};"),
-            DbDriver::Oracle => format!("SELECT * FROM {qualified} FETCH FIRST {limit} ROWS ONLY"),
             _ => format!("SELECT *\nFROM {qualified}\nLIMIT {limit};"),
         };
         self.add_sql_tab_with_sql(sql, window, cx);
@@ -2129,7 +2128,7 @@ impl VeloDbApp {
         new_val: Option<String>,
         cx: &mut Context<Self>,
     ) {
-        if self.active_driver().uses_worker() { self.show_toast("当前数据库的网格为只读", cx); return; }
+        if !self.active_driver().supports_grid_edit() { self.show_toast("当前数据库的网格为只读", cx); return; }
         let Some(tab) = self.active_tab_mut() else {
             return;
         };
@@ -2424,7 +2423,7 @@ impl VeloDbApp {
                     || active.username != cfg.username
                     || active.password != cfg.password
                     || active.ssl_mode != cfg.ssl_mode
-                    || (active.driver.uses_worker() && active.read_only != cfg.read_only)
+                    || (!active.driver.supports_grid_edit() && active.read_only != cfg.read_only)
                     || active.driver_uri != cfg.driver_uri
                     || active.database != cfg.database
                     || active.file_path != cfg.file_path
@@ -2556,7 +2555,7 @@ impl VeloDbApp {
             ssh,
             read_only: nc.read_only,
         };
-        if nc.driver.uses_worker() && !file_based {
+        if nc.driver.uses_uri_form() && !file_based {
             let Some(parsed) = parsed_uri else {
                 return Err(crate::adapter::AdapterError::InvalidConfig(format!("请输入 {} 连接 URI", nc.driver.display_name())));
             };

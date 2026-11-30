@@ -548,7 +548,7 @@ impl DatabaseAdapter for PostgresAdapter {
                  FROM information_schema.schemata
                  WHERE schema_name NOT LIKE 'pg_temp_%'
                    AND schema_name NOT LIKE 'pg_toast%'
-                   AND schema_name NOT IN ('pg_catalog', 'information_schema')
+                   AND schema_name NOT IN ('pg_catalog', 'information_schema', 'crdb_internal')
                  ORDER BY CASE WHEN schema_name = 'public' THEN 0 ELSE 1 END, schema_name",
                 &[],
             )
@@ -568,6 +568,46 @@ impl DatabaseAdapter for PostgresAdapter {
         } else {
             schema
         };
+        if self.config.driver == DbDriver::Cockroachdb {
+            let rows = client
+                .query(
+                    "SELECT table_name, table_type
+                     FROM information_schema.tables
+                     WHERE table_schema = $1
+                     ORDER BY table_name",
+                    &[&schema],
+                )
+                .await
+                .map_err(query_error)?;
+            let mut tables = Vec::new();
+            let mut views = Vec::new();
+            for r in rows {
+                let name: String = r.get(0);
+                let kind: String = r.get(1);
+                if kind.eq_ignore_ascii_case("VIEW") {
+                    views.push(SchemaObject {
+                        object_type: SchemaObjectType::View,
+                        name,
+                        meta: "视图".to_string(),
+                        schema: schema.to_string(),
+                    });
+                } else {
+                    tables.push(SchemaObject {
+                        object_type: SchemaObjectType::Table,
+                        name,
+                        meta: "表".to_string(),
+                        schema: schema.to_string(),
+                    });
+                }
+            }
+            if !tables.is_empty() {
+                groups.insert("数据表".to_string(), tables);
+            }
+            if !views.is_empty() {
+                groups.insert("视图与函数".to_string(), views);
+            }
+            return Ok(SchemaObjects { schemas, groups });
+        }
         let params: &[(&(dyn ToSql + Sync), Type)] = &[(&schema, Type::NAME)];
         let (table_rows, view_rows, func_rows, seq_rows, enum_rows, ext_rows) = tokio::join!(
             client.query_typed(
@@ -1016,6 +1056,46 @@ impl DatabaseAdapter for PostgresAdapter {
     async fn explain_sql(&self, sql: &str) -> AdapterResult<ExplainPlan> {
         let mut client = self.get_client().await?;
         let clean = sql.trim().trim_end_matches(';');
+        if self.config.driver == DbDriver::Cockroachdb {
+            let start = Instant::now();
+            let explain_stmt = if clean.to_uppercase().starts_with("EXPLAIN") {
+                clean.to_string()
+            } else {
+                format!("EXPLAIN {clean}")
+            };
+            let rows = client.query(&explain_stmt, &[]).await.map_err(query_error)?;
+            let lines: Vec<String> = rows
+                .into_iter()
+                .filter_map(|r| r.try_get::<_, String>(0).ok())
+                .collect();
+            let raw_json = lines.join("\n");
+            let nodes = lines
+                .into_iter()
+                .filter(|l| !l.trim().is_empty())
+                .map(|line| {
+                    let indent = line.len() - line.trim_start().len();
+                    let trimmed = line.trim();
+                    let (op, detail) = trimmed.split_once(' ').unwrap_or((trimmed, ""));
+                    ExplainNode {
+                        depth: indent / 2,
+                        operation: op.to_string(),
+                        detail: detail.to_string(),
+                        actual_rows: "-".to_string(),
+                        time_pct: 0.0,
+                        time_ms: "-".to_string(),
+                        is_warn: false,
+                    }
+                })
+                .collect();
+            return Ok(ExplainPlan {
+                total_time_ms: start.elapsed().as_secs_f64() * 1000.0,
+                planning_time_ms: 0.0,
+                shared_hit_blocks: 0,
+                warnings: 0,
+                nodes,
+                raw_json,
+            });
+        }
         let explain_stmt = if clean.to_uppercase().starts_with("EXPLAIN") {
             clean.to_string()
         } else {

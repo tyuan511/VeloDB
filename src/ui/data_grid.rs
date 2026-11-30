@@ -455,7 +455,7 @@ impl VeloDbApp {
                                 cx.notify();
                             }),
                         ))
-                        .when(!self.active_driver().uses_worker(), |d| d.child(self.toolbar_btn(
+                        .when(self.active_driver().supports_grid_edit(), |d| d.child(self.toolbar_btn(
                             "add-row-btn",
                             "+ 新增行",
                             t,
@@ -1605,7 +1605,7 @@ impl VeloDbApp {
                     }
                 })),
             ))
-            .when(!is_sql && !self.active_driver().uses_worker(), |d| {
+            .when(!is_sql && self.active_driver().supports_grid_edit(), |d| {
                 d.child(div().h(px(1.0)).bg(t.border).my(px(4.0)))
                     .child(item(
                         "ctx-set-null",

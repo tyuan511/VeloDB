@@ -3,7 +3,7 @@
 </p>
 
 <h1 align="center">VeloDB</h1>
-<p align="center"><strong>为 macOS 打造的原生数据库工作台，可连接 20 种数据库与云服务</strong></p>
+<p align="center"><strong>为 macOS 打造的原生数据库工作台，内置 15 种纯 Rust 数据库驱动</strong></p>
 <p align="center">
   <a href="https://github.com/tyuan511/VeloDB/releases/latest">下载 Mac 版（Apple Silicon）</a> ·
   <a href="#快速上手">快速上手</a> ·
@@ -20,7 +20,7 @@ VeloDB 用 Rust 和 GPUI 构建。你可以沿外键找到关联记录，在右�
 ## 快速上手
 
 1. 在 Apple 芯片 Mac 上下载以 `macos-arm64.dmg` 结尾的安装包，打开后将 VeloDB 拖入「应用程序」。[获取最新版本](https://github.com/tyuan511/VeloDB/releases/latest)
-2. 打开 **新建数据库连接**，按类别浏览，或输入名称、别名（如 `mssql`、`atlas`）或类别（如「文档」）。选择数据库后填写连接信息，点击 **测试连接** 或 **保存并连接**。SQLite 和 DuckDB 可以直接选择已有文件。
+2. 打开 **新建数据库连接**，按类别浏览，或输入名称、别名（如 `mssql`、`atlas`）或类别（如「文档」）。选择数据库后填写连接信息，点击 **测试连接** 或 **保存并连接**。SQLite 可以直接选择已有文件。
 3. 从侧栏打开表、集合、索引或键空间。按 **⌘T** 新建查询，按 **⌘↩** 执行。SQL 数据库可运行 `SELECT 1`，MongoDB 可运行 `{"collection":"orders","filter":{"status":"paid"},"limit":20}`，Redis 和 Valkey 可运行 `{"command":["GET","sample"]}`。
 
 VeloDB 默认在启动时检查更新。点击标题栏的 **发现新版**，或进入 **偏好设置 → 软件更新**，即可下载新版。保存当前工作后，点击 **重启并安装** 完成升级。也可以在这里关闭启动检查，或手动检查更新。
@@ -40,24 +40,22 @@ VeloDB 默认在启动时检查更新。点击标题栏的 **发现新版**，�
 | Sequel Ace | macOS 沙盒内的 `Sequel Ace/Data/Favorites.plist`，包含子文件夹里的收藏。[Sequel Ace 收藏位置](https://sequel-ace.com/get-started/migrating-from-sequel-pro.html) |
 | Sequel Pro | `~/Library/Application Support/Sequel Pro/Data/Favorites.plist`，包含子文件夹里的收藏。[Sequel Pro 收藏位置](https://sequel-ace.com/get-started/migrating-from-sequel-pro.html) |
 
-可迁移 PostgreSQL、MySQL、MariaDB、SQLite 和 DuckDB 的基本连接设置。预览只列出可直接导入的新连接。首次连接前，在「编辑连接」中补全用户名和密码。
+可迁移 PostgreSQL、CockroachDB、MySQL、MariaDB、SQLite、SQL Server、ClickHouse、MongoDB、Redis 和 Valkey 的基本连接设置。预览只列出可直接导入的新连接。首次连接前，在「编辑连接」中补全用户名和密码。
 
 ## 数据库类型
 
 | 类别 | 数据库与服务 |
 | --- | --- |
-| 关系型 | PostgreSQL、MySQL、MariaDB、Microsoft SQL Server、Oracle Database、CockroachDB、Supabase（Postgres） |
-| 嵌入式 | SQLite、DuckDB |
-| 分析与数仓 | ClickHouse、Snowflake |
-| 文档 | MongoDB（含 Atlas）、Cloud Firestore |
-| 键值 | Redis、Valkey、Amazon DynamoDB |
+| 关系型 | PostgreSQL、MySQL、MariaDB、Microsoft SQL Server、CockroachDB、Supabase（Postgres） |
+| 嵌入式 | SQLite |
+| 分析与数仓 | ClickHouse |
+| 文档 | MongoDB（含 Atlas） |
+| 键值 | Redis、Valkey |
 | 搜索 | Elasticsearch、OpenSearch |
 | 图数据库 | Neo4j |
 | 宽列 | Apache Cassandra |
 
-PostgreSQL、Supabase、MySQL、MariaDB 和 SQLite 使用内置驱动，支持网格暂存编辑。其他连接支持对象浏览、分页和查询，网格为只读。扩展 SQL 驱动在可写连接上可以直接执行写入语句。文档、键值、搜索、图和宽列驱动使用只读 JSON 查询。MongoDB 的 `filter` 接受查询条件，Elasticsearch 和 OpenSearch 接受 Query DSL，Firestore、Neo4j 和 DynamoDB 可按字段等值筛选。Redis 和 Valkey 支持键模式筛选和常用读取命令。
-
-扩展驱动首次使用时会联网下载 Python 和所选数据库的驱动包，安装包内附 uv，源码运行为这些驱动准备 [uv](https://docs.astral.sh/uv/getting-started/installation/) 即可。连接表单展示对应的 URI 示例，并保留驱动参数。Firestore 使用 Google 应用默认凭据，DynamoDB 使用 AWS SDK 凭据链。Elasticsearch 和 OpenSearch 默认使用 HTTPS，本地 HTTP 服务可用 `elasticsearch+http://localhost:9200` 或 `opensearch+http://localhost:9200`。
+所有 15 种数据库驱动均以纯 Rust 原生内置，开箱即用，无需外部运行时或联网下载驱动。PostgreSQL、Supabase、CockroachDB、MySQL、MariaDB 和 SQLite 支持网格暂存编辑；其他连接支持对象浏览、分页和查询，网格为只读。ClickHouse 与 SQL Server 在可写连接上可以直接执行写入语句。文档、键值、搜索、图和宽列驱动使用只读 JSON 查询：MongoDB 的 `filter` 接受查询条件，Elasticsearch 和 OpenSearch 接受 Query DSL，Neo4j 和 Cassandra 可按字段等值筛选，Redis 和 Valkey 支持键模式筛选和常用只读命令。Elasticsearch 和 OpenSearch 默认使用 HTTPS，本地 HTTP 服务可用 `elasticsearch+http://localhost:9200` 或 `opensearch+http://localhost:9200`。
 
 ## 工作区功能
 

@@ -20,8 +20,6 @@ version=${version##*@}
 /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $version" "$APP_DIR/Contents/Info.plist"
 cp "$ROOT_DIR/assets/AppIcon.icns" "$APP_DIR/Contents/Resources/AppIcon.icns"
 
-python3 "$ROOT_DIR/scripts/bundle-driver-runtime.py" "$APP_DIR/Contents"
-
 # Ad-hoc sign so macOS Gatekeeper / LaunchServices recognizes the bundle cleanly
 codesign --force --deep --sign - "$APP_DIR" >/dev/null 2>&1 || true
 

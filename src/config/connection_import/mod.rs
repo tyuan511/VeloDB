@@ -192,10 +192,15 @@ fn same_connection(a: &ConnectionConfig, b: &ConnectionConfig) -> bool {
 fn driver(id: &str) -> Result<DbDriver> {
     match id.to_ascii_lowercase().as_str() {
         "postgres" | "postgresql" | "postgres-jdbc" | "pgsql" => Ok(DbDriver::Postgres),
+        "cockroach" | "cockroachdb" => Ok(DbDriver::Cockroachdb),
         "mysql" | "mysql8" | "mysql5" => Ok(DbDriver::Mysql),
         "mariadb" => Ok(DbDriver::Mariadb),
         "sqlite" | "sqlite3" | "sqlite_jdbc" => Ok(DbDriver::Sqlite),
-        "duckdb" | "duckdb_jdbc" => Ok(DbDriver::Duckdb),
+        "mssql" | "sqlserver" | "microsoft" => Ok(DbDriver::Sqlserver),
+        "clickhouse" => Ok(DbDriver::Clickhouse),
+        "mongo" | "mongodb" => Ok(DbDriver::Mongodb),
+        "redis" => Ok(DbDriver::Redis),
+        "valkey" => Ok(DbDriver::Valkey),
         _ => bail!("暂不支持此数据库类型"),
     }
 }

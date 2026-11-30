@@ -582,7 +582,7 @@ impl VeloDbApp {
     }
 
     pub fn render_sidebar(&mut self, t: &VeloTheme, cx: &mut Context<Self>) -> AnyElement {
-        let has_schema_picker = self.active_driver().is_postgres() || (self.active_driver().uses_worker() && !self.active_driver().uses_json());
+        let has_schema_picker = self.active_driver().is_postgres() || (self.active_driver().uses_uri_form() && !self.active_driver().uses_json());
         let has_selected_db = !self.data.current_db.trim().is_empty();
 
         let sidebar_w = self.data.settings.sidebar_width.clamp(180.0, 520.0);
@@ -1704,7 +1704,7 @@ impl VeloDbApp {
                     })),
                 ))
             })
-            .when(is_table && !self.active_driver().uses_worker(), |d| {
+            .when(is_table && self.active_driver().supports_grid_edit(), |d| {
                 d.child(div().h(px(1.0)).bg(t.border).my(px(4.0)))
                     .child(menu_item(
                         "sb-ctx-rename",

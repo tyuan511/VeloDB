@@ -14,7 +14,14 @@ impl RecentDrivers {
 
     fn read_from(dir: &Path) -> io::Result<Self> {
         match fs::File::open(dir.join(FILENAME)) {
-            Ok(file) => Ok(Self(serde_json::from_reader(file)?)),
+            Ok(file) => {
+                let raw: Vec<serde_json::Value> = serde_json::from_reader(file)?;
+                let drivers = raw
+                    .into_iter()
+                    .filter_map(|v| serde_json::from_value::<DbDriver>(v).ok())
+                    .collect();
+                Ok(Self(drivers))
+            }
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Self::default()),
             Err(e) => Err(e),
         }
@@ -78,29 +85,29 @@ mod tests {
         let initial = RecentDrivers::read_from(dir.path()).unwrap();
         let (recent, catalog) = initial.matching_choices("");
         assert!(recent.is_empty());
-        let retired = [Bigquery, Databricks, Redshift, Cosmosdb];
-        for driver in [Sqlite, Mariadb, Sqlite].into_iter().chain(retired) {
+        assert_eq!(catalog.len(), DbDriver::ALL.len());
+        for driver in [Sqlite, Mariadb, Sqlite, Clickhouse] {
             RecentDrivers::save_choice(dir.path(), driver).unwrap();
         }
+        // Retired driver names stored in older files should be skipped cleanly.
+        fs::write(
+            dir.path().join(FILENAME),
+            r#"["clickhouse","duckdb","sqlite","mariadb","snowflake"]"#,
+        )
+        .unwrap();
         let reopened = RecentDrivers::read_from(dir.path()).unwrap();
-        assert_eq!(catalog.len(), DbDriver::ALL.len() - retired.len());
-        assert!(catalog.contains(&Snowflake));
-        for driver in retired {
-            assert!(!catalog.contains(&driver));
-            assert_eq!(
-                reopened.matching_choices(driver.display_name()),
-                (vec![], vec![])
-            );
-        }
         assert_eq!(
             reopened.matching_choices(""),
-            (vec![Sqlite, Mariadb], catalog)
+            (vec![Clickhouse, Sqlite, Mariadb], catalog)
         );
         assert_eq!(
             reopened.matching_choices("sqlite3"),
             (vec![Sqlite], vec![Sqlite])
         );
-        assert_eq!(reopened.matching_choices("DuckDB"), (vec![], vec![Duckdb]));
+        assert_eq!(
+            reopened.matching_choices("ClickHouse"),
+            (vec![Clickhouse], vec![Clickhouse])
+        );
         assert_eq!(
             reopened.matching_choices("no-such-driver"),
             (vec![], vec![])

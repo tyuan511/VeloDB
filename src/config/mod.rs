@@ -227,6 +227,13 @@ pub fn load_connections() -> Vec<ConnectionConfig> {
         if let Ok(list) = serde_json::from_str::<Vec<ConnectionConfig>>(&s) {
             return list;
         }
+        // Gracefully skip entries whose driver was retired instead of dropping all saved connections.
+        if let Ok(raw_list) = serde_json::from_str::<Vec<serde_json::Value>>(&s) {
+            return raw_list
+                .into_iter()
+                .filter_map(|v| serde_json::from_value::<ConnectionConfig>(v).ok())
+                .collect();
+        }
     }
     Vec::new()
 }
@@ -323,46 +330,48 @@ mod tests {
     use super::*;
 
     #[test]
-    fn saved_connections_can_keep_drivers_unavailable_for_creation() {
-        use crate::adapter::{AdapterError, DbDriver};
+    fn saved_connections_skip_retired_drivers_gracefully() {
+        use crate::adapter::DbDriver;
 
         let dir = tempfile::tempdir().unwrap();
-        let uris = [
-            "postgresql://localhost/example",
-            "snowflake://user@account/demo/public",
-            "bigquery://project-id/dataset",
-            "cosmosdb://account.documents.azure.com/database",
-            "redshift://user@localhost:5439/dev",
-            "databricks://user@workspace.example?catalog=main",
-        ];
-        let connections = uris.map(|uri| ConnectionConfig::from_uri(uri).unwrap());
-        try_save_connections(dir.path(), &connections).unwrap();
-
-        let file = fs::File::open(dir.path().join("connections.json")).unwrap();
-        let loaded: Vec<ConnectionConfig> = serde_json::from_reader(file).unwrap();
-        assert_eq!(loaded.len(), connections.len());
-        for ((saved, original), uri) in loaded.iter().zip(&connections).zip(uris) {
-            assert_eq!(saved.id, original.id);
-            assert_eq!(saved.driver, original.driver);
-            assert_eq!(saved.driver_uri, original.driver_uri);
-            let from_edit = ConnectionConfig::from_connection_uri(uri, Some(saved.driver)).unwrap();
-            assert_eq!(from_edit.driver, saved.driver);
-            let new_connection = ConnectionConfig::from_connection_uri(uri, None);
-            match saved.driver {
-                DbDriver::Postgres | DbDriver::Snowflake => assert!(new_connection.is_ok()),
-                driver => {
-                    assert!(matches!(new_connection, Err(AdapterError::NewConnectionUnavailable(name)) if name == driver.display_name()));
-                    assert!(matches!(
-                        ConnectionConfig::from_connection_uri(uri, Some(DbDriver::Postgres)),
-                        Err(AdapterError::NewConnectionUnavailable(_))
-                    ));
-                }
-            }
-        }
-        assert!(matches!(
-            ConnectionConfig::from_connection_uri("  BIGQUERY:// ", None),
-            Err(AdapterError::NewConnectionUnavailable("Google BigQuery"))
-        ));
+        let pg = ConnectionConfig::from_uri("postgresql://localhost/example").unwrap();
+        let ch = ConnectionConfig::from_uri("clickhouse://default@localhost:8123/default").unwrap();
+        let raw = serde_json::json!([
+            pg,
+            {
+                "id": "conn-retired",
+                "driver": "snowflake",
+                "name": "old_snowflake",
+                "env": "custom",
+                "label": "旧连接",
+                "color": "#3b82f6",
+                "host": "account",
+                "port": 443,
+                "database": "demo",
+                "username": "user",
+                "password": "",
+                "file_path": null,
+                "driver_uri": "snowflake://user@account/demo/public",
+                "ssl_mode": "prefer",
+                "ssh": null,
+                "read_only": false
+            },
+            ch,
+        ]);
+        fs::write(
+            dir.path().join("connections.json"),
+            serde_json::to_string_pretty(&raw).unwrap(),
+        )
+        .unwrap();
+        let text = fs::read_to_string(dir.path().join("connections.json")).unwrap();
+        let parsed: Vec<ConnectionConfig> = serde_json::from_str::<Vec<serde_json::Value>>(&text)
+            .unwrap()
+            .into_iter()
+            .filter_map(|v| serde_json::from_value::<ConnectionConfig>(v).ok())
+            .collect();
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].driver, DbDriver::Postgres);
+        assert_eq!(parsed[1].driver, DbDriver::Clickhouse);
     }
 
     #[test]

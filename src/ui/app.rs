@@ -76,6 +76,8 @@ pub struct VeloDbApp {
     pub sidebar_filter_input: Entity<InputState>,
     pub where_input: Entity<InputState>,
     pub inspector_editor_input: Entity<EditorState>,
+    pub(super) inspector_cache: super::inspector::InspectorCache,
+    pub(super) inspector_tree: super::inspector::InspectorTree,
     pub cmd_search_input: Entity<InputState>,
     pub snippet_name_input: Entity<InputState>,
     pub inline_cell_input: Entity<InputState>,
@@ -395,7 +397,6 @@ impl VeloDbApp {
             inspector_view_mode: InspectorViewMode::Editor,
             inspector_soft_wrap: true,
             inspector_is_null: false,
-            inspector_collapsed_paths: HashSet::new(),
             monitor_metrics: None,
             settings,
             settings_cat: SettingsCategory::General,
@@ -438,6 +439,8 @@ impl VeloDbApp {
             sidebar_filter_input,
             where_input,
             inspector_editor_input,
+            inspector_cache: Default::default(),
+            inspector_tree: Default::default(),
             cmd_search_input,
             snippet_name_input,
             inline_cell_input,
@@ -592,158 +595,6 @@ impl VeloDbApp {
             let filter = self.where_input.read(cx).text().to_string();
             if let Some(ts) = self.active_tab_mut().and_then(|tab| tab.table_state.as_mut()) {
                 ts.where_clause = filter;
-            }
-        }
-    }
-
-    pub(super) fn active_inspector_col_type(&self) -> String {
-        let Some(tab) = self.active_tab() else {
-            return "text".into();
-        };
-        match tab.kind {
-            TabKind::Table => tab
-                .table_state
-                .as_ref()
-                .and_then(|ts| ts.columns.get(ts.selected_col_idx))
-                .map(|c| c.data_type.clone())
-                .unwrap_or_else(|| "text".into()),
-            TabKind::Sql | TabKind::Monitor => "text".into(),
-        }
-    }
-
-    pub fn refresh_inspector_diagnostics(&mut self, cx: &mut Context<Self>) {
-        if self.data.inspector_is_null {
-            self.inspector_editor_input.update(cx, |ed, _| {
-                if let Some(diags) = ed.diagnostics_mut() {
-                    diags.clear();
-                }
-            });
-            return;
-        }
-        let col_type = self.active_inspector_col_type();
-        let is_json_col = col_type.trim().eq_ignore_ascii_case("json")
-            || col_type.trim().eq_ignore_ascii_case("jsonb");
-        let raw = self.inspector_editor_input.read(cx).text().to_string();
-        let trimmed = raw.trim_start();
-        let looks_like_json = trimmed.starts_with('{') || trimmed.starts_with('[');
-
-        if !(is_json_col || looks_like_json) || raw.trim().is_empty() {
-            self.inspector_editor_input.update(cx, |ed, cx| {
-                if let Some(diags) = ed.diagnostics_mut() {
-                    diags.clear();
-                }
-                if !is_json_col && ed.language_name() != "text" {
-                    ed.set_highlighter("text", cx);
-                }
-            });
-            return;
-        }
-
-        match serde_json::from_str::<serde_json::Value>(&raw) {
-            Ok(_) => {
-                self.inspector_editor_input.update(cx, |ed, cx| {
-                    if let Some(diags) = ed.diagnostics_mut() {
-                        diags.clear();
-                    }
-                    if ed.language_name() != "json" {
-                        ed.set_highlighter("json", cx);
-                    }
-                });
-            }
-            Err(err) => {
-                let line = err.line().saturating_sub(1) as u32;
-                let col = err.column().saturating_sub(1) as u32;
-                let msg = err.to_string();
-                self.inspector_editor_input.update(cx, |ed, cx| {
-                    if ed.language_name() != "json" {
-                        ed.set_highlighter("json", cx);
-                    }
-                    if let Some(diags) = ed.diagnostics_mut() {
-                        diags.clear();
-                        diags.push(lsp_types::Diagnostic {
-                            range: lsp_types::Range::new(
-                                lsp_types::Position::new(line, col),
-                                lsp_types::Position::new(line, col.saturating_add(1)),
-                            ),
-                            severity: Some(lsp_types::DiagnosticSeverity::ERROR),
-                            source: Some("json".to_string()),
-                            message: msg,
-                            ..Default::default()
-                        });
-                    }
-                });
-            }
-        }
-    }
-
-    pub fn sync_inspector_for_active_cell(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.data.drawer_open {
-            return;
-        }
-        let col_type = self.active_inspector_col_type();
-        let is_json_col = col_type.trim().eq_ignore_ascii_case("json")
-            || col_type.trim().eq_ignore_ascii_case("jsonb");
-        let cell_val = self.active_tab().and_then(|tab| {
-            let (row, column) = match tab.kind {
-                TabKind::Table => {
-                    let ts = tab.table_state.as_ref()?;
-                    (ts.selected_row, ts.selected_col_idx)
-                }
-                TabKind::Sql => {
-                    let ss = tab.sql_state.as_ref()?;
-                    (ss.selected_row?, ss.selected_col_idx?)
-                }
-                TabKind::Monitor => return None,
-            };
-            tab.cell_value(row, column).map(str::to_owned)
-        });
-
-        self.data.inspector_collapsed_paths.clear();
-
-        match cell_val {
-            None => {
-                self.data.inspector_is_null = true;
-                self.data.inspector_view_mode = InspectorViewMode::Editor;
-                let lang = if is_json_col { "json" } else { "text" };
-                self.inspector_editor_input.update(cx, |s, cx| {
-                    s.set_placeholder("NULL", window, cx);
-                    s.set_highlighter(lang, cx);
-                    s.set_value(String::new(), window, cx);
-                    if let Some(diags) = s.diagnostics_mut() {
-                        diags.clear();
-                    }
-                });
-            }
-            Some(raw) => {
-                self.data.inspector_is_null = false;
-                let parsed = serde_json::from_str::<serde_json::Value>(&raw);
-                let treat_as_json = is_json_col
-                    || matches!(
-                        parsed,
-                        Ok(serde_json::Value::Object(_) | serde_json::Value::Array(_))
-                    );
-                if treat_as_json {
-                    let display_text = match parsed {
-                        Ok(v) => serde_json::to_string_pretty(&v).unwrap_or_else(|_| raw.clone()),
-                        Err(_) => {
-                            self.data.inspector_view_mode = InspectorViewMode::Editor;
-                            raw.clone()
-                        }
-                    };
-                    self.inspector_editor_input.update(cx, |s, cx| {
-                        s.set_placeholder("输入文本或 JSON 内容...", window, cx);
-                        s.set_highlighter("json", cx);
-                        s.set_value(display_text, window, cx);
-                    });
-                } else {
-                    self.data.inspector_view_mode = InspectorViewMode::Editor;
-                    self.inspector_editor_input.update(cx, |s, cx| {
-                        s.set_placeholder("输入文本或 JSON 内容...", window, cx);
-                        s.set_highlighter("text", cx);
-                        s.set_value(raw, window, cx);
-                    });
-                }
-                self.refresh_inspector_diagnostics(cx);
             }
         }
     }
@@ -3504,6 +3355,9 @@ impl VeloDbApp {
 
 impl Render for VeloDbApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if !self.data.drawer_open || !self.data.is_connected {
+            self.release_inspector_cache();
+        }
         let t = self.theme(window);
 
         let main_content = if !self.data.is_connected {

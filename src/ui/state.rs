@@ -332,7 +332,6 @@ pub struct AppData {
     pub inspector_view_mode: InspectorViewMode,
     pub inspector_soft_wrap: bool,
     pub inspector_is_null: bool,
-    pub inspector_collapsed_paths: HashSet<String>,
 
     pub monitor_metrics: Option<ServerMetrics>,
     pub settings: AppSettings,

@@ -10,8 +10,13 @@ use gpui::{
     Styled,
 };
 use gpui_component::input::Editor;
+use gpui_component::input::Rope;
 use gpui_component::scroll::ScrollableElement;
+use gpui_component::scroll::Scrollbar;
+use serde_json::Value;
+use std::cell::RefCell;
 use std::collections::HashSet;
+use std::rc::{Rc, Weak};
 
 fn is_json_col_type(col_type: &str) -> bool {
     let dt = col_type.trim();
@@ -22,7 +27,7 @@ fn is_json_col_type(col_type: &str) -> bool {
 enum InspectorContentState {
     Null,
     ValidJson {
-        value: serde_json::Value,
+        value: Rc<Value>,
         summary: String,
         byte_len: usize,
     },
@@ -49,11 +54,7 @@ fn json_value_summary(val: &serde_json::Value) -> String {
     }
 }
 
-fn analyze_inspector_content(raw: &str, col_type: &str, is_null: bool) -> InspectorContentState {
-    if is_null {
-        return InspectorContentState::Null;
-    }
-    let is_json_col = is_json_col_type(col_type);
+fn analyze_inspector_content(raw: &str, is_json_col: bool) -> InspectorContentState {
     let trimmed = raw.trim_start();
     let looks_like_json = trimmed.starts_with('{') || trimmed.starts_with('[');
 
@@ -61,7 +62,7 @@ fn analyze_inspector_content(raw: &str, col_type: &str, is_null: bool) -> Inspec
         match serde_json::from_str::<serde_json::Value>(raw) {
             Ok(value) => InspectorContentState::ValidJson {
                 summary: json_value_summary(&value),
-                value,
+                value: Rc::new(value),
                 byte_len: raw.len(),
             },
             Err(err) => InspectorContentState::InvalidJson {
@@ -87,217 +88,460 @@ fn format_byte_size(bytes: usize) -> String {
     }
 }
 
-fn inspector_value_modified(
-    original: Option<&str>,
-    current_raw: &str,
-    current_is_null: bool,
-) -> bool {
-    match (original, current_is_null) {
-        (None, true) => false,
-        (None, false) => true,
-        (Some(_), true) => true,
-        (Some(orig), false) => {
-            if orig == current_raw {
-                return false;
+struct InspectorSnapshot {
+    text: Rope,
+    json_column: bool,
+    is_null: bool,
+    content: InspectorContentState,
+    modified: RefCell<Option<(Option<Box<str>>, bool)>>,
+}
+
+#[derive(Default)]
+pub(super) struct InspectorCache(RefCell<Option<Rc<InspectorSnapshot>>>);
+
+impl InspectorCache {
+    fn snapshot(&self, text: &Rope, json_column: bool, is_null: bool) -> Rc<InspectorSnapshot> {
+        let mut cache = self.0.borrow_mut();
+        if let Some(s) = cache.as_ref() {
+            if ropey::extra::esoterica::ropes_are_instances(&s.text, text)
+                && s.json_column == json_column
+                && s.is_null == is_null
+            {
+                return Rc::clone(s);
             }
-            if let (Ok(v1), Ok(v2)) = (
-                serde_json::from_str::<serde_json::Value>(orig),
-                serde_json::from_str::<serde_json::Value>(current_raw),
-            ) {
-                if matches!(v1, serde_json::Value::Object(_) | serde_json::Value::Array(_))
-                    || matches!(v2, serde_json::Value::Object(_) | serde_json::Value::Array(_))
-                {
-                    return v1 != v2;
-                }
-            }
-            true
         }
+        let content = if is_null {
+            InspectorContentState::Null
+        } else {
+            analyze_inspector_content(&text.to_string(), json_column)
+        };
+        let snapshot = Rc::new(InspectorSnapshot {
+            text: text.clone(),
+            json_column,
+            is_null,
+            content,
+            modified: Default::default(),
+        });
+        *cache = Some(Rc::clone(&snapshot));
+        snapshot
     }
 }
 
-#[derive(Clone, Debug)]
-enum JsonTreeKind {
-    Object(usize),
-    Array(usize),
-    String(String),
-    Number(String),
-    Bool(bool),
-    Null,
+impl InspectorSnapshot {
+    fn is_modified(&self, original: Option<&str>) -> bool {
+        let mut memo = self.modified.borrow_mut();
+        if let Some((previous, modified)) = memo.as_ref() {
+            if previous.as_deref() == original {
+                return *modified;
+            }
+        }
+        let modified = match original {
+            None => !self.is_null,
+            Some(_) if self.is_null => true,
+            Some(s) if self.text == s => false,
+            Some(s) => match &self.content {
+                InspectorContentState::ValidJson { value, .. }
+                    if value.is_object() || value.is_array() =>
+                {
+                    serde_json::from_str::<Value>(s).ok().as_ref() != Some(value.as_ref())
+                }
+                _ => true,
+            },
+        };
+        *memo = Some((original.map(Box::from), modified));
+        modified
+    }
 }
 
-#[derive(Clone, Debug)]
 struct JsonTreeRow {
     path: String,
     depth: usize,
     key: Option<String>,
-    kind: JsonTreeKind,
-    copy_text: String,
-    is_collapsed: bool,
+    collapsed: bool,
 }
 
-fn flatten_json_tree(
-    val: &serde_json::Value,
-    collapsed: &HashSet<String>,
-    max_rows: usize,
-) -> (Vec<JsonTreeRow>, bool) {
-    fn walk(
-        val: &serde_json::Value,
+struct TreeLayout {
+    source: Weak<Value>,
+    rows: Vec<JsonTreeRow>,
+    truncated: bool,
+}
+
+#[derive(Default)]
+pub(super) struct InspectorTree {
+    collapsed_by_default: bool,
+    toggled: HashSet<String>,
+    layout: RefCell<Option<Rc<TreeLayout>>>,
+    scroll: gpui::UniformListScrollHandle,
+}
+
+impl InspectorTree {
+    pub(super) fn reset(&mut self, collapsed: bool) {
+        self.collapsed_by_default = collapsed;
+        self.toggled.clear();
+        self.layout.get_mut().take();
+        self.scroll.scroll_to_item(0, gpui::ScrollStrategy::Top);
+    }
+
+    fn toggle(&mut self, path: &str) {
+        if !self.toggled.remove(path) {
+            self.toggled.insert(path.to_owned());
+        }
+        self.layout.get_mut().take();
+    }
+
+    fn rows(&self, value: &Rc<Value>) -> Rc<TreeLayout> {
+        let source = Rc::downgrade(value);
+        let mut cached = self.layout.borrow_mut();
+        if let Some(layout) = cached.as_ref() {
+            if layout.source.ptr_eq(&source) {
+                return Rc::clone(layout);
+            }
+        }
+        let mut layout = TreeLayout {
+            source,
+            rows: Vec::new(),
+            truncated: false,
+        };
+        self.visit(value, String::new(), 0, None, &mut layout);
+        let layout = Rc::new(layout);
+        *cached = Some(Rc::clone(&layout));
+        layout
+    }
+
+    fn visit(
+        &self,
+        value: &Value,
         path: String,
         depth: usize,
         key: Option<String>,
-        collapsed: &HashSet<String>,
-        out: &mut Vec<JsonTreeRow>,
-        max_rows: usize,
-        truncated: &mut bool,
+        layout: &mut TreeLayout,
     ) {
-        if out.len() >= max_rows {
-            *truncated = true;
+        if layout.rows.len() == 800 {
+            layout.truncated = true;
             return;
         }
-        let is_collapsed = collapsed.contains(&path);
-        match val {
-            serde_json::Value::Object(map) => {
-                let copy_text =
-                    serde_json::to_string_pretty(val).unwrap_or_else(|_| "{}".to_string());
-                out.push(JsonTreeRow {
-                    path: path.clone(),
-                    depth,
-                    key,
-                    kind: JsonTreeKind::Object(map.len()),
-                    copy_text,
-                    is_collapsed,
-                });
-                if !is_collapsed {
-                    for (k, v) in map {
-                        let child_path = format!("{path}.{k}");
-                        walk(
-                            v,
-                            child_path,
-                            depth + 1,
-                            Some(k.clone()),
-                            collapsed,
-                            out,
-                            max_rows,
-                            truncated,
-                        );
-                        if *truncated {
-                            break;
-                        }
+        let collapsed =
+            (!path.is_empty() && self.collapsed_by_default) ^ self.toggled.contains(&path);
+        layout.rows.push(JsonTreeRow {
+            path: path.clone(),
+            depth,
+            key,
+            collapsed,
+        });
+        if collapsed {
+            return;
+        }
+        match value {
+            Value::Object(map) => {
+                for (key, child) in map {
+                    let token = key.replace('~', "~0").replace('/', "~1");
+                    self.visit(
+                        child,
+                        format!("{path}/{token}"),
+                        depth + 1,
+                        Some(key.clone()),
+                        layout,
+                    );
+                    if layout.truncated {
+                        break;
                     }
                 }
             }
-            serde_json::Value::Array(arr) => {
-                let copy_text =
-                    serde_json::to_string_pretty(val).unwrap_or_else(|_| "[]".to_string());
-                out.push(JsonTreeRow {
-                    path: path.clone(),
-                    depth,
-                    key,
-                    kind: JsonTreeKind::Array(arr.len()),
-                    copy_text,
-                    is_collapsed,
-                });
-                if !is_collapsed {
-                    for (ix, v) in arr.iter().enumerate() {
-                        let child_path = format!("{path}[{ix}]");
-                        walk(
-                            v,
-                            child_path,
-                            depth + 1,
-                            Some(format!("[{ix}]")),
-                            collapsed,
-                            out,
-                            max_rows,
-                            truncated,
-                        );
-                        if *truncated {
-                            break;
-                        }
+            Value::Array(array) => {
+                for (i, child) in array.iter().enumerate() {
+                    self.visit(
+                        child,
+                        format!("{path}/{i}"),
+                        depth + 1,
+                        Some(format!("[{i}]")),
+                        layout,
+                    );
+                    if layout.truncated {
+                        break;
                     }
                 }
             }
-            serde_json::Value::String(s) => {
-                out.push(JsonTreeRow {
-                    path,
-                    depth,
-                    key,
-                    kind: JsonTreeKind::String(s.clone()),
-                    copy_text: s.clone(),
-                    is_collapsed: false,
-                });
-            }
-            serde_json::Value::Number(n) => {
-                let text = n.to_string();
-                out.push(JsonTreeRow {
-                    path,
-                    depth,
-                    key,
-                    kind: JsonTreeKind::Number(text.clone()),
-                    copy_text: text,
-                    is_collapsed: false,
-                });
-            }
-            serde_json::Value::Bool(b) => {
-                out.push(JsonTreeRow {
-                    path,
-                    depth,
-                    key,
-                    kind: JsonTreeKind::Bool(*b),
-                    copy_text: b.to_string(),
-                    is_collapsed: false,
-                });
-            }
-            serde_json::Value::Null => {
-                out.push(JsonTreeRow {
-                    path,
-                    depth,
-                    key,
-                    kind: JsonTreeKind::Null,
-                    copy_text: "null".to_string(),
-                    is_collapsed: false,
-                });
-            }
+            _ => {}
         }
     }
-
-    let mut out = Vec::new();
-    let mut truncated = false;
-    walk(
-        val,
-        "$".to_string(),
-        0,
-        None,
-        collapsed,
-        &mut out,
-        max_rows,
-        &mut truncated,
-    );
-    (out, truncated)
 }
 
-fn collect_collapsible_paths(val: &serde_json::Value, path: &str, out: &mut HashSet<String>) {
-    match val {
-        serde_json::Value::Object(map) => {
-            if !map.is_empty() {
-                out.insert(path.to_string());
-            }
-            for (k, v) in map {
-                collect_collapsible_paths(v, &format!("{path}.{k}"), out);
-            }
-        }
-        serde_json::Value::Array(arr) => {
-            if !arr.is_empty() {
-                out.insert(path.to_string());
-            }
-            for (ix, v) in arr.iter().enumerate() {
-                collect_collapsible_paths(v, &format!("{path}[{ix}]"), out);
-            }
-        }
-        _ => {}
+fn node_copy_text(value: &Value) -> String {
+    match value {
+        Value::String(s) => s.clone(),
+        _ => serde_json::to_string_pretty(value).expect("JSON values can be serialized"),
     }
 }
 
 impl VeloDbApp {
+    pub(super) fn release_inspector_cache(&mut self) {
+        self.inspector_cache.0.get_mut().take();
+        self.inspector_tree.layout.get_mut().take();
+    }
+
+    fn active_inspector_col_type(&self) -> &str {
+        let Some(tab) = self.active_tab() else {
+            return "text";
+        };
+        match tab.kind {
+            TabKind::Table => tab.table_state.as_ref().and_then(|ts| {
+                ts.columns
+                    .get(ts.selected_col_idx)
+                    .map(|col| col.data_type.as_str())
+            }),
+            TabKind::Sql => tab.sql_state.as_ref().and_then(|ss| {
+                ss.result
+                    .as_ref()?
+                    .column_types
+                    .get(ss.selected_col_idx?)
+                    .map(String::as_str)
+            }),
+            TabKind::Monitor => None,
+        }
+        .unwrap_or("text")
+    }
+
+    pub fn sync_inspector_for_active_cell(
+        &mut self,
+        window: &mut gpui::Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.data.drawer_open {
+            return;
+        }
+        self.inspector_tree.reset(false);
+        let json_column = is_json_col_type(self.active_inspector_col_type());
+        let raw = self.active_tab().and_then(|tab| {
+            let (row, column) = match tab.kind {
+                TabKind::Table => {
+                    let ts = tab.table_state.as_ref()?;
+                    (ts.selected_row, ts.selected_col_idx)
+                }
+                TabKind::Sql => {
+                    let ss = tab.sql_state.as_ref()?;
+                    (ss.selected_row?, ss.selected_col_idx?)
+                }
+                TabKind::Monitor => return None,
+            };
+            tab.cell_value(row, column)
+        });
+        let is_null = raw.is_none();
+        let raw = raw.unwrap_or_default();
+        let mut content = if is_null {
+            InspectorContentState::Null
+        } else {
+            analyze_inspector_content(raw, json_column)
+        };
+        let display = match &mut content {
+            InspectorContentState::ValidJson {
+                value, byte_len, ..
+            } => {
+                let pretty =
+                    serde_json::to_string_pretty(value.as_ref()).expect("JSON values can be serialized");
+                *byte_len = pretty.len();
+                pretty
+            }
+            _ => raw.to_owned(),
+        };
+        if !matches!(content, InspectorContentState::ValidJson { .. }) {
+            self.data.inspector_view_mode = InspectorViewMode::Editor;
+        }
+        self.data.inspector_is_null = is_null;
+        self.inspector_editor_input.update(cx, |ed, cx| {
+            ed.set_placeholder(
+                if is_null {
+                    "NULL"
+                } else {
+                    "输入文本或 JSON 内容..."
+                },
+                window,
+                cx,
+            );
+            ed.set_value(display, window, cx);
+        });
+        // Pretty-printing only changes whitespace. Reuse the analysis for this editor snapshot.
+        *self.inspector_cache.0.get_mut() = Some(Rc::new(InspectorSnapshot {
+            text: self.inspector_editor_input.read(cx).text().clone(),
+            json_column,
+            is_null,
+            content,
+            modified: Default::default(),
+        }));
+        self.refresh_inspector_diagnostics(cx);
+    }
+
+    pub fn refresh_inspector_diagnostics(&mut self, cx: &mut Context<Self>) {
+        let json_column = is_json_col_type(self.active_inspector_col_type());
+        let snapshot = self.inspector_cache.snapshot(
+            self.inspector_editor_input.read(cx).text(),
+            json_column,
+            self.data.inspector_is_null,
+        );
+        let json = json_column
+            || matches!(
+                &snapshot.content,
+                InspectorContentState::ValidJson { .. } | InspectorContentState::InvalidJson { .. }
+            );
+        self.inspector_editor_input.update(cx, |ed, cx| {
+            let language = if json { "json" } else { "text" };
+            if ed.language_name() != language {
+                ed.set_highlighter(language, cx);
+            }
+            if let Some(diags) = ed.diagnostics_mut() {
+                diags.clear();
+                if let InspectorContentState::InvalidJson {
+                    line, col, message, ..
+                } = &snapshot.content
+                {
+                    let line = line.saturating_sub(1) as u32;
+                    let col = col.saturating_sub(1) as u32;
+                    diags.push(lsp_types::Diagnostic {
+                        range: lsp_types::Range::new(
+                            lsp_types::Position::new(line, col),
+                            lsp_types::Position::new(line, col.saturating_add(1)),
+                        ),
+                        severity: Some(lsp_types::DiagnosticSeverity::ERROR),
+                        source: Some("json".to_owned()),
+                        message: message.clone(),
+                        ..Default::default()
+                    });
+                }
+            }
+        });
+    }
+
+    fn render_tree_row(
+        row: &JsonTreeRow,
+        ix: usize,
+        root: &Rc<Value>,
+        t: &VeloTheme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let value = root
+            .pointer(&row.path)
+            .expect("tree paths belong to this JSON value");
+        let is_container = value.is_array() || value.is_object();
+        let path_for_toggle = row.path.clone();
+        let copy_path = row.path.clone();
+        let source = Rc::clone(root);
+        let indent_px = (row.depth as f32) * 14.0;
+
+        let value_el: AnyElement = match value {
+            Value::Object(map) => div()
+                .text_color(t.text_3)
+                .child(format!("{{ {} keys }}", map.len()))
+                .into_any_element(),
+            Value::Array(arr) => div()
+                .text_color(t.text_3)
+                .child(format!("[ {} items ]", arr.len()))
+                .into_any_element(),
+            Value::String(s) => div()
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .text_color(t.green)
+                .child(format!("\"{}\"", compact_cell_preview(s, 180)))
+                .into_any_element(),
+            Value::Number(n) => div()
+                .text_color(t.amber)
+                .child(n.to_string())
+                .into_any_element(),
+            Value::Bool(b) => div()
+                .text_color(t.cyan)
+                .child(if *b { "true" } else { "false" })
+                .into_any_element(),
+            Value::Null => div().text_color(t.text_3).child("null").into_any_element(),
+        };
+
+        div()
+            .id(("json-tree-row", ix))
+            .group("json-tree-row")
+            .w_full()
+            .h(t.fs_md().max(px(13.0)) + px(10.0))
+            .pl(px(4.0 + indent_px))
+            .pr(px(4.0))
+            .py(px(2.0))
+            .rounded(px(4.0))
+            .flex()
+            .items_center()
+            .gap(px(4.0))
+            .text_size(t.fs_md())
+            .hover(|s| s.bg(t.row_hover))
+            .when(is_container, |d| {
+                d.cursor_pointer()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.inspector_tree.toggle(&path_for_toggle);
+                        cx.notify();
+                    }))
+            })
+            .child(if is_container {
+                div()
+                    .w(px(14.0))
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(hgi(
+                        if row.collapsed {
+                            "arrow-right"
+                        } else {
+                            "arrow-down"
+                        },
+                        10.0,
+                        t.text_3,
+                    ))
+                    .into_any_element()
+            } else {
+                div().w(px(14.0)).flex_shrink_0().into_any_element()
+            })
+            .when_some(row.key.as_ref(), |d, k| {
+                d.child(
+                    div()
+                        .flex_shrink_0()
+                        .max_w(px(160.0))
+                        .truncate()
+                        .text_color(t.purple)
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .child(k.clone()),
+                )
+                .child(div().flex_shrink_0().text_color(t.text_3).child(":"))
+            })
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .items_center()
+                    .child(value_el),
+            )
+            .child(
+                div()
+                    .id(("json-tree-copy", ix))
+                    .opacity(0.0)
+                    .group_hover("json-tree-row", |s| s.opacity(1.0))
+                    .flex_shrink_0()
+                    .px(px(5.0))
+                    .py(px(1.0))
+                    .rounded(px(3.0))
+                    .bg(t.surface_2)
+                    .border_1()
+                    .border_color(t.border)
+                    .text_size(t.fs_xs())
+                    .text_color(t.text_2)
+                    .cursor_pointer()
+                    .hover(|s| s.bg(t.surface_3).text_color(t.text_1))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        cx.write_to_clipboard(gpui::ClipboardItem::new_string(node_copy_text(
+                            source.pointer(&copy_path).expect("tree node exists"),
+                        )));
+                        this.show_toast("已复制节点值", cx);
+                    }))
+                    .child("复制"),
+            )
+            .into_any_element()
+    }
+
     pub fn render_inspector(&self, t: &VeloTheme, cx: &mut Context<Self>) -> AnyElement {
         let Some(active_tab) = self.active_tab() else {
             return div().into_any_element();
@@ -325,9 +569,7 @@ impl VeloDbApp {
                 let col_name = col_def
                     .map(|c| format!("{}.{} (row #{})", ts.table, c.name, ts.selected_row + 1))
                     .unwrap_or_else(|| "-".into());
-                let orig = active_tab
-                    .cell_value(ts.selected_row, ts.selected_col_idx)
-                    .map(str::to_owned);
+                let orig = active_tab.cell_value(ts.selected_row, ts.selected_col_idx);
 
                 (
                     col_name,
@@ -351,11 +593,11 @@ impl VeloDbApp {
                         .get(sel_c)
                         .map(|c| format!("{} (row #{})", c, sel_r + 1))
                         .unwrap_or_else(|| "未选中单元格".into());
-                    let orig = active_tab.cell_value(sel_r, sel_c).map(str::to_owned);
+                    let orig = active_tab.cell_value(sel_r, sel_c);
 
                     (
                         col_name,
-                        "SQL".into(),
+                        res.column_types.get(sel_c).cloned().unwrap_or_else(|| "SQL".into()),
                         sel_r,
                         sel_c,
                         false,
@@ -378,12 +620,15 @@ impl VeloDbApp {
             };
 
         let body: AnyElement = if is_cell {
-            let current_raw = self.inspector_editor_input.read(cx).text().to_string();
             let is_null = self.data.inspector_is_null;
-            let content_state = analyze_inspector_content(&current_raw, &col_type, is_null);
+            let snapshot = self.inspector_cache.snapshot(
+                self.inspector_editor_input.read(cx).text(),
+                is_json_col_type(self.active_inspector_col_type()),
+                is_null,
+            );
+            let content_state = &snapshot.content;
             let is_valid_json = matches!(content_state, InspectorContentState::ValidJson { .. });
-            let is_modified =
-                can_stage && inspector_value_modified(orig_val.as_deref(), &current_raw, is_null);
+            let is_modified = can_stage && snapshot.is_modified(orig_val);
             let view_mode = if is_valid_json {
                 self.data.inspector_view_mode
             } else {
@@ -426,7 +671,7 @@ impl VeloDbApp {
                     .child(label)
             };
 
-            let status_bar = match &content_state {
+            let status_bar = match content_state {
                 InspectorContentState::Null => div()
                     .flex()
                     .items_center()
@@ -507,10 +752,22 @@ impl VeloDbApp {
                     .into_any_element(),
             };
 
-            let main_viewer: AnyElement = match (view_mode, &content_state) {
+            let main_viewer: AnyElement = match (view_mode, content_state) {
                 (InspectorViewMode::Tree, InspectorContentState::ValidJson { value, .. }) => {
-                    let (rows, truncated) =
-                        flatten_json_tree(value, &self.data.inspector_collapsed_paths, 800);
+                    let layout = self.inspector_tree.rows(value);
+                    let truncated = layout.truncated;
+                    let root = Rc::clone(value);
+                    let theme = *t;
+                    let list = gpui::uniform_list(
+                        "inspector-tree",
+                        layout.rows.len(),
+                        cx.processor(move |_, range: std::ops::Range<usize>, _, cx| {
+                            range.map(|ix| Self::render_tree_row(&layout.rows[ix], ix, &root, &theme, cx))
+                                .collect()
+                        }),
+                    )
+                    .size_full()
+                    .track_scroll(&self.inspector_tree.scroll);
                     div()
                         .flex_1()
                         .min_h(px(160.0))
@@ -522,162 +779,22 @@ impl VeloDbApp {
                         .flex()
                         .flex_col()
                         .child(
-                            div()
-                                .flex_1()
-                                .min_h_0()
-                                .overflow_y_scrollbar()
-                                .py(px(6.0))
-                                .px(px(6.0))
-                                .flex()
-                                .flex_col()
-                                .children(rows.into_iter().enumerate().map(|(ix, row)| {
-                                    let is_container = matches!(
-                                        row.kind,
-                                        JsonTreeKind::Object(_) | JsonTreeKind::Array(_)
-                                    );
-                                    let path_for_toggle = row.path.clone();
-                                    let copy_val = row.copy_text.clone();
-                                    let indent_px = (row.depth as f32) * 14.0;
-
-                                    let value_el: AnyElement = match &row.kind {
-                                        JsonTreeKind::Object(len) => div()
-                                            .text_color(t.text_3)
-                                            .child(format!("{{ {len} keys }}"))
-                                            .into_any_element(),
-                                        JsonTreeKind::Array(len) => div()
-                                            .text_color(t.text_3)
-                                            .child(format!("[ {len} items ]"))
-                                            .into_any_element(),
-                                        JsonTreeKind::String(s) => div()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .truncate()
-                                            .text_color(t.green)
-                                            .child(format!("\"{}\"", compact_cell_preview(s, 180)))
-                                            .into_any_element(),
-                                        JsonTreeKind::Number(n) => div()
-                                            .text_color(t.amber)
-                                            .child(n.clone())
-                                            .into_any_element(),
-                                        JsonTreeKind::Bool(b) => div()
-                                            .text_color(t.cyan)
-                                            .child(if *b { "true" } else { "false" })
-                                            .into_any_element(),
-                                        JsonTreeKind::Null => div()
-                                            .text_color(t.text_3)
-                                            .child("null")
-                                            .into_any_element(),
-                                    };
-
-                                    div()
-                                        .id(("json-tree-row", ix))
-                                        .group("json-tree-row")
-                                        .w_full()
-                                        .min_h(px(23.0))
-                                        .pl(px(4.0 + indent_px))
-                                        .pr(px(4.0))
-                                        .py(px(2.0))
-                                        .rounded(px(4.0))
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(4.0))
-                                        .text_size(t.fs_md())
-                                        .hover(|s| s.bg(t.row_hover))
-                                        .when(is_container, |d| {
-                                            d.cursor_pointer().on_click(cx.listener(
-                                                move |this, _, _, cx| {
-                                                    if !this
-                                                        .data
-                                                        .inspector_collapsed_paths
-                                                        .remove(&path_for_toggle)
-                                                    {
-                                                        this.data
-                                                            .inspector_collapsed_paths
-                                                            .insert(path_for_toggle.clone());
-                                                    }
-                                                    cx.notify();
-                                                },
-                                            ))
-                                        })
-                                        .child(if is_container {
-                                            div()
-                                                .w(px(14.0))
-                                                .flex_shrink_0()
-                                                .flex()
-                                                .items_center()
-                                                .justify_center()
-                                                .child(hgi(
-                                                    if row.is_collapsed {
-                                                        "arrow-right"
-                                                    } else {
-                                                        "arrow-down"
-                                                    },
-                                                    10.0,
-                                                    t.text_3,
-                                                ))
-                                                .into_any_element()
-                                        } else {
-                                            div().w(px(14.0)).flex_shrink_0().into_any_element()
-                                        })
-                                        .when_some(row.key.as_ref(), |d, k| {
-                                            d.child(
-                                                div()
-                                                    .flex_shrink_0()
-                                                    .max_w(px(160.0))
-                                                    .truncate()
-                                                    .text_color(t.purple)
-                                                    .font_weight(gpui::FontWeight::MEDIUM)
-                                                    .child(k.clone()),
-                                            )
-                                            .child(div().flex_shrink_0().text_color(t.text_3).child(":"))
-                                        })
-                                        .child(
-                                            div()
-                                                .flex_1()
-                                                .min_w_0()
-                                                .flex()
-                                                .items_center()
-                                                .child(value_el),
-                                        )
-                                        .child(
-                                            div()
-                                                .id(("json-tree-copy", ix))
-                                                .opacity(0.0)
-                                                .group_hover("json-tree-row", |s| s.opacity(1.0))
-                                                .flex_shrink_0()
-                                                .px(px(5.0))
-                                                .py(px(1.0))
-                                                .rounded(px(3.0))
-                                                .bg(t.surface_2)
-                                                .border_1()
-                                                .border_color(t.border)
-                                                .text_size(t.fs_xs())
-                                                .text_color(t.text_2)
-                                                .cursor_pointer()
-                                                .hover(|s| s.bg(t.surface_3).text_color(t.text_1))
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    cx.stop_propagation();
-                                                    cx.write_to_clipboard(
-                                                        gpui::ClipboardItem::new_string(
-                                                            copy_val.clone(),
-                                                        ),
-                                                    );
-                                                    this.show_toast("已复制节点值", cx);
-                                                }))
-                                                .child("复制"),
-                                        )
-                                }))
-                                .when(truncated, |d| {
-                                    d.child(
-                                        div()
-                                            .px(px(8.0))
-                                            .py(px(6.0))
-                                            .text_size(t.fs_sm())
-                                            .text_color(t.text_3)
-                                            .child("仅展示前 800 个节点，请折叠节点或切换到源码查看全部"),
-                                    )
-                                }),
+                            div().flex_1().min_h_0().relative().py(px(6.0)).px(px(6.0))
+                                .child(list)
+                                .child(
+                                    div().absolute().inset_0().child(
+                                        Scrollbar::vertical(&self.inspector_tree.scroll).viewport_from_layout(),
+                                    ),
+                                ),
                         )
+                        .when(truncated, |d| {
+                            d.child(
+                                div().px(px(8.0)).py(px(6.0))
+                                    .text_size(t.fs_sm())
+                                    .text_color(t.text_3)
+                                    .child("仅展示前 800 个节点，请折叠节点或切换到源码查看全部"),
+                            )
+                        })
                         .into_any_element()
                 }
                 _ => div()
@@ -944,27 +1061,15 @@ impl VeloDbApp {
                                     d.child(
                                         mini_btn("tree-expand-all-btn", "展开", false, false)
                                             .on_click(cx.listener(|this, _, _, cx| {
-                                                this.data.inspector_collapsed_paths.clear();
+                                                this.inspector_tree.reset(false);
                                                 cx.notify();
                                             })),
                                     )
                                     .child(
                                         mini_btn("tree-collapse-all-btn", "折叠", false, false)
                                             .on_click(cx.listener(|this, _, _, cx| {
-                                                let raw = this
-                                                    .inspector_editor_input
-                                                    .read(cx)
-                                                    .text()
-                                                    .to_string();
-                                                if let Ok(val) =
-                                                    serde_json::from_str::<serde_json::Value>(&raw)
-                                                {
-                                                    let mut all = HashSet::new();
-                                                    collect_collapsible_paths(&val, "$", &mut all);
-                                                    all.remove("$");
-                                                    this.data.inspector_collapsed_paths = all;
-                                                    cx.notify();
-                                                }
+                                                this.inspector_tree.reset(true);
+                                                cx.notify();
                                             })),
                                     )
                                 })
@@ -1402,5 +1507,69 @@ impl VeloDbApp {
                     ),
             )
             .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn cache_tracks_edits_column_type_null_and_staged_original() {
+        let cache = InspectorCache::default();
+        let text = Rope::from(r#"{"a":1}"#);
+        let a = cache.snapshot(&text, true, false);
+        assert!(Rc::ptr_eq(&a, &cache.snapshot(&text.clone(), true, false)));
+        assert!(!a.is_modified(Some("{ \"a\": 1 }")));
+        assert!(a.is_modified(Some("{\"a\":2}")));
+        assert!(!a.is_modified(Some("{\"a\":1}")));
+        let edited = Rope::from(r#"{"a":2}"#);
+        let b = cache.snapshot(&edited, true, false);
+        assert!(!Rc::ptr_eq(&a, &b));
+        assert!(b.is_modified(Some(r#"{"a":1}"#)));
+        let invalid = Rope::from("x");
+        assert!(matches!(
+            cache.snapshot(&invalid, true, false).content,
+            InspectorContentState::InvalidJson { .. }
+        ));
+        assert!(matches!(
+            cache.snapshot(&invalid, false, false).content,
+            InspectorContentState::PlainText { .. }
+        ));
+        let null = cache.snapshot(&invalid, false, true);
+        assert!(!null.is_modified(None));
+        assert!(null.is_modified(Some("")));
+        assert!(matches!(null.content, InspectorContentState::Null));
+    }
+
+    #[test]
+    fn tree_actions_resolve_exact_keys_and_copy_complete_values() {
+        let text = "中文".repeat(200);
+        let root = Rc::new(json!({"a/b~": {"": text}, "a.b": [true, null]}));
+        let mut tree = InspectorTree::default();
+        let full = tree.rows(&root);
+        assert!(Rc::ptr_eq(&full, &tree.rows(&root)));
+        for row in &full.rows {
+            assert!(root.pointer(&row.path).is_some());
+        }
+        assert_eq!(node_copy_text(root.pointer("/a~1b~0/").unwrap()), text);
+        assert_eq!(
+            node_copy_text(root.pointer("/a.b").unwrap()),
+            "[\n  true,\n  null\n]"
+        );
+        tree.reset(true);
+        assert_eq!(tree.rows(&root).rows.len(), 3);
+        tree.toggle("/a~1b~0");
+        assert!(tree.rows(&root).rows.iter().any(|r| r.path == "/a~1b~0/"));
+        tree.toggle("");
+        assert_eq!(tree.rows(&root).rows.len(), 1);
+        tree.reset(false);
+        assert_eq!(tree.rows(&root).rows.len(), full.rows.len());
+        let wide = Rc::new(json!(vec![1; 800]));
+        let rows = tree.rows(&wide);
+        assert!(rows.truncated);
+        assert_eq!(rows.rows.len(), 800);
+        assert_eq!(node_copy_text(&wide).lines().count(), 802);
     }
 }

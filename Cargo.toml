@@ -1,6 +1,6 @@
 [package]
 name = "velodb"
-version = "0.2.0"
+version = "0.1.0"
 edition = "2021"
 default-run = "velodb"
 description = "VeloDB — macOS Vibrant Native PostgreSQL Workbench built with Rust + GPUI"
@@ -21,6 +21,7 @@ path = "src/bin/velodb_mcp.rs"
 gpui = { package = "gpui-fast", version = "0.1.19" }
 gpui_platform = { package = "gpui-fast-platform", version = "0.1.19", features = ["font-kit"] }
 gpui-component = { version = "0.11.0", features = ["gpui-fast", "tree-sitter-sql"] }
+ropey = { version = "=2.0.0-beta.1", default-features = false }
 anyhow = "1"
 lsp-types = "0.97"
 tokio = { version = "1", features = ["full"] }

@@ -1,12 +1,6 @@
-pub mod http;
-
 use crate::adapter::{create_adapter, ConnectionConfig, DatabaseAdapter, DbDriver};
 use crate::config::{load_connections, load_settings};
 use anyhow::{ensure, Context as _};
-use rmcp::{
-    model::{CallToolResult, ContentBlock, ErrorCode},
-    ErrorData,
-};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::sync::Arc;
@@ -29,6 +23,26 @@ struct JsonRpcResponse {
     result: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     error: Option<Value>,
+}
+
+/// A JSON-RPC error that can be attached to a response.
+#[derive(Debug, Serialize)]
+struct RpcError {
+    code: i64,
+    message: String,
+}
+
+impl RpcError {
+    fn new(code: i64, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            message: message.into(),
+        }
+    }
+
+    fn into_value(self) -> Value {
+        serde_json::to_value(self).expect("serializable error")
+    }
 }
 
 /// Shared stdio entry point for the app bundle and the standalone MCP binary.
@@ -112,19 +126,18 @@ impl McpSession {
             .context("No database selected. Call list_connections, then connect_database first.")
     }
 
-    async fn invoke(&mut self, name: &str, args: &Value) -> Result<CallToolResult, ErrorData> {
-        let tool = Tool::deserialize(Value::String(name.to_owned())).map_err(|_| {
-            ErrorData::new(
-                ErrorCode::METHOD_NOT_FOUND,
-                format!("Unknown tool: {name}"),
-                None,
-            )
-        })?;
+    async fn invoke(&mut self, name: &str, args: &Value) -> Result<Value, RpcError> {
+        let tool = Tool::deserialize(Value::String(name.to_owned()))
+            .map_err(|_| RpcError::new(-32601, format!("Unknown tool: {name}")))?;
         Ok(match self.call(tool, args).await {
-            Ok(value) => CallToolResult::success(vec![ContentBlock::text(
-                serde_json::to_string_pretty(&value).expect("JSON value"),
-            )]),
-            Err(err) => CallToolResult::error(vec![ContentBlock::text(err.to_string())]),
+            Ok(value) => json!({
+                "content": [{"type": "text", "text": serde_json::to_string_pretty(&value).expect("JSON value")}],
+                "isError": false
+            }),
+            Err(err) => json!({
+                "content": [{"type": "text", "text": err.to_string()}],
+                "isError": true
+            }),
         })
     }
 
@@ -372,8 +385,8 @@ async fn handle_request(
             let name = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
             let args = params.get("arguments").unwrap_or(&Value::Null);
             let (result, error) = match session.invoke(name, args).await {
-                Ok(value) => (Some(json!(value)), None),
-                Err(err) => (None, Some(json!(err))),
+                Ok(value) => (Some(value), None),
+                Err(err) => (None, Some(err.into_value())),
             };
             JsonRpcResponse {
                 jsonrpc: "2.0",
@@ -387,7 +400,7 @@ async fn handle_request(
             id,
             result: None,
             error: Some(
-                json!({ "code": -32601, "message": format!("Method not found: {method}") }),
+                RpcError::new(-32601, format!("Method not found: {method}")).into_value(),
             ),
         },
     }

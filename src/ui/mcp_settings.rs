@@ -2,16 +2,12 @@ use super::app::VeloDbApp;
 use super::icons::hgi;
 use super::state::{ActiveModal, SettingsCategory};
 use super::theme::VeloTheme;
-use crate::config::{save_settings, AppSettings};
-use crate::mcp::http::{endpoint, ListenerStatus, LocalMcpService};
+use crate::config::save_settings;
 use gpui::{
-    div, prelude::*, px, AnyElement, ClipboardItem, Context, Div, Entity, FontWeight, SharedString,
-    Window,
+    div, prelude::*, px, AnyElement, ClipboardItem, Context, Div, FontWeight, SharedString,
 };
-use gpui_component::input::{Input, InputState};
 use serde_json::json;
 use std::env;
-use tokio::runtime::Handle;
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 enum Client {
@@ -38,22 +34,6 @@ impl Client {
             }
             Self::Codex => "将配置加入 ~/.codex/config.toml，然后重新加载 MCP 工具。",
             Self::OpenCode => "将配置合并到项目根目录的 opencode.jsonc。",
-        }
-    }
-
-    fn http_config(self, port: u16) -> String {
-        let url = endpoint(port);
-        match self {
-            Self::ClaudeCode => format!("claude mcp add --transport http velodb {url}"),
-            Self::Codex => format!("[mcp_servers.velodb]\nurl = \"{url}\""),
-            Self::Cursor => serde_json::to_string_pretty(&json!({
-                "mcpServers": {"velodb": {"url": url}}
-            }))
-            .expect("serializable MCP configuration"),
-            Self::OpenCode => serde_json::to_string_pretty(&json!({
-                "mcp": {"servers": {"velodb": {"type": "remote", "url": url}}}
-            }))
-            .expect("serializable MCP configuration"),
         }
     }
 
@@ -95,40 +75,16 @@ impl Client {
     }
 }
 
-impl gpui::Global for LocalMcpService {}
-
 pub(super) struct McpPage {
     client: Client,
     show_tools: bool,
-    port: Entity<InputState>,
-    _observe_status: gpui::Task<()>,
 }
 
 impl McpPage {
-    pub(super) fn new(
-        settings: &AppSettings,
-        rt: &Handle,
-        window: &mut Window,
-        cx: &mut Context<VeloDbApp>,
-    ) -> Self {
-        if !cx.has_global::<LocalMcpService>() {
-            cx.set_global(LocalMcpService::new(rt));
-        }
-        let service = cx.global::<LocalMcpService>();
-        service.configure(settings);
-        let mut status = service.status.clone();
+    pub(super) fn new() -> Self {
         Self {
             client: Client::default(),
             show_tools: false,
-            port: cx
-                .new(|cx| InputState::new(window, cx).default_value(settings.mcp_port.to_string())),
-            _observe_status: cx.spawn(async move |this, cx| {
-                while status.changed().await.is_ok() {
-                    if this.update(cx, |_, cx| cx.notify()).is_err() {
-                        break;
-                    }
-                }
-            }),
         }
     }
 }
@@ -163,34 +119,17 @@ fn card(t: &VeloTheme) -> Div {
 }
 
 impl VeloDbApp {
-    pub(super) fn reload_mcp_settings(&self, window: &mut Window, cx: &mut Context<Self>) {
-        cx.global::<LocalMcpService>()
-            .configure(&self.data.settings);
-        self.mcp_page.port.update(cx, |s, cx| {
-            s.set_value(self.data.settings.mcp_port.to_string(), window, cx)
-        });
-    }
-
     fn save_mcp_settings(&mut self, cx: &mut Context<Self>) {
         save_settings(&self.data.settings);
-        cx.global::<LocalMcpService>()
-            .configure(&self.data.settings);
         self.maybe_auto_push_sync(cx);
         cx.notify();
     }
 
-    pub(super) fn mcp_status_label(&self, cx: &Context<Self>) -> &'static str {
-        let settings = &self.data.settings;
-        if !settings.mcp_enabled {
-            return "MCP · 已关闭";
-        }
-        if settings.mcp_transport != "http" {
-            return "MCP · stdio";
-        }
-        match &*cx.global::<LocalMcpService>().status.borrow() {
-            ListenerStatus::Listening(port) if *port == settings.mcp_port => "MCP · 监听中",
-            ListenerStatus::Failed(_) => "MCP · 监听失败",
-            _ => "MCP · 启动中",
+    pub(super) fn mcp_status_label(&self, _cx: &Context<Self>) -> &'static str {
+        if self.data.settings.mcp_enabled {
+            "MCP · stdio"
+        } else {
+            "MCP · 已关闭"
         }
     }
 
@@ -203,35 +142,34 @@ impl VeloDbApp {
 
     pub(super) fn render_mcp_settings(&self, t: &VeloTheme, cx: &mut Context<Self>) -> AnyElement {
         let tabs = [(false, "客户端接入"), (true, "访问与工具")];
-        let switcher =
-            div()
-                .flex()
-                .items_center()
-                .gap(px(4.0))
-                .children(tabs.into_iter().enumerate().map(|(i, (tools, title))| {
-                    let active = tools == self.mcp_page.show_tools;
-                    div()
-                        .id(("mcp-tab", i))
-                        .px(px(12.0))
-                        .py(px(5.0))
-                        .rounded(px(6.0))
-                        .bg(if active {
-                            t.accent_soft
-                        } else {
-                            gpui::transparent_black()
-                        })
-                        .text_color(if active { t.accent } else { t.text_2 })
-                        .text_size(t.fs_md())
-                        .font_weight(FontWeight::MEDIUM)
-                        .cursor_pointer()
-                        .hover(|d| d.bg(t.surface_2))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.mcp_page.show_tools = tools;
-                            this.data.open_dropdown = None;
-                            cx.notify();
-                        }))
-                        .child(title)
-                }));
+        let switcher = div()
+            .flex()
+            .items_center()
+            .gap(px(4.0))
+            .children(tabs.into_iter().enumerate().map(|(i, (tools, title))| {
+                let active = tools == self.mcp_page.show_tools;
+                div()
+                    .id(("mcp-tab", i))
+                    .px(px(12.0))
+                    .py(px(5.0))
+                    .rounded(px(6.0))
+                    .bg(if active {
+                        t.accent_soft
+                    } else {
+                        gpui::transparent_black()
+                    })
+                    .text_color(if active { t.accent } else { t.text_2 })
+                    .text_size(t.fs_md())
+                    .font_weight(FontWeight::MEDIUM)
+                    .cursor_pointer()
+                    .hover(|d| d.bg(t.surface_2))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.mcp_page.show_tools = tools;
+                        this.data.open_dropdown = None;
+                        cx.notify();
+                    }))
+                    .child(title)
+            }));
         div()
             .flex()
             .flex_col()
@@ -256,81 +194,19 @@ impl VeloDbApp {
                 )
                 .into_any_element();
         }
-        let settings = &self.data.settings;
-        let http = settings.mcp_transport == "http";
-        let mode = card(t).child(self.mcp_control(
-            "HTTP 本地监听",
-            "开启后由 VeloDB 提供本机地址。关闭后可复制 stdio 配置，由客户端启动服务。",
-            self.toggle_pill(
-                "mcp-http",
-                http,
-                t,
-                cx.listener(|this, _, _, cx| {
-                    this.data.settings.mcp_transport =
-                        if this.data.settings.mcp_transport == "http" {
-                            "stdio"
-                        } else {
-                            "http"
-                        }
-                        .into();
-                    this.save_mcp_settings(cx);
-                }),
-            ),
-            t,
-        ));
-        let mode = if http {
-            let status = cx.global::<LocalMcpService>().status.borrow().clone();
-            let address = endpoint(settings.mcp_port);
-            let listening = status == ListenerStatus::Listening(settings.mcp_port);
-            let message = match status {
-                ListenerStatus::Listening(_) if listening => format!("正在监听 {address}"),
-                ListenerStatus::Failed(err) => format!("监听失败 · {err}"),
-                _ => format!("正在启动 {address}"),
-            };
-            let port_row = div()
-                .flex()
-                .items_center()
-                .gap(px(8.0))
-                .child(note("端口", t))
+        let Some(command) = env::current_exe()
+            .ok()
+            .and_then(|p| p.into_os_string().into_string().ok())
+        else {
+            return body
                 .child(
-                    div()
-                        .w(px(84.))
-                        .child(Input::new(&self.mcp_page.port).h(px(28.))),
+                    card(t)
+                        .child(label("无法读取 VeloDB 可执行文件的路径", t))
+                        .child(note("请从应用程序目录重新打开 VeloDB，再生成客户端配置。", t)),
                 )
-                .child(
-                    div()
-                        .id("mcp-apply-port")
-                        .px(px(9.))
-                        .py(px(4.))
-                        .rounded(px(5.))
-                        .bg(t.accent_soft)
-                        .text_color(t.accent)
-                        .text_size(t.fs_md())
-                        .cursor_pointer()
-                        .child("应用")
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            let value = this.mcp_page.port.read(cx).value();
-                            match value.trim().parse::<u16>() {
-                                Ok(port @ 1024..=u16::MAX) => {
-                                    this.data.settings.mcp_port = port;
-                                    this.save_mcp_settings(cx);
-                                }
-                                _ => this.show_toast("请输入 1024 到 65535 之间的端口", cx),
-                            }
-                        })),
-                )
-                .when(listening, |row| {
-                    row.child(self.mcp_copy("mcp-copy-url", "复制地址", address, t, cx))
-                });
-            let mode = mode.child(port_row).child(note(message, t));
-            if !listening {
-                return body.child(mode).into_any_element();
-            }
-            mode
-        } else {
-            mode
+                .into_any_element();
         };
-        let body = body.child(mode);
+        let read_only = self.data.settings.mcp_read_only;
         let client = self.mcp_page.client;
         let choices = div().flex().flex_wrap().gap(px(5.0)).children(
             Client::CHOICES
@@ -356,6 +232,12 @@ impl VeloDbApp {
                         .child(name)
                 }),
         );
+        let intro = card(t)
+            .child(label("通过 stdio 接入", t))
+            .child(note(
+                "客户端会把 VeloDB 作为 MCP 服务启动。VeloDB 不需要保持运行，退出应用后客户端仍然可以连接。",
+                t,
+            ));
         let setup = card(t)
             .child(label("客户端配置", t))
             .child(choices)
@@ -364,44 +246,30 @@ impl VeloDbApp {
                 "客户端接入后可以列出已保存的连接，再选择要访问的数据库。",
                 t,
             ));
-        let config = if http {
-            client.http_config(settings.mcp_port)
-        } else if let Some(command) = env::current_exe()
-            .ok()
-            .and_then(|p| p.into_os_string().into_string().ok())
-        {
-            client.config(&command, settings.mcp_read_only)
-        } else {
-            return body
-                .child(setup.child(note(
-                    "无法读取 VeloDB 可执行文件的路径，请从应用程序目录重新打开。",
-                    t,
-                )))
-                .into_any_element();
-        };
-        let transport = if http { "Streamable HTTP" } else { "stdio" };
-        let prompt = format!("请使用以下配置接入 VeloDB 的本地 {transport} 服务。\n\n{config}\n\n接入后调用 list_connections 列出已保存的连接。根据我指定的连接调用 list_databases，然后用 connect_database 连接目标数据库。");
+        let config = client.config(&command, read_only);
+        let prompt = format!("请使用以下配置接入 VeloDB 的 stdio MCP 服务。\n\n{config}\n\n接入后调用 list_connections 列出已保存的连接。根据我指定的连接调用 list_databases，然后用 connect_database 连接目标数据库。");
         let actions = div()
             .flex()
             .flex_wrap()
             .gap(px(8.0))
             .child(self.mcp_copy("mcp-copy-config", "复制配置", config.clone(), t, cx))
             .child(self.mcp_copy("mcp-copy-prompt", "复制接入提示词", prompt, t, cx));
-        body.child(
-            setup
-                .child(
-                    div()
-                        .p(px(10.0))
-                        .rounded(px(6.0))
-                        .bg(t.panel_bg)
-                        .font_family(self.data.settings.font_family.clone())
-                        .text_size(t.fs_sm())
-                        .text_color(t.text_1)
-                        .child(config),
-                )
-                .child(actions),
-        )
-        .into_any_element()
+        body.child(intro)
+            .child(
+                setup
+                    .child(
+                        div()
+                            .p(px(10.0))
+                            .rounded(px(6.0))
+                            .bg(t.panel_bg)
+                            .font_family(self.data.settings.font_family.clone())
+                            .text_size(t.fs_sm())
+                            .text_color(t.text_1)
+                            .child(config),
+                    )
+                    .child(actions),
+            )
+            .into_any_element()
     }
 
     fn mcp_copy(
@@ -438,7 +306,7 @@ impl VeloDbApp {
         let controls = card(t)
             .child(self.mcp_control(
                 "允许新客户端接入",
-                "关闭后会停止 HTTP 监听并断开 HTTP 会话。已启动的 stdio 进程可在客户端中结束。",
+                "关闭后，客户端启动 MCP 服务时会被拒绝。已经启动的 MCP 进程不受影响，可在客户端中结束。",
                 self.toggle_pill(
                     "mcp-enable",
                     self.data.settings.mcp_enabled,
@@ -452,7 +320,7 @@ impl VeloDbApp {
             ))
             .child(self.mcp_control(
                 "只读访问",
-                "更改后 HTTP 客户端需重新连接。stdio 客户端需重新复制配置并重启服务。",
+                "写入生成的配置。更改后需重新复制配置，并在客户端中重启 MCP 服务。",
                 self.toggle_pill(
                     "mcp-readonly",
                     self.data.settings.mcp_read_only,

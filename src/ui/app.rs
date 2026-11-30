@@ -449,7 +449,7 @@ impl VeloDbApp {
             toast: None,
         };
 
-        let mcp_page = super::mcp_settings::McpPage::new(&data.settings, &rt, window, cx);
+        let mcp_page = super::mcp_settings::McpPage::new();
         let app = Self {
             connection_import: Default::default(),
             recent_drivers: crate::config::recent_drivers::RecentDrivers::load(),
@@ -2857,7 +2857,6 @@ impl VeloDbApp {
 
         // 2. Settings
         self.data.settings = snapshot.settings;
-        self.reload_mcp_settings(window, cx);
         save_settings(&self.data.settings);
         self.sync_component_theme(window, cx);
         let show_lines = self.data.settings.show_line_numbers;

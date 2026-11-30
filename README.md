@@ -84,18 +84,17 @@ PostgreSQL、Supabase、MySQL、MariaDB 和 SQLite 使用内置驱动，支持�
 
 ## 接入 MCP
 
-打开 **偏好设置 → MCP 服务 → 客户端接入**，开启 **HTTP 本地监听**。保持 VeloDB 运行，看到「正在监听」后即可复制地址或所选客户端的配置。默认地址为 `http://127.0.0.1:7332/mcp`，可以在同一页修改端口。下次启动 VeloDB 时会恢复监听。
+打开 **偏好设置 → MCP 服务 → 客户端接入**，选择客户端后复制配置。MCP 服务通过 stdio 由客户端启动，VeloDB 本身不需要保持运行，退出应用后客户端仍然可以使用。
 
-例如，Codex 可使用以下配置。
+例如，Codex 可使用以下配置，`command` 为 VeloDB 可执行文件的路径。
 
 ```toml
 [mcp_servers.velodb]
-url = "http://127.0.0.1:7332/mcp"
+command = "/Applications/VeloDB.app/Contents/MacOS/velodb"
+args = ["--mcp-stdio", "--read-only"]
 ```
 
-每个 HTTP 会话单独选择数据库。在「访问与工具」中可以关闭接入或调整只读设置。更改端口或只读模式后，HTTP 客户端需要重新连接并选择数据库。
-
-关闭「HTTP 本地监听」即可复制 stdio 启动配置。原有的 `--mcp-stdio` 和 `--read-only` 参数继续有效。
+在「访问与工具」中可以关闭接入或调整只读设置。更改只读模式后，需要重新复制配置并在客户端中重启 MCP 服务。
 
 客户端先用 `list_connections` 获取连接 ID，再用 `list_databases` 查看该连接上的数据库。例如，调用 `connect_database` 并传入 `{"connection_id":"<连接 ID>","database":"analytics"}` 后，本次会话的 `list_schemas`、`describe_table`、`run_read_query` 和 `explain_query` 都使用 `analytics`。省略 `database` 会使用连接中保存的默认库。SQLite 连接固定使用所选文件，默认 schema 为 `main`。
 

@@ -2934,11 +2934,10 @@ impl VeloDbApp {
                                     .flex()
                                     .items_center()
                                     .cursor_pointer()
-                                    .on_click(cx.listener(|this, _, window, cx| {
+                                    .on_click(cx.listener(|this, _, _, cx| {
                                         this.data.settings = AppSettings::default();
-                                        this.reload_mcp_settings(window, cx);
                                         save_settings(&this.data.settings);
-                                    this.maybe_auto_push_sync(cx);
+                                        this.maybe_auto_push_sync(cx);
                                         this.show_toast("已恢复默认设置", cx);
                                     }))
                                     .child("恢复默认设置"),

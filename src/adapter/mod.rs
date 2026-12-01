@@ -95,6 +95,10 @@ pub struct ConnectionConfig {
     pub ssl_mode: SslMode,
     pub ssh: Option<SshTunnelConfig>,
     pub read_only: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pinned: bool,
 }
 
 fn percent_decode(input: &str) -> String {
@@ -117,7 +121,27 @@ fn percent_decode(input: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+fn percent_encode_component(input: &str, keep_slash: bool) -> String {
+    let mut out = String::with_capacity(input.len());
+    for byte in input.bytes() {
+        let is_unreserved = byte.is_ascii_alphanumeric()
+            || matches!(byte, b'-' | b'.' | b'_' | b'~')
+            || (keep_slash && byte == b'/');
+        if is_unreserved {
+            out.push(byte as char);
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
+}
+
 impl ConnectionConfig {
+    pub fn normalized_group(&self) -> Option<&str> {
+        let group = self.group.as_deref()?.trim();
+        (!group.is_empty()).then_some(group)
+    }
+
     pub fn display_label(&self) -> Option<&str> {
         let label = self.label.trim();
         (!label.is_empty()).then_some(label)
@@ -131,6 +155,101 @@ impl ConnectionConfig {
         } else {
             format!("{}:{}/{}", self.host, self.port, self.database)
         }
+    }
+
+    pub fn to_dsn(&self) -> String {
+        if let Some(uri) = self
+            .driver_uri
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return uri.to_string();
+        }
+        if self.driver.is_file_based() {
+            let raw_path = self
+                .file_path
+                .as_deref()
+                .filter(|p| !p.trim().is_empty())
+                .unwrap_or(self.database.as_str());
+            let encoded = percent_encode_component(raw_path, true);
+            return if self.read_only {
+                format!("sqlite://{encoded}?mode=ro")
+            } else {
+                format!("sqlite://{encoded}")
+            };
+        }
+
+        let scheme = match self.driver {
+            DbDriver::Postgres | DbDriver::Supabase | DbDriver::Cockroachdb => "postgresql",
+            DbDriver::Mysql => "mysql",
+            DbDriver::Mariadb => "mariadb",
+            _ => self
+                .driver
+                .uri_placeholder()
+                .split("://")
+                .next()
+                .unwrap_or("postgresql"),
+        };
+
+        let mut dsn = format!("{scheme}://");
+        if !self.username.is_empty() || !self.password.is_empty() {
+            dsn.push_str(&percent_encode_component(&self.username, false));
+            if !self.password.is_empty() {
+                dsn.push(':');
+                dsn.push_str(&percent_encode_component(&self.password, false));
+            }
+            dsn.push('@');
+        }
+
+        let host = if self.host.trim().is_empty() {
+            "127.0.0.1"
+        } else {
+            self.host.trim()
+        };
+        if host.contains(':') && !host.starts_with('[') {
+            dsn.push('[');
+            dsn.push_str(host);
+            dsn.push(']');
+        } else {
+            dsn.push_str(host);
+        }
+
+        if self.port > 0 {
+            dsn.push(':');
+            dsn.push_str(&self.port.to_string());
+        }
+
+        if !self.database.trim().is_empty() {
+            dsn.push('/');
+            dsn.push_str(&percent_encode_component(self.database.trim(), false));
+        }
+
+        if self.driver.is_postgres() {
+            let ssl = match self.ssl_mode {
+                SslMode::Disable => Some("disable"),
+                SslMode::Prefer => None,
+                SslMode::Require => Some("require"),
+                SslMode::VerifyFull => Some("verify-full"),
+            };
+            if let Some(mode) = ssl {
+                dsn.push_str("?sslmode=");
+                dsn.push_str(mode);
+            }
+        } else if self.driver.is_mysql_family() {
+            let ssl = match self.ssl_mode {
+                SslMode::Disable => Some("DISABLED"),
+                SslMode::Prefer => None,
+                SslMode::Require => Some("REQUIRED"),
+                SslMode::VerifyFull => Some("VERIFY_IDENTITY"),
+            };
+            if let Some(mode) = ssl {
+                dsn.push_str("?ssl-mode=");
+                dsn.push_str(mode);
+            }
+        }
+
+        dsn
     }
 
     pub fn from_uri(uri_str: &str) -> AdapterResult<Self> {
@@ -229,6 +348,8 @@ impl ConnectionConfig {
             ssl_mode,
             ssh: None,
             read_only: false,
+            group: None,
+            pinned: false,
         })
     }
 
@@ -268,6 +389,8 @@ impl ConnectionConfig {
             ssl_mode: SslMode::Disable,
             ssh: None,
             read_only,
+            group: None,
+            pinned: false,
         })
     }
 
@@ -545,5 +668,43 @@ mod tests {
         assert!(DbDriver::Clickhouse.matches_search("olap ch"));
         assert!(DbDriver::Mongodb.matches_search("ATLAS"));
         assert!(!DbDriver::Mongodb.matches_search("键值"));
+    }
+
+    #[test]
+    fn connection_to_dsn_roundtrips_credentials_and_options() {
+        let mut pg = ConnectionConfig::from_uri(
+            "postgresql://admin:p%40ss%3Aword@db.example.com:5433/app_db?sslmode=require",
+        )
+        .unwrap();
+        let dsn = pg.to_dsn();
+        assert_eq!(
+            dsn,
+            "postgresql://admin:p%40ss%3Aword@db.example.com:5433/app_db?sslmode=require"
+        );
+        let reparsed = ConnectionConfig::from_uri(&dsn).unwrap();
+        assert_eq!(reparsed.username, "admin");
+        assert_eq!(reparsed.password, "p@ss:word");
+        assert_eq!(reparsed.host, "db.example.com");
+        assert_eq!(reparsed.port, 5433);
+        assert_eq!(reparsed.database, "app_db");
+        assert_eq!(reparsed.ssl_mode, SslMode::Require);
+
+        pg.ssl_mode = SslMode::Prefer;
+        assert_eq!(
+            pg.to_dsn(),
+            "postgresql://admin:p%40ss%3Aword@db.example.com:5433/app_db"
+        );
+
+        let sqlite = ConnectionConfig::from_uri("sqlite:///tmp/my%20data.db?mode=ro").unwrap();
+        assert_eq!(sqlite.to_dsn(), "sqlite:///tmp/my%20data.db?mode=ro");
+
+        let mongo = ConnectionConfig::from_uri(
+            "mongodb+srv://u:p@cluster0.example.net/shop?retryWrites=true",
+        )
+        .unwrap();
+        assert_eq!(
+            mongo.to_dsn(),
+            "mongodb+srv://u:p@cluster0.example.net/shop?retryWrites=true"
+        );
     }
 }

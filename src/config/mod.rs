@@ -31,6 +31,10 @@ fn default_sql_editor_height() -> f32 {
     260.0
 }
 
+fn default_launcher_view_mode() -> String {
+    "grid".to_string()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppSettings {
     #[serde(default = "default_auto_check_updates")]
@@ -68,6 +72,8 @@ pub struct AppSettings {
     pub keymap_preset: String, // "macos" | "datagrip"
     pub mcp_enabled: bool,
     pub mcp_read_only: bool,
+    #[serde(default = "default_launcher_view_mode")]
+    pub launcher_view_mode: String, // "grid" | "list"
 }
 
 impl Default for AppSettings {
@@ -101,6 +107,7 @@ impl Default for AppSettings {
             keymap_preset: "macos".to_string(),
             mcp_enabled: true,
             mcp_read_only: true,
+            launcher_view_mode: default_launcher_view_mode(),
         }
     }
 }
@@ -249,6 +256,118 @@ fn try_save_connections(dir: &std::path::Path, conns: &[ConnectionConfig]) -> an
     Ok(())
 }
 
+pub fn normalize_connection_groups(
+    groups: &[String],
+    conns: &[ConnectionConfig],
+) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut push_unique = |raw: &str| {
+        let name = raw.trim();
+        if !name.is_empty() && !out.iter().any(|g: &String| g == name) {
+            out.push(name.to_string());
+        }
+    };
+    for g in groups {
+        push_unique(g);
+    }
+    for conn in conns {
+        if let Some(g) = conn.normalized_group() {
+            push_unique(g);
+        }
+    }
+    out
+}
+
+pub fn load_connection_groups(conns: &[ConnectionConfig]) -> Vec<String> {
+    let path = config_dir().join("connection_groups.json");
+    let saved = fs::read_to_string(&path)
+        .ok()
+        .and_then(|s| serde_json::from_str::<Vec<String>>(&s).ok())
+        .unwrap_or_default();
+    normalize_connection_groups(&saved, conns)
+}
+
+pub fn save_connection_groups(groups: &[String]) {
+    let dir = config_dir();
+    if let Ok(mut file) = tempfile::NamedTempFile::new_in(&dir) {
+        if serde_json::to_writer_pretty(file.as_file_mut(), groups).is_ok() {
+            let _ = file.persist(dir.join("connection_groups.json"));
+        }
+    }
+}
+
+pub const MAX_RECENT_QUICK_CONNECTIONS: usize = 12;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RecentQuickConnection {
+    pub config: ConnectionConfig,
+    pub connected_at: chrono::DateTime<chrono::Utc>,
+}
+
+impl RecentQuickConnection {
+    pub fn key(&self) -> String {
+        self.config.to_dsn()
+    }
+
+    pub fn format_relative_time(&self) -> String {
+        let now = chrono::Utc::now();
+        let secs = now.signed_duration_since(self.connected_at).num_seconds();
+        if secs < 60 {
+            "刚刚".to_string()
+        } else if secs < 3600 {
+            format!("{} 分钟前", secs / 60)
+        } else if secs < 86_400 {
+            format!("{} 小时前", secs / 3600)
+        } else {
+            let local = self.connected_at.with_timezone(&chrono::Local);
+            local.format("%m-%d %H:%M").to_string()
+        }
+    }
+}
+
+pub fn upsert_recent_quick_connection(
+    list: &mut Vec<RecentQuickConnection>,
+    config: ConnectionConfig,
+    now: chrono::DateTime<chrono::Utc>,
+) {
+    let key = config.to_dsn();
+    let id = config.id.clone();
+    list.retain(|item| item.config.id != id && item.key() != key);
+    list.insert(
+        0,
+        RecentQuickConnection {
+            config,
+            connected_at: now,
+        },
+    );
+    list.truncate(MAX_RECENT_QUICK_CONNECTIONS);
+}
+
+pub fn load_recent_quick_connections() -> Vec<RecentQuickConnection> {
+    let path = config_dir().join("recent_quick_connections.json");
+    if let Ok(s) = fs::read_to_string(&path) {
+        if let Ok(list) = serde_json::from_str::<Vec<RecentQuickConnection>>(&s) {
+            return list;
+        }
+        if let Ok(raw_list) = serde_json::from_str::<Vec<serde_json::Value>>(&s) {
+            return raw_list
+                .into_iter()
+                .filter_map(|v| serde_json::from_value::<RecentQuickConnection>(v).ok())
+                .collect();
+        }
+    }
+    Vec::new()
+}
+
+pub fn save_recent_quick_connections(items: &[RecentQuickConnection]) {
+    let dir = config_dir();
+    if let Ok(mut file) = tempfile::NamedTempFile::new_in(&dir) {
+        if serde_json::to_writer_pretty(file.as_file_mut(), items).is_ok() {
+            let _ = file.persist(dir.join("recent_quick_connections.json"));
+        }
+    }
+}
+
 pub fn default_snippets() -> Vec<SqlSnippet> {
     vec![
         SqlSnippet {
@@ -383,5 +502,42 @@ mod tests {
         let saved: SqlSnippet = serde_json::from_value(snippet.clone()).unwrap();
         assert_eq!(serde_json::to_value(entry).unwrap(), history);
         assert_eq!(serde_json::to_value(saved).unwrap(), snippet);
+    }
+
+    #[test]
+    fn connection_groups_normalize_and_merge_from_connections() {
+        let mut pg = ConnectionConfig::from_uri("postgresql://localhost/orders").unwrap();
+        pg.group = Some(" 核心业务 ".into());
+        let mut my = ConnectionConfig::from_uri("mysql://localhost/analytics").unwrap();
+        my.group = Some("数仓".into());
+        let groups = normalize_connection_groups(
+            &[
+                " ".into(),
+                "核心业务".into(),
+                "空分组".into(),
+                "核心业务".into(),
+            ],
+            &[pg, my],
+        );
+        assert_eq!(groups, vec!["核心业务", "空分组", "数仓"]);
+    }
+
+    #[test]
+    fn recent_quick_connections_dedupe_order_and_cap() {
+        let mut list = Vec::new();
+        let t0 = chrono::Utc::now();
+        for i in 0..(MAX_RECENT_QUICK_CONNECTIONS + 3) {
+            let cfg = ConnectionConfig::from_uri(&format!("postgresql://localhost:5432/db_{i}"))
+                .unwrap();
+            upsert_recent_quick_connection(&mut list, cfg, t0 + chrono::Duration::seconds(i as i64));
+        }
+        assert_eq!(list.len(), MAX_RECENT_QUICK_CONNECTIONS);
+        assert_eq!(list[0].config.database, format!("db_{}", MAX_RECENT_QUICK_CONNECTIONS + 2));
+
+        // Reconnecting an existing DSN moves it back to the top without duplicating.
+        let again = ConnectionConfig::from_uri("postgresql://localhost:5432/db_5").unwrap();
+        upsert_recent_quick_connection(&mut list, again, t0 + chrono::Duration::seconds(999));
+        assert_eq!(list.len(), MAX_RECENT_QUICK_CONNECTIONS);
+        assert_eq!(list[0].config.database, "db_5");
     }
 }

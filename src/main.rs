@@ -46,6 +46,7 @@ fn open_main_window(cx: &mut App, rt: Handle) -> anyhow::Result<()> {
     let bounds = Bounds::centered(None, size(px(1440.0), px(900.0)), cx);
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(bounds)),
+        window_min_size: Some(size(px(900.0), px(620.0))),
         titlebar: Some(TitlebarOptions {
             title: Some("VeloDB".into()),
             appears_transparent: true,

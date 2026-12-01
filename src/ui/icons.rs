@@ -83,6 +83,15 @@ pub fn hgi_bytes(name: &str) -> &'static [u8] {
         "copy" => hgi_svg!(r#"<rect x="9" y="9" width="12" height="12" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/>"#),
         "file-code" => hgi_svg!(r#"<path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6M10 13l-2 2 2 2M14 13l2 2-2 2"/>"#),
         "cloud" => hgi_svg!(r#"<path d="M6.5 19h11a4.5 4.5 0 0 0 .9-8.9A6 6 0 0 0 6.7 8.4 4.2 4.2 0 0 0 6.5 19z"/>"#),
+        "folder" => hgi_svg!(r#"<path d="M3 7a2 2 0 0 1 2-2h4.2a2 2 0 0 1 1.5.7l1.1 1.3a2 2 0 0 0 1.5.7H19a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7z"/>"#),
+        "folder-plus" => hgi_svg!(r#"<path d="M3 7a2 2 0 0 1 2-2h4.2a2 2 0 0 1 1.5.7l1.1 1.3a2 2 0 0 0 1.5.7H19a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7z"/><path d="M12 11v5M9.5 13.5h5"/>"#),
+        "grid" => hgi_svg!(r#"<rect x="3" y="3" width="7.5" height="7.5" rx="1.8"/><rect x="13.5" y="3" width="7.5" height="7.5" rx="1.8"/><rect x="3" y="13.5" width="7.5" height="7.5" rx="1.8"/><rect x="13.5" y="13.5" width="7.5" height="7.5" rx="1.8"/>"#),
+        "list" => hgi_svg!(r#"<path d="M8 6h13M8 12h13M8 18h13M3.5 6h.01M3.5 12h.01M3.5 18h.01"/>"#),
+        "more-horizontal" => hgi_svg!(r#"<circle cx="5" cy="12" r="1.4"/><circle cx="12" cy="12" r="1.4"/><circle cx="19" cy="12" r="1.4"/>"#),
+        "layers" => hgi_svg!(r#"<path d="M12 2.5L2.5 7.5 12 12.5l9.5-5L12 2.5z"/><path d="M2.5 12.5L12 17.5l9.5-5"/><path d="M2.5 17.5L12 22.5l9.5-5"/>"#),
+        "inbox" => hgi_svg!(r#"<path d="M4 13l1.6-6.8A2 2 0 0 1 7.5 4.7h9a2 2 0 0 1 1.9 1.5L20 13v5a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2v-5z"/><path d="M4 13h4.5l1.5 2.5h4L15.5 13H20"/>"#),
+        "clock" => hgi_svg!(r#"<circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/>"#),
+        "bookmark" => hgi_svg!(r#"<path d="M6 4.5A2.5 2.5 0 0 1 8.5 2h7A2.5 2.5 0 0 1 18 4.5V21l-6-3.8L6 21V4.5z"/>"#),
         _ => hgi_svg!(r#"<rect x="3" y="4" width="18" height="16" rx="2.5"/><path d="M3 10h18M9 10v10"/>"#),
     }
 }

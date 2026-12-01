@@ -8,13 +8,17 @@ use crate::config::sync::{
     push_snapshot, save_sync_config, test_sync_connection, SyncConfig, SyncSnapshot,
 };
 use crate::config::{
-    load_connections, load_favorites, load_history, load_settings, load_snippets, save_connections,
-    save_favorites, save_history, save_settings, save_snippets, QueryHistoryEntry,
+    load_connection_groups, load_connections, load_favorites, load_history,
+    load_recent_quick_connections, load_settings, load_snippets, normalize_connection_groups,
+    save_connection_groups, save_connections, save_favorites, save_history,
+    save_recent_quick_connections, save_settings, save_snippets, upsert_recent_quick_connection,
+    QueryHistoryEntry,
 };
 use crate::ui::state::{
-    ActiveModal, AppData, ContextMenuState, DrawerTab, InspectorViewMode, NewConnForm,
-    SettingsCategory, SidebarContextMenu, SqlResultTab, SqlTabState, StructTab, TabContextMenu,
-    TabItem, TabKind, TableDangerAction, TableRead, TableSubview, TableTabState,
+    ActiveModal, AppData, ContextMenuState, DrawerTab, InspectorViewMode, LauncherGroupFilter,
+    LauncherViewMode, NewConnForm, SettingsCategory, SidebarContextMenu, SqlResultTab, SqlTabState,
+    StructTab, TabContextMenu, TabItem, TabKind, TableDangerAction, TableRead, TableSubview,
+    TableTabState,
 };
 use crate::ui::icons::hgi;
 use crate::ui::sidebar::{build_sidebar_tooltip, SIDEBAR_TOOLTIP_DELAY};
@@ -83,6 +87,8 @@ pub struct VeloDbApp {
 
     // Native GPUI input states
     pub quick_uri_input: Entity<InputState>,
+    pub launcher_search_input: Entity<InputState>,
+    pub group_name_input: Entity<InputState>,
     pub sidebar_filter_input: Entity<InputState>,
     pub where_input: Entity<InputState>,
     pub inspector_editor_input: Entity<EditorState>,
@@ -97,6 +103,7 @@ pub struct VeloDbApp {
     pub driver_search_input: Entity<InputState>,
     pub nc_uri_input: Entity<InputState>,
     pub nc_name_input: Entity<InputState>,
+    pub nc_group_input: Entity<InputState>,
     pub nc_tag_input: Entity<InputState>,
     pub nc_host_input: Entity<InputState>,
     pub nc_port_input: Entity<InputState>,
@@ -133,6 +140,9 @@ impl VeloDbApp {
     pub fn new(rt: TokioHandle, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let settings = load_settings();
         let connections = load_connections();
+        let recent_quick_connections = load_recent_quick_connections();
+        let connection_groups = load_connection_groups(&connections);
+        let launcher_view = LauncherViewMode::from_setting(&settings.launcher_view_mode);
         let snippets = load_snippets();
         let history = load_history();
         let favorites = load_favorites();
@@ -140,7 +150,15 @@ impl VeloDbApp {
 
         let quick_uri_input = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("粘贴数据库连接 URI")
+                .placeholder("粘贴数据库连接 URI，如 postgresql://user:pass@host:5432/db")
+        });
+        let launcher_search_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("搜索连接名称、地址、标签或数据库类型...")
+        });
+        let group_name_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("输入分组名称（例如：生产业务、数据仓库、本地开发）")
         });
         let sidebar_filter_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder("过滤表、视图、函数...")
@@ -178,6 +196,9 @@ impl VeloDbApp {
                 .placeholder("粘贴数据库连接 URI")
         });
         let nc_name_input = cx.new(|cx| InputState::new(window, cx).default_value("local_postgres"));
+        let nc_group_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("留空为未分组，或输入/选择分组名")
+        });
         let nc_tag_input = cx.new(|cx| InputState::new(window, cx).default_value("本地"));
         let nc_host_input = cx.new(|cx| InputState::new(window, cx).default_value("127.0.0.1"));
         let nc_port_input = cx.new(|cx| InputState::new(window, cx).default_value("5432"));
@@ -255,6 +276,45 @@ impl VeloDbApp {
         });
 
         // Subscribe to filter, WHERE and command palette inputs
+        cx.subscribe_in(
+            &launcher_search_input,
+            window,
+            |this, input, ev: &InputEvent, _, cx| {
+                if matches!(ev, InputEvent::Change) {
+                    this.data.launcher_search = input.read(cx).value().to_string();
+                    cx.notify();
+                }
+            },
+        )
+        .detach();
+
+        cx.subscribe_in(
+            &group_name_input,
+            window,
+            |this, _, ev: &InputEvent, _, cx| {
+                if matches!(ev, InputEvent::PressEnter { .. })
+                    && matches!(this.data.active_modal, ActiveModal::ManageGroup { .. })
+                {
+                    this.submit_group_modal(cx);
+                }
+            },
+        )
+        .detach();
+
+        cx.subscribe_in(
+            &quick_uri_input,
+            window,
+            |this, _, ev: &InputEvent, _, cx| {
+                if matches!(ev, InputEvent::PressEnter { .. })
+                    && (this.data.active_modal == ActiveModal::QuickUriConnect
+                        || !this.data.is_connected)
+                {
+                    this.connect_quick_uri(cx);
+                }
+            },
+        )
+        .detach();
+
         cx.subscribe_in(
             &sidebar_filter_input,
             window,
@@ -394,6 +454,13 @@ impl VeloDbApp {
         let data = AppData {
             is_connected: false,
             connections,
+            recent_quick_connections,
+            connection_groups,
+            launcher_filter: LauncherGroupFilter::All,
+            launcher_driver_filter: None,
+            launcher_search: String::new(),
+            launcher_view,
+            launcher_collapsed_groups: HashSet::new(),
             active_conn: None,
             adapter: None,
             server_version: "PostgreSQL".to_string(),
@@ -466,6 +533,8 @@ impl VeloDbApp {
             data,
             sql_lsp_catalog,
             quick_uri_input,
+            launcher_search_input,
+            group_name_input,
             sidebar_filter_input,
             where_input,
             inspector_editor_input,
@@ -478,6 +547,7 @@ impl VeloDbApp {
             driver_search_input,
             nc_uri_input,
             nc_name_input,
+            nc_group_input,
             nc_tag_input,
             nc_host_input,
             nc_port_input,
@@ -1332,6 +1402,9 @@ impl VeloDbApp {
                 } else {
                     format!("已切换数据库：{}", app.data.current_db)
                 };
+                if !switching {
+                    app.record_recent_quick_connection(cfg.clone());
+                }
                 if switching {
                     // Keep SQL drafts. Results and editable table views belong to the old database.
                     app.data.tabs.retain(|tab| tab.kind != TabKind::Table);
@@ -2275,6 +2348,8 @@ impl VeloDbApp {
             .update(cx, |s, cx| s.set_value(nc.password.clone(), window, cx));
         self.nc_name_input
             .update(cx, |s, cx| s.set_value(nc.name.clone(), window, cx));
+        self.nc_group_input
+            .update(cx, |s, cx| s.set_value(nc.group.clone(), window, cx));
         self.nc_tag_input
             .update(cx, |s, cx| s.set_value(nc.tag.clone(), window, cx));
     }
@@ -2292,7 +2367,23 @@ impl VeloDbApp {
     }
 
     pub fn open_new_connection_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.data.new_conn = NewConnForm::default();
+        let default_group = match &self.data.launcher_filter {
+            LauncherGroupFilter::Group(g) if !self.data.is_connected => Some(g.clone()),
+            _ => None,
+        };
+        self.open_new_connection_modal_in_group(default_group, window, cx);
+    }
+
+    pub fn open_new_connection_modal_in_group(
+        &mut self,
+        group: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.data.new_conn = NewConnForm {
+            group: group.unwrap_or_default(),
+            ..NewConnForm::default()
+        };
         self.driver_search_input.update(cx, |s, cx| s.set_value("", window, cx));
         self.driver_search_input.focus_handle(cx).focus(window, cx);
         self.data.open_dropdown = None;
@@ -2301,6 +2392,350 @@ impl VeloDbApp {
         self.sync_new_conn_inputs(window, cx);
         self.sync_new_conn_ssh_inputs(window, cx);
         self.data.active_modal = ActiveModal::NewConnection { step: 1 };
+        cx.notify();
+    }
+
+    pub fn open_new_connection_modal_for_driver(
+        &mut self,
+        driver: DbDriver,
+        group: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.recent_drivers.record(driver);
+        let default_name = format!(
+            "local_{}",
+            driver.display_name().to_lowercase().replace(' ', "_")
+        );
+        self.data.new_conn = NewConnForm {
+            driver,
+            name: default_name,
+            group: group.unwrap_or_default(),
+            port: driver.default_port().to_string(),
+            database: driver.default_db().into(),
+            username: driver.default_user().into(),
+            password: String::new(),
+            sqlite_path: String::new(),
+            ssh_enabled: false,
+            ..NewConnForm::default()
+        };
+        self.data.open_dropdown = None;
+        self.nc_uri_input
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        self.sync_new_conn_inputs(window, cx);
+        self.sync_new_conn_ssh_inputs(window, cx);
+        self.data.active_modal = ActiveModal::NewConnection { step: 2 };
+        cx.notify();
+    }
+
+    pub fn open_quick_uri_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.data.open_dropdown = None;
+        self.quick_uri_input.focus_handle(cx).focus(window, cx);
+        self.data.active_modal = ActiveModal::QuickUriConnect;
+        cx.notify();
+    }
+
+    pub fn connect_quick_uri(&mut self, cx: &mut Context<Self>) {
+        let uri = self.quick_uri_input.read(cx).value().to_string();
+        let target = uri.trim();
+        if target.is_empty() {
+            self.show_toast("请输入数据库连接 URI", cx);
+            return;
+        }
+        match ConnectionConfig::from_connection_uri(target, None) {
+            Ok(cfg) => {
+                if self.data.active_modal == ActiveModal::QuickUriConnect {
+                    self.data.active_modal = ActiveModal::None;
+                }
+                self.connect_with_config(cfg, cx);
+            }
+            Err(e) => self.show_toast(format!("{e}"), cx),
+        }
+    }
+
+    pub fn record_recent_quick_connection(&mut self, cfg: ConnectionConfig) {
+        upsert_recent_quick_connection(
+            &mut self.data.recent_quick_connections,
+            cfg,
+            chrono::Utc::now(),
+        );
+        save_recent_quick_connections(&self.data.recent_quick_connections);
+    }
+
+    pub fn open_save_recent_quick_modal(
+        &mut self,
+        dsn: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(entry) = self
+            .data
+            .recent_quick_connections
+            .iter()
+            .find(|item| item.key() == dsn)
+            .cloned()
+        else {
+            return;
+        };
+        let mut cfg = entry.config;
+        if cfg.normalized_group().is_none() {
+            if let LauncherGroupFilter::Group(g) = &self.data.launcher_filter {
+                cfg.group = Some(g.clone());
+            }
+        }
+        self.open_edit_connection_modal(cfg, false, window, cx);
+        // Treat saving a recent quick connection as creating a brand-new saved connection.
+        self.data.new_conn.editing_id = None;
+        cx.notify();
+    }
+
+    pub fn copy_recent_quick_dsn(&mut self, dsn: &str, cx: &mut Context<Self>) {
+        cx.write_to_clipboard(gpui::ClipboardItem::new_string(dsn.to_string()));
+        self.show_toast("已复制连接 DSN", cx);
+    }
+
+    pub fn remove_recent_quick_connection(&mut self, dsn: &str, cx: &mut Context<Self>) {
+        self.data
+            .recent_quick_connections
+            .retain(|item| item.key() != dsn);
+        save_recent_quick_connections(&self.data.recent_quick_connections);
+        self.show_toast("已移出最近连接", cx);
+    }
+
+    pub fn clear_recent_quick_connections(&mut self, cx: &mut Context<Self>) {
+        self.data.recent_quick_connections.clear();
+        save_recent_quick_connections(&self.data.recent_quick_connections);
+        self.show_toast("已清空最近连接记录", cx);
+    }
+
+    pub fn open_new_group_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.data.open_dropdown = None;
+        self.group_name_input
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        self.group_name_input.focus_handle(cx).focus(window, cx);
+        self.data.active_modal = ActiveModal::ManageGroup { renaming: None };
+        cx.notify();
+    }
+
+    pub fn open_rename_group_modal(
+        &mut self,
+        old_name: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.data.open_dropdown = None;
+        self.group_name_input
+            .update(cx, |s, cx| s.set_value(old_name.clone(), window, cx));
+        self.group_name_input.focus_handle(cx).focus(window, cx);
+        self.data.active_modal = ActiveModal::ManageGroup {
+            renaming: Some(old_name),
+        };
+        cx.notify();
+    }
+
+    pub fn submit_group_modal(&mut self, cx: &mut Context<Self>) {
+        let ActiveModal::ManageGroup { renaming } = self.data.active_modal.clone() else {
+            return;
+        };
+        let new_name = self.group_name_input.read(cx).value().trim().to_string();
+        if new_name.is_empty() {
+            self.show_toast("请输入分组名称", cx);
+            return;
+        }
+        match renaming {
+            None => {
+                if self.data.connection_groups.iter().any(|g| g == &new_name) {
+                    self.show_toast(format!("分组「{new_name}」已存在"), cx);
+                    return;
+                }
+                self.data.connection_groups.push(new_name.clone());
+                save_connection_groups(&self.data.connection_groups);
+                self.data.launcher_filter = LauncherGroupFilter::Group(new_name.clone());
+                self.data.active_modal = ActiveModal::None;
+                self.maybe_auto_push_sync(cx);
+                self.show_toast(format!("已创建分组「{new_name}」"), cx);
+            }
+            Some(old_name) => {
+                if old_name == new_name {
+                    self.data.active_modal = ActiveModal::None;
+                    cx.notify();
+                    return;
+                }
+                if self.data.connection_groups.iter().any(|g| g == &new_name) {
+                    self.show_toast(format!("分组「{new_name}」已存在"), cx);
+                    return;
+                }
+                if let Some(slot) = self
+                    .data
+                    .connection_groups
+                    .iter_mut()
+                    .find(|g| **g == old_name)
+                {
+                    *slot = new_name.clone();
+                } else {
+                    self.data.connection_groups.push(new_name.clone());
+                }
+                for conn in &mut self.data.connections {
+                    if conn.normalized_group() == Some(old_name.as_str()) {
+                        conn.group = Some(new_name.clone());
+                    }
+                }
+                if let Some(active) = self.data.active_conn.as_mut() {
+                    if active.normalized_group() == Some(old_name.as_str()) {
+                        active.group = Some(new_name.clone());
+                    }
+                }
+                if self.data.launcher_filter == LauncherGroupFilter::Group(old_name.clone()) {
+                    self.data.launcher_filter = LauncherGroupFilter::Group(new_name.clone());
+                }
+                if self.data.launcher_collapsed_groups.remove(&old_name) {
+                    self.data.launcher_collapsed_groups.insert(new_name.clone());
+                }
+                save_connections(&self.data.connections);
+                save_connection_groups(&self.data.connection_groups);
+                self.data.active_modal = ActiveModal::None;
+                self.maybe_auto_push_sync(cx);
+                self.show_toast(format!("已重命名为「{new_name}」"), cx);
+            }
+        }
+    }
+
+    pub fn delete_connection_group(&mut self, name: &str, cx: &mut Context<Self>) {
+        self.data.connection_groups.retain(|g| g != name);
+        let mut moved = 0usize;
+        for conn in &mut self.data.connections {
+            if conn.normalized_group() == Some(name) {
+                conn.group = None;
+                moved += 1;
+            }
+        }
+        if let Some(active) = self.data.active_conn.as_mut() {
+            if active.normalized_group() == Some(name) {
+                active.group = None;
+            }
+        }
+        if self.data.launcher_filter == LauncherGroupFilter::Group(name.to_string()) {
+            self.data.launcher_filter = LauncherGroupFilter::All;
+        }
+        self.data.launcher_collapsed_groups.remove(name);
+        save_connections(&self.data.connections);
+        save_connection_groups(&self.data.connection_groups);
+        self.maybe_auto_push_sync(cx);
+        let msg = if moved > 0 {
+            format!("已删除分组「{name}」，{moved} 个连接已移至未分组")
+        } else {
+            format!("已删除分组「{name}」")
+        };
+        self.show_toast(msg, cx);
+    }
+
+    pub fn set_connection_group(
+        &mut self,
+        conn_id: &str,
+        group: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let clean_group = group
+            .map(|g| g.trim().to_string())
+            .filter(|g| !g.is_empty());
+        if let Some(g) = clean_group.as_ref() {
+            if !self.data.connection_groups.iter().any(|x| x == g) {
+                self.data.connection_groups.push(g.clone());
+                save_connection_groups(&self.data.connection_groups);
+            }
+        }
+        if let Some(conn) = self.data.connections.iter_mut().find(|c| c.id == conn_id) {
+            conn.group = clean_group.clone();
+        }
+        if let Some(active) = self.data.active_conn.as_mut() {
+            if active.id == conn_id {
+                active.group = clean_group.clone();
+            }
+        }
+        save_connections(&self.data.connections);
+        self.maybe_auto_push_sync(cx);
+        let msg = match clean_group {
+            Some(g) => format!("已移至分组「{g}」"),
+            None => "已移至未分组".to_string(),
+        };
+        self.show_toast(msg, cx);
+    }
+
+    pub fn toggle_connection_pinned(&mut self, conn_id: &str, cx: &mut Context<Self>) {
+        let mut now_pinned = false;
+        if let Some(conn) = self.data.connections.iter_mut().find(|c| c.id == conn_id) {
+            conn.pinned = !conn.pinned;
+            now_pinned = conn.pinned;
+        }
+        if let Some(active) = self.data.active_conn.as_mut() {
+            if active.id == conn_id {
+                active.pinned = now_pinned;
+            }
+        }
+        save_connections(&self.data.connections);
+        self.maybe_auto_push_sync(cx);
+        self.show_toast(
+            if now_pinned {
+                "已添加到星标置顶"
+            } else {
+                "已取消星标置顶"
+            },
+            cx,
+        );
+    }
+
+    pub fn copy_connection_dsn(&mut self, conn_id: &str, cx: &mut Context<Self>) {
+        let Some(cfg) = self.data.connections.iter().find(|c| c.id == conn_id) else {
+            return;
+        };
+        let dsn = cfg.to_dsn();
+        cx.write_to_clipboard(gpui::ClipboardItem::new_string(dsn));
+        self.show_toast("已复制连接 DSN", cx);
+    }
+
+    pub fn duplicate_connection(&mut self, conn_id: &str, cx: &mut Context<Self>) {
+        let Some(pos) = self.data.connections.iter().position(|c| c.id == conn_id) else {
+            return;
+        };
+        let mut cloned = self.data.connections[pos].clone();
+        cloned.id = format!("conn-{}", uuid::Uuid::new_v4().simple());
+        cloned.name = format!("{} (副本)", cloned.name);
+        cloned.pinned = false;
+        self.data.connections.insert(pos + 1, cloned);
+        save_connections(&self.data.connections);
+        self.maybe_auto_push_sync(cx);
+        self.show_toast("已复制连接配置", cx);
+    }
+
+    pub fn delete_connection(&mut self, conn_id: &str, cx: &mut Context<Self>) {
+        self.data.connections.retain(|c| c.id != conn_id);
+        let prev_recent_len = self.data.recent_quick_connections.len();
+        self.data
+            .recent_quick_connections
+            .retain(|item| item.config.id != conn_id);
+        if self.data.recent_quick_connections.len() != prev_recent_len {
+            save_recent_quick_connections(&self.data.recent_quick_connections);
+        }
+        save_connections(&self.data.connections);
+        self.maybe_auto_push_sync(cx);
+        self.show_toast("已删除连接", cx);
+    }
+
+    pub fn set_launcher_view_mode(&mut self, mode: LauncherViewMode, cx: &mut Context<Self>) {
+        if self.data.launcher_view == mode {
+            return;
+        }
+        self.data.launcher_view = mode;
+        self.data.settings.launcher_view_mode = mode.as_setting().to_string();
+        save_settings(&self.data.settings);
+        cx.notify();
+    }
+
+    pub fn clear_launcher_filters(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.data.launcher_search.clear();
+        self.data.launcher_driver_filter = None;
+        self.launcher_search_input
+            .update(cx, |s, cx| s.set_value("", window, cx));
         cx.notify();
     }
 
@@ -2359,6 +2794,8 @@ impl VeloDbApp {
             driver: conn.driver,
             uri: conn.driver_uri.unwrap_or_default(),
             name: conn.name,
+            group: conn.group.unwrap_or_default(),
+            pinned: conn.pinned,
             tag: conn.label,
             color: conn.color,
             host: conn.host,
@@ -2404,6 +2841,23 @@ impl VeloDbApp {
         } else {
             self.data.connections.insert(0, cfg.clone());
         }
+        if let Some(g) = cfg.normalized_group() {
+            if !self.data.connection_groups.iter().any(|x| x == g) {
+                self.data.connection_groups.push(g.to_string());
+                save_connection_groups(&self.data.connection_groups);
+            }
+        }
+        let saved_dsn = cfg.to_dsn();
+        let mut recent_updated = false;
+        for item in &mut self.data.recent_quick_connections {
+            if item.config.id == cfg.id || item.key() == saved_dsn {
+                item.config = cfg.clone();
+                recent_updated = true;
+            }
+        }
+        if recent_updated {
+            save_recent_quick_connections(&self.data.recent_quick_connections);
+        }
         save_connections(&self.data.connections);
         self.maybe_auto_push_sync(cx);
 
@@ -2433,6 +2887,8 @@ impl VeloDbApp {
                 active.label = cfg.label.clone();
                 active.color = cfg.color.clone();
                 active.read_only = cfg.read_only;
+                active.group = cfg.group.clone();
+                active.pinned = cfg.pinned;
                 needs_reconnect_hint = conn_params_changed;
             }
         }
@@ -2482,6 +2938,8 @@ impl VeloDbApp {
         let username = self.nc_user_input.read(cx).value().to_string();
         let password = self.nc_pass_input.read(cx).value().to_string();
         let name = self.nc_name_input.read(cx).value().to_string();
+        let group_raw = self.nc_group_input.read(cx).value().trim().to_string();
+        let group = (!group_raw.is_empty()).then_some(group_raw);
         let tag = self.nc_tag_input.read(cx).value().to_string();
 
         let existing_ssh = existing.and_then(|conn| conn.ssh.as_ref());
@@ -2554,6 +3012,8 @@ impl VeloDbApp {
             ssl_mode: if file_based { SslMode::Disable } else { nc.ssl_mode },
             ssh,
             read_only: nc.read_only,
+            group,
+            pinned: nc.pinned,
         };
         if nc.driver.uses_uri_form() && !file_based {
             let Some(parsed) = parsed_uri else {
@@ -2563,8 +3023,17 @@ impl VeloDbApp {
             if parsed.driver != nc.driver {
                 return Err(crate::adapter::AdapterError::InvalidConfig("URI 与数据库类型不匹配".into()));
             }
-            cfg = ConnectionConfig { id: cfg.id, name: cfg.name, label: cfg.label, env: cfg.env,
-                color: cfg.color, read_only: cfg.read_only, ..parsed };
+            cfg = ConnectionConfig {
+                id: cfg.id,
+                name: cfg.name,
+                label: cfg.label,
+                env: cfg.env,
+                color: cfg.color,
+                read_only: cfg.read_only,
+                group: cfg.group,
+                pinned: cfg.pinned,
+                ..parsed
+            };
         }
         Ok(cfg)
     }
@@ -2695,7 +3164,8 @@ impl VeloDbApp {
             self.data.connections.clone(),
             snippets,
             favorites,
-        );
+        )
+        .with_connection_groups(self.data.connection_groups.clone());
 
         self.data.sync_busy = true;
         if !silent {
@@ -2837,11 +3307,25 @@ impl VeloDbApp {
     ) -> usize {
         let strategy = self.data.sync_config.pull_strategy;
 
-        // 1. Connections
+        // 1. Connections & Groups
         let merged_conns = merge_connections(&self.data.connections, &snapshot.connections, strategy);
         let conn_count = merged_conns.len();
         self.data.connections = merged_conns;
         save_connections(&self.data.connections);
+
+        let remote_groups = snapshot.connection_groups.unwrap_or_default();
+        let merged_groups = match strategy {
+            crate::config::sync::SyncPullStrategy::Overwrite => {
+                normalize_connection_groups(&remote_groups, &self.data.connections)
+            }
+            crate::config::sync::SyncPullStrategy::Merge => {
+                let mut combined = remote_groups;
+                combined.extend(self.data.connection_groups.iter().cloned());
+                normalize_connection_groups(&combined, &self.data.connections)
+            }
+        };
+        self.data.connection_groups = merged_groups;
+        save_connection_groups(&self.data.connection_groups);
 
         // Refresh active connection display metadata if still present
         if let Some(active) = self.data.active_conn.as_mut() {
@@ -2856,6 +3340,8 @@ impl VeloDbApp {
 
         // 2. Settings
         self.data.settings = snapshot.settings;
+        self.data.launcher_view =
+            LauncherViewMode::from_setting(&self.data.settings.launcher_view_mode);
         save_settings(&self.data.settings);
         self.sync_component_theme(window, cx);
         let show_lines = self.data.settings.show_line_numbers;
@@ -3476,7 +3962,7 @@ impl Render for VeloDbApp {
         let t = self.theme(window);
 
         let main_content = if !self.data.is_connected {
-            self.render_launcher(&t, cx)
+            self.render_launcher(&t, window, cx)
         } else {
             let active_kind = self.active_tab().map(|tab| tab.kind);
 

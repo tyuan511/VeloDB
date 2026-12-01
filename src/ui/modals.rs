@@ -50,6 +50,10 @@ impl VeloDbApp {
             ActiveModal::None => return div().into_any_element(),
             ActiveModal::CommandPalette => self.modal_cmd_palette(t, cx),
             ActiveModal::ImportConnections => self.modal_connection_import(t, cx),
+            ActiveModal::QuickUriConnect => self.modal_quick_uri(t, cx),
+            ActiveModal::ManageGroup { renaming } => {
+                self.modal_manage_group(renaming.as_deref(), t, cx)
+            }
             ActiveModal::ConnectionManager => self.modal_conn_manager(t, cx),
             ActiveModal::NewConnection { step } => self.modal_new_conn(*step, t, cx),
             ActiveModal::ColumnsPicker => self.modal_columns_picker(t, cx),
@@ -694,8 +698,10 @@ impl VeloDbApp {
                 let c_color = parse_hex(&c.color).unwrap_or(t.accent);
                 let is_active = c.id == active_id;
                 let connect_id = c.id.clone();
+                let dsn_id = c.id.clone();
                 let edit_id = c.id.clone();
                 let del_id = c.id.clone();
+                let dsn_tip_theme = *t;
                 let edit_tip_theme = *t;
                 let del_tip_theme = *t;
                 div()
@@ -726,12 +732,21 @@ impl VeloDbApp {
                             .min_w_0()
                             .child(
                                 div()
-                                    .text_size(t.fs_md())
-                                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .child(c.name.clone()),
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(5.0))
+                                    .when(c.pinned, |d| d.child(hgi("star-filled", 11.0, t.amber)))
+                                    .child(
+                                        div()
+                                            .truncate()
+                                            .text_size(t.fs_md())
+                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                            .child(c.name.clone()),
+                                    ),
                             )
                             .child(
                                 div()
+                                    .truncate()
                                     .text_size(t.fs_sm())
                                     .text_color(t.text_3)
                                     .child(format!(
@@ -741,6 +756,22 @@ impl VeloDbApp {
                                     )),
                             ),
                     )
+                    .when_some(c.normalized_group(), |row, grp| {
+                        row.child(
+                            div()
+                                .px(px(6.0))
+                                .py(px(2.0))
+                                .rounded(px(4.0))
+                                .bg(t.surface_2)
+                                .text_color(t.text_2)
+                                .text_size(t.fs_xs())
+                                .flex()
+                                .items_center()
+                                .gap(px(4.0))
+                                .child(hgi("folder", 10.0, t.text_3))
+                                .child(grp.to_owned()),
+                        )
+                    })
                     .when_some(c.display_label(), |row, label| {
                         row.child(
                             div()
@@ -758,6 +789,32 @@ impl VeloDbApp {
                             .flex()
                             .items_center()
                             .gap(px(4.0))
+                            .child(
+                                div()
+                                    .id(("cm-copy-dsn", i))
+                                    .w(px(26.0))
+                                    .h(px(26.0))
+                                    .rounded(px(6.0))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(t.surface_2))
+                                    .tooltip_show_delay(SIDEBAR_TOOLTIP_DELAY)
+                                    .tooltip(move |window, cx| {
+                                        build_sidebar_tooltip(
+                                            "复制连接 DSN".to_string(),
+                                            dsn_tip_theme,
+                                            window,
+                                            cx,
+                                        )
+                                    })
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.copy_connection_dsn(&dsn_id, cx);
+                                    }))
+                                    .child(hgi("copy", 13.0, t.text_2)),
+                            )
                             .child(
                                 div()
                                     .id(("cm-edit-conn", i))
@@ -867,11 +924,359 @@ impl VeloDbApp {
         )
     }
 
+    fn modal_quick_uri(&self, t: &VeloTheme, cx: &mut Context<Self>) -> AnyElement {
+        let recent_rows: Vec<AnyElement> = self
+            .data
+            .recent_quick_connections
+            .iter()
+            .take(5)
+            .enumerate()
+            .map(|(i, entry)| {
+                let key = entry.key();
+                let (conn, is_saved) = match self
+                    .data
+                    .connections
+                    .iter()
+                    .find(|c| c.id == entry.config.id || c.to_dsn() == key)
+                {
+                    Some(saved) => (saved, true),
+                    None => (&entry.config, false),
+                };
+                let cfg_connect = conn.clone();
+                let dsn_save = key.clone();
+                let dsn_remove = key;
+                let c_color = parse_hex(&conn.color).unwrap_or(t.cyan);
+                let rel_time = entry.format_relative_time();
+
+                div()
+                    .id(("quick-uri-recent-row", i))
+                    .px(px(10.0))
+                    .py(px(7.0))
+                    .rounded(px(8.0))
+                    .bg(t.surface_1)
+                    .border_1()
+                    .border_color(t.border)
+                    .flex()
+                    .items_center()
+                    .gap(px(9.0))
+                    .cursor_pointer()
+                    .hover(|s| s.border_color(t.accent).bg(t.surface_2))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.data.active_modal = ActiveModal::None;
+                        this.connect_with_config(cfg_connect.clone(), cx);
+                    }))
+                    .child(db_driver_icon(conn.driver, c_color))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap(px(1.5))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .child(
+                                        div()
+                                            .truncate()
+                                            .text_size(t.fs_sm())
+                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                            .text_color(t.text_1)
+                                            .child(conn.name.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .px(px(5.0))
+                                            .py(px(0.5))
+                                            .rounded(px(4.0))
+                                            .bg(t.surface_2)
+                                            .text_size(t.fs_xs())
+                                            .text_color(t.text_3)
+                                            .child(conn.driver.display_name()),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_size(t.fs_xs())
+                                    .text_color(t.text_3)
+                                    .child(format!("{} · {rel_time}", conn.display_host())),
+                            ),
+                    )
+                    .when(is_saved, |d| {
+                        d.child(
+                            div()
+                                .flex_shrink_0()
+                                .px(px(6.0))
+                                .py(px(2.0))
+                                .rounded(px(5.0))
+                                .bg(t.surface_2)
+                                .text_color(t.text_3)
+                                .text_size(t.fs_xs())
+                                .child("已保存"),
+                        )
+                    })
+                    .when(!is_saved, |d| {
+                        d.child(
+                            div()
+                                .id(("quick-uri-recent-save", i))
+                                .h(px(24.0))
+                                .px(px(8.0))
+                                .rounded(px(6.0))
+                                .bg(t.accent_soft)
+                                .text_color(t.accent)
+                                .text_size(t.fs_xs())
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .flex()
+                                .items_center()
+                                .gap(px(3.0))
+                                .cursor_pointer()
+                                .hover(|s| s.bg(t.accent).text_color(gpui::white()))
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    cx.stop_propagation();
+                                    this.open_save_recent_quick_modal(&dsn_save, window, cx);
+                                }))
+                                .child(hgi("bookmark", 11.0, t.accent))
+                                .child("保存"),
+                        )
+                    })
+                    .child(
+                        div()
+                            .id(("quick-uri-recent-del", i))
+                            .w(px(22.0))
+                            .h(px(22.0))
+                            .rounded(px(5.0))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .hover(|s| s.bg(t.red_soft))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.remove_recent_quick_connection(&dsn_remove, cx);
+                            }))
+                            .child(hgi("cancel", 11.0, t.text_3)),
+                    )
+                    .into_any_element()
+            })
+            .collect();
+
+        let has_recent = !recent_rows.is_empty();
+
+        let body = div()
+            .p(px(16.0))
+            .flex()
+            .flex_col()
+            .gap(px(12.0))
+            .child(
+                div()
+                    .text_size(t.fs_md())
+                    .text_color(t.text_2)
+                    .child("粘贴数据库连接 URI 即可直接建立会话，连接成功后会记录在「最近连接」中，随时可保存。"),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .px(px(10.0))
+                    .py(px(4.0))
+                    .rounded(px(8.0))
+                    .bg(t.surface_1)
+                    .border_1()
+                    .border_color(t.border_strong)
+                    .child(hgi("link-up", 14.0, t.text_3))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(
+                                Input::new(&self.quick_uri_input)
+                                    .appearance(false)
+                                    .px_0()
+                                    .py_0()
+                                    .h(t.control_h())
+                                    .text_size(t.fs_md()),
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .text_size(t.fs_sm())
+                    .text_color(t.text_3)
+                    .child("支持 postgresql://、mysql://、sqlite:///path/to.db、redis://、mongodb://、clickhouse:// 等协议"),
+            )
+            .when(has_recent, |d| {
+                d.child(
+                    div()
+                        .mt(px(4.0))
+                        .pt(px(12.0))
+                        .border_t_1()
+                        .border_color(t.border)
+                        .flex()
+                        .flex_col()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(5.0))
+                                        .text_size(t.fs_xs())
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .text_color(t.text_3)
+                                        .child(hgi("clock", 11.0, t.cyan))
+                                        .child("最近连接（点击重连，未保存可点击保存）"),
+                                )
+                                .child(
+                                    div()
+                                        .id("quick-uri-recent-clear")
+                                        .text_size(t.fs_xs())
+                                        .text_color(t.text_3)
+                                        .cursor_pointer()
+                                        .hover(|s| s.text_color(t.red))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.clear_recent_quick_connections(cx);
+                                        }))
+                                        .child("清空"),
+                                ),
+                        )
+                        .children(recent_rows),
+                )
+            })
+            .into_any_element();
+
+        let footer = div()
+            .flex()
+            .items_center()
+            .gap(px(8.0))
+            .child(
+                dialog_button("quick-uri-cancel", "取消", false, t).on_click(cx.listener(
+                    |this, _, _, cx| {
+                        this.dismiss_active_modal(cx);
+                    },
+                )),
+            )
+            .child(
+                dialog_button("quick-uri-submit", "立即连接", true, t).on_click(cx.listener(
+                    |this, _, _, cx| {
+                        this.connect_quick_uri(cx);
+                    },
+                )),
+            )
+            .into_any_element();
+
+        self.modal_shell(
+            "quick-uri-modal",
+            520.0,
+            "URI 快速直连".into(),
+            body,
+            Some(footer),
+            t,
+            cx,
+        )
+    }
+
+    fn modal_manage_group(
+        &self,
+        renaming: Option<&str>,
+        t: &VeloTheme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let title = if let Some(old) = renaming {
+            format!("重命名分组 · {old}")
+        } else {
+            "新建连接分组".to_string()
+        };
+        let confirm_label = if renaming.is_some() {
+            "保存名称"
+        } else {
+            "创建分组"
+        };
+
+        let body = div()
+            .p(px(16.0))
+            .flex()
+            .flex_col()
+            .gap(px(10.0))
+            .child(
+                div()
+                    .text_size(t.fs_sm())
+                    .font_weight(gpui::FontWeight::MEDIUM)
+                    .text_color(t.text_2)
+                    .child("分组名称"),
+            )
+            .child(
+                div()
+                    .px(px(10.0))
+                    .py(px(3.0))
+                    .rounded(px(8.0))
+                    .bg(t.surface_1)
+                    .border_1()
+                    .border_color(t.border_strong)
+                    .child(
+                        Input::new(&self.group_name_input)
+                            .appearance(false)
+                            .px_0()
+                            .py_0()
+                            .h(t.control_h())
+                            .text_size(t.fs_md()),
+                    ),
+            )
+            .child(
+                div()
+                    .text_size(t.fs_sm())
+                    .text_color(t.text_3)
+                    .child(if renaming.is_some() {
+                        "该分组内的所有连接都会自动更新为新分组名称。"
+                    } else {
+                        "可在首页左侧栏切换分组，或在连接卡片菜单中随时移动所属分组。"
+                    }),
+            )
+            .into_any_element();
+
+        let footer = div()
+            .flex()
+            .items_center()
+            .gap(px(8.0))
+            .child(
+                dialog_button("group-modal-cancel", "取消", false, t).on_click(cx.listener(
+                    |this, _, _, cx| {
+                        this.dismiss_active_modal(cx);
+                    },
+                )),
+            )
+            .child(
+                dialog_button("group-modal-submit", confirm_label, true, t).on_click(cx.listener(
+                    |this, _, _, cx| {
+                        this.submit_group_modal(cx);
+                    },
+                )),
+            )
+            .into_any_element();
+
+        self.modal_shell("manage-group-modal", 440.0, title, body, Some(footer), t, cx)
+    }
+
     fn database_picker(&self, t: &VeloTheme, cx: &mut Context<Self>) -> AnyElement {
         let search = self.driver_search_input.read(cx).value();
         let (recent, catalog) = self.recent_drivers.matching_choices(&search);
-        let mut list = div().id("driver-results").max_h(px(400.0)).overflow_y_scrollbar()
-            .flex().flex_col().gap(px(12.0));
+        let mut list = div()
+            .id("driver-results")
+            .max_h(px(416.0))
+            .overflow_y_scrollbar()
+            .px(px(16.0))
+            .pb(px(16.0))
+            .flex()
+            .flex_col()
+            .gap(px(12.0));
         if catalog.is_empty() {
             list = list.child(div().py(px(16.0)).text_color(t.text_2).child("没有匹配的数据库"));
         }
@@ -950,8 +1355,18 @@ impl VeloDbApp {
 
                 }))));
         }
-        let body = div().p(px(16.0)).flex().flex_col().gap(px(10.0))
-            .child(Input::new(&self.driver_search_input)).child(list).into_any_element();
+        let body = div()
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .px(px(16.0))
+                    .pt(px(16.0))
+                    .pb(px(10.0))
+                    .child(Input::new(&self.driver_search_input)),
+            )
+            .child(list)
+            .into_any_element();
 
         self.modal_shell("new-conn-step1", 560.0, "选择数据库类型".into(), body, None, t, cx)
     }
@@ -999,6 +1414,7 @@ impl VeloDbApp {
             .when(is_editing, |d| d.child(div().id("change-driver").cursor_pointer().text_color(t.accent)
                 .on_click(cx.listener(|this, _, window, cx| {
                     this.data.new_conn.name = this.nc_name_input.read(cx).value().to_string();
+                    this.data.new_conn.group = this.nc_group_input.read(cx).value().to_string();
                     this.data.new_conn.tag = this.nc_tag_input.read(cx).value().to_string();
                     this.driver_search_input.update(cx, |s, cx| s.set_value("", window, cx));
                     this.driver_search_input.focus_handle(cx).focus(window, cx);
@@ -1024,6 +1440,85 @@ impl VeloDbApp {
                         Input::new(&self.nc_tag_input).appearance(false).px_0().py_0().h(t.control_h()).text_size(t.fs_md()).into_any_element(),
                     )),
             )
+            // Group picker & input
+            .child({
+                let current_group = self.nc_group_input.read(cx).value().trim().to_string();
+                let groups = self.data.connection_groups.clone();
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.0))
+                    .child(field_box(
+                        "所属分组（可选）",
+                        Input::new(&self.nc_group_input)
+                            .appearance(false)
+                            .px_0()
+                            .py_0()
+                            .h(t.control_h())
+                            .text_size(t.fs_md())
+                            .into_any_element(),
+                    ))
+                    .when(!groups.is_empty(), |d| {
+                        d.child(
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .items_center()
+                                .gap(px(6.0))
+                                .child({
+                                    let active = current_group.is_empty();
+                                    div()
+                                        .id("nc-group-chip-none")
+                                        .px(px(8.0))
+                                        .py(px(3.0))
+                                        .rounded(px(6.0))
+                                        .border_1()
+                                        .border_color(if active { t.accent } else { t.border })
+                                        .bg(if active { t.accent_soft } else { t.surface_1 })
+                                        .text_color(if active { t.accent } else { t.text_2 })
+                                        .text_size(t.fs_xs())
+                                        .cursor_pointer()
+                                        .hover(|s| s.border_color(t.accent))
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.data.new_conn.group.clear();
+                                            this.nc_group_input.update(cx, |s, cx| {
+                                                s.set_value("", window, cx)
+                                            });
+                                            cx.notify();
+                                        }))
+                                        .child("未分组")
+                                })
+                                .children(groups.into_iter().enumerate().map(|(gi, grp)| {
+                                    let active = current_group == grp;
+                                    let grp_click = grp.clone();
+                                    div()
+                                        .id(("nc-group-chip", gi))
+                                        .px(px(8.0))
+                                        .py(px(3.0))
+                                        .rounded(px(6.0))
+                                        .border_1()
+                                        .border_color(if active { t.accent } else { t.border })
+                                        .bg(if active { t.accent_soft } else { t.surface_1 })
+                                        .text_color(if active { t.accent } else { t.text_2 })
+                                        .text_size(t.fs_xs())
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(4.0))
+                                        .cursor_pointer()
+                                        .hover(|s| s.border_color(t.accent))
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.data.new_conn.group = grp_click.clone();
+                                            this.nc_group_input.update(cx, |s, cx| {
+                                                s.set_value(grp_click.clone(), window, cx)
+                                            });
+                                            cx.notify();
+                                        }))
+                                        .child(hgi("folder", 10.0, if active { t.accent } else { t.text_3 }))
+                                        .child(grp)
+                                })),
+                        )
+                    })
+            })
             // Color picker bar
             .child(
                 div()

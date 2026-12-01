@@ -3,7 +3,7 @@ use crate::adapter::{
     QueryResult, SchemaObjectType, ServerMetrics, SslMode, StagedChange, TableStructure,
 };
 use crate::config::sync::SyncConfig;
-use crate::config::{AppSettings, QueryHistoryEntry, SqlSnippet};
+use crate::config::{AppSettings, QueryHistoryEntry, RecentQuickConnection, SqlSnippet};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
@@ -97,12 +97,48 @@ pub enum TableDangerAction {
     Drop,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub enum LauncherGroupFilter {
+    #[default]
+    All,
+    Pinned,
+    RecentQuick,
+    Ungrouped,
+    Group(String),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum LauncherViewMode {
+    #[default]
+    Grid,
+    List,
+}
+
+impl LauncherViewMode {
+    pub fn from_setting(value: &str) -> Self {
+        if value.eq_ignore_ascii_case("list") {
+            Self::List
+        } else {
+            Self::Grid
+        }
+    }
+
+    pub fn as_setting(self) -> &'static str {
+        match self {
+            Self::Grid => "grid",
+            Self::List => "list",
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ActiveModal {
     None,
     CommandPalette,
     ConnectionManager,
     ImportConnections,
+    QuickUriConnect,
+    ManageGroup { renaming: Option<String> },
     NewConnection { step: u8 },
     ColumnsPicker,
     PreviewSql,
@@ -230,6 +266,8 @@ pub struct NewConnForm {
     pub driver: DbDriver,
     pub uri: String,
     pub name: String,
+    pub group: String,
+    pub pinned: bool,
     pub tag: String,
     pub color: String,
     pub host: String,
@@ -257,6 +295,8 @@ impl Default for NewConnForm {
             driver: DbDriver::Postgres,
             uri: String::new(),
             name: "local_postgres".to_string(),
+            group: String::new(),
+            pinned: false,
             tag: "本地".to_string(),
             color: "#3b82f6".to_string(),
             host: "127.0.0.1".to_string(),
@@ -337,6 +377,13 @@ pub struct TabContextMenu {
 pub struct AppData {
     pub is_connected: bool,
     pub connections: Vec<ConnectionConfig>,
+    pub recent_quick_connections: Vec<RecentQuickConnection>,
+    pub connection_groups: Vec<String>,
+    pub launcher_filter: LauncherGroupFilter,
+    pub launcher_driver_filter: Option<DbDriver>,
+    pub launcher_search: String,
+    pub launcher_view: LauncherViewMode,
+    pub launcher_collapsed_groups: HashSet<String>,
     pub active_conn: Option<ConnectionConfig>,
     pub adapter: Option<Arc<dyn DatabaseAdapter>>,
     pub server_version: String,

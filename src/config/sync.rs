@@ -189,6 +189,8 @@ pub struct SyncSnapshot {
     pub snippets: Option<Vec<SqlSnippet>>,
     #[serde(default)]
     pub favorites: Option<Vec<String>>,
+    #[serde(default)]
+    pub connection_groups: Option<Vec<String>>,
 }
 
 impl SyncSnapshot {
@@ -213,7 +215,13 @@ impl SyncSnapshot {
             connections,
             snippets,
             favorites: fav_vec,
+            connection_groups: None,
         }
+    }
+
+    pub fn with_connection_groups(mut self, groups: Vec<String>) -> Self {
+        self.connection_groups = Some(groups);
+        self
     }
 }
 
@@ -836,6 +844,8 @@ mod tests {
             ssl_mode: SslMode::Prefer,
             ssh: None,
             read_only: false,
+            group: None,
+            pinned: false,
         }
     }
 

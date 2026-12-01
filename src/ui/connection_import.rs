@@ -29,6 +29,16 @@ impl VeloDbApp {
         t: &VeloTheme,
         cx: &Context<Self>,
     ) -> AnyElement {
+        self.import_menu_sized(id, px(t.font_size + 23.0), t, cx)
+    }
+
+    pub(super) fn import_menu_sized(
+        &self,
+        id: &'static str,
+        height: gpui::Pixels,
+        t: &VeloTheme,
+        cx: &Context<Self>,
+    ) -> AnyElement {
         let app = cx.weak_entity();
         let reading = self.connection_import.reading.is_some();
         Button::new(id)
@@ -40,8 +50,8 @@ impl VeloDbApp {
                 "导入连接"
             })
             .child(hgi("arrow-down", 13.0, t.text_2))
-            .h(px(t.font_size + 23.0))
-            .px(px(13.0))
+            .h(height)
+            .px(px(12.0))
             .rounded(px(8.0))
             .disabled(reading)
             .dropdown_menu_with_anchor(Anchor::TopRight, move |mut menu, _, _| {

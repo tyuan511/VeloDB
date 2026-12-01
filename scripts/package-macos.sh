@@ -2,7 +2,7 @@
 set -euo pipefail
 
 if [[ $# -ne 3 ]]; then
-  echo "Usage: $0 <arm64-binary> <version> <output-directory>" >&2
+  echo "Usage: $0 <macos-binary> <version> <output-directory>" >&2
   exit 2
 fi
 
@@ -14,10 +14,14 @@ if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
   echo "Expected a version in X.Y.Z format, got $version." >&2
   exit 2
 fi
-if [[ "$(lipo -archs "$binary")" != arm64 ]]; then
-  echo "Expected an arm64-only macOS binary at $binary." >&2
-  exit 1
-fi
+arch=$(lipo -archs "$binary")
+case "$arch" in
+  arm64 | x86_64) ;;
+  *)
+    echo "Expected a single-architecture macOS binary at $binary, got: $arch." >&2
+    exit 1
+    ;;
+esac
 
 repo_root=$(cd "$(dirname "$0")/.." && pwd)
 mkdir -p "$output_dir"
@@ -45,7 +49,7 @@ else
 fi
 codesign --verify --deep --strict "$app"
 
-name="VeloDB-v${version}-macos-arm64.dmg"
+name="VeloDB-v${version}-macos-${arch}.dmg"
 hdiutil create -quiet -srcfolder "$image_root" -volname VeloDB -fs HFS+ -format ULFO "$staging/$name"
 hdiutil verify -quiet "$staging/$name"
 

@@ -3,9 +3,9 @@
 </p>
 
 <h1 align="center">VeloDB</h1>
-<p align="center"><strong>为 macOS 打造的原生数据库工作台，内置 15 种纯 Rust 数据库驱动</strong></p>
+<p align="center"><strong>为 macOS、Windows 和 Linux 打造的原生数据库工作台，内置 15 种纯 Rust 数据库驱动</strong></p>
 <p align="center">
-  <a href="https://github.com/tyuan511/VeloDB/releases/latest">下载 Mac 版（Apple Silicon）</a> ·
+  <a href="https://github.com/tyuan511/VeloDB/releases/latest">下载最新版本（macOS / Windows / Linux）</a> ·
   <a href="#快速上手">快速上手</a> ·
   <a href="#接入-mcp">接入 MCP</a> ·
   <a href="#从源码运行">从源码运行</a>
@@ -19,11 +19,11 @@ VeloDB 用 Rust 和 GPUI 构建。你可以沿外键找到关联记录，在右�
 
 ## 快速上手
 
-1. 在 Apple 芯片 Mac 上下载以 `macos-arm64.dmg` 结尾的安装包，打开后将 VeloDB 拖入「应用程序」。[获取最新版本](https://github.com/tyuan511/VeloDB/releases/latest)
+1. 在 [Releases 页面](https://github.com/tyuan511/VeloDB/releases/latest)下载对应系统的安装包：Apple 芯片 Mac 选以 `macos-arm64.dmg` 结尾的包，Intel 芯片 Mac 选 `macos-x86_64.dmg`，Windows 选 `windows-x86_64.zip`，Linux 选 `linux-x86_64.tar.gz`。macOS 打开后将 VeloDB 拖入「应用程序」；Windows 解压后直接运行 `velodb.exe`；Linux 解压后运行其中的 `velodb`。
 2. 打开 **新建数据库连接**，按类别浏览，或输入名称、别名（如 `mssql`、`atlas`）或类别（如「文档」）。选择数据库后填写连接信息，点击 **测试连接** 或 **保存并连接**。SQLite 可以直接选择已有文件。
 3. 从侧栏打开表、集合、索引或键空间。按 **⌘T** 新建查询，按 **⌘↩** 执行。SQL 数据库可运行 `SELECT 1`，MongoDB 可运行 `{"collection":"orders","filter":{"status":"paid"},"limit":20}`，Redis 和 Valkey 可运行 `{"command":["GET","sample"]}`。
 
-VeloDB 默认在启动时检查更新。点击标题栏的 **发现新版**，或进入 **偏好设置 → 软件更新**，即可下载新版。保存当前工作后，点击 **重启并安装** 完成升级。也可以在这里关闭启动检查，或手动检查更新。
+VeloDB 默认在启动时检查更新。macOS 上点击标题栏的 **发现新版**，或进入 **偏好设置 → 软件更新**，即可下载新版；保存当前工作后，点击 **重启并安装** 完成升级。Windows 和 Linux 上发现新版后会打开发布页，请手动下载安装。也可以在这里关闭启动检查，或手动检查更新。
 
 ### 从其他应用导入连接
 
@@ -92,7 +92,7 @@ command = "/Applications/VeloDB.app/Contents/MacOS/velodb"
 args = ["--mcp-stdio", "--read-only"]
 ```
 
-在「访问与工具」中可以关闭接入或调整只读设置。更改只读模式后，需要重新复制配置并在客户端中重启 MCP 服务。
+在「访问与工具」中可以关闭接入或调整只读设置。更改只读模式后，需要重新复制配置并在客户端中重启 MCP 服务。macOS 之外，`command` 也可以填 Windows 解压目录中的 `velodb.exe`，或 Linux 解压目录中的 `velodb`。
 
 客户端先用 `list_connections` 获取连接 ID，再用 `list_databases` 查看该连接上的数据库。例如，调用 `connect_database` 并传入 `{"connection_id":"<连接 ID>","database":"analytics"}` 后，本次会话的 `list_schemas`、`describe_table`、`run_read_query` 和 `explain_query` 都使用 `analytics`。省略 `database` 会使用连接中保存的默认库。SQLite 连接固定使用所选文件，默认 schema 为 `main`。
 
@@ -100,7 +100,14 @@ args = ["--mcp-stdio", "--read-only"]
 
 ## 从源码运行
 
-在 macOS 上准备 Rust stable、Xcode 和 Metal 工具链，然后运行以下命令。
+准备 Rust stable 即可。macOS 还需要 Xcode 和 Metal 工具链；Windows 需要 MSVC 工具链（Visual Studio Build Tools）；Linux 需要以下系统库：
+
+```sh
+sudo apt install libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev \
+  wayland-protocols libfontconfig1-dev libfreetype6-dev libssl-dev pkg-config
+```
+
+然后运行以下命令。
 
 ```sh
 git clone https://github.com/tyuan511/VeloDB.git

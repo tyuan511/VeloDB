@@ -54,7 +54,7 @@ fn client() -> Result<Client> {
 fn newer_release(
     release: GithubRelease,
     current: &Version,
-    apple_silicon: bool,
+    platform_asset: Option<&str>,
 ) -> Result<Option<Release>> {
     if release.draft || release.prerelease {
         return Ok(None);
@@ -67,11 +67,10 @@ fn newer_release(
     if !version.pre.is_empty() || !version.cmp_precedence(current).is_gt() {
         return Ok(None);
     }
-    let name = format!("VeloDB-v{version}-macos-arm64.dmg");
-    let asset = release
-        .assets
-        .into_iter()
-        .find(|asset| apple_silicon && asset.name == name);
+    let asset = platform_asset.and_then(|suffix| {
+        let name = format!("VeloDB-v{version}-{suffix}.dmg");
+        release.assets.into_iter().find(|asset| asset.name == name)
+    });
     Ok(Some(Release { version, asset }))
 }
 
@@ -92,8 +91,21 @@ pub(crate) async fn check() -> Result<Option<Release>> {
     newer_release(
         serde_json::from_slice(&bytes)?,
         &Version::parse(CURRENT)?,
-        cfg!(all(target_os = "macos", target_arch = "aarch64")),
+        macos_asset().as_deref(),
     )
+}
+
+/// The release-asset suffix for this Mac, or `None` on platforms without
+/// a self-installing bundle (auto-update falls back to the release page).
+fn macos_asset() -> Option<&'static str> {
+    if !cfg!(target_os = "macos") {
+        return None;
+    }
+    if cfg!(target_arch = "aarch64") {
+        Some("macos-arm64")
+    } else {
+        Some("macos-x86_64")
+    }
 }
 
 pub(crate) fn installed_bundle() -> Option<PathBuf> {
@@ -258,16 +270,20 @@ mod tests {
     #[test]
     fn selects_only_the_exact_release_and_platform_asset() {
         let current = Version::new(1, 9, 0);
-        let update = newer_release(release("v1.10.0"), &current, true)
+        let update = newer_release(release("v1.10.0"), &current, Some("macos-arm64"))
             .unwrap()
             .unwrap();
         assert_eq!(update.asset.unwrap().name, "VeloDB-v1.10.0-macos-arm64.dmg");
-        assert!(newer_release(release("v1.10.0"), &current, false)
+        let update = newer_release(release("v1.10.0"), &current, Some("macos-x86_64"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(update.asset.unwrap().name, "VeloDB-v1.10.0-macos-x86_64.dmg");
+        assert!(newer_release(release("v1.10.0"), &current, None)
             .unwrap()
             .unwrap()
             .asset
             .is_none());
-        assert!(newer_release(release("v1.11.0"), &current, true)
+        assert!(newer_release(release("v1.11.0"), &current, Some("macos-arm64"))
             .unwrap()
             .unwrap()
             .asset
@@ -278,16 +294,20 @@ mod tests {
     fn offers_only_a_newer_published_stable_version() {
         let current = Version::new(1, 9, 0);
         for tag in ["v1.9.0", "v1.8.9", "v2.0.0-rc.1"] {
-            assert!(newer_release(release(tag), &current, true)
+            assert!(newer_release(release(tag), &current, Some("macos-arm64"))
                 .unwrap()
                 .is_none());
         }
         let mut draft = release("v1.10.0");
         draft.draft = true;
-        assert!(newer_release(draft, &current, true).unwrap().is_none());
+        assert!(newer_release(draft, &current, Some("macos-arm64"))
+            .unwrap()
+            .is_none());
         let mut preview = release("v1.10.0");
         preview.prerelease = true;
-        assert!(newer_release(preview, &current, true).unwrap().is_none());
-        assert!(newer_release(release("invalid"), &current, true).is_err());
+        assert!(newer_release(preview, &current, Some("macos-arm64"))
+            .unwrap()
+            .is_none());
+        assert!(newer_release(release("invalid"), &current, Some("macos-arm64")).is_err());
     }
 }

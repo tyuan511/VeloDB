@@ -164,6 +164,25 @@ impl DatabaseAdapter for ClickHouseAdapter {
         &self.config
     }
 
+    async fn switch_database(&self, database: &str) -> AdapterResult<Arc<dyn DatabaseAdapter>> {
+        let mut config = self.config.clone();
+        config.database = database.to_string();
+        let next_db = if database.is_empty() {
+            "default".to_string()
+        } else {
+            database.to_string()
+        };
+        Ok(Arc::new(Self {
+            config,
+            client: self.client.clone(),
+            base_url: self.base_url.clone(),
+            username: self.username.clone(),
+            password: self.password.clone(),
+            database: next_db,
+            active_query_ids: std::sync::Mutex::new(std::collections::HashMap::new()),
+        }))
+    }
+
     async fn test_connection(&self) -> AdapterResult<ConnectionTestInfo> {
         let start = Instant::now();
         let (_, _, rows) = self.query_json("SELECT version()", None, true).await?;

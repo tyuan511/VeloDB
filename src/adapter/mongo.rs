@@ -1,6 +1,6 @@
 use super::doc_common::{
-    build_doc_page, build_doc_query_result, json_document_structure, parse_doc_query_spec,
-    parse_where_json, require_driver_uri, single_group_objects,
+    build_doc_page, json_document_structure, parse_doc_query_spec, parse_where_json,
+    require_driver_uri, single_group_objects,
 };
 use super::*;
 use futures_util::TryStreamExt;
@@ -147,6 +147,74 @@ fn format_mongo_cell(val: &Value) -> Option<String> {
     }
 }
 
+fn infer_mongo_columns(docs: &[String]) -> Vec<(String, String)> {
+    let mut field_order: Vec<String> = Vec::new();
+    let mut field_types: std::collections::HashMap<String, String> =
+        std::collections::HashMap::new();
+    for raw in docs {
+        if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(raw) {
+            for (k, v) in map {
+                if !field_types.contains_key(&k) {
+                    field_order.push(k.clone());
+                    field_types.insert(k, infer_bson_type(&v).to_string());
+                } else if field_types.get(&k).map(String::as_str) == Some("Null") && !v.is_null() {
+                    field_types.insert(k, infer_bson_type(&v).to_string());
+                }
+            }
+        }
+    }
+    // Always put `_id` first
+    if let Some(pos) = field_order.iter().position(|f| f == "_id") {
+        let id_col = field_order.remove(pos);
+        field_order.insert(0, id_col);
+    }
+    field_order
+        .into_iter()
+        .map(|name| {
+            let data_type = field_types
+                .get(&name)
+                .cloned()
+                .unwrap_or_else(|| "String".into());
+            (name, data_type)
+        })
+        .collect()
+}
+
+fn project_mongo_docs<'a>(
+    docs: &[String],
+    col_names: impl Iterator<Item = &'a str> + Clone,
+) -> Vec<Vec<Option<String>>> {
+    docs.iter()
+        .map(|raw| {
+            let parsed = serde_json::from_str::<Value>(raw).ok();
+            let map = parsed.as_ref().and_then(Value::as_object);
+            col_names
+                .clone()
+                .map(|col_name| map.and_then(|m| m.get(col_name)).and_then(format_mongo_cell))
+                .collect()
+        })
+        .collect()
+}
+
+fn build_mongo_query_result(docs: &[String], elapsed_ms: f64) -> QueryResult {
+    let inferred = infer_mongo_columns(docs);
+    if inferred.is_empty() {
+        return super::doc_common::build_doc_query_result(docs.to_vec(), elapsed_ms);
+    }
+    let columns: Vec<String> = inferred.iter().map(|(n, _)| n.clone()).collect();
+    let column_types: Vec<String> = inferred.into_iter().map(|(_, t)| t).collect();
+    let rows = project_mongo_docs(docs, columns.iter().map(String::as_str));
+    let count = rows.len() as u64;
+    QueryResult {
+        columns,
+        column_types,
+        rows,
+        affected_rows: count,
+        elapsed_ms,
+        message: format!("✓ 返回 {count} 条记录 ({elapsed_ms:.1} ms)"),
+    }
+}
+
 fn parse_mongo_id_bson(raw: &Value) -> Bson {
     match raw {
         Value::String(s) => {
@@ -176,6 +244,20 @@ impl DatabaseAdapter for MongoAdapter {
 
     fn config(&self) -> &ConnectionConfig {
         &self.config
+    }
+
+    async fn switch_database(&self, database: &str) -> AdapterResult<Arc<dyn DatabaseAdapter>> {
+        let mut config = self.config.clone();
+        config.database = database.to_string();
+        let client = OnceCell::new();
+        if let Some(existing) = self.client.get() {
+            let _ = client.set(existing.clone());
+        }
+        Ok(Arc::new(Self {
+            config,
+            uri: self.uri.clone(),
+            client,
+        }))
     }
 
     async fn test_connection(&self) -> AdapterResult<ConnectionTestInfo> {
@@ -226,18 +308,21 @@ impl DatabaseAdapter for MongoAdapter {
             .await
             .map_err(|e| AdapterError::Query(format!("列举集合失败: {e}")))?;
         names.sort();
-        let mut items = Vec::with_capacity(names.len());
-        for name in names {
-            let count = db
-                .collection::<Document>(&name)
-                .estimated_document_count()
-                .await
-                .ok();
-            let meta = count
-                .map(|c| format!("{c} 文档"))
-                .unwrap_or_else(|| "集合".to_string());
-            items.push((name, meta));
-        }
+        let counts = futures_util::future::join_all(names.iter().map(|name| {
+            let coll = db.collection::<Document>(name);
+            async move { coll.estimated_document_count().await.ok() }
+        }))
+        .await;
+        let items = names
+            .into_iter()
+            .zip(counts)
+            .map(|(name, count)| {
+                let meta = count
+                    .map(|c| format!("{c} 文档"))
+                    .unwrap_or_else(|| "集合".to_string());
+                (name, meta)
+            })
+            .collect();
         Ok(single_group_objects(self.active_db_name(), "集合", items))
     }
 
@@ -246,39 +331,14 @@ impl DatabaseAdapter for MongoAdapter {
             .fetch_docs(table, Map::new(), None, true, 0, 50)
             .await
             .unwrap_or_default();
-        let mut field_order: Vec<String> = Vec::new();
-        let mut field_types: std::collections::HashMap<String, String> =
-            std::collections::HashMap::new();
-        for raw in &docs {
-            if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(raw) {
-                for (k, v) in map {
-                    if !field_types.contains_key(&k) {
-                        field_order.push(k.clone());
-                        field_types.insert(k, infer_bson_type(&v).to_string());
-                    } else if field_types.get(&k).map(String::as_str) == Some("Null")
-                        && !v.is_null()
-                    {
-                        field_types.insert(k, infer_bson_type(&v).to_string());
-                    }
-                }
-            }
-        }
-        if field_order.is_empty() {
+        let inferred = infer_mongo_columns(&docs);
+        if inferred.is_empty() {
             return Ok(json_document_structure(self.active_db_name(), table));
         }
-        // Always put `_id` first
-        if let Some(pos) = field_order.iter().position(|f| f == "_id") {
-            let id_col = field_order.remove(pos);
-            field_order.insert(0, id_col);
-        }
-        let columns: Vec<ColumnDef> = field_order
+        let columns: Vec<ColumnDef> = inferred
             .into_iter()
-            .map(|name| {
+            .map(|(name, data_type)| {
                 let is_pk = name == "_id";
-                let data_type = field_types
-                    .get(&name)
-                    .cloned()
-                    .unwrap_or_else(|| "String".into());
                 ColumnDef {
                     name,
                     data_type,
@@ -365,17 +425,7 @@ impl DatabaseAdapter for MongoAdapter {
         let has_more = docs.len() > query.limit;
         docs.truncate(query.limit);
         let total_estimate = (query.offset + docs.len() + usize::from(has_more)) as i64;
-        let rows: Vec<Vec<Option<String>>> = docs
-            .into_iter()
-            .map(|raw| {
-                let parsed = serde_json::from_str::<Value>(&raw).ok();
-                let map = parsed.as_ref().and_then(Value::as_object);
-                columns
-                    .iter()
-                    .map(|col| map.and_then(|m| m.get(&col.name)).and_then(format_mongo_cell))
-                    .collect()
-            })
-            .collect();
+        let rows = project_mongo_docs(&docs, columns.iter().map(|c| c.name.as_str()));
         Ok(TablePage {
             rows,
             has_more,
@@ -551,8 +601,8 @@ impl DatabaseAdapter for MongoAdapter {
                 spec.limit,
             )
             .await?;
-        Ok(build_doc_query_result(
-            docs,
+        Ok(build_mongo_query_result(
+            &docs,
             start.elapsed().as_secs_f64() * 1000.0,
         ))
     }
@@ -587,5 +637,50 @@ mod tests {
         assert_eq!(oid, wrapped);
         let str_id = parse_mongo_id_bson(&json!("custom-id-123"));
         assert_eq!(str_id, Bson::String("custom-id-123".into()));
+    }
+
+    #[test]
+    fn builds_mongo_query_result_with_expanded_columns() {
+        let docs = vec![
+            json!({
+                "slug": "velodb-architecture",
+                "_id": {"$oid": "6b0faf586344260282d7dffd"},
+                "published": true,
+                "views": 42
+            })
+            .to_string(),
+            json!({
+                "_id": {"$oid": "6b0faf586344260282d7dffe"},
+                "title": "Second"
+            })
+            .to_string(),
+        ];
+        let res = build_mongo_query_result(&docs, 3.5);
+        assert_eq!(res.columns, vec!["_id", "slug", "published", "views", "title"]);
+        assert_eq!(
+            res.column_types,
+            vec!["ObjectId", "String", "Boolean", "Number", "String"]
+        );
+        assert_eq!(res.rows.len(), 2);
+        assert_eq!(
+            res.rows[0],
+            vec![
+                Some("6b0faf586344260282d7dffd".into()),
+                Some("velodb-architecture".into()),
+                Some("true".into()),
+                Some("42".into()),
+                None
+            ]
+        );
+        assert_eq!(
+            res.rows[1],
+            vec![
+                Some("6b0faf586344260282d7dffe".into()),
+                None,
+                None,
+                None,
+                Some("Second".into())
+            ]
+        );
     }
 }

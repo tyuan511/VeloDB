@@ -704,6 +704,13 @@ pub trait DatabaseAdapter: Send + Sync {
     async fn cancel_active_queries(&self) -> AdapterResult<usize> {
         Ok(0)
     }
+    /// Return an adapter targeting `database` on the same server, reusing
+    /// underlying clients, pools, or SSH tunnels where possible.
+    async fn switch_database(&self, database: &str) -> AdapterResult<Arc<dyn DatabaseAdapter>> {
+        let mut cfg = self.config().clone();
+        cfg.database = database.to_string();
+        create_adapter(cfg)
+    }
 }
 
 /// Factory function creating the appropriate `DatabaseAdapter` for the given `ConnectionConfig`.
@@ -729,7 +736,7 @@ pub fn create_adapter(config: ConnectionConfig) -> AdapterResult<Arc<dyn Databas
 struct TunneledAdapter {
     inner: Arc<dyn DatabaseAdapter>,
     original_config: ConnectionConfig,
-    _tunnel: ssh_tunnel::SshTunnelGuard,
+    _tunnel: Arc<ssh_tunnel::SshTunnelGuard>,
 }
 
 #[async_trait]
@@ -793,6 +800,17 @@ impl DatabaseAdapter for TunneledAdapter {
     async fn cancel_active_queries(&self) -> AdapterResult<usize> {
         self.inner.cancel_active_queries().await
     }
+
+    async fn switch_database(&self, database: &str) -> AdapterResult<Arc<dyn DatabaseAdapter>> {
+        let inner = self.inner.switch_database(database).await?;
+        let mut original_config = self.original_config.clone();
+        original_config.database = database.to_string();
+        Ok(Arc::new(TunneledAdapter {
+            inner,
+            original_config,
+            _tunnel: Arc::clone(&self._tunnel),
+        }))
+    }
 }
 
 /// Async adapter factory that establishes an SSH port-forwarding tunnel when configured.
@@ -804,7 +822,7 @@ pub async fn create_adapter_async(
         return Ok(Arc::new(TunneledAdapter {
             inner,
             original_config: config,
-            _tunnel: guard,
+            _tunnel: Arc::new(guard),
         }));
     }
     create_adapter(config)

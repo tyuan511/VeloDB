@@ -11,8 +11,8 @@ use crate::config::{
     load_connection_groups, load_connections, load_favorites, load_history,
     load_recent_quick_connections, load_settings, load_snippets, normalize_connection_groups,
     save_connection_groups, save_connections, save_favorites, save_history,
-    save_recent_quick_connections, save_settings, save_snippets, upsert_recent_quick_connection,
-    QueryHistoryEntry,
+    save_recent_quick_connections, save_settings, save_snippets,
+    sync_recent_quick_connections_on_save, upsert_recent_quick_connection, QueryHistoryEntry,
 };
 use crate::ui::state::{
     ActiveModal, AppData, ContextMenuState, DrawerTab, InspectorViewMode, LauncherGroupFilter,
@@ -46,11 +46,36 @@ pub(super) struct ConnectionProgressBar {
 }
 
 impl Render for ConnectionProgressBar {
-    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
-        gpui_component::progress::Progress::new("connection-progress")
-            .accessibility_label(self.label.clone())
-            .h(px(self.height))
-            .loading(true)
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        use gpui::AnimationExt as _;
+        let accent = cx.theme().accent;
+        let track = with_alpha(accent, 0.18);
+        let h = px(self.height);
+        div()
+            .id("connection-progress")
+            .w_full()
+            .h(h)
+            .rounded_full()
+            .bg(track)
+            .relative()
+            .overflow_hidden()
+            .child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .h_full()
+                    .w(gpui::relative(0.36))
+                    .rounded_full()
+                    .bg(accent)
+                    .with_animation(
+                        "connection-progress-slide",
+                        gpui::Animation::new(std::time::Duration::from_millis(1100)).repeat(),
+                        |this, delta| {
+                            let eased = gpui::ease_in_out(delta);
+                            this.left(gpui::relative(-0.36 + eased * 1.36))
+                        },
+                    ),
+            )
     }
 }
 
@@ -1497,10 +1522,12 @@ impl VeloDbApp {
                                 .clamp(0, (res.columns.len() - 1) as isize)
                                 as usize;
                             if ss.selected_row != Some(new_r) || ss.selected_col_idx != Some(new_c) {
-                                let left = (0..new_c).map(|i| ss.column_width(i)).sum();
+                                let left = (0..new_c).fold(ROW_NUMBER_WIDTH, |x, i| {
+                                    x + ss.column_width_for(i, res)
+                                });
                                 reveal_grid_cell(
                                     &ss.vertical_scroll, &ss.horizontal_scroll, new_r, left,
-                                    ss.column_width(new_c),
+                                    ss.column_width_for(new_c, res),
                                 );
                                 ss.selected_row = Some(new_r);
                                 ss.selected_col_idx = Some(new_c);
@@ -1585,8 +1612,17 @@ impl VeloDbApp {
                 format!("连接 {}", cfg.name),
             )
         };
+        let existing_adapter = if switching {
+            self.data.adapter.clone()
+        } else {
+            None
+        };
         let work = async move {
-            let adapter = create_adapter_async(cfg).await?;
+            let adapter = if let Some(existing) = existing_adapter {
+                existing.switch_database(&cfg.database).await?
+            } else {
+                create_adapter_async(cfg).await?
+            };
             let info = if switching {
                 None
             } else {
@@ -1685,6 +1721,7 @@ impl VeloDbApp {
                 app.data.active_conn = Some(cfg.clone());
                 app.data.active_modal = ActiveModal::None;
                 app.data.new_conn.editing_id = None;
+                app.data.new_conn.source_recent_dsn = None;
                 app.data.new_conn.return_to_manager = false;
                 let schema = if !has_selected_db {
                     String::new()
@@ -3096,8 +3133,10 @@ impl VeloDbApp {
             }
         }
         self.open_edit_connection_modal(cfg, false, window, cx);
-        // Treat saving a recent quick connection as creating a brand-new saved connection.
+        // Treat saving a recent quick connection as creating a brand-new saved connection,
+        // while remembering its original DSN so saving updates/links the recent entry.
         self.data.new_conn.editing_id = None;
+        self.data.new_conn.source_recent_dsn = Some(dsn.to_string());
         cx.notify();
     }
 
@@ -3408,6 +3447,7 @@ impl VeloDbApp {
 
         self.data.new_conn = NewConnForm {
             editing_id: Some(conn.id),
+            source_recent_dsn: None,
             return_to_manager,
             driver: conn.driver,
             uri: conn.driver_uri.unwrap_or_default(),
@@ -3453,6 +3493,8 @@ impl VeloDbApp {
             self.show_toast("请选择数据库文件或输入绝对路径", cx);
             return;
         }
+        let prev_dsn = self.edited_connection().map(|c| c.to_dsn());
+        let source_recent_dsn = self.data.new_conn.source_recent_dsn.take();
         if let Some(edit_id) = self.data.new_conn.editing_id.clone() {
             if let Some(pos) = self.data.connections.iter().position(|c| c.id == edit_id) {
                 self.data.connections[pos] = cfg.clone();
@@ -3468,15 +3510,12 @@ impl VeloDbApp {
                 save_connection_groups(&self.data.connection_groups);
             }
         }
-        let saved_dsn = cfg.to_dsn();
-        let mut recent_updated = false;
-        for item in &mut self.data.recent_quick_connections {
-            if item.config.id == cfg.id || item.key() == saved_dsn {
-                item.config = cfg.clone();
-                recent_updated = true;
-            }
-        }
-        if recent_updated {
+        if sync_recent_quick_connections_on_save(
+            &mut self.data.recent_quick_connections,
+            &cfg,
+            prev_dsn.as_deref(),
+            source_recent_dsn.as_deref(),
+        ) {
             save_recent_quick_connections(&self.data.recent_quick_connections);
         }
         save_connections(&self.data.connections);
@@ -5097,7 +5136,7 @@ impl Render for VeloDbApp {
                                                     .text_size(t.fs_md())
                                                     .font_weight(gpui::FontWeight::MEDIUM)
                                                     .text_color(t.text_1)
-                                                    .child(load.bar.read(cx).label.clone()),
+                                                    .child(format!("正在{}…", load.label)),
                                             )
                                             .child(load.bar.clone()),
                                     )

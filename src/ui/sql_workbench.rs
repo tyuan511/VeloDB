@@ -2,7 +2,8 @@ use crate::adapter::postgres::format_sql;
 use crate::config::save_settings;
 use crate::ui::app::VeloDbApp;
 use crate::ui::data_grid::{
-    compact_cell_preview, grid_rows, grid_viewport, GridColumns, VisibleColumns,
+    default_column_width_for, grid_rows, grid_viewport, render_typed_cell_content, GridColumns,
+    VisibleColumns, ROW_NUMBER_WIDTH,
 };
 use crate::ui::icons::hgi;
 use crate::ui::sidebar::{build_sidebar_tooltip, SIDEBAR_TOOLTIP_DELAY};
@@ -369,8 +370,21 @@ pub fn select_sql_to_run(
 }
 
 impl SqlTabState {
-    pub(super) fn column_width(&self, column: usize) -> f32 {
-        self.col_widths.get(&column).copied().unwrap_or(160.0)
+    pub(super) fn column_width_for(
+        &self,
+        column: usize,
+        res: &crate::adapter::QueryResult,
+    ) -> f32 {
+        let name = res.columns.get(column).map(String::as_str).unwrap_or("");
+        let data_type = res
+            .column_types
+            .get(column)
+            .map(String::as_str)
+            .unwrap_or("");
+        self.col_widths
+            .get(&column)
+            .copied()
+            .unwrap_or_else(|| default_column_width_for(name, data_type))
     }
 }
 
@@ -406,39 +420,60 @@ impl VeloDbApp {
         else {
             return div();
         };
-        div()
+        let header_h = t.table_header_h();
+        let mut header_cells: Vec<AnyElement> = vec![div()
+            .w(px(ROW_NUMBER_WIDTH))
+            .h(header_h)
+            .flex_shrink_0()
+            .px(px(6.0))
+            .border_r_1()
+            .border_color(t.border)
             .flex()
             .items_center()
-            .pl(visible.leading_space)
-            .children(visible.cells.iter().map(|column| {
-                let ci = column.index;
-                let width = column.width;
-                let name = &result.columns[ci];
-                let col_type = result
-                    .column_types
-                    .get(ci)
-                    .map(|s| s.as_str())
-                    .filter(|s| !s.is_empty());
-                let col_tip = match col_type {
-                    Some(ty) => format!("{name} ({ty})"),
-                    None => name.clone(),
-                };
-                let col_tip_theme = *t;
-                let is_resizing_col = matches!(
-                    &self.data.col_resizing,
-                    Some(ColResizeState {
-                        target: ColResizeTarget::Sql {
-                            col_idx
-                        },
-                        ..
-                    }) if *col_idx == ci
-                );
-                let row_h = t.sql_row_h();
+            .justify_center()
+            .text_size(t.fs_sm())
+            .text_color(t.text_3)
+            .child("#")
+            .into_any_element()];
+
+        if visible.leading_space > px(0.0) {
+            header_cells.push(
+                div()
+                    .w(visible.leading_space)
+                    .flex_shrink_0()
+                    .into_any_element(),
+            );
+        }
+
+        for column in visible.cells {
+            let ci = column.index;
+            let width = column.width;
+            let name = &result.columns[ci];
+            let col_type = result
+                .column_types
+                .get(ci)
+                .map(|s| s.as_str())
+                .filter(|s| !s.is_empty());
+            let col_tip = match col_type {
+                Some(ty) => format!("{name} ({ty})"),
+                None => name.clone(),
+            };
+            let col_tip_theme = *t;
+            let is_resizing_col = matches!(
+                &self.data.col_resizing,
+                Some(ColResizeState {
+                    target: ColResizeTarget::Sql {
+                        col_idx
+                    },
+                    ..
+                }) if *col_idx == ci
+            );
+            header_cells.push(
                 div()
                     .id(("sql-th", ci))
                     .relative()
                     .w(width)
-                    .h(row_h)
+                    .h(header_h)
                     .flex_shrink_0()
                     .px(px(10.0))
                     .border_r_1()
@@ -447,8 +482,10 @@ impl VeloDbApp {
                     .items_center()
                     .justify_between()
                     .gap(px(6.0))
+                    .hover(|s| s.bg(t.surface_2))
                     .text_size(t.fs_md())
                     .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_color(t.text_1)
                     .tooltip_show_delay(SIDEBAR_TOOLTIP_DELAY)
                     .tooltip(move |window, cx| {
                         build_sidebar_tooltip(col_tip.clone(), col_tip_theme, window, cx)
@@ -516,12 +553,17 @@ impl VeloDbApp {
                                     .hover(|s| s.bg(t.accent)),
                             ),
                     )
-            }))
+                    .into_any_element(),
+            );
+        }
+
+        div().flex().items_center().children(header_cells)
     }
 
     fn render_sql_row(
         &self,
         ss: &SqlTabState,
+        res: &crate::adapter::QueryResult,
         ri: usize,
         row: &[Option<String>],
         visible: VisibleColumns<'_>,
@@ -529,7 +571,116 @@ impl VeloDbApp {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let is_sel_row = ss.selected_row == Some(ri);
-        let row_h = t.sql_row_h();
+        let row_h = t.table_row_h(&self.data.settings.row_density);
+        let mut cells: Vec<AnyElement> = vec![div()
+            .w(px(ROW_NUMBER_WIDTH))
+            .h(row_h)
+            .flex_shrink_0()
+            .px(px(6.0))
+            .border_r_1()
+            .border_color(t.border)
+            .bg(t.surface_1)
+            .flex()
+            .items_center()
+            .justify_center()
+            .text_size(t.fs_sm())
+            .text_color(t.text_3)
+            .child((ri + 1).to_string())
+            .into_any_element()];
+
+        if visible.leading_space > px(0.0) {
+            cells.push(
+                div()
+                    .w(visible.leading_space)
+                    .flex_shrink_0()
+                    .into_any_element(),
+            );
+        }
+
+        for column in visible.cells.iter().take_while(|c| c.index < row.len()) {
+            let ci = column.index;
+            let cell = &row[ci];
+            let is_sel_cell = is_sel_row && ss.selected_col_idx == Some(ci);
+            let col_name = res.columns.get(ci).map(String::as_str).unwrap_or("");
+            let data_type = res.column_types.get(ci).map(String::as_str).unwrap_or("");
+            let cell_content = render_typed_cell_content(
+                col_name,
+                data_type,
+                cell.as_deref(),
+                &self.data.settings.null_label,
+                self.data.settings.thousand_sep,
+                t,
+            );
+            cells.push(
+                div()
+                    .id(("sql-cell", ri * 10_000 + ci))
+                    .relative()
+                    .w(column.width)
+                    .h(row_h)
+                    .flex_shrink_0()
+                    .px(px(10.0))
+                    .border_r_1()
+                    .border_color(t.border)
+                    .flex()
+                    .items_center()
+                    .text_size(t.fs_md())
+                    .overflow_hidden()
+                    .cursor_pointer()
+                    .text_color(if cell.is_none() { t.text_3 } else { t.text_1 })
+                    .on_click(cx.listener(
+                        move |this, ev: &gpui::ClickEvent, window, cx| {
+                            this.focus_handle.focus(window, cx);
+                            if let Some(ss) =
+                                this.active_tab_mut().and_then(|t| t.sql_state.as_mut())
+                            {
+                                ss.selected_row = Some(ri);
+                                ss.selected_col_idx = Some(ci);
+                                ss.refresh_col_summary();
+                            }
+                            if ev.click_count() >= 2 {
+                                this.data.drawer_open = true;
+                                this.data.drawer_tab = DrawerTab::Cell;
+                            }
+                            this.sync_inspector_for_active_cell(window, cx);
+                            cx.notify();
+                        },
+                    ))
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
+                            cx.stop_propagation();
+                            if let Some(ss) =
+                                this.active_tab_mut().and_then(|t| t.sql_state.as_mut())
+                            {
+                                ss.selected_row = Some(ri);
+                                ss.selected_col_idx = Some(ci);
+                                ss.refresh_col_summary();
+                            }
+                            this.data.sidebar_ctx_menu.open = false;
+                            this.data.tab_ctx_menu.open = false;
+                            this.data.ctx_menu.open = true;
+                            this.data.ctx_menu.is_sql = true;
+                            this.data.ctx_menu.x = ev.position.x.into();
+                            this.data.ctx_menu.y = ev.position.y.into();
+                            this.data.ctx_menu.row_idx = ri;
+                            this.data.ctx_menu.col_idx = ci;
+                            cx.notify();
+                        }),
+                    )
+                    .child(cell_content)
+                    .when(is_sel_cell, |d| {
+                        d.child(
+                            div()
+                                .absolute()
+                                .inset_0()
+                                .border_1()
+                                .border_color(t.accent),
+                        )
+                    })
+                    .into_any_element(),
+            );
+        }
+
         div()
             .h(row_h)
             .flex_shrink_0()
@@ -545,104 +696,7 @@ impl VeloDbApp {
             .border_b_1()
             .border_color(t.border)
             .hover(|s| s.bg(t.row_hover))
-            .pl(visible.leading_space)
-            .children(
-                visible
-                    .cells
-                    .iter()
-                    .take_while(|c| c.index < row.len())
-                    .map(|column| {
-                        let ci = column.index;
-                        let cell = &row[ci];
-                        let is_sel_cell = is_sel_row && ss.selected_col_idx == Some(ci);
-                        let display = cell
-                            .as_deref()
-                            .map(|s| compact_cell_preview(s, 120))
-                            .unwrap_or_else(|| self.data.settings.null_label.clone());
-                        div()
-                            .id(("sql-cell", ri * 10_000 + ci))
-                            .relative()
-                            .w(column.width)
-                            .h(row_h)
-                            .flex_shrink_0()
-                            .px(px(10.0))
-                            .border_r_1()
-                            .border_color(t.border)
-                            .flex()
-                            .items_center()
-                            .text_size(t.fs_md())
-                            .overflow_hidden()
-                            .cursor_pointer()
-                            .text_color(if cell.is_none() { t.text_3 } else { t.text_1 })
-                            .on_click(cx.listener(
-                                move |this, ev: &gpui::ClickEvent, window, cx| {
-                                    this.focus_handle.focus(window, cx);
-                                    if let Some(ss) =
-                                        this.active_tab_mut().and_then(|t| t.sql_state.as_mut())
-                                    {
-                                        ss.selected_row = Some(ri);
-                                        ss.selected_col_idx = Some(ci);
-                                        ss.refresh_col_summary();
-                                    }
-                                    if ev.click_count() >= 2 {
-                                        this.data.drawer_open = true;
-                                        this.data.drawer_tab = DrawerTab::Cell;
-                                    }
-                                    this.sync_inspector_for_active_cell(window, cx);
-                                    cx.notify();
-                                },
-                            ))
-                            .on_mouse_down(
-                                MouseButton::Right,
-                                cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
-                                    cx.stop_propagation();
-                                    if let Some(ss) =
-                                        this.active_tab_mut().and_then(|t| t.sql_state.as_mut())
-                                    {
-                                        ss.selected_row = Some(ri);
-                                        ss.selected_col_idx = Some(ci);
-                                        ss.refresh_col_summary();
-                                    }
-                                    this.data.sidebar_ctx_menu.open = false;
-                                    this.data.tab_ctx_menu.open = false;
-                                    this.data.ctx_menu.open = true;
-                                    this.data.ctx_menu.is_sql = true;
-                                    this.data.ctx_menu.x = ev.position.x.into();
-                                    this.data.ctx_menu.y = ev.position.y.into();
-                                    this.data.ctx_menu.row_idx = ri;
-                                    this.data.ctx_menu.col_idx = ci;
-                                    cx.notify();
-                                }),
-                            )
-                            .child(match cell {
-                                None => div()
-                                    .px(px(5.0))
-                                    .py(px(1.0))
-                                    .rounded(px(4.0))
-                                    .bg(t.surface_2)
-                                    .text_size(t.fs_xs())
-                                    .text_color(t.text_3)
-                                    .italic()
-                                    .child(self.data.settings.null_label.clone())
-                                    .into_any_element(),
-                                Some(_) => div()
-                                    .w_full()
-                                    .min_w_0()
-                                    .truncate()
-                                    .child(display)
-                                    .into_any_element(),
-                            })
-                            .when(is_sel_cell, |d| {
-                                d.child(
-                                    div()
-                                        .absolute()
-                                        .inset_0()
-                                        .border_1()
-                                        .border_color(t.accent),
-                                )
-                            })
-                    }),
-            )
+            .children(cells)
             .into_any_element()
     }
 
@@ -759,14 +813,15 @@ impl VeloDbApp {
                             .into_any_element()
                     } else {
                         let columns = Rc::new(GridColumns::new(
-                            px(0.0),
-                            (0..res.columns.len()).map(|ci| (ci, px(ss.column_width(ci)))),
+                            px(ROW_NUMBER_WIDTH),
+                            (0..res.columns.len()).map(|ci| (ci, px(ss.column_width_for(ci, res)))),
                         ));
                         let total_width = columns.width;
-                        let row_h = t.sql_row_h();
+                        let header_h = t.table_header_h();
+                        let row_h = t.table_row_h(&self.data.settings.row_density);
                         let theme = *t;
                         let header = self.grid_header(
-                            row_h,
+                            header_h,
                             t,
                             &columns,
                             &ss.horizontal_scroll,
@@ -793,6 +848,7 @@ impl VeloDbApp {
                                     .map(|ri| {
                                         this.render_sql_row(
                                             ss,
+                                            res,
                                             ri,
                                             &res.rows[ri],
                                             visible,

@@ -514,6 +514,7 @@ impl TabItem {
 #[derive(Clone, Debug)]
 pub struct NewConnForm {
     pub editing_id: Option<String>,
+    pub source_recent_dsn: Option<String>,
     pub return_to_manager: bool,
     pub driver: DbDriver,
     pub uri: String,
@@ -546,6 +547,7 @@ impl Default for NewConnForm {
     fn default() -> Self {
         Self {
             editing_id: None,
+            source_recent_dsn: None,
             return_to_manager: false,
             driver: DbDriver::Postgres,
             uri: String::new(),

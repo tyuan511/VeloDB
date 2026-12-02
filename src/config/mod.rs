@@ -348,6 +348,40 @@ pub fn upsert_recent_quick_connection(
     list.truncate(MAX_RECENT_QUICK_CONNECTIONS);
 }
 
+/// Synchronize `recent_quick_connections` when a connection is saved from the form.
+/// Matches by saved `id`, new DSN, previous saved DSN, or the source recent-quick DSN
+/// (when promoting a quick connection to a saved one), then deduplicates by `id` and DSN.
+pub fn sync_recent_quick_connections_on_save(
+    list: &mut Vec<RecentQuickConnection>,
+    saved: &ConnectionConfig,
+    prev_dsn: Option<&str>,
+    source_recent_dsn: Option<&str>,
+) -> bool {
+    let saved_dsn = saved.to_dsn();
+    let mut updated = false;
+    for item in list.iter_mut() {
+        let item_dsn = item.key();
+        if item.config.id == saved.id
+            || item_dsn == saved_dsn
+            || prev_dsn.is_some_and(|d| d == item_dsn)
+            || source_recent_dsn.is_some_and(|d| d == item_dsn)
+        {
+            item.config = saved.clone();
+            updated = true;
+        }
+    }
+    if updated {
+        let mut seen_ids = std::collections::HashSet::new();
+        let mut seen_dsns = std::collections::HashSet::new();
+        list.retain(|item| {
+            let id_new = seen_ids.insert(item.config.id.clone());
+            let dsn_new = seen_dsns.insert(item.key());
+            id_new && dsn_new
+        });
+    }
+    updated
+}
+
 pub fn load_recent_quick_connections() -> Vec<RecentQuickConnection> {
     let path = config_dir().join("recent_quick_connections.json");
     let mut list = if let Ok(s) = fs::read_to_string(&path) {
@@ -568,5 +602,38 @@ mod tests {
         upsert_recent_quick_connection(&mut list, again, t0 + chrono::Duration::seconds(999));
         assert_eq!(list.len(), MAX_RECENT_QUICK_CONNECTIONS);
         assert_eq!(list[0].config.database, "db_5");
+    }
+
+    #[test]
+    fn sync_recent_quick_on_save_updates_by_prev_and_source_dsn_without_dupes() {
+        let t0 = chrono::Utc::now();
+        let mut quick = ConnectionConfig::from_uri("postgresql://localhost:5432/old_db").unwrap();
+        quick.id = "quick-1".into();
+        let old_dsn = quick.to_dsn();
+
+        let mut list = vec![RecentQuickConnection {
+            config: quick,
+            connected_at: t0,
+        }];
+
+        // Case 1: Promoting a recent quick connection to a newly saved connection with edited DSN.
+        let mut saved = ConnectionConfig::from_uri("postgresql://localhost:5432/new_db").unwrap();
+        saved.id = "conn-100".into();
+        let changed = sync_recent_quick_connections_on_save(&mut list, &saved, None, Some(&old_dsn));
+        assert!(changed);
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].config.id, "conn-100");
+        assert_eq!(list[0].config.database, "new_db");
+
+        // Case 2: Editing a saved connection whose recent entry had a different id, changing DSN again.
+        list[0].config.id = "quick-legacy".into();
+        let prev_dsn = saved.to_dsn();
+        saved.database = "renamed_db".into();
+        let changed =
+            sync_recent_quick_connections_on_save(&mut list, &saved, Some(&prev_dsn), None);
+        assert!(changed);
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].config.id, "conn-100");
+        assert_eq!(list[0].config.database, "renamed_db");
     }
 }

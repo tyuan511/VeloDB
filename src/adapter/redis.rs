@@ -1,6 +1,5 @@
 use super::doc_common::{
-    build_doc_query_result, parse_doc_query_spec, parse_where_json, require_driver_uri,
-    single_group_objects,
+    parse_doc_query_spec, parse_where_json, require_driver_uri, single_group_objects,
 };
 use super::*;
 use ::redis as redis_rs;
@@ -190,31 +189,6 @@ impl RedisAdapter {
             entries.push((key_str, ktype, preview, ttl));
         }
         Ok(entries)
-    }
-
-    async fn scan_keys(
-        &self,
-        collection: &str,
-        filter: &Map<String, Value>,
-        sort_col: Option<&str>,
-        offset: usize,
-        limit: usize,
-    ) -> AdapterResult<Vec<String>> {
-        let entries = self
-            .scan_key_entries(collection, filter, sort_col, offset, limit)
-            .await?;
-        Ok(entries
-            .into_iter()
-            .map(|(key_str, ktype, preview, ttl)| {
-                json!({
-                    "key": key_str,
-                    "type": ktype,
-                    "value": preview,
-                    "ttl": ttl,
-                })
-                .to_string()
-            })
-            .collect())
     }
 
     fn validate_and_parse_command(
@@ -495,8 +469,8 @@ impl DatabaseAdapter for RedisAdapter {
             return self.run_transaction(cmds, read_only_override, start).await;
         }
         let spec = parse_doc_query_spec(sql)?;
-        let docs = self
-            .scan_keys(
+        let entries = self
+            .scan_key_entries(
                 &spec.collection,
                 &spec.filter,
                 spec.sort_col.as_deref(),
@@ -504,10 +478,30 @@ impl DatabaseAdapter for RedisAdapter {
                 spec.limit,
             )
             .await?;
-        Ok(build_doc_query_result(
-            docs,
-            start.elapsed().as_secs_f64() * 1000.0,
-        ))
+        let count = entries.len() as u64;
+        let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
+        let rows = entries
+            .into_iter()
+            .map(|(k, ty, preview, ttl)| vec![Some(k), Some(ty), Some(preview), Some(ttl.to_string())])
+            .collect();
+        Ok(QueryResult {
+            columns: vec![
+                "key".to_string(),
+                "type".to_string(),
+                "value".to_string(),
+                "ttl".to_string(),
+            ],
+            column_types: vec![
+                "REDIS_KEY".to_string(),
+                "REDIS_TYPE".to_string(),
+                "REDIS_VALUE".to_string(),
+                "REDIS_TTL".to_string(),
+            ],
+            rows,
+            affected_rows: count,
+            elapsed_ms,
+            message: format!("✓ 返回 {count} 条记录 ({elapsed_ms:.1} ms)"),
+        })
     }
 
     async fn explain_sql(&self, _: &str) -> AdapterResult<ExplainPlan> {

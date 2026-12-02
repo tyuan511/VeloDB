@@ -112,8 +112,8 @@ fn is_json_type(data_type: &str) -> bool {
         || dt.eq_ignore_ascii_case("array")
 }
 
-fn default_column_width(col: &crate::adapter::ColumnDef) -> f32 {
-    match col.data_type.as_str() {
+pub(super) fn default_column_width_for(col_name: &str, data_type: &str) -> f32 {
+    match data_type {
         "REDIS_KEY" => 260.0,
         "REDIS_TYPE" => 92.0,
         "REDIS_VALUE" => 360.0,
@@ -122,10 +122,14 @@ fn default_column_width(col: &crate::adapter::ColumnDef) -> f32 {
         "Date" => 195.0,
         "Boolean" => 92.0,
         "Number" => 115.0,
-        _ if is_json_type(&col.data_type) => 230.0,
-        _ if col.name == "email" => 200.0,
+        _ if is_json_type(data_type) => 230.0,
+        _ if col_name == "email" => 200.0,
         _ => 155.0,
     }
+}
+
+fn default_column_width(col: &crate::adapter::ColumnDef) -> f32 {
+    default_column_width_for(&col.name, &col.data_type)
 }
 
 pub(super) fn column_width(ts: &TableTabState, col: &crate::adapter::ColumnDef) -> f32 {
@@ -386,6 +390,126 @@ fn format_redis_ttl(raw: &str) -> String {
     let days = hours / 24;
     let rem_h = hours % 24;
     format!("{days}d {rem_h}h")
+}
+
+pub(super) fn render_typed_cell_content(
+    col_name: &str,
+    data_type: &str,
+    val: Option<&str>,
+    null_label: &str,
+    thousand_sep: bool,
+    t: &VeloTheme,
+) -> AnyElement {
+    match val {
+        None => div()
+            .px(px(5.0))
+            .py(px(1.0))
+            .rounded(px(4.0))
+            .bg(t.surface_2)
+            .text_size(t.fs_xs())
+            .text_color(t.text_3)
+            .italic()
+            .child(null_label.to_string())
+            .into_any_element(),
+        Some(s) if data_type == "REDIS_TYPE" => {
+            let (bg, fg) = match s {
+                "string" => (t.cyan_soft, t.cyan),
+                "hash" => (t.purple_soft, t.purple),
+                "list" => (t.amber_soft, t.amber),
+                "set" => (t.green_soft, t.green),
+                "zset" => (t.accent_soft, t.accent),
+                _ => (t.surface_2, t.text_2),
+            };
+            div()
+                .px(px(7.0))
+                .py(px(1.0))
+                .rounded(px(4.0))
+                .bg(bg)
+                .text_color(fg)
+                .text_size(t.fs_xs())
+                .font_weight(gpui::FontWeight::MEDIUM)
+                .child(s.to_string())
+                .into_any_element()
+        }
+        Some(s) if data_type == "REDIS_TTL" => {
+            let label = format_redis_ttl(s);
+            let is_perm = s.trim() == "-1";
+            div()
+                .w_full()
+                .flex()
+                .justify_end()
+                .text_size(t.fs_sm())
+                .text_color(if is_perm { t.text_3 } else { t.amber })
+                .child(label)
+                .into_any_element()
+        }
+        Some(s) if is_bool_type(data_type) => {
+            let is_true = matches!(s.trim().to_ascii_lowercase().as_str(), "true" | "t" | "1");
+            div()
+                .px(px(6.0))
+                .py(px(1.0))
+                .rounded(px(99.0))
+                .bg(if is_true { t.green_soft } else { t.surface_2 })
+                .text_color(if is_true { t.green } else { t.text_3 })
+                .text_size(t.fs_xs())
+                .font_weight(gpui::FontWeight::MEDIUM)
+                .child(if is_true { "true" } else { "false" })
+                .into_any_element()
+        }
+        Some(s) if is_json_type(data_type) => {
+            let preview = compact_cell_preview(s, 80);
+            div()
+                .max_w_full()
+                .min_w_0()
+                .px(px(6.0))
+                .py(px(2.0))
+                .rounded(px(4.0))
+                .bg(t.purple_soft)
+                .text_color(t.purple)
+                .text_size(t.fs_sm())
+                .truncate()
+                .child(preview)
+                .into_any_element()
+        }
+        Some(s) if col_name == "status" => {
+            let (bg, fg) = match s {
+                "active" | "paid" => (t.green_soft, t.green),
+                "pending" | "idle" => (t.amber_soft, t.amber),
+                _ => (t.red_soft, t.red),
+            };
+            div()
+                .max_w_full()
+                .min_w_0()
+                .px(px(7.0))
+                .py(px(1.0))
+                .rounded(px(99.0))
+                .bg(bg)
+                .text_color(fg)
+                .text_size(t.fs_sm())
+                .truncate()
+                .child(format!("● {}", compact_cell_preview(s, 40)))
+                .into_any_element()
+        }
+        Some(s) => {
+            let is_num = is_numeric_type(data_type);
+            let display = if thousand_sep && is_int_type(data_type) {
+                if let Ok(n) = s.parse::<i64>() {
+                    format_thousands(n)
+                } else {
+                    compact_cell_preview(s, 120)
+                }
+            } else {
+                compact_cell_preview(s, 120)
+            };
+            div()
+                .w_full()
+                .min_w_0()
+                .when(is_num, |d| d.flex().justify_end())
+                .truncate()
+                .child(display)
+                .into_any_element()
+        }
+    }
 }
 
 impl VeloDbApp {
@@ -1713,7 +1837,6 @@ impl VeloDbApp {
             let is_sel_cell = ts.selected_row == ri && ts.selected_col_idx == col_idx;
             let is_editing = ts.editing_cell == Some((ri, col_idx));
             let is_dirty = updated_columns.is_some_and(|cols| cols.contains(&col.name));
-            let is_jsonb = is_json_type(&col.data_type);
 
             let cell_content: AnyElement = if is_editing {
                 div()
@@ -1760,152 +1883,48 @@ impl VeloDbApp {
                             .child("✓"),
                     )
                     .into_any_element()
+            } else if let Some(s) = val.filter(|_| col.fk_table.is_some() && self.data.settings.show_fk_jump) {
+                let target = col.fk_table.clone().unwrap_or_default();
+                let fk_col = col.fk_column.clone().unwrap_or_else(|| "id".into());
+                div()
+                    .id(("fk-jump", ri * 100 + col_idx))
+                    .max_w_full()
+                    .min_w_0()
+                    .truncate()
+                    .text_color(t.cyan)
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        cx.stop_propagation();
+                        let Some(value) = this
+                            .active_tab()
+                            .and_then(|tab| tab.table_state.as_ref())
+                            .and_then(|ts| ts.rows.get(ri))
+                            .and_then(|row| row.get(col_idx))
+                            .and_then(Option::as_ref)
+                            .cloned()
+                        else {
+                            return;
+                        };
+                        let driver = this.active_driver();
+                        let where_expr = format!("{} = {}", driver.quote_ident(&fk_col), driver.sql_literal(&Some(value.clone())));
+                        let sch = this.data.current_schema.clone();
+                        this.open_table_tab(&sch, &target, Some(where_expr), window, cx);
+                        this.show_toast(
+                            format!("外键跳转 → {target} ({fk_col} = {value})"),
+                            cx,
+                        );
+                    }))
+                    .child(format!("{} ↗", compact_cell_preview(s, 80)))
+                    .into_any_element()
             } else {
-                match val {
-                    None => div()
-                        .px(px(5.0))
-                        .py(px(1.0))
-                        .rounded(px(4.0))
-                        .bg(t.surface_2)
-                        .text_size(t.fs_xs())
-                        .text_color(t.text_3)
-                        .italic()
-                        .child(self.data.settings.null_label.clone())
-                        .into_any_element(),
-                    Some(s) if col.data_type == "REDIS_TYPE" => {
-                        let (bg, fg) = match s.as_str() {
-                            "string" => (t.cyan_soft, t.cyan),
-                            "hash" => (t.purple_soft, t.purple),
-                            "list" => (t.amber_soft, t.amber),
-                            "set" => (t.green_soft, t.green),
-                            "zset" => (t.accent_soft, t.accent),
-                            _ => (t.surface_2, t.text_2),
-                        };
-                        div()
-                            .px(px(7.0))
-                            .py(px(1.0))
-                            .rounded(px(4.0))
-                            .bg(bg)
-                            .text_color(fg)
-                            .text_size(t.fs_xs())
-                            .font_weight(gpui::FontWeight::MEDIUM)
-                            .child(s.clone())
-                            .into_any_element()
-                    }
-                    Some(s) if col.data_type == "REDIS_TTL" => {
-                        let label = format_redis_ttl(s);
-                        let is_perm = s.trim() == "-1";
-                        div()
-                            .w_full()
-                            .flex()
-                            .justify_end()
-                            .text_size(t.fs_sm())
-                            .text_color(if is_perm { t.text_3 } else { t.amber })
-                            .child(label)
-                            .into_any_element()
-                    }
-                    Some(s) if is_bool_type(&col.data_type) => {
-                        let is_true = matches!(s.trim().to_ascii_lowercase().as_str(), "true" | "t" | "1");
-                        div()
-                            .px(px(6.0))
-                            .py(px(1.0))
-                            .rounded(px(99.0))
-                            .bg(if is_true { t.green_soft } else { t.surface_2 })
-                            .text_color(if is_true { t.green } else { t.text_3 })
-                            .text_size(t.fs_xs())
-                            .font_weight(gpui::FontWeight::MEDIUM)
-                            .child(if is_true { "true" } else { "false" })
-                            .into_any_element()
-                    }
-                    Some(s) if col.fk_table.is_some() && self.data.settings.show_fk_jump => {
-                        let target = col.fk_table.clone().unwrap_or_default();
-                        let fk_col = col.fk_column.clone().unwrap_or_else(|| "id".into());
-                        div()
-                            .id(("fk-jump", ri * 100 + col_idx))
-                            .max_w_full()
-                            .min_w_0()
-                            .truncate()
-                            .text_color(t.cyan)
-                            .cursor_pointer()
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                cx.stop_propagation();
-                                let Some(value) = this
-                                    .active_tab()
-                                    .and_then(|tab| tab.table_state.as_ref())
-                                    .and_then(|ts| ts.rows.get(ri))
-                                    .and_then(|row| row.get(col_idx))
-                                    .and_then(Option::as_ref)
-                                    .cloned()
-                                else {
-                                    return;
-                                };
-                                let driver = this.active_driver();
-                                let where_expr = format!("{} = {}", driver.quote_ident(&fk_col), driver.sql_literal(&Some(value.clone())));
-                                let sch = this.data.current_schema.clone();
-                                this.open_table_tab(&sch, &target, Some(where_expr), window, cx);
-                                this.show_toast(
-                                    format!("外键跳转 → {target} ({fk_col} = {value})"),
-                                    cx,
-                                );
-                            }))
-                            .child(format!("{} ↗", compact_cell_preview(s, 80)))
-                            .into_any_element()
-                    }
-                    Some(s) if is_jsonb => {
-                        let preview = compact_cell_preview(s, 80);
-                        div()
-                            .max_w_full()
-                            .min_w_0()
-                            .px(px(6.0))
-                            .py(px(2.0))
-                            .rounded(px(4.0))
-                            .bg(t.purple_soft)
-                            .text_color(t.purple)
-                            .text_size(t.fs_sm())
-                            .truncate()
-                            .child(preview)
-                            .into_any_element()
-                    }
-                    Some(s) if col.name == "status" => {
-                        let (bg, fg) = match s.as_str() {
-                            "active" | "paid" => (t.green_soft, t.green),
-                            "pending" | "idle" => (t.amber_soft, t.amber),
-                            _ => (t.red_soft, t.red),
-                        };
-                        div()
-                            .max_w_full()
-                            .min_w_0()
-                            .px(px(7.0))
-                            .py(px(1.0))
-                            .rounded(px(99.0))
-                            .bg(bg)
-                            .text_color(fg)
-                            .text_size(t.fs_sm())
-                            .truncate()
-                            .child(format!("● {}", compact_cell_preview(s, 40)))
-                            .into_any_element()
-                    }
-                    Some(s) => {
-                        let is_num = is_numeric_type(&col.data_type);
-                        let display = if self.data.settings.thousand_sep && is_int_type(&col.data_type)
-                        {
-                            if let Ok(n) = s.parse::<i64>() {
-                                format_thousands(n)
-                            } else {
-                                compact_cell_preview(s, 120)
-                            }
-                        } else {
-                            compact_cell_preview(s, 120)
-                        };
-                        div()
-                            .w_full()
-                            .min_w_0()
-                            .when(is_num, |d| d.flex().justify_end())
-                            .truncate()
-                            .child(display)
-                            .into_any_element()
-                    }
-                }
+                render_typed_cell_content(
+                    &col.name,
+                    &col.data_type,
+                    val.map(String::as_str),
+                    &self.data.settings.null_label,
+                    self.data.settings.thousand_sep,
+                    t,
+                )
             };
 
             cells.push(

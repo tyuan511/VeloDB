@@ -2117,6 +2117,7 @@ impl VeloDbApp {
                 .on_click(cx.listener(|this, _, _, cx| {
                     let return_to_manager = this.data.new_conn.return_to_manager;
                     this.data.new_conn.editing_id = None;
+                    this.data.new_conn.source_recent_dsn = None;
                     this.data.new_conn.return_to_manager = false;
                     this.data.open_dropdown = None;
                     this.data.active_modal = if return_to_manager {

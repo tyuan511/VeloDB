@@ -14,6 +14,7 @@ pub struct ClickHouseAdapter {
     username: String,
     password: String,
     database: String,
+    active_query_ids: std::sync::Mutex<std::collections::HashMap<i32, String>>,
 }
 
 impl ClickHouseAdapter {
@@ -53,6 +54,7 @@ impl ClickHouseAdapter {
             username,
             password,
             database,
+            active_query_ids: std::sync::Mutex::new(std::collections::HashMap::new()),
         })
     }
 
@@ -479,10 +481,171 @@ impl DatabaseAdapter for ClickHouseAdapter {
     }
 
     async fn get_server_metrics(&self) -> AdapterResult<ServerMetrics> {
-        Err(AdapterError::Query("ClickHouse 暂未提供会话监控".into()))
+        let start = Instant::now();
+        let (_, _, metric_rows) = self
+            .query_json(
+                "SELECT metric, toInt64(value) AS val FROM system.metrics WHERE metric IN ('Query', 'TCPConnection', 'HTTPConnection')",
+                Some("system"),
+                true,
+            )
+            .await?;
+        let rtt_ms = start.elapsed().as_secs_f64() * 1000.0;
+
+        let mut active_queries = 0_i64;
+        let mut tcp_conns = 0_i64;
+        let mut http_conns = 0_i64;
+        for row in metric_rows {
+            let name = row.first().and_then(|v| v.as_deref()).unwrap_or("");
+            let val = row
+                .get(1)
+                .and_then(|v| v.as_deref())
+                .and_then(|s| s.parse::<i64>().ok())
+                .unwrap_or(0);
+            match name {
+                "Query" => active_queries = val,
+                "TCPConnection" => tcp_conns = val,
+                "HTTPConnection" => http_conns = val,
+                _ => {}
+            }
+        }
+
+        let (_, _, event_rows) = self
+            .query_json(
+                "SELECT event, toInt64(value) AS val FROM system.events WHERE event IN ('Query', 'MarkCacheHits', 'MarkCacheMisses')",
+                Some("system"),
+                true,
+            )
+            .await
+            .unwrap_or_default();
+        let mut total_queries = 0_i64;
+        let mut mark_hits = 0_i64;
+        let mut mark_misses = 0_i64;
+        for row in event_rows {
+            let name = row.first().and_then(|v| v.as_deref()).unwrap_or("");
+            let val = row
+                .get(1)
+                .and_then(|v| v.as_deref())
+                .and_then(|s| s.parse::<i64>().ok())
+                .unwrap_or(0);
+            match name {
+                "Query" => total_queries = val,
+                "MarkCacheHits" => mark_hits = val,
+                "MarkCacheMisses" => mark_misses = val,
+                _ => {}
+            }
+        }
+        let cache_hit_ratio = if mark_hits + mark_misses > 0 {
+            (mark_hits as f64 / (mark_hits + mark_misses) as f64) * 100.0
+        } else {
+            100.0
+        };
+
+        let (_, _, proc_rows) = self
+            .query_json(
+                "SELECT query_id, user, toString(round(elapsed, 2)) AS dur, query FROM system.processes WHERE query_id != queryID() ORDER BY elapsed DESC LIMIT 50",
+                Some("system"),
+                true,
+            )
+            .await
+            .unwrap_or_default();
+        let mut sessions = Vec::with_capacity(proc_rows.len());
+        let mut id_map = std::collections::HashMap::new();
+        for row in proc_rows {
+            let qid = row.first().and_then(|v| v.clone()).unwrap_or_default();
+            let user = row.get(1).and_then(|v| v.clone()).unwrap_or_else(|| "default".into());
+            let dur = row.get(2).and_then(|v| v.clone()).unwrap_or_else(|| "0".into());
+            let query = row.get(3).and_then(|v| v.clone()).unwrap_or_default();
+            let mut hash: u32 = 2166136261;
+            for b in qid.as_bytes() {
+                hash ^= *b as u32;
+                hash = hash.wrapping_mul(16777619);
+            }
+            let mut pid = ((hash & 0x7fff_ffff) as i32).max(1);
+            while id_map.contains_key(&pid) {
+                pid = pid.wrapping_add(1).max(1);
+            }
+            id_map.insert(pid, qid);
+            sessions.push(SessionInfo {
+                pid,
+                username: user,
+                state: "active".to_string(),
+                duration: format!("{dur}s"),
+                query,
+            });
+        }
+        if let Ok(mut guard) = self.active_query_ids.lock() {
+            *guard = id_map;
+        }
+
+        let (_, _, part_rows) = self
+            .query_json(
+                "SELECT database, table, formatReadableSize(sum(bytes_on_disk)) AS total_size, formatReadableSize(sum(data_compressed_bytes)) AS data_size, formatReadableSize(sum(primary_key_bytes_in_memory)) AS index_size FROM system.parts WHERE active = 1 GROUP BY database, table ORDER BY sum(bytes_on_disk) DESC LIMIT 10",
+                Some("system"),
+                true,
+            )
+            .await
+            .unwrap_or_default();
+        let top_tables: Vec<TableStorageInfo> = part_rows
+            .into_iter()
+            .map(|row| TableStorageInfo {
+                schema: row.first().and_then(|v| v.clone()).unwrap_or_default(),
+                name: row.get(1).and_then(|v| v.clone()).unwrap_or_default(),
+                total_size: row.get(2).and_then(|v| v.clone()).unwrap_or_else(|| "-".into()),
+                data_size: row.get(3).and_then(|v| v.clone()).unwrap_or_else(|| "-".into()),
+                index_size: row.get(4).and_then(|v| v.clone()).unwrap_or_else(|| "-".into()),
+            })
+            .collect();
+
+        let (_, _, size_rows) = self
+            .query_json(
+                "SELECT formatReadableSize(sum(bytes_on_disk)) AS total_disk, formatReadableSize(sum(data_compressed_bytes)) AS total_data, formatReadableSize(sum(primary_key_bytes_in_memory)) AS total_pk FROM system.parts WHERE active = 1",
+                Some("system"),
+                true,
+            )
+            .await
+            .unwrap_or_default();
+        let (db_size, data_size, index_size) = size_rows
+            .first()
+            .map(|r| {
+                (
+                    r.first().and_then(|v| v.clone()).unwrap_or_else(|| "-".into()),
+                    r.get(1).and_then(|v| v.clone()).unwrap_or_else(|| "-".into()),
+                    r.get(2).and_then(|v| v.clone()).unwrap_or_else(|| "-".into()),
+                )
+            })
+            .unwrap_or_else(|| ("-".into(), "-".into(), "-".into()));
+
+        let total_conns = (tcp_conns + http_conns).max(sessions.len() as i64);
+        Ok(ServerMetrics {
+            active_connections: total_conns,
+            max_connections: 4096,
+            active_count: active_queries.max(sessions.len() as i64),
+            idle_count: (total_conns - active_queries).max(0),
+            waiting_count: 0,
+            cache_hit_ratio,
+            db_size,
+            data_size,
+            index_size,
+            tps: total_queries,
+            avg_latency_ms: rtt_ms,
+            sessions,
+            top_tables,
+        })
     }
 
-    async fn cancel_session(&self, _: i32, _: bool) -> AdapterResult<bool> {
-        Err(AdapterError::Query("ClickHouse 暂未提供会话管理".into()))
+    async fn cancel_session(&self, pid: i32, _terminate: bool) -> AdapterResult<bool> {
+        if self.config.read_only {
+            return Err(AdapterError::ReadOnlyViolation);
+        }
+        let query_id = self
+            .active_query_ids
+            .lock()
+            .ok()
+            .and_then(|m| m.get(&pid).cloned())
+            .ok_or_else(|| AdapterError::Query("未找到对应的活跃查询 ID，请刷新监控列表".into()))?;
+        let escaped = query_id.replace('\'', "''");
+        let sql = format!("KILL QUERY WHERE query_id = '{escaped}' SYNC");
+        self.send_query(&sql, Some("system"), false).await?;
+        Ok(true)
     }
 }

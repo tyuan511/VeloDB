@@ -7,6 +7,22 @@ use std::time::Instant;
 pub struct MySqlAdapter {
     config: ConnectionConfig,
     pool: Pool,
+    active_conn_ids: Arc<std::sync::Mutex<Vec<u32>>>,
+}
+
+struct MySqlCancelGuard {
+    conn_id: u32,
+    list: Arc<std::sync::Mutex<Vec<u32>>>,
+}
+
+impl Drop for MySqlCancelGuard {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.list.lock() {
+            if let Some(pos) = guard.iter().position(|&id| id == self.conn_id) {
+                guard.remove(pos);
+            }
+        }
+    }
 }
 
 impl MySqlAdapter {
@@ -44,7 +60,11 @@ impl MySqlAdapter {
         };
 
         let pool = Pool::new(builder);
-        Ok(Self { config, pool })
+        Ok(Self {
+            config,
+            pool,
+            active_conn_ids: Arc::new(std::sync::Mutex::new(Vec::new())),
+        })
     }
 
     async fn read_schemas(&self, conn: &mut mysql_async::Conn) -> AdapterResult<Vec<String>> {
@@ -89,20 +109,34 @@ pub fn sql_literal(val: &Option<String>) -> String {
     }
 }
 
+fn mysql_pk_where_clause(ch: &StagedChange) -> Option<String> {
+    let pairs = ch.pk_pairs();
+    if pairs.is_empty() || pairs.iter().any(|(_, v)| v.is_none()) {
+        return None;
+    }
+    Some(
+        pairs
+            .into_iter()
+            .map(|(col, val)| {
+                format!(
+                    "{} = {}",
+                    quote_ident(col),
+                    sql_literal(&val.map(str::to_string))
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(" AND "),
+    )
+}
+
 pub fn generate_mysql_staged_sql(changes: &[StagedChange]) -> String {
     let mut lines = vec!["START TRANSACTION;".to_string()];
     for ch in changes {
         let fq = format!("{}.{}", quote_ident(&ch.schema), quote_ident(&ch.table));
         match &ch.kind {
             StagedChangeKind::Update { col, new_val, .. } => {
-                let pk_cond = match &ch.pk_val {
-                    Some(v) => format!(
-                        "{} = {}",
-                        quote_ident(&ch.pk_col),
-                        sql_literal(&Some(v.clone()))
-                    ),
-                    None => "FALSE /* missing PK */".to_string(),
-                };
+                let pk_cond = mysql_pk_where_clause(ch)
+                    .unwrap_or_else(|| "FALSE /* missing PK */".to_string());
                 lines.push(format!(
                     "UPDATE {fq} SET {} = {} WHERE {pk_cond};",
                     quote_ident(col),
@@ -123,14 +157,8 @@ pub fn generate_mysql_staged_sql(changes: &[StagedChange]) -> String {
                 }
             }
             StagedChangeKind::Delete => {
-                let pk_cond = match &ch.pk_val {
-                    Some(v) => format!(
-                        "{} = {}",
-                        quote_ident(&ch.pk_col),
-                        sql_literal(&Some(v.clone()))
-                    ),
-                    None => "FALSE".to_string(),
-                };
+                let pk_cond = mysql_pk_where_clause(ch)
+                    .unwrap_or_else(|| "FALSE /* missing PK */".to_string());
                 lines.push(format!("DELETE FROM {fq} WHERE {pk_cond};"));
             }
         }
@@ -436,6 +464,14 @@ impl DatabaseAdapter for MySqlAdapter {
     async fn test_connection(&self) -> AdapterResult<ConnectionTestInfo> {
         let started = Instant::now();
         let mut conn = self.get_conn().await?;
+        let conn_id = conn.id();
+        if let Ok(mut list) = self.active_conn_ids.lock() {
+            list.push(conn_id);
+        }
+        let _cancel_guard = MySqlCancelGuard {
+            conn_id,
+            list: Arc::clone(&self.active_conn_ids),
+        };
         let ver: Option<String> = conn
             .query_first("SELECT VERSION()")
             .await
@@ -682,6 +718,14 @@ impl DatabaseAdapter for MySqlAdapter {
     ) -> AdapterResult<TablePage> {
         let started = Instant::now();
         let mut conn = self.get_conn().await?;
+        let conn_id = conn.id();
+        if let Ok(mut list) = self.active_conn_ids.lock() {
+            list.push(conn_id);
+        }
+        let _cancel_guard = MySqlCancelGuard {
+            conn_id,
+            list: Arc::clone(&self.active_conn_ids),
+        };
 
         let fq = format!(
             "{}.{}",
@@ -759,6 +803,14 @@ impl DatabaseAdapter for MySqlAdapter {
 
         let started = Instant::now();
         let mut conn = self.get_conn().await?;
+        let conn_id = conn.id();
+        if let Ok(mut list) = self.active_conn_ids.lock() {
+            list.push(conn_id);
+        }
+        let _cancel_guard = MySqlCancelGuard {
+            conn_id,
+            list: Arc::clone(&self.active_conn_ids),
+        };
 
         if enforce_ro {
             let mut opts = TxOpts::default();
@@ -813,15 +865,13 @@ impl DatabaseAdapter for MySqlAdapter {
             let fq = format!("{}.{}", quote_ident(&ch.schema), quote_ident(&ch.table));
             let stmt = match &ch.kind {
                 StagedChangeKind::Update { col, new_val, .. } => {
-                    let pk_val = ch.pk_val.as_ref().ok_or_else(|| {
+                    let pk_cond = mysql_pk_where_clause(ch).ok_or_else(|| {
                         AdapterError::Query("Missing primary key for UPDATE".into())
                     })?;
                     format!(
-                        "UPDATE {fq} SET {} = {} WHERE {} = {}",
+                        "UPDATE {fq} SET {} = {} WHERE {pk_cond}",
                         quote_ident(col),
                         sql_literal(new_val),
-                        quote_ident(&ch.pk_col),
-                        sql_literal(&Some(pk_val.clone()))
                     )
                 }
                 StagedChangeKind::Insert { values } => {
@@ -838,14 +888,10 @@ impl DatabaseAdapter for MySqlAdapter {
                     }
                 }
                 StagedChangeKind::Delete => {
-                    let pk_val = ch.pk_val.as_ref().ok_or_else(|| {
+                    let pk_cond = mysql_pk_where_clause(ch).ok_or_else(|| {
                         AdapterError::Query("Missing primary key for DELETE".into())
                     })?;
-                    format!(
-                        "DELETE FROM {fq} WHERE {} = {}",
-                        quote_ident(&ch.pk_col),
-                        sql_literal(&Some(pk_val.clone()))
-                    )
+                    format!("DELETE FROM {fq} WHERE {pk_cond}")
                 }
             };
 
@@ -1011,6 +1057,21 @@ impl DatabaseAdapter for MySqlAdapter {
             .map_err(|e| AdapterError::Query(e.to_string()))?;
         Ok(true)
     }
+
+    async fn cancel_active_queries(&self) -> AdapterResult<usize> {
+        let ids: Vec<u32> = self
+            .active_conn_ids
+            .lock()
+            .map(|list| list.clone())
+            .unwrap_or_default();
+        let mut count = 0usize;
+        for id in ids {
+            if self.cancel_session(id as i32, false).await.is_ok() {
+                count += 1;
+            }
+        }
+        Ok(count)
+    }
 }
 
 #[cfg(test)]
@@ -1051,7 +1112,7 @@ mod tests {
             assert!(structure.columns[0].is_pk);
             let change = StagedChange {
                 schema: schema.clone(), table: name.clone(), pk_col: "id".into(),
-                pk_val: None, row_idx: 0, kind: StagedChangeKind::Insert {
+                pk_val: None, extra_pk: Vec::new(), row_idx: 0, kind: StagedChangeKind::Insert {
                     values: BTreeMap::from([("id".into(), Some("1".into())), ("name".into(), Some("样例".into()))])
                 },
             };
@@ -1074,6 +1135,7 @@ mod tests {
             row_idx: 0,
             pk_col: "id".into(),
             pk_val: Some("101".into()),
+            extra_pk: Vec::new(),
             kind: StagedChangeKind::Update {
                 col: "status".into(),
                 old_val: Some("pending".into()),

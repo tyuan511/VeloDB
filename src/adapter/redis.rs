@@ -1,6 +1,6 @@
 use super::doc_common::{
-    build_doc_page, build_doc_query_result, json_document_structure, parse_doc_query_spec,
-    parse_where_json, require_driver_uri, single_group_objects,
+    build_doc_query_result, parse_doc_query_spec, parse_where_json, require_driver_uri,
+    single_group_objects,
 };
 use super::*;
 use ::redis as redis_rs;
@@ -14,6 +14,7 @@ pub struct RedisAdapter {
     config: ConnectionConfig,
     redis_url: String,
     conn: Mutex<Option<MultiplexedConnection>>,
+    client_id_map: std::sync::Mutex<std::collections::HashMap<i32, u64>>,
 }
 
 impl RedisAdapter {
@@ -41,6 +42,7 @@ impl RedisAdapter {
             config,
             redis_url,
             conn: Mutex::new(None),
+            client_id_map: std::sync::Mutex::new(std::collections::HashMap::new()),
         })
     }
 
@@ -59,14 +61,14 @@ impl RedisAdapter {
         Ok(conn)
     }
 
-    async fn scan_keys(
+    async fn scan_key_entries(
         &self,
         table: &str,
         where_map: &Map<String, Value>,
         sort: Option<&str>,
         offset: usize,
         limit: usize,
-    ) -> AdapterResult<Vec<String>> {
+    ) -> AdapterResult<Vec<(String, String, String, i64)>> {
         if table != "keys" || sort.is_some() {
             return Err(AdapterError::Query(
                 r#"键浏览支持 {"match":"prefix:*","type":"string"}"#.into(),
@@ -125,28 +127,101 @@ impl RedisAdapter {
             .await
             .map_err(|e| AdapterError::Query(format!("读取键属性失败: {e}")))?;
 
-        let mut docs = Vec::with_capacity(slice.len());
+        let mut types_and_ttls: Vec<(String, String, i64)> = Vec::with_capacity(slice.len());
         for (idx, key) in slice.iter().enumerate() {
             let key_str = String::from_utf8_lossy(key).into_owned();
             let ktype = attrs
                 .get(idx * 2)
                 .map(redis_value_to_json)
-                .unwrap_or(Value::String("unknown".into()));
+                .and_then(|v| v.as_str().map(str::to_string))
+                .unwrap_or_else(|| "unknown".into());
             let ttl = attrs
                 .get(idx * 2 + 1)
-                .map(redis_value_to_json)
-                .unwrap_or(Value::from(-1));
-            let obj = json!({
-                "key": key_str,
-                "type": ktype,
-                "ttl": ttl,
-            });
-            docs.push(obj.to_string());
+                .and_then(|v| match v {
+                    redis_rs::Value::Int(i) => Some(*i),
+                    _ => None,
+                })
+                .unwrap_or(-1);
+            types_and_ttls.push((key_str, ktype, ttl));
         }
-        Ok(docs)
+
+        // Second lightweight pipeline to fetch live value / cardinality preview
+        let mut preview_pipe = redis_rs::pipe();
+        for (idx, (_, ktype, _)) in types_and_ttls.iter().enumerate() {
+            let raw_key = &slice[idx];
+            match ktype.as_str() {
+                "string" => preview_pipe.cmd("GET").arg(raw_key),
+                "hash" => preview_pipe.cmd("HLEN").arg(raw_key),
+                "list" => preview_pipe.cmd("LLEN").arg(raw_key),
+                "set" => preview_pipe.cmd("SCARD").arg(raw_key),
+                "zset" => preview_pipe.cmd("ZCARD").arg(raw_key),
+                "stream" => preview_pipe.cmd("XLEN").arg(raw_key),
+                _ => preview_pipe.cmd("STRLEN").arg(raw_key),
+            };
+        }
+        let previews: Vec<redis_rs::Value> = preview_pipe
+            .query_async(&mut conn)
+            .await
+            .unwrap_or_default();
+
+        let mut entries = Vec::with_capacity(types_and_ttls.len());
+        for (idx, (key_str, ktype, ttl)) in types_and_ttls.into_iter().enumerate() {
+            let preview = match previews.get(idx) {
+                Some(redis_rs::Value::BulkString(bytes)) if ktype == "string" => {
+                    let s = String::from_utf8_lossy(bytes);
+                    let trimmed: String = s.chars().take(120).collect();
+                    if s.chars().count() > 120 {
+                        format!("{trimmed}…")
+                    } else {
+                        trimmed
+                    }
+                }
+                Some(redis_rs::Value::Int(n)) => match ktype.as_str() {
+                    "hash" => format!("{n} fields"),
+                    "list" => format!("{n} items"),
+                    "set" => format!("{n} members"),
+                    "zset" => format!("{n} entries"),
+                    "stream" => format!("{n} messages"),
+                    _ => format!("{n}"),
+                },
+                Some(v) => redis_value_to_json(v).to_string(),
+                None => String::new(),
+            };
+            entries.push((key_str, ktype, preview, ttl));
+        }
+        Ok(entries)
     }
 
-    async fn run_readonly_command(&self, argv: &[Value], start: Instant) -> AdapterResult<QueryResult> {
+    async fn scan_keys(
+        &self,
+        collection: &str,
+        filter: &Map<String, Value>,
+        sort_col: Option<&str>,
+        offset: usize,
+        limit: usize,
+    ) -> AdapterResult<Vec<String>> {
+        let entries = self
+            .scan_key_entries(collection, filter, sort_col, offset, limit)
+            .await?;
+        Ok(entries
+            .into_iter()
+            .map(|(key_str, ktype, preview, ttl)| {
+                json!({
+                    "key": key_str,
+                    "type": ktype,
+                    "value": preview,
+                    "ttl": ttl,
+                })
+                .to_string()
+            })
+            .collect())
+    }
+
+    fn validate_and_parse_command(
+        &self,
+        argv: &[Value],
+        read_only_override: bool,
+    ) -> AdapterResult<(String, Vec<String>)> {
         if argv.is_empty() {
             return Err(AdapterError::Query(r#"示例：{"command":["GET","key"]}"#.into()));
         }
@@ -155,6 +230,7 @@ impl RedisAdapter {
             match v {
                 Value::String(s) => args.push(s.clone()),
                 Value::Number(n) => args.push(n.to_string()),
+                Value::Bool(b) => args.push(b.to_string()),
                 _ => {
                     return Err(AdapterError::Query(
                         r#"示例：{"command":["GET","key"]}"#.into(),
@@ -163,14 +239,28 @@ impl RedisAdapter {
             }
         }
         let name = args[0].to_ascii_uppercase();
-        const ALLOWED: &[&str] = &[
+        const READ_ONLY_CMDS: &[&str] = &[
             "GET", "MGET", "TYPE", "TTL", "PTTL", "EXISTS", "STRLEN", "HGET", "HMGET", "HGETALL",
             "HSCAN", "LLEN", "LRANGE", "SCARD", "SMEMBERS", "SSCAN", "ZCARD", "ZRANGE", "SCAN",
             "XLEN", "XRANGE", "DBSIZE", "PING", "INFO",
         ];
-        if !ALLOWED.contains(&name.as_str()) {
-            return Err(AdapterError::Query("此工作台仅提供只读 Redis 命令".into()));
+        let enforce_ro = self.config.read_only || read_only_override;
+        if enforce_ro && !READ_ONLY_CMDS.contains(&name.as_str()) {
+            return Err(AdapterError::ReadOnlyViolation);
         }
+        if matches!(name.as_str(), "SHUTDOWN" | "DEBUG" | "SLAVEOF" | "REPLICAOF") {
+            return Err(AdapterError::Query(format!("已阻止危险管理命令 {name}")));
+        }
+        Ok((name, args))
+    }
+
+    async fn run_command(
+        &self,
+        argv: &[Value],
+        read_only_override: bool,
+        start: Instant,
+    ) -> AdapterResult<QueryResult> {
+        let (name, args) = self.validate_and_parse_command(argv, read_only_override)?;
         let mut conn = self.get_conn().await?;
         let mut cmd = redis_rs::cmd(&name);
         for arg in &args[1..] {
@@ -189,6 +279,49 @@ impl RedisAdapter {
             affected_rows: 1,
             elapsed_ms,
             message: format!("✓ 命令 {name} 执行完成 ({elapsed_ms:.1} ms)"),
+        })
+    }
+
+    async fn run_transaction(
+        &self,
+        commands: &[Value],
+        read_only_override: bool,
+        start: Instant,
+    ) -> AdapterResult<QueryResult> {
+        if commands.is_empty() {
+            return Err(AdapterError::Query("命令列表不能为空".into()));
+        }
+        let mut parsed = Vec::with_capacity(commands.len());
+        for item in commands {
+            let argv = item
+                .as_array()
+                .ok_or_else(|| AdapterError::Query("commands 数组中每项必须是命令数组".into()))?;
+            parsed.push(self.validate_and_parse_command(argv, read_only_override)?);
+        }
+        let mut conn = self.get_conn().await?;
+        let mut pipe = redis_rs::pipe();
+        pipe.atomic();
+        for (name, args) in &parsed {
+            let mut cmd = redis_rs::cmd(name);
+            for arg in &args[1..] {
+                cmd.arg(arg);
+            }
+            pipe.add_command(cmd);
+        }
+        let results: Vec<redis_rs::Value> = pipe
+            .query_async(&mut conn)
+            .await
+            .map_err(|e| AdapterError::Query(format!("事务执行失败: {e}")))?;
+        let rendered = Value::Array(results.iter().map(redis_value_to_json).collect()).to_string();
+        let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
+        let count = parsed.len() as u64;
+        Ok(QueryResult {
+            columns: vec!["result".to_string()],
+            column_types: vec!["JSON".to_string()],
+            rows: vec![vec![Some(rendered)]],
+            affected_rows: count,
+            elapsed_ms,
+            message: format!("✓ 事务 {count} 条命令执行完成 ({elapsed_ms:.1} ms)"),
         })
     }
 }
@@ -285,7 +418,31 @@ impl DatabaseAdapter for RedisAdapter {
     }
 
     async fn get_table_structure(&self, _schema: &str, table: &str) -> AdapterResult<TableStructure> {
-        Ok(json_document_structure(&self.config.database, table))
+        let col = |name: &str, data_type: &str, is_pk: bool| ColumnDef {
+            name: name.to_string(),
+            data_type: data_type.to_string(),
+            is_pk,
+            fk_table: None,
+            fk_column: None,
+            nullable: false,
+            default_expr: None,
+            comment: None,
+            enum_values: Vec::new(),
+        };
+        Ok(TableStructure {
+            schema: self.config.database.clone(),
+            table: table.to_string(),
+            columns: vec![
+                col("key", "REDIS_KEY", true),
+                col("type", "REDIS_TYPE", false),
+                col("value", "REDIS_VALUE", false),
+                col("ttl", "REDIS_TTL", false),
+            ]
+            .into(),
+            indexes: Vec::new(),
+            constraints: Vec::new(),
+            ddl: String::new(),
+        })
     }
 
     async fn query_table_page(
@@ -294,9 +451,17 @@ impl DatabaseAdapter for RedisAdapter {
         _: &[ColumnDef],
     ) -> AdapterResult<TablePage> {
         let start = Instant::now();
-        let where_map = parse_where_json(query.where_clause.as_deref())?;
-        let docs = self
-            .scan_keys(
+        let where_map = match query.where_clause.as_deref().map(str::trim) {
+            None | Some("") => Map::new(),
+            Some(raw) if raw.starts_with('{') => parse_where_json(Some(raw))?,
+            Some(pattern) => {
+                let mut m = Map::new();
+                m.insert("match".to_string(), Value::String(pattern.to_string()));
+                m
+            }
+        };
+        let mut entries = self
+            .scan_key_entries(
                 &query.table,
                 &where_map,
                 query.sort_col.as_deref(),
@@ -304,20 +469,30 @@ impl DatabaseAdapter for RedisAdapter {
                 query.limit.saturating_add(1),
             )
             .await?;
-        Ok(build_doc_page(
-            docs,
-            query.limit,
-            query.offset,
-            start.elapsed().as_secs_f64() * 1000.0,
-        ))
+        let has_more = entries.len() > query.limit;
+        entries.truncate(query.limit);
+        let total_estimate = (query.offset + entries.len() + usize::from(has_more)) as i64;
+        let rows = entries
+            .into_iter()
+            .map(|(k, ty, preview, ttl)| vec![Some(k), Some(ty), Some(preview), Some(ttl.to_string())])
+            .collect();
+        Ok(TablePage {
+            rows,
+            has_more,
+            total_estimate,
+            elapsed_ms: start.elapsed().as_secs_f64() * 1000.0,
+        })
     }
 
-    async fn execute_sql(&self, sql: &str, _: bool) -> AdapterResult<QueryResult> {
+    async fn execute_sql(&self, sql: &str, read_only_override: bool) -> AdapterResult<QueryResult> {
         let start = Instant::now();
         let val: Value = serde_json::from_str(sql)
             .map_err(|e| AdapterError::Query(format!("JSON 解析失败：{e}")))?;
         if let Some(cmd) = val.get("command").and_then(Value::as_array) {
-            return self.run_readonly_command(cmd, start).await;
+            return self.run_command(cmd, read_only_override, start).await;
+        }
+        if let Some(cmds) = val.get("commands").and_then(Value::as_array) {
+            return self.run_transaction(cmds, read_only_override, start).await;
         }
         let spec = parse_doc_query_spec(sql)?;
         let docs = self
@@ -344,10 +519,192 @@ impl DatabaseAdapter for RedisAdapter {
     }
 
     async fn get_server_metrics(&self) -> AdapterResult<ServerMetrics> {
-        Err(AdapterError::Query("此驱动未提供会话监控".into()))
+        let start = Instant::now();
+        let mut conn = self.get_conn().await?;
+        let info_text: String = redis_rs::cmd("INFO")
+            .query_async(&mut conn)
+            .await
+            .map_err(|e| AdapterError::Query(format!("获取 Redis INFO 失败: {e}")))?;
+        let rtt_ms = start.elapsed().as_secs_f64() * 1000.0;
+        let clients_text: String = redis_rs::cmd("CLIENT")
+            .arg("LIST")
+            .query_async(&mut conn)
+            .await
+            .unwrap_or_default();
+        let (metrics, id_map) = parse_redis_metrics(&info_text, &clients_text, rtt_ms);
+        if let Ok(mut guard) = self.client_id_map.lock() {
+            *guard = id_map;
+        }
+        Ok(metrics)
     }
 
-    async fn cancel_session(&self, _: i32, _: bool) -> AdapterResult<bool> {
-        Err(AdapterError::Query("此驱动未提供会话管理".into()))
+    async fn cancel_session(&self, pid: i32, _: bool) -> AdapterResult<bool> {
+        if self.config.read_only {
+            return Err(AdapterError::ReadOnlyViolation);
+        }
+        let real_id: u64 = self
+            .client_id_map
+            .lock()
+            .ok()
+            .and_then(|m| m.get(&pid).copied())
+            .unwrap_or(pid.max(0) as u64);
+        let mut conn = self.get_conn().await?;
+        let killed: i64 = redis_rs::cmd("CLIENT")
+            .arg("KILL")
+            .arg("ID")
+            .arg(real_id)
+            .query_async(&mut conn)
+            .await
+            .map_err(|e| AdapterError::Query(format!("终止客户端连接失败: {e}")))?;
+        Ok(killed > 0)
+    }
+}
+
+fn parse_redis_metrics(
+    info_text: &str,
+    clients_text: &str,
+    rtt_ms: f64,
+) -> (ServerMetrics, std::collections::HashMap<i32, u64>) {
+    let mut kv = std::collections::HashMap::<&str, &str>::new();
+    let mut top_tables = Vec::new();
+    for line in info_text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if let Some((k, v)) = line.split_once(':') {
+            kv.insert(k, v);
+            if k.starts_with("db")
+                && !k[2..].is_empty()
+                && k[2..].chars().all(|c| c.is_ascii_digit())
+            {
+                top_tables.push(TableStorageInfo {
+                    schema: "keyspace".to_string(),
+                    name: k.to_string(),
+                    total_size: v.to_string(),
+                    data_size: "-".to_string(),
+                    index_size: "-".to_string(),
+                });
+            }
+        }
+    }
+
+    let get_i64 = |key: &str| -> i64 {
+        kv.get(key)
+            .and_then(|s| s.parse::<i64>().ok())
+            .unwrap_or(0)
+    };
+    let connected_clients = get_i64("connected_clients");
+    let raw_max = get_i64("maxclients");
+    let maxclients = if raw_max > 0 { raw_max } else { 10_000 };
+    let hits = get_i64("keyspace_hits");
+    let misses = get_i64("keyspace_misses");
+    let cache_hit_ratio = if hits + misses > 0 {
+        (hits as f64 / (hits + misses) as f64) * 100.0
+    } else {
+        100.0
+    };
+    let ops_per_sec = get_i64("instantaneous_ops_per_sec");
+    let used_memory = kv
+        .get("used_memory_human")
+        .copied()
+        .unwrap_or("-")
+        .to_string();
+
+    let mut sessions = Vec::new();
+    let mut id_map = std::collections::HashMap::new();
+    let mut active_count = 0_i64;
+    let mut idle_count = 0_i64;
+    for (idx, line) in clients_text.lines().enumerate() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let mut raw_id = 0_u64;
+        let mut addr = String::new();
+        let mut name = String::new();
+        let mut age = "0".to_string();
+        let mut idle = "0".to_string();
+        let mut cmd = String::new();
+        for part in line.split_whitespace() {
+            if let Some((k, v)) = part.split_once('=') {
+                match k {
+                    "id" => raw_id = v.parse().unwrap_or(0),
+                    "addr" => addr = v.to_string(),
+                    "name" => name = v.to_string(),
+                    "age" => age = v.to_string(),
+                    "idle" => idle = v.to_string(),
+                    "cmd" => cmd = v.to_string(),
+                    _ => {}
+                }
+            }
+        }
+        let display_pid = i32::try_from(raw_id)
+            .ok()
+            .filter(|&p| p > 0 && !id_map.contains_key(&p))
+            .unwrap_or_else(|| {
+                let mut candidate = ((raw_id % (i32::MAX as u64 - 1)) as i32).max(1);
+                while id_map.contains_key(&candidate) {
+                    candidate = candidate.saturating_add(1).max((idx + 1) as i32);
+                }
+                candidate
+            });
+        id_map.insert(display_pid, raw_id);
+        let is_idle = idle != "0" || cmd.eq_ignore_ascii_case("NULL");
+        if is_idle {
+            idle_count += 1;
+        } else {
+            active_count += 1;
+        }
+        sessions.push(SessionInfo {
+            pid: display_pid,
+            username: if name.is_empty() { addr } else { format!("{name} ({addr})") },
+            state: if is_idle { "idle".into() } else { "active".into() },
+            duration: format!("{age}s"),
+            query: if cmd.is_empty() { "-".into() } else { cmd },
+        });
+    }
+
+    (
+        ServerMetrics {
+            active_connections: connected_clients,
+            max_connections: maxclients,
+            active_count,
+            idle_count,
+            waiting_count: get_i64("blocked_clients"),
+            cache_hit_ratio,
+            db_size: used_memory,
+            data_size: "-".into(),
+            index_size: "-".into(),
+            tps: ops_per_sec,
+            avg_latency_ms: rtt_ms,
+            sessions,
+            top_tables,
+        },
+        id_map,
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_redis_info_and_client_list_metrics() {
+        let info = "# Clients\nconnected_clients:12\nmaxclients:2000\nblocked_clients:1\n# Memory\nused_memory_human:42.50M\n# Stats\ninstantaneous_ops_per_sec:340\nkeyspace_hits:900\nkeyspace_misses:100\n# Keyspace\ndb:ignored\ndb0:keys=120,expires=10,avg_ttl=5000\n";
+        let clients = "id=15 addr=127.0.0.1:52001 name=api age=120 idle=0 cmd=get\nid=5000000000 addr=127.0.0.1:52002 name= age=30 idle=5 cmd=ping\n";
+        let (metrics, id_map) = parse_redis_metrics(info, clients, 1.8);
+        assert_eq!(metrics.active_connections, 12);
+        assert_eq!(metrics.max_connections, 2000);
+        assert_eq!(metrics.tps, 340);
+        assert_eq!(metrics.db_size, "42.50M");
+        assert!((metrics.cache_hit_ratio - 90.0).abs() < 0.01);
+        assert_eq!(metrics.sessions.len(), 2);
+        assert_eq!(metrics.sessions[0].pid, 15);
+        assert_eq!(id_map.get(&metrics.sessions[1].pid), Some(&5_000_000_000));
+        assert_eq!(metrics.sessions[0].state, "active");
+        assert_eq!(metrics.sessions[1].state, "idle");
+        assert_eq!(metrics.top_tables.len(), 1);
+        assert_eq!(metrics.top_tables[0].name, "db0");
     }
 }

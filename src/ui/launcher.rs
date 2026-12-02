@@ -3627,6 +3627,7 @@ mod tests {
             ssl_mode: SslMode::Prefer,
             ssh: None,
             read_only: false,
+            mcp_allowed: true,
             group: group.map(str::to_string),
             pinned,
         }

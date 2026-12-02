@@ -1,12 +1,12 @@
 use crate::adapter::postgres::format_sql;
 use crate::ui::app::VeloDbApp;
+use crate::ui::code_editor::{render_code_editor_box, CodeEditorBoxOptions};
 use crate::ui::icons::hgi;
 use crate::ui::state::{StructTab, TableSubview, TableTabState};
 use crate::ui::theme::VeloTheme;
 use gpui::{
     div, prelude::*, px, AnyElement, Context, InteractiveElement, ParentElement, Styled,
 };
-use gpui_component::input::Editor;
 use gpui_component::scroll::ScrollableElement;
 
 /// Split SQL text into top-level statements separated by `;`, ignoring semicolons
@@ -516,6 +516,8 @@ impl VeloDbApp {
             .structure
             .as_ref()
             .is_some_and(|s| !s.ddl.is_empty());
+        let can_alter = self.active_driver().supports_ddl()
+            && !self.data.active_conn.as_ref().is_some_and(|c| c.read_only);
         let target_full_table = if ts.schema.is_empty() {
             ts.table.clone()
         } else {
@@ -571,7 +573,8 @@ impl VeloDbApp {
                         .child(div().w(px(150.0)).flex_shrink_0().child("数据类型"))
                         .child(div().w(px(80.0)).flex_shrink_0().child("可空"))
                         .child(div().w(px(180.0)).flex_shrink_0().child("默认值"))
-                        .child(div().flex_1().min_w_0().child("备注")),
+                        .child(div().flex_1().min_w_0().child("备注"))
+                        .when(can_alter, |d| d.child(div().w(px(88.0)).flex_shrink_0())),
                 )
                 .child(
                     div()
@@ -579,9 +582,14 @@ impl VeloDbApp {
                         .overflow_y_scrollbar()
                         .flex()
                         .flex_col()
-                        .children(st.columns.iter().map(|c| {
+                        .children(st.columns.iter().enumerate().map(|(ci, c)| {
                             let is_pk = c.is_pk;
                             let is_fk = c.fk_table.is_some();
+                            let col_name = c.name.clone();
+                            let col_type = c.data_type.clone();
+                            let col_nullable = c.nullable;
+                            let col_default = c.default_expr.clone().unwrap_or_default();
+                            let drop_col_name = col_name.clone();
                             div()
                                 .flex()
                                 .items_center()
@@ -664,6 +672,68 @@ impl VeloDbApp {
                                         .text_color(t.text_3)
                                         .child(c.comment.clone().unwrap_or_default()),
                                 )
+                                .when(can_alter, |row| {
+                                    row.child(
+                                        div()
+                                            .w(px(88.0))
+                                            .flex_shrink_0()
+                                            .flex()
+                                            .items_center()
+                                            .justify_end()
+                                            .gap(px(4.0))
+                                            .child(
+                                                div()
+                                                    .id(("struct-edit-col", ci))
+                                                    .px(px(6.0))
+                                                    .py(px(2.0))
+                                                    .rounded(px(4.0))
+                                                    .bg(t.surface_2)
+                                                    .text_size(t.fs_xs())
+                                                    .text_color(t.text_2)
+                                                    .cursor_pointer()
+                                                    .hover(|s| s.bg(t.surface_3).text_color(t.text_1))
+                                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                                        this.open_alter_structure_modal(
+                                                            crate::ui::state::AlterStructureMode::ModifyColumn {
+                                                                original_name: col_name.clone(),
+                                                            },
+                                                            Some((
+                                                                col_name.clone(),
+                                                                col_type.clone(),
+                                                                col_nullable,
+                                                                col_default.clone(),
+                                                            )),
+                                                            window,
+                                                            cx,
+                                                        );
+                                                    }))
+                                                    .child("改"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id(("struct-drop-col", ci))
+                                                    .px(px(6.0))
+                                                    .py(px(2.0))
+                                                    .rounded(px(4.0))
+                                                    .bg(t.surface_2)
+                                                    .text_size(t.fs_xs())
+                                                    .text_color(t.red)
+                                                    .cursor_pointer()
+                                                    .hover(|s| s.bg(t.red_soft))
+                                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                                        this.open_alter_structure_modal(
+                                                            crate::ui::state::AlterStructureMode::DropColumn {
+                                                                column_name: drop_col_name.clone(),
+                                                            },
+                                                            None,
+                                                            window,
+                                                            cx,
+                                                        );
+                                                    }))
+                                                    .child("删"),
+                                            ),
+                                    )
+                                })
                         })),
                 )
                 .into_any_element(),
@@ -690,7 +760,8 @@ impl VeloDbApp {
                         .child(div().w(px(90.0)).flex_shrink_0().child("类型"))
                         .child(div().w(px(70.0)).flex_shrink_0().child("唯一"))
                         .child(div().w(px(90.0)).flex_shrink_0().child("体积"))
-                        .child(div().flex_1().min_w_0().child("扫描次数")),
+                        .child(div().flex_1().min_w_0().child("扫描次数"))
+                        .when(can_alter, |d| d.child(div().w(px(52.0)).flex_shrink_0())),
                 )
                 .child(
                     div()
@@ -698,7 +769,9 @@ impl VeloDbApp {
                         .overflow_y_scrollbar()
                         .flex()
                         .flex_col()
-                        .children(st.indexes.iter().map(|x| {
+                        .children(st.indexes.iter().enumerate().map(|(ii, x)| {
+                            let idx_name = x.name.clone();
+                            let can_drop_idx = can_alter && !idx_name.eq_ignore_ascii_case("PRIMARY");
                             div()
                                 .flex()
                                 .items_center()
@@ -740,6 +813,40 @@ impl VeloDbApp {
                                 )
                                 .child(div().w(px(90.0)).flex_shrink_0().child(x.size.clone()))
                                 .child(div().flex_1().min_w_0().text_color(t.green).child(x.scans.clone()))
+                                .when(can_alter, |row| {
+                                    row.child(
+                                        div()
+                                            .w(px(52.0))
+                                            .flex_shrink_0()
+                                            .flex()
+                                            .justify_end()
+                                            .when(can_drop_idx, |cell| {
+                                                cell.child(
+                                                    div()
+                                                        .id(("struct-drop-idx", ii))
+                                                        .px(px(6.0))
+                                                        .py(px(2.0))
+                                                        .rounded(px(4.0))
+                                                        .bg(t.surface_2)
+                                                        .text_size(t.fs_xs())
+                                                        .text_color(t.red)
+                                                        .cursor_pointer()
+                                                        .hover(|s| s.bg(t.red_soft))
+                                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                                            this.open_alter_structure_modal(
+                                                                crate::ui::state::AlterStructureMode::DropIndex {
+                                                                    index_name: idx_name.clone(),
+                                                                },
+                                                                None,
+                                                                window,
+                                                                cx,
+                                                            );
+                                                        }))
+                                                        .child("删"),
+                                                )
+                                            }),
+                                    )
+                                })
                         })),
                 )
                 .into_any_element(),
@@ -812,23 +919,13 @@ impl VeloDbApp {
                 .flex_1()
                 .min_h_0()
                 .p(px(12.0))
-                .child(
-                    div()
-                        .size_full()
-                        .rounded(px(8.0))
+                .child(render_code_editor_box(
+                    &ts.ddl_editor,
+                    CodeEditorBoxOptions::from_theme(t)
                         .bg(t.panel_bg)
-                        .border_1()
-                        .border_color(t.border)
-                        .overflow_hidden()
-                        .child(
-                            Editor::new(&ts.ddl_editor)
-                                .h_full()
-                                .appearance(false)
-                                .bordered(false)
-                                .readonly(true)
-                                .text_size(t.fs_md()),
-                        ),
-                )
+                        .radius(px(8.0))
+                        .readonly(true),
+                ))
                 .into_any_element(),
 
             (None, _) => div()
@@ -970,30 +1067,68 @@ impl VeloDbApp {
                                         .child("复制 DDL"),
                                 )
                             })
-                            .child(
-                                div()
-                                    .id("add-col-draft-btn")
-                                    .h(px(28.0))
-                                    .px(px(10.0))
-                                    .rounded(px(6.0))
-                                    .bg(t.accent)
-                                    .text_color(gpui::white())
-                                    .text_size(t.fs_md())
-                                    .font_weight(gpui::FontWeight::MEDIUM)
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(5.0))
-                                    .cursor_pointer()
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        let draft = format!(
-                                            "ALTER TABLE {target_full_table} ADD COLUMN new_column VARCHAR(255);"
-                                        );
-                                        this.add_sql_tab_with_sql(draft, window, cx);
-                                        this.show_toast("已在 SQL 标签页打开 ALTER TABLE 草稿", cx);
-                                    }))
-                                    .child(hgi("plus", 13.0, gpui::white()))
-                                    .child("新增字段"),
-                            ),
+                            .when(s_tab == StructTab::Indexes && can_alter && self.active_driver() != crate::adapter::DbDriver::Clickhouse, |d| {
+                                d.child(
+                                    div()
+                                        .id("create-index-btn")
+                                        .h(px(28.0))
+                                        .px(px(10.0))
+                                        .rounded(px(6.0))
+                                        .bg(t.accent)
+                                        .text_color(gpui::white())
+                                        .text_size(t.fs_md())
+                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(5.0))
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.open_alter_structure_modal(
+                                                crate::ui::state::AlterStructureMode::CreateIndex,
+                                                None,
+                                                window,
+                                                cx,
+                                            );
+                                        }))
+                                        .child(hgi("plus", 13.0, gpui::white()))
+                                        .child("新建索引"),
+                                )
+                            })
+                            .when(s_tab != StructTab::Indexes, |d| {
+                                d.child(
+                                    div()
+                                        .id("add-col-draft-btn")
+                                        .h(px(28.0))
+                                        .px(px(10.0))
+                                        .rounded(px(6.0))
+                                        .bg(t.accent)
+                                        .text_color(gpui::white())
+                                        .text_size(t.fs_md())
+                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(5.0))
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            if can_alter {
+                                                this.open_alter_structure_modal(
+                                                    crate::ui::state::AlterStructureMode::AddColumn,
+                                                    None,
+                                                    window,
+                                                    cx,
+                                                );
+                                            } else {
+                                                let draft = format!(
+                                                    "ALTER TABLE {target_full_table} ADD COLUMN new_column VARCHAR(255);"
+                                                );
+                                                this.add_sql_tab_with_sql(draft, window, cx);
+                                                this.show_toast("已在 SQL 标签页打开 ALTER TABLE 草稿", cx);
+                                            }
+                                        }))
+                                        .child(hgi("plus", 13.0, gpui::white()))
+                                        .child("新增字段"),
+                                )
+                            }),
                     ),
             )
             .child(body)

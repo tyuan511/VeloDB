@@ -265,13 +265,138 @@ fn word_at_offset(text: &Rope, offset: usize) -> Option<String> {
     (before + after > 0).then(|| text.slice(offset - before..offset + after).to_string())
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SqlClauseContext {
+    FromOrJoin,
+    OnClause,
+    ColumnExpr,
+    Other,
+}
+
+fn strip_ident_quotes(s: &str) -> String {
+    s.trim_matches(|c| matches!(c, '`' | '"' | '[' | ']'))
+        .to_ascii_lowercase()
+}
+
+fn is_clause_stopper(word_upper: &str) -> bool {
+    matches!(
+        word_upper,
+        "WHERE"
+            | "ON"
+            | "SET"
+            | "JOIN"
+            | "INNER"
+            | "LEFT"
+            | "RIGHT"
+            | "FULL"
+            | "OUTER"
+            | "CROSS"
+            | "ORDER"
+            | "GROUP"
+            | "HAVING"
+            | "LIMIT"
+            | "OFFSET"
+            | "UNION"
+            | "EXCEPT"
+            | "INTERSECT"
+            | "VALUES"
+            | "SELECT"
+            | "FROM"
+            | "AND"
+            | "OR"
+            | "USING"
+            | "WINDOW"
+            | "RETURNING"
+    )
+}
+
+/// Extracts `(alias_to_table, referenced_tables)` from a SQL query.
+fn extract_sql_aliases(sql: &str) -> (HashMap<String, String>, Vec<String>) {
+    let mut aliases = HashMap::new();
+    let mut tables = Vec::new();
+    let tokens: Vec<String> = sql
+        .split(|c: char| c.is_whitespace() || matches!(c, ',' | '(' | ')' | ';'))
+        .filter(|t| !t.is_empty())
+        .map(str::to_string)
+        .collect();
+    let mut i = 0;
+    while i < tokens.len() {
+        let upper = tokens[i].to_ascii_uppercase();
+        if matches!(upper.as_str(), "FROM" | "JOIN" | "UPDATE" | "INTO") {
+            if let Some(raw_tbl) = tokens.get(i + 1) {
+                let tbl_upper = raw_tbl.to_ascii_uppercase();
+                if !is_clause_stopper(&tbl_upper) {
+                    let tbl = raw_tbl
+                        .rsplit('.')
+                        .next()
+                        .map(strip_ident_quotes)
+                        .unwrap_or_default();
+                    if !tbl.is_empty() {
+                        if !tables.contains(&tbl) {
+                            tables.push(tbl.clone());
+                        }
+                        // Check for optional `[AS] alias`
+                        let mut next_idx = i + 2;
+                        if tokens
+                            .get(next_idx)
+                            .is_some_and(|t| t.eq_ignore_ascii_case("AS"))
+                        {
+                            next_idx += 1;
+                        }
+                        if let Some(cand) = tokens.get(next_idx) {
+                            let cand_upper = cand.to_ascii_uppercase();
+                            if !is_clause_stopper(&cand_upper)
+                                && cand
+                                    .chars()
+                                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '`' | '"'))
+                            {
+                                let alias = strip_ident_quotes(cand);
+                                if !alias.is_empty() && alias != tbl {
+                                    aliases.insert(alias, tbl.clone());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    (aliases, tables)
+}
+
+fn detect_sql_clause(sql_before_cursor: &str) -> SqlClauseContext {
+    for tok in sql_before_cursor
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+        .rev()
+        .filter(|t| !t.is_empty())
+    {
+        match tok.to_ascii_uppercase().as_str() {
+            "FROM" | "JOIN" | "INTO" | "UPDATE" => return SqlClauseContext::FromOrJoin,
+            "ON" => return SqlClauseContext::OnClause,
+            "SELECT" | "WHERE" | "HAVING" | "SET" | "BY" => return SqlClauseContext::ColumnExpr,
+            _ => {}
+        }
+    }
+    SqlClauseContext::Other
+}
+
 impl SqlLspCatalog {
-    fn complete(&self, qualifier: Option<String>, prefix: &str) -> CompletionResponse {
+    fn complete_with_context(
+        &self,
+        qualifier: Option<String>,
+        prefix: &str,
+        full_sql: &str,
+        sql_before_cursor: &str,
+    ) -> CompletionResponse {
         let mut items: Vec<CompletionItem> = Vec::new();
+        let (aliases, referenced_tables) = extract_sql_aliases(full_sql);
+        let clause = detect_sql_clause(sql_before_cursor);
 
         if let Some(qual) = qualifier {
-            // 1. Table-qualified column completion: `table_name.`
-            if let Some(cols) = self.columns_by_table.get(&qual) {
+            let resolved_table = aliases.get(&qual).cloned().unwrap_or_else(|| qual.clone());
+            // 1. Table or alias-qualified column completion: `table_name.` or `u.`
+            if let Some(cols) = self.columns_by_table.get(&resolved_table) {
                 for col in cols.iter() {
                     if items.len() == 40 {
                         break;
@@ -286,7 +411,10 @@ impl SqlLspCatalog {
                         items.push(CompletionItem {
                             label: col.name.clone(),
                             kind: Some(CompletionItemKind::FIELD),
-                            detail: Some(format!("{}{pk_mark}{fk_mark}", col.data_type)),
+                            detail: Some(format!(
+                                "{resolved_table}.{} ({}{pk_mark}{fk_mark})",
+                                col.name, col.data_type
+                            )),
                             documentation: col
                                 .comment
                                 .as_ref()
@@ -312,8 +440,80 @@ impl SqlLspCatalog {
                 }
             }
         } else {
+            let mut seen_cols = std::collections::HashSet::new();
+            let push_referenced_cols = |items: &mut Vec<CompletionItem>,
+                                        seen: &mut std::collections::HashSet<(String, String)>| {
+                for tbl in &referenced_tables {
+                    if items.len() >= 40 {
+                        break;
+                    }
+                    if let Some(cols) = self.columns_by_table.get(tbl) {
+                        for col in cols.iter() {
+                            if items.len() >= 40 {
+                                break;
+                            }
+                            if (prefix.is_empty() || col.name.to_lowercase().contains(prefix))
+                                && seen.insert((tbl.clone(), col.name.clone()))
+                            {
+                                let pk = if col.is_pk { " · PK" } else { "" };
+                                items.push(CompletionItem {
+                                    label: col.name.clone(),
+                                    kind: Some(CompletionItemKind::FIELD),
+                                    detail: Some(format!("{tbl} ({}{pk})", col.data_type)),
+                                    ..Default::default()
+                                });
+                            }
+                        }
+                    }
+                }
+            };
+
+            // 0. Smart FK join suggestions right after `ON`
+            if clause == SqlClauseContext::OnClause && referenced_tables.len() >= 2 {
+                let alias_for = |tbl: &str| -> String {
+                    aliases
+                        .iter()
+                        .find_map(|(a, t)| (t == tbl).then(|| a.clone()))
+                        .unwrap_or_else(|| tbl.to_string())
+                };
+                for tbl in &referenced_tables {
+                    if let Some(cols) = self.columns_by_table.get(tbl) {
+                        for col in cols.iter() {
+                            if let Some(ref fk_tbl) = col.fk_table {
+                                let fk_lower = fk_tbl.to_ascii_lowercase();
+                                if referenced_tables.contains(&fk_lower) {
+                                    let fk_col = col.fk_column.as_deref().unwrap_or("id");
+                                    let expr = format!(
+                                        "{}.{} = {}.{}",
+                                        alias_for(tbl),
+                                        col.name,
+                                        alias_for(&fk_lower),
+                                        fk_col
+                                    );
+                                    if prefix.is_empty()
+                                        || expr.to_ascii_lowercase().contains(prefix)
+                                    {
+                                        items.push(CompletionItem {
+                                            label: expr,
+                                            kind: Some(CompletionItemKind::SNIPPET),
+                                            detail: Some("外键推荐连接条件".to_string()),
+                                            ..Default::default()
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // In SELECT / WHERE / ORDER BY, prioritize columns of referenced tables FIRST
+            if matches!(clause, SqlClauseContext::ColumnExpr | SqlClauseContext::OnClause) {
+                push_referenced_cols(&mut items, &mut seen_cols);
+            }
+
             // 1. Tables / Views / Functions in current DB/Schema
-            for obj in self.matching_objects(prefix).take(40 - items.len()) {
+            for obj in self.matching_objects(prefix).take(40usize.saturating_sub(items.len())) {
                 let kind = match obj.object_type {
                     crate::adapter::SchemaObjectType::Function => CompletionItemKind::FUNCTION,
                     crate::adapter::SchemaObjectType::View
@@ -330,18 +530,18 @@ impl SqlLspCatalog {
                 });
             }
 
-            // 2. Cached columns from opened tables
-            let mut seen_cols = std::collections::HashSet::new();
+            // 2. Remaining cached columns from referenced/opened tables
+            push_referenced_cols(&mut items, &mut seen_cols);
             for (tbl, cols) in &self.columns_by_table {
-                if items.len() == 40 {
+                if items.len() >= 40 {
                     break;
                 }
                 for col in cols.iter() {
-                    if items.len() == 40 {
+                    if items.len() >= 40 {
                         break;
                     }
                     if (prefix.is_empty() || col.name.to_lowercase().contains(prefix))
-                        && seen_cols.insert((tbl.as_str(), col.name.as_str()))
+                        && seen_cols.insert((tbl.clone(), col.name.clone()))
                     {
                         items.push(CompletionItem {
                             label: col.name.clone(),
@@ -413,11 +613,17 @@ impl CompletionProvider for SqlLspProvider {
         cx: &mut App,
     ) -> Task<Result<CompletionResponse>> {
         let (qualifier, prefix) = extract_prefix_and_qualifier(text, offset);
+        let full_sql = text.to_string();
+        let end = text.floor_char_boundary(offset.min(text.len()));
+        let before = text.slice(0..end).to_string();
+        let should_run = qualifier.is_some()
+            || !prefix.is_empty()
+            || detect_sql_clause(&before) == SqlClauseContext::OnClause;
         self.lookup(
-            !prefix.is_empty(),
+            should_run,
             CompletionResponse::Array(Vec::new()),
             cx,
-            move |cat| cat.complete(qualifier, &prefix),
+            move |cat| cat.complete_with_context(qualifier, &prefix, &full_sql, &before),
         )
     }
 
@@ -570,5 +776,56 @@ mod tests {
         );
         assert_eq!(word_at_offset(&text, end - 1).as_deref(), Some("ID"));
         assert_eq!(word_at_offset(&text, 1), None);
+    }
+
+    #[test]
+    fn resolves_table_aliases_and_suggests_fk_join_on_conditions() {
+        let mut cat = SqlLspCatalog::default();
+        cat.update_table_columns(
+            "users",
+            vec![crate::adapter::ColumnDef {
+                name: "id".into(),
+                data_type: "int8".into(),
+                is_pk: true,
+                fk_table: None,
+                fk_column: None,
+                nullable: false,
+                default_expr: None,
+                comment: None,
+                enum_values: Vec::new(),
+            }]
+            .into(),
+        );
+        cat.update_table_columns(
+            "orders",
+            vec![crate::adapter::ColumnDef {
+                name: "user_id".into(),
+                data_type: "int8".into(),
+                is_pk: false,
+                fk_table: Some("users".into()),
+                fk_column: Some("id".into()),
+                nullable: false,
+                default_expr: None,
+                comment: None,
+                enum_values: Vec::new(),
+            }]
+            .into(),
+        );
+        let sql = "SELECT u. FROM users u JOIN orders o ON ";
+        let CompletionResponse::Array(alias_items) =
+            cat.complete_with_context(Some("u".into()), "", sql, "SELECT u.")
+        else {
+            panic!("expected array");
+        };
+        assert!(alias_items.iter().any(|i| i.label == "id"));
+
+        let CompletionResponse::Array(on_items) =
+            cat.complete_with_context(None, "", sql, sql)
+        else {
+            panic!("expected array");
+        };
+        assert!(on_items
+            .iter()
+            .any(|i| i.label == "o.user_id = u.id"));
     }
 }

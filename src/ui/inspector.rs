@@ -1,5 +1,9 @@
 use crate::config::save_settings;
 use crate::ui::app::VeloDbApp;
+use crate::ui::code_editor::{
+    apply_json_editor_state, looks_like_json, render_code_editor_box, CodeEditorBoxOptions,
+    JsonDiagnostic,
+};
 use crate::ui::data_grid::compact_cell_preview;
 use crate::ui::icons::hgi;
 use crate::ui::sidebar::{build_sidebar_tooltip, SIDEBAR_TOOLTIP_DELAY};
@@ -9,7 +13,6 @@ use gpui::{
     div, prelude::*, px, AnyElement, Context, InteractiveElement, MouseButton, ParentElement,
     Styled,
 };
-use gpui_component::input::Editor;
 use gpui_component::input::Rope;
 use gpui_component::scroll::ScrollableElement;
 use gpui_component::scroll::Scrollbar;
@@ -55,10 +58,7 @@ fn json_value_summary(val: &serde_json::Value) -> String {
 }
 
 fn analyze_inspector_content(raw: &str, is_json_col: bool) -> InspectorContentState {
-    let trimmed = raw.trim_start();
-    let looks_like_json = trimmed.starts_with('{') || trimmed.starts_with('[');
-
-    if (is_json_col || looks_like_json) && !raw.trim().is_empty() {
+    if (is_json_col || looks_like_json(raw)) && !raw.trim().is_empty() {
         match serde_json::from_str::<serde_json::Value>(raw) {
             Ok(value) => InspectorContentState::ValidJson {
                 summary: json_value_summary(&value),
@@ -290,8 +290,7 @@ impl VeloDbApp {
                     .map(|col| col.data_type.as_str())
             }),
             TabKind::Sql => tab.sql_state.as_ref().and_then(|ss| {
-                ss.result
-                    .as_ref()?
+                ss.active_result()?
                     .column_types
                     .get(ss.selected_col_idx?)
                     .map(String::as_str)
@@ -382,31 +381,18 @@ impl VeloDbApp {
                 &snapshot.content,
                 InspectorContentState::ValidJson { .. } | InspectorContentState::InvalidJson { .. }
             );
+        let diagnostic = match &snapshot.content {
+            InspectorContentState::InvalidJson {
+                line, col, message, ..
+            } => Some(JsonDiagnostic {
+                line: *line,
+                col: *col,
+                message: message.clone(),
+            }),
+            _ => None,
+        };
         self.inspector_editor_input.update(cx, |ed, cx| {
-            let language = if json { "json" } else { "text" };
-            if ed.language_name() != language {
-                ed.set_highlighter(language, cx);
-            }
-            if let Some(diags) = ed.diagnostics_mut() {
-                diags.clear();
-                if let InspectorContentState::InvalidJson {
-                    line, col, message, ..
-                } = &snapshot.content
-                {
-                    let line = line.saturating_sub(1) as u32;
-                    let col = col.saturating_sub(1) as u32;
-                    diags.push(lsp_types::Diagnostic {
-                        range: lsp_types::Range::new(
-                            lsp_types::Position::new(line, col),
-                            lsp_types::Position::new(line, col.saturating_add(1)),
-                        ),
-                        severity: Some(lsp_types::DiagnosticSeverity::ERROR),
-                        source: Some("json".to_owned()),
-                        message: message.clone(),
-                        ..Default::default()
-                    });
-                }
-            }
+            apply_json_editor_state(ed, json, diagnostic.as_ref(), cx);
         });
     }
 
@@ -587,7 +573,7 @@ impl VeloDbApp {
                 };
                 let sel_r = ss.selected_row.unwrap_or(0);
                 let sel_c = ss.selected_col_idx.unwrap_or(0);
-                if let Some(res) = &ss.result {
+                if let Some(res) = ss.active_result() {
                     let col_name = res
                         .columns
                         .get(sel_c)
@@ -797,32 +783,22 @@ impl VeloDbApp {
                         })
                         .into_any_element()
                 }
-                _ => div()
-                    .flex_1()
-                    .min_h(px(160.0))
-                    .rounded(px(9.0))
-                    .bg(t.panel_bg)
-                    .border_1()
-                    .border_color(if matches!(
-                        content_state,
-                        InspectorContentState::InvalidJson { .. }
-                    ) {
-                        t.red
-                    } else {
-                        t.border
-                    })
-                    .overflow_hidden()
-                    .flex()
-                    .flex_col()
-                    .child(
-                        Editor::new(&self.inspector_editor_input)
-                            .h_full()
-                            .appearance(false)
-                            .bordered(false)
-                            .readonly(!can_stage)
-                            .text_size(t.fs_md()),
-                    )
-                    .into_any_element(),
+                _ => render_code_editor_box(
+                    &self.inspector_editor_input,
+                    CodeEditorBoxOptions::from_theme(t)
+                        .bg(t.panel_bg)
+                        .border_color(if matches!(
+                            content_state,
+                            InspectorContentState::InvalidJson { .. }
+                        ) {
+                            t.red
+                        } else {
+                            t.border
+                        })
+                        .radius(px(9.0))
+                        .readonly(!can_stage)
+                        .min_height(px(160.0)),
+                ),
             };
 
             div()
@@ -1215,7 +1191,7 @@ impl VeloDbApp {
                     let col = ts.columns.get(ci)?;
                     (col.name.clone(), col.data_type.clone())
                 } else {
-                    let res = active_tab.sql_state.as_ref()?.result.as_ref()?;
+                    let res = active_tab.sql_state.as_ref()?.active_result()?;
                     (res.columns.get(ci)?.clone(), "result".to_owned())
                 };
                 let raw = active_tab.cell_value(sel_r, ci);

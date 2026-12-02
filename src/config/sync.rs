@@ -235,17 +235,22 @@ pub fn current_device_name() -> String {
 
 pub fn load_sync_config() -> SyncConfig {
     let path = config_dir().join("sync.json");
-    fs::read_to_string(path)
+    let mut cfg: SyncConfig = fs::read_to_string(path)
         .ok()
         .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default()
+        .unwrap_or_default();
+    if crate::config::secrets::hydrate_sync_config_from_keyring(&mut cfg) {
+        save_sync_config(&cfg);
+    }
+    cfg
 }
 
 pub fn save_sync_config(cfg: &SyncConfig) {
     let path = config_dir().join("sync.json");
+    let redacted = crate::config::secrets::redact_sync_config_for_disk(cfg);
     let _ = fs::write(
         path,
-        serde_json::to_string_pretty(cfg).unwrap_or_default(),
+        serde_json::to_string_pretty(&redacted).unwrap_or_default(),
     );
 }
 
@@ -844,6 +849,7 @@ mod tests {
             ssl_mode: SslMode::Prefer,
             ssh: None,
             read_only: false,
+            mcp_allowed: true,
             group: None,
             pinned: false,
         }

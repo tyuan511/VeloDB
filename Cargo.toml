@@ -57,6 +57,9 @@ semver = "1"
 tempfile = "3"
 hex = "0.4"
 base64 = "0.22"
+keyring = "4"
+russh = { version = "0.65", default-features = false, features = ["ring", "flate2", "rsa"] }
+csv = "1"
 
 [patch.crates-io]
 # Backport AccessKit #835 to GPUI's 0.26 adapter so AppKit can remove its

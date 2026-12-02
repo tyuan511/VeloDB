@@ -18,6 +18,113 @@ use gpui_component::input::Editor;
 use gpui_component::scroll::ScrollableElement;
 use std::rc::Rc;
 
+pub(super) fn format_markdown_table(
+    columns: &[String],
+    rows: &[Vec<Option<String>>],
+) -> String {
+    if columns.is_empty() {
+        return String::new();
+    }
+    let esc = |s: &str| {
+        s.replace('|', "\\|")
+            .replace('\r', "")
+            .replace('\n', "<br>")
+    };
+    let mut lines = Vec::with_capacity(rows.len() + 2);
+    lines.push(format!(
+        "| {} |",
+        columns.iter().map(|c| esc(c)).collect::<Vec<_>>().join(" | ")
+    ));
+    lines.push(format!(
+        "| {} |",
+        vec!["---"; columns.len()].join(" | ")
+    ));
+    for r in rows {
+        let cells: Vec<String> = (0..columns.len())
+            .map(|ci| {
+                r.get(ci)
+                    .and_then(|v| v.as_deref())
+                    .map(esc)
+                    .unwrap_or_else(|| "NULL".to_string())
+            })
+            .collect();
+        lines.push(format!("| {} |", cells.join(" | ")));
+    }
+    lines.join("\n")
+}
+
+fn fmt_stat_num(v: f64) -> String {
+    if (v - v.round()).abs() < 1e-9 && v.abs() < 1e15 {
+        format!("{}", v.round() as i64)
+    } else {
+        format!("{v:.2}")
+    }
+}
+
+pub(super) fn summarize_column(
+    col_name: &str,
+    rows: &[Vec<Option<String>>],
+    col_idx: usize,
+) -> Option<String> {
+    if rows.is_empty() {
+        return None;
+    }
+    let mut non_null = 0usize;
+    let mut numeric_count = 0usize;
+    let mut sum = 0.0_f64;
+    let mut distinct = std::collections::HashSet::new();
+    for r in rows {
+        if let Some(Some(val)) = r.get(col_idx) {
+            non_null += 1;
+            distinct.insert(val.as_str());
+            if let Ok(num) = val.trim().parse::<f64>() {
+                if num.is_finite() {
+                    numeric_count += 1;
+                    sum += num;
+                }
+            }
+        }
+    }
+    if non_null > 0 && numeric_count == non_null {
+        let avg = sum / numeric_count as f64;
+        Some(format!(
+            "{col_name}: 非空 {non_null} · SUM {} · AVG {}",
+            fmt_stat_num(sum),
+            fmt_stat_num(avg)
+        ))
+    } else {
+        Some(format!(
+            "{col_name}: 非空 {non_null}/{} · 去重 {}",
+            rows.len(),
+            distinct.len()
+        ))
+    }
+}
+
+impl SqlTabState {
+    pub(super) fn refresh_col_summary(&mut self) {
+        let res_idx = self
+            .active_result_idx
+            .min(self.results.len().saturating_sub(1));
+        let Some(ci) = self.selected_col_idx else {
+            self.col_summary_cache = None;
+            return;
+        };
+        if self
+            .col_summary_cache
+            .as_ref()
+            .is_some_and(|(cached_r, cached_c, _)| *cached_r == res_idx && *cached_c == ci)
+        {
+            return;
+        }
+        let summary = self.active_result().and_then(|res| {
+            let col_name = res.columns.get(ci)?;
+            summarize_column(col_name, &res.rows, ci)
+        });
+        self.col_summary_cache = Some((res_idx, ci, summary));
+    }
+}
+
 pub(super) fn sql_preview(sql: &str) -> String {
     const MAX_CHARS: usize = 180;
     let mut chars = sql.chars();
@@ -28,6 +135,237 @@ pub(super) fn sql_preview(sql: &str) -> String {
         preview.push('…');
     }
     preview
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SqlStatementSpan {
+    pub start: usize,
+    pub end: usize,
+    pub sql: String,
+}
+
+fn parse_dollar_tag(bytes: &[u8], idx: usize) -> Option<(usize, Vec<u8>)> {
+    if bytes.get(idx) != Some(&b'$') {
+        return None;
+    }
+    let mut j = idx + 1;
+    while j < bytes.len() {
+        let b = bytes[j];
+        if b == b'$' {
+            return Some((j + 1, bytes[idx..=j].to_vec()));
+        }
+        if !(b.is_ascii_alphanumeric() || b == b'_') {
+            return None;
+        }
+        j += 1;
+    }
+    None
+}
+
+fn has_executable_sql(sql: &str) -> bool {
+    let bytes = sql.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b.is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        if b == b'-' && bytes.get(i + 1) == Some(&b'-') {
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
+            i += 2;
+            let mut depth = 1usize;
+            while i < bytes.len() && depth > 0 {
+                if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
+                    depth += 1;
+                    i += 2;
+                } else if bytes[i] == b'*' && bytes.get(i + 1) == Some(&b'/') {
+                    depth -= 1;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        return true;
+    }
+    false
+}
+
+/// Splits SQL text on top-level semicolons while ignoring semicolons inside
+/// quotes, comments, or PostgreSQL dollar-quoted strings.
+pub fn split_sql_statements(text: &str) -> Vec<SqlStatementSpan> {
+    split_sql_statements_with_escapes(text, false)
+}
+
+pub fn split_sql_statements_with_escapes(
+    text: &str,
+    backslash_escapes: bool,
+) -> Vec<SqlStatementSpan> {
+    let bytes = text.as_bytes();
+    let mut spans = Vec::new();
+    let mut stmt_start = 0usize;
+    let mut i = 0usize;
+
+    let push_span = |spans: &mut Vec<SqlStatementSpan>, raw_start: usize, raw_end: usize| {
+        if raw_start >= raw_end || raw_end > text.len() {
+            return;
+        }
+        let slice = &text[raw_start..raw_end];
+        let trimmed_start_ws = slice.len() - slice.trim_start().len();
+        let trimmed_end_ws = slice.len() - slice.trim_end().len();
+        let start = raw_start + trimmed_start_ws;
+        let end = raw_end - trimmed_end_ws;
+        if start < end && has_executable_sql(&text[start..end]) {
+            spans.push(SqlStatementSpan {
+                start,
+                end,
+                sql: text[start..end].to_string(),
+            });
+        }
+    };
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\'' || b == b'"' || b == b'`' {
+            let quote = b;
+            let is_pg_escape_str = quote == b'\''
+                && i > 0
+                && matches!(bytes[i - 1], b'E' | b'e')
+                && (i == 1 || !(bytes[i - 2].is_ascii_alphanumeric() || bytes[i - 2] == b'_'));
+            let allow_backslash = quote == b'\'' && (backslash_escapes || is_pg_escape_str);
+            i += 1;
+            while i < bytes.len() {
+                if allow_backslash && bytes[i] == b'\\' && i + 1 < bytes.len() {
+                    i += 2;
+                    continue;
+                }
+                if bytes[i] == quote {
+                    if i + 1 < bytes.len() && bytes[i + 1] == quote {
+                        i += 2;
+                        continue;
+                    }
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'-' && bytes.get(i + 1) == Some(&b'-') {
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
+            i += 2;
+            let mut depth = 1usize;
+            while i < bytes.len() && depth > 0 {
+                if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
+                    depth += 1;
+                    i += 2;
+                } else if bytes[i] == b'*' && bytes.get(i + 1) == Some(&b'/') {
+                    depth -= 1;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        if b == b'$' {
+            if let Some((after_open, tag)) = parse_dollar_tag(bytes, i) {
+                i = after_open;
+                while i < bytes.len() {
+                    if bytes[i..].starts_with(&tag) {
+                        i += tag.len();
+                        break;
+                    }
+                    i += 1;
+                }
+                continue;
+            }
+        }
+        if b == b';' {
+            push_span(&mut spans, stmt_start, i);
+            i += 1;
+            stmt_start = i;
+            continue;
+        }
+        i += 1;
+    }
+
+    push_span(&mut spans, stmt_start, bytes.len());
+    spans
+}
+
+pub fn statement_at_cursor(
+    text: &str,
+    cursor_byte: usize,
+    backslash_escapes: bool,
+) -> Option<String> {
+    let spans = split_sql_statements_with_escapes(text, backslash_escapes);
+    if spans.is_empty() {
+        return None;
+    }
+    let cursor = cursor_byte.min(text.len());
+    if let Some(found) = spans.iter().find(|s| cursor >= s.start && cursor <= s.end) {
+        return Some(found.sql.clone());
+    }
+    // If cursor is on trailing whitespace/semicolon right after a statement, pick the preceding one.
+    if let Some(prev) = spans.iter().rev().find(|s| s.end <= cursor) {
+        return Some(prev.sql.clone());
+    }
+    spans.first().map(|s| s.sql.clone())
+}
+
+pub fn select_sql_to_run(
+    text: &str,
+    selection: std::ops::Range<usize>,
+    cursor_byte: usize,
+    run_behavior: &str,
+    uses_json: bool,
+    backslash_escapes: bool,
+) -> Vec<String> {
+    if !selection.is_empty() && selection.end <= text.len() {
+        let selected = &text[selection];
+        if !selected.trim().is_empty() {
+            if uses_json {
+                return vec![selected.trim().to_string()];
+            }
+            return split_sql_statements_with_escapes(selected, backslash_escapes)
+                .into_iter()
+                .map(|s| s.sql)
+                .collect();
+        }
+    }
+    if uses_json {
+        let trimmed = text.trim();
+        return if trimmed.is_empty() {
+            Vec::new()
+        } else {
+            vec![trimmed.to_string()]
+        };
+    }
+    if run_behavior == "statement" {
+        statement_at_cursor(text, cursor_byte, backslash_escapes)
+            .into_iter()
+            .collect()
+    } else {
+        split_sql_statements_with_escapes(text, backslash_escapes)
+            .into_iter()
+            .map(|s| s.sql)
+            .collect()
+    }
 }
 
 impl SqlTabState {
@@ -64,7 +402,7 @@ impl VeloDbApp {
         let Some(result) = self
             .active_tab()
             .and_then(|tab| tab.sql_state.as_ref())
-            .and_then(|ss| ss.result.as_ref())
+            .and_then(|ss| ss.active_result())
         else {
             return div();
         };
@@ -76,7 +414,15 @@ impl VeloDbApp {
                 let ci = column.index;
                 let width = column.width;
                 let name = &result.columns[ci];
-                let col_tip = name.clone();
+                let col_type = result
+                    .column_types
+                    .get(ci)
+                    .map(|s| s.as_str())
+                    .filter(|s| !s.is_empty());
+                let col_tip = match col_type {
+                    Some(ty) => format!("{name} ({ty})"),
+                    None => name.clone(),
+                };
                 let col_tip_theme = *t;
                 let is_resizing_col = matches!(
                     &self.data.col_resizing,
@@ -99,13 +445,30 @@ impl VeloDbApp {
                     .border_color(t.border)
                     .flex()
                     .items_center()
+                    .justify_between()
+                    .gap(px(6.0))
                     .text_size(t.fs_md())
                     .font_weight(gpui::FontWeight::SEMIBOLD)
                     .tooltip_show_delay(SIDEBAR_TOOLTIP_DELAY)
                     .tooltip(move |window, cx| {
                         build_sidebar_tooltip(col_tip.clone(), col_tip_theme, window, cx)
                     })
-                    .child(div().w_full().min_w_0().truncate().child(name.clone()))
+                    .child(div().flex_1().min_w_0().truncate().child(name.clone()))
+                    .when_some(col_type, |d, ty| {
+                        d.child(
+                            div()
+                                .flex_shrink_0()
+                                .whitespace_nowrap()
+                                .px(px(5.0))
+                                .py(px(1.0))
+                                .rounded(px(4.0))
+                                .bg(t.surface_2)
+                                .text_size(t.fs_xs())
+                                .font_weight(gpui::FontWeight::NORMAL)
+                                .text_color(t.text_3)
+                                .child(ty.to_string()),
+                        )
+                    })
                     .child(
                         div()
                             .id(("sql-th-resize", ci))
@@ -174,6 +537,8 @@ impl VeloDbApp {
             .items_center()
             .bg(if is_sel_row {
                 t.row_selected
+            } else if ri % 2 == 1 {
+                t.zebra_row
             } else {
                 gpui::transparent_black()
             })
@@ -217,6 +582,7 @@ impl VeloDbApp {
                                     {
                                         ss.selected_row = Some(ri);
                                         ss.selected_col_idx = Some(ci);
+                                        ss.refresh_col_summary();
                                     }
                                     if ev.click_count() >= 2 {
                                         this.data.drawer_open = true;
@@ -235,6 +601,7 @@ impl VeloDbApp {
                                     {
                                         ss.selected_row = Some(ri);
                                         ss.selected_col_idx = Some(ci);
+                                        ss.refresh_col_summary();
                                     }
                                     this.data.sidebar_ctx_menu.open = false;
                                     this.data.tab_ctx_menu.open = false;
@@ -247,7 +614,24 @@ impl VeloDbApp {
                                     cx.notify();
                                 }),
                             )
-                            .child(div().w_full().min_w_0().truncate().child(display))
+                            .child(match cell {
+                                None => div()
+                                    .px(px(5.0))
+                                    .py(px(1.0))
+                                    .rounded(px(4.0))
+                                    .bg(t.surface_2)
+                                    .text_size(t.fs_xs())
+                                    .text_color(t.text_3)
+                                    .italic()
+                                    .child(self.data.settings.null_label.clone())
+                                    .into_any_element(),
+                                Some(_) => div()
+                                    .w_full()
+                                    .min_w_0()
+                                    .truncate()
+                                    .child(display)
+                                    .into_any_element(),
+                            })
                             .when(is_sel_cell, |d| {
                                 d.child(
                                     div()
@@ -267,13 +651,21 @@ impl VeloDbApp {
             return div().into_any_element();
         };
 
-        let res_count = ss.result.as_ref().map(|r| r.rows.len()).unwrap_or(0);
+        let active_res = ss.active_result();
+        let res_count = active_res.map(|r| r.rows.len()).unwrap_or(0);
+        let result_sets_count = ss.results.len();
+        let active_res_idx = ss.active_result_idx.min(result_sets_count.saturating_sub(1));
+        let has_result = active_res.is_some();
+        let has_tabular_result = active_res.is_some_and(|r| !r.columns.is_empty());
+        let col_summary = ss
+            .col_summary_cache
+            .as_ref()
+            .and_then(|(_, _, summary)| summary.clone());
         let is_loading = ss.is_loading;
         let timing_text = if is_loading {
             "正在执行...".to_string()
         } else {
-            ss.result
-                .as_ref()
+            active_res
                 .map(|r| format!("{:.1} ms · {} 行", r.elapsed_ms, r.rows.len()))
                 .unwrap_or_else(|| "未执行".into())
         };
@@ -302,8 +694,63 @@ impl VeloDbApp {
 
         let result_body: AnyElement = match ss.result_tab {
             SqlResultTab::Result => {
-                if let Some(res) = &ss.result {
-                    if res.columns.is_empty() {
+                if let Some(res) = active_res {
+                    let multi_bar = (result_sets_count > 1).then(|| {
+                        div()
+                            .px(px(12.0))
+                            .py(px(5.0))
+                            .border_b_1()
+                            .border_color(t.border)
+                            .bg(t.surface_1)
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .children(ss.results.iter().enumerate().map(|(idx, r)| {
+                                let is_cur = idx == active_res_idx;
+                                let label = if r.columns.is_empty() {
+                                    format!("语句 {} (完成)", idx + 1)
+                                } else {
+                                    format!("结果 {} ({} 行)", idx + 1, r.rows.len())
+                                };
+                                div()
+                                    .id(("sql-res-set", idx))
+                                    .px(px(8.0))
+                                    .py(px(3.0))
+                                    .rounded(px(5.0))
+                                    .text_size(t.fs_xs())
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .cursor_pointer()
+                                    .bg(if is_cur { t.accent_soft } else { t.surface_2 })
+                                    .border_1()
+                                    .border_color(if is_cur { t.accent } else { t.border })
+                                    .text_color(if is_cur { t.accent } else { t.text_2 })
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        if let Some(ss) =
+                                            this.active_tab_mut().and_then(|t| t.sql_state.as_mut())
+                                        {
+                                            ss.active_result_idx = idx;
+                                            let (sel_row, sel_col) = ss
+                                                .active_result()
+                                                .map(|cur| {
+                                                    (
+                                                        (!cur.rows.is_empty()).then_some(0),
+                                                        (!cur.columns.is_empty()).then_some(0),
+                                                    )
+                                                })
+                                                .unwrap_or((None, None));
+                                            ss.selected_row = sel_row;
+                                            ss.selected_col_idx = sel_col;
+                                            ss.col_summary_cache = None;
+                                            ss.refresh_col_summary();
+                                            ss.col_widths.clear();
+                                        }
+                                        this.sync_inspector_for_active_cell(window, cx);
+                                        cx.notify();
+                                    }))
+                                    .child(label)
+                            }))
+                    });
+                    let content = if res.columns.is_empty() {
                         div()
                             .p(px(16.0))
                             .text_size(t.fs_md())
@@ -328,8 +775,8 @@ impl VeloDbApp {
                         );
                         let list = grid_rows(
                             gpui::SharedString::from(format!(
-                                "sql-rows-{}",
-                                self.data.active_tab_id
+                                "sql-rows-{}-{}",
+                                self.data.active_tab_id, active_res_idx
                             )),
                             res.rows.len(),
                             cx.processor(move |this, range: std::ops::Range<usize>, window, cx| {
@@ -338,7 +785,7 @@ impl VeloDbApp {
                                 else {
                                     return Vec::new();
                                 };
-                                let Some(res) = &ss.result else {
+                                let Some(res) = ss.active_result() else {
                                     return Vec::new();
                                 };
                                 let visible = columns.visible(&ss.horizontal_scroll, window);
@@ -369,7 +816,15 @@ impl VeloDbApp {
                             &ss.vertical_scroll,
                             &ss.horizontal_scroll,
                         )
-                    }
+                    };
+                    div()
+                        .flex_1()
+                        .min_h_0()
+                        .flex()
+                        .flex_col()
+                        .children(multi_bar)
+                        .child(content)
+                        .into_any_element()
                 } else {
                     div()
                         .p(px(20.0))
@@ -381,6 +836,8 @@ impl VeloDbApp {
             }
             SqlResultTab::Explain => {
                 if let Some(exp) = &ss.explain {
+                    let raw_json_copy = exp.raw_json.clone();
+                    let total_ms = exp.total_time_ms.max(0.001);
                     div()
                         .flex_1()
                         .overflow_y_scrollbar()
@@ -406,18 +863,49 @@ impl VeloDbApp {
                                 } else {
                                     format!("{} 查询计划 · {} 个步骤", self.active_driver().display_name(), exp.nodes.len())
                                 })
-                                .when(exp.warnings > 0, |d| {
-                                    d.child(
-                                        div()
-                                            .px(px(6.0))
-                                            .py(px(2.0))
-                                            .rounded(px(4.0))
-                                            .bg(t.amber_soft)
-                                            .text_color(t.amber)
-                                            .text_size(t.fs_xs())
-                                            .child(format!("{} 处全表扫描", exp.warnings)),
-                                    )
-                                }),
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(8.0))
+                                        .when(exp.warnings > 0, |d| {
+                                            d.child(
+                                                div()
+                                                    .px(px(6.0))
+                                                    .py(px(2.0))
+                                                    .rounded(px(4.0))
+                                                    .bg(t.amber_soft)
+                                                    .text_color(t.amber)
+                                                    .text_size(t.fs_xs())
+                                                    .child(format!("{} 处全表扫描", exp.warnings)),
+                                            )
+                                        })
+                                        .when(!raw_json_copy.is_empty(), |d| {
+                                            d.child(
+                                                div()
+                                                    .id("explain-copy-raw")
+                                                    .px(px(7.0))
+                                                    .py(px(2.0))
+                                                    .rounded(px(4.0))
+                                                    .bg(t.surface_2)
+                                                    .border_1()
+                                                    .border_color(t.border)
+                                                    .text_size(t.fs_xs())
+                                                    .text_color(t.text_2)
+                                                    .cursor_pointer()
+                                                    .hover(|s| s.bg(t.surface_3).text_color(t.text_1))
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        cx.write_to_clipboard(
+                                                            gpui::ClipboardItem::new_string(
+                                                                raw_json_copy.clone(),
+                                                            ),
+                                                        );
+                                                        this.show_toast("已复制原始 EXPLAIN JSON", cx);
+                                                    }))
+                                                    .child("复制 JSON"),
+                                            )
+                                        }),
+                                ),
                         )
                         .child(
                             div()
@@ -439,11 +927,51 @@ impl VeloDbApp {
                                         .text_size(t.fs_xs())
                                         .font_weight(gpui::FontWeight::SEMIBOLD)
                                         .text_color(t.text_3)
-                                        .child(div().flex_1().child("执行算子"))
-                                        .child(div().w(px(96.0)).child("实际行数"))
-                                        .child(div().w(px(120.0)).child("耗时")),
+                                        .child(div().flex_1().child("执行算子与细节"))
+                                        .child(div().w(px(96.0)).flex().justify_end().child("实际行数"))
+                                        .child(div().w(px(150.0)).flex().justify_end().child("耗时 / 占比")),
                                 )
                                 .children(exp.nodes.iter().map(|n| {
+                                    let op_lower = n.operation.to_ascii_lowercase();
+                                    let badge = if n.is_warn
+                                        || op_lower.contains("seq scan")
+                                        || op_lower.contains("full")
+                                        || op_lower == "all"
+                                    {
+                                        Some(("全表扫描", t.amber_soft, t.amber))
+                                    } else if op_lower.contains("index")
+                                        || op_lower.contains("ref")
+                                        || op_lower.contains("const")
+                                        || op_lower.contains("primary")
+                                    {
+                                        Some(("索引命中", t.green_soft, t.green))
+                                    } else if op_lower.contains("sort")
+                                        || op_lower.contains("hash")
+                                        || op_lower.contains("aggregate")
+                                    {
+                                        Some(("计算", t.purple_soft, t.purple))
+                                    } else {
+                                        None
+                                    };
+                                    let node_ms = n
+                                        .time_ms
+                                        .trim()
+                                        .trim_end_matches("ms")
+                                        .trim()
+                                        .parse::<f64>()
+                                        .unwrap_or(0.0);
+                                    let pct = if exp.total_time_ms > 0.0 && node_ms > 0.0 {
+                                        ((node_ms / total_ms) * 100.0).clamp(0.0, 100.0)
+                                    } else {
+                                        0.0
+                                    };
+                                    let bar_color = if pct >= 50.0 {
+                                        t.red
+                                    } else if pct >= 20.0 {
+                                        t.amber
+                                    } else {
+                                        t.green
+                                    };
                                     div()
                                         .flex()
                                         .items_center()
@@ -460,10 +988,25 @@ impl VeloDbApp {
                                         .child(
                                             div()
                                                 .flex_1()
+                                                .min_w_0()
                                                 .pl(px((n.depth * 16) as f32))
                                                 .flex()
                                                 .items_center()
                                                 .gap(px(6.0))
+                                                .when_some(badge, |d, (lbl, bg, fg)| {
+                                                    d.child(
+                                                        div()
+                                                            .flex_shrink_0()
+                                                            .px(px(5.0))
+                                                            .py(px(1.0))
+                                                            .rounded(px(4.0))
+                                                            .bg(bg)
+                                                            .text_color(fg)
+                                                            .text_size(px(9.5))
+                                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                            .child(lbl),
+                                                    )
+                                                })
                                                 .child(
                                                     div()
                                                         .font_weight(gpui::FontWeight::SEMIBOLD)
@@ -480,13 +1023,57 @@ impl VeloDbApp {
                                                 )
                                                 .child(
                                                     div()
+                                                        .flex_1()
+                                                        .min_w_0()
+                                                        .truncate()
                                                         .text_size(t.fs_sm())
                                                         .text_color(t.text_3)
                                                         .child(n.detail.clone()),
                                                 ),
                                         )
-                                        .child(div().w(px(96.0)).child(n.actual_rows.clone()))
-                                        .child(div().w(px(120.0)).child(n.time_ms.clone()))
+                                        .child(
+                                            div()
+                                                .w(px(96.0))
+                                                .flex()
+                                                .justify_end()
+                                                .text_size(t.fs_sm())
+                                                .text_color(t.text_2)
+                                                .child(n.actual_rows.clone()),
+                                        )
+                                        .child(
+                                            div()
+                                                .w(px(150.0))
+                                                .flex()
+                                                .flex_col()
+                                                .items_end()
+                                                .gap(px(3.0))
+                                                .child(
+                                                    div()
+                                                        .text_size(t.fs_sm())
+                                                        .text_color(t.text_1)
+                                                        .child(if pct > 0.0 {
+                                                            format!("{} ({pct:.0}%)", n.time_ms)
+                                                        } else {
+                                                            n.time_ms.clone()
+                                                        }),
+                                                )
+                                                .when(pct > 0.0, |d| {
+                                                    d.child(
+                                                        div()
+                                                            .w(px(90.0))
+                                                            .h(px(3.0))
+                                                            .rounded(px(2.0))
+                                                            .bg(t.surface_2)
+                                                            .overflow_hidden()
+                                                            .child(
+                                                                div()
+                                                                    .w(px((pct as f32 * 0.9).max(3.0)))
+                                                                    .h_full()
+                                                                    .bg(bar_color),
+                                                            ),
+                                                    )
+                                                }),
+                                        )
                                 })),
                         )
                         .into_any_element()
@@ -578,6 +1165,15 @@ impl VeloDbApp {
             .flex_col()
             .min_h_0()
             .relative()
+            .when(is_loading, |d| {
+                d.child(
+                    div()
+                        .w_full()
+                        .h(px(2.0))
+                        .bg(t.accent_soft)
+                        .child(div().w(px(160.0)).h_full().bg(t.accent)),
+                )
+            })
             // SQL Toolbar
             .child(
                 div()
@@ -617,6 +1213,29 @@ impl VeloDbApp {
                                         "运行 (⌘⏎)"
                                     }),
                             )
+                            .when(is_loading, |d| {
+                                d.child(
+                                    div()
+                                        .id("cancel-sql-btn")
+                                        .h(px(28.0))
+                                        .px(px(10.0))
+                                        .rounded(px(6.0))
+                                        .bg(t.red_soft)
+                                        .border_1()
+                                        .border_color(t.red)
+                                        .text_color(t.red)
+                                        .text_size(t.fs_md())
+                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(5.0))
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.cancel_active_sql(cx);
+                                        }))
+                                        .child("停止"),
+                                )
+                            })
                             .when(self.active_driver().supports_explain(), |d| d.child(
                                 div()
                                     .id("explain-sql-btn")
@@ -657,12 +1276,87 @@ impl VeloDbApp {
                                     }))
                                     .child(hgi("magic", 13.0, t.text_2))
                                     .child("格式化"),
-                            ),
+                            )
+                            .when(!self.active_driver().uses_json(), |d| {
+                                let is_stmt = self.data.settings.run_behavior == "statement";
+                                d.child(
+                                    div()
+                                        .id("sql-run-mode-pill")
+                                        .h(px(28.0))
+                                        .px(px(9.0))
+                                        .rounded(px(6.0))
+                                        .bg(t.surface_2)
+                                        .border_1()
+                                        .border_color(t.border)
+                                        .text_size(t.fs_sm())
+                                        .text_color(t.text_2)
+                                        .flex()
+                                        .items_center()
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(t.surface_3).text_color(t.text_1))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.data.settings.run_behavior =
+                                                if this.data.settings.run_behavior == "statement" {
+                                                    "all".to_string()
+                                                } else {
+                                                    "statement".to_string()
+                                                };
+                                            save_settings(&this.data.settings);
+                                            this.maybe_auto_push_sync(cx);
+                                            cx.notify();
+                                        }))
+                                        .child(if is_stmt {
+                                            "范围：当前语句"
+                                        } else {
+                                            "范围：全部语句"
+                                        }),
+                                )
+                            }),
                     )
                     .child(
                         div()
                             .flex()
                             .gap(px(6.0))
+                            .child(
+                                div()
+                                    .id("open-sql-file-btn")
+                                    .h(px(28.0))
+                                    .px(px(10.0))
+                                    .rounded(px(6.0))
+                                    .bg(t.surface_2)
+                                    .border_1()
+                                    .border_color(t.border)
+                                    .text_size(t.fs_md())
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(5.0))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.open_sql_file(cx);
+                                    }))
+                                    .child(hgi("folder", 13.0, t.text_2))
+                                    .child("打开"),
+                            )
+                            .child(
+                                div()
+                                    .id("save-sql-file-btn")
+                                    .h(px(28.0))
+                                    .px(px(10.0))
+                                    .rounded(px(6.0))
+                                    .bg(t.surface_2)
+                                    .border_1()
+                                    .border_color(t.border)
+                                    .text_size(t.fs_md())
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(5.0))
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.save_sql_file(cx);
+                                    }))
+                                    .child(hgi("save", 13.0, t.text_2))
+                                    .child("保存"),
+                            )
                             .child(
                                 div()
                                     .id("snippets-btn")
@@ -817,9 +1511,97 @@ impl VeloDbApp {
                             )
                             .child(
                                 div()
-                                    .text_size(t.fs_sm())
-                                    .text_color(t.green)
-                                    .child(timing_text),
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .when_some(col_summary, |d, summary| {
+                                        d.child(
+                                            div()
+                                                .px(px(7.0))
+                                                .py(px(2.0))
+                                                .rounded(px(4.0))
+                                                .bg(t.surface_2)
+                                                .text_size(t.fs_xs())
+                                                .text_color(t.text_2)
+                                                .child(summary),
+                                        )
+                                    })
+                                    .when(has_tabular_result, |d| {
+                                        d.child(
+                                            div()
+                                                .id("sql-copy-md-btn")
+                                                .h(px(24.0))
+                                                .px(px(8.0))
+                                                .rounded(px(5.0))
+                                                .bg(t.surface_2)
+                                                .border_1()
+                                                .border_color(t.border)
+                                                .text_size(t.fs_xs())
+                                                .text_color(t.text_2)
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(4.0))
+                                                .cursor_pointer()
+                                                .hover(|s| s.bg(t.surface_3).text_color(t.text_1))
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    if let Some(res) = this
+                                                        .active_tab()
+                                                        .and_then(|t| t.sql_state.as_ref())
+                                                        .and_then(|ss| ss.active_result())
+                                                    {
+                                                        let md = format_markdown_table(
+                                                            &res.columns,
+                                                            &res.rows,
+                                                        );
+                                                        cx.write_to_clipboard(
+                                                            gpui::ClipboardItem::new_string(md),
+                                                        );
+                                                        this.show_toast(
+                                                            format!(
+                                                                "已复制 Markdown 表格（{} 行）",
+                                                                res.rows.len()
+                                                            ),
+                                                            cx,
+                                                        );
+                                                    }
+                                                }))
+                                                .child(hgi("copy", 11.0, t.text_2))
+                                                .child("Markdown"),
+                                        )
+                                    })
+                                    .when(has_result, |d| {
+                                        d.child(
+                                            div()
+                                                .id("sql-export-result-btn")
+                                                .h(px(24.0))
+                                                .px(px(8.0))
+                                                .rounded(px(5.0))
+                                                .bg(t.surface_2)
+                                                .border_1()
+                                                .border_color(t.border)
+                                                .text_size(t.fs_xs())
+                                                .text_color(t.text_2)
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(4.0))
+                                                .cursor_pointer()
+                                                .hover(|s| s.bg(t.surface_3).text_color(t.text_1))
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.open_export_modal(
+                                                        crate::ui::state::ExportTarget::SqlResult,
+                                                        cx,
+                                                    );
+                                                }))
+                                                .child(hgi("download", 11.0, t.text_2))
+                                                .child("导出结果"),
+                                        )
+                                    })
+                                    .child(
+                                        div()
+                                            .text_size(t.fs_sm())
+                                            .text_color(t.green)
+                                            .child(timing_text),
+                                    ),
                             ),
                     )
                     .child(result_body),
@@ -830,7 +1612,32 @@ impl VeloDbApp {
 
 #[cfg(test)]
 mod tests {
-    use super::sql_preview;
+    use super::{
+        format_markdown_table, select_sql_to_run, split_sql_statements, sql_preview,
+        statement_at_cursor, summarize_column,
+    };
+
+    #[test]
+    fn formats_markdown_table_and_summarizes_columns() {
+        let cols = vec!["id".into(), "note".into()];
+        let rows = vec![
+            vec![Some("10".into()), Some("a|b".into())],
+            vec![Some("20".into()), None],
+        ];
+        let md = format_markdown_table(&cols, &rows);
+        assert_eq!(
+            md,
+            "| id | note |\n| --- | --- |\n| 10 | a\\|b |\n| 20 | NULL |"
+        );
+        assert_eq!(
+            summarize_column("id", &rows, 0).as_deref(),
+            Some("id: 非空 2 · SUM 30 · AVG 15")
+        );
+        assert_eq!(
+            summarize_column("note", &rows, 1).as_deref(),
+            Some("note: 非空 1/2 · 去重 1")
+        );
+    }
 
     #[test]
     fn sql_card_preview_preserves_utf8_boundaries_and_only_marks_a_truncated_query() {
@@ -838,5 +1645,68 @@ mod tests {
         let full = "字".repeat(180);
         assert_eq!(sql_preview(&full), full);
         assert_eq!(sql_preview(&format!("{full}😀")), format!("{full}…"));
+    }
+
+    #[test]
+    fn splits_sql_respecting_quotes_comments_and_dollar_blocks() {
+        let script = r#"
+-- first; ignored
+SELECT 'a;b' AS s;
+/* multi;
+   line; comment */
+CREATE FUNCTION f() RETURNS void AS $$
+BEGIN
+  PERFORM 1;
+  PERFORM 2;
+END;
+$$ LANGUAGE plpgsql;
+SELECT 42
+"#;
+        let spans = split_sql_statements(script);
+        assert_eq!(spans.len(), 3);
+        assert!(spans[0].sql.ends_with("SELECT 'a;b' AS s"));
+        assert!(spans[1].sql.contains("CREATE FUNCTION f()"));
+        assert!(spans[1].sql.ends_with("$$ LANGUAGE plpgsql"));
+        assert_eq!(spans[2].sql, "SELECT 42");
+
+        // Trailing comment-only tail is ignored
+        let with_tail = format!("{script};\n-- trailing comment\n/* block */");
+        assert_eq!(split_sql_statements(&with_tail).len(), 3);
+
+        // Cursor inside second statement
+        let mid = spans[1].start + 20;
+        assert_eq!(
+            statement_at_cursor(script, mid, false).as_deref(),
+            Some(spans[1].sql.as_str())
+        );
+
+        // Selection overrides run_behavior
+        let sel_run = select_sql_to_run(
+            script,
+            spans[0].start..spans[0].end,
+            spans[2].start,
+            "statement",
+            false,
+            false,
+        );
+        assert_eq!(sel_run, vec![spans[0].sql.clone()]);
+
+        // "all" runs every statement
+        let all_run = select_sql_to_run(script, 0..0, 0, "all", false, false);
+        assert_eq!(all_run.len(), 3);
+
+        // PostgreSQL standard_conforming_strings: backslash is literal in '...'
+        let pg_backslash = "SELECT 'C:\\'; SELECT 2;";
+        let pg_spans = split_sql_statements(pg_backslash);
+        assert_eq!(pg_spans.len(), 2);
+        assert_eq!(pg_spans[0].sql, "SELECT 'C:\\'");
+        assert_eq!(pg_spans[1].sql, "SELECT 2");
+
+        // PostgreSQL E'...' supports backslash escapes
+        let pg_escape = "SELECT E'a\\'b;c'; SELECT 2;";
+        let pg_esc_spans = split_sql_statements(pg_escape);
+        assert_eq!(pg_esc_spans.len(), 2);
+        assert_eq!(pg_esc_spans[0].sql, "SELECT E'a\\'b;c'");
+        assert_eq!(pg_esc_spans[1].sql, "SELECT 2");
     }
 }

@@ -30,6 +30,7 @@ pub struct VeloTheme {
     pub cyan_soft: Hsla,
     pub row_hover: Hsla,
     pub row_selected: Hsla,
+    pub zebra_row: Hsla,
 }
 
 impl VeloTheme {
@@ -68,8 +69,9 @@ impl VeloTheme {
                 purple_soft: hsla(255.0 / 360.0, 0.92, 0.76, 0.15),
                 cyan: rgb(0x22d3ee).into(),
                 cyan_soft: hsla(188.0 / 360.0, 0.86, 0.53, 0.14),
-                row_hover: hsla(0.0, 0.0, 1.0, 0.035),
+                row_hover: hsla(0.0, 0.0, 1.0, 0.04),
                 row_selected: hsla(217.0 / 360.0, 0.91, 0.60, 0.16),
+                zebra_row: hsla(0.0, 0.0, 1.0, 0.018),
             }
         } else {
             Self {
@@ -79,14 +81,14 @@ impl VeloTheme {
                 sidebar_bg: if vibrancy { hsla(218.0 / 360.0, 0.36, 0.96, 0.80) } else { rgb(0xf1f4f9).into() },
                 titlebar_bg: if vibrancy { hsla(220.0 / 360.0, 0.38, 0.98, 0.86) } else { rgb(0xf6f8fc).into() },
                 panel_bg: if vibrancy { hsla(0.0, 0.0, 1.0, 0.97) } else { rgb(0xffffff).into() },
-                surface_1: hsla(222.0 / 360.0, 0.47, 0.11, 0.035),
-                surface_2: hsla(222.0 / 360.0, 0.47, 0.11, 0.06),
-                surface_3: hsla(222.0 / 360.0, 0.47, 0.11, 0.10),
-                border: hsla(222.0 / 360.0, 0.47, 0.11, 0.09),
-                border_strong: hsla(222.0 / 360.0, 0.47, 0.11, 0.16),
+                surface_1: hsla(222.0 / 360.0, 0.47, 0.11, 0.04),
+                surface_2: hsla(222.0 / 360.0, 0.47, 0.11, 0.07),
+                surface_3: hsla(222.0 / 360.0, 0.47, 0.11, 0.11),
+                border: hsla(222.0 / 360.0, 0.47, 0.11, 0.11),
+                border_strong: hsla(222.0 / 360.0, 0.47, 0.11, 0.19),
                 text_1: rgb(0x0f172a).into(),
                 text_2: rgb(0x475569).into(),
-                text_3: rgb(0x94a3b8).into(),
+                text_3: rgb(0x64748b).into(),
                 accent: rgb(0x2563eb).into(),
                 accent_soft: hsla(221.0 / 360.0, 0.83, 0.53, 0.11),
                 green: rgb(0x059669).into(),
@@ -99,8 +101,9 @@ impl VeloTheme {
                 purple_soft: hsla(262.0 / 360.0, 0.83, 0.58, 0.11),
                 cyan: rgb(0x0891b2).into(),
                 cyan_soft: hsla(192.0 / 360.0, 0.91, 0.36, 0.11),
-                row_hover: hsla(222.0 / 360.0, 0.47, 0.11, 0.03),
-                row_selected: hsla(221.0 / 360.0, 0.83, 0.53, 0.09),
+                row_hover: hsla(222.0 / 360.0, 0.47, 0.11, 0.035),
+                row_selected: hsla(221.0 / 360.0, 0.83, 0.53, 0.10),
+                zebra_row: hsla(222.0 / 360.0, 0.47, 0.11, 0.018),
             }
         };
 

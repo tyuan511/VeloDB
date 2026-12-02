@@ -1,5 +1,6 @@
 pub(crate) mod connection_import;
 pub(crate) mod recent_drivers;
+pub mod secrets;
 pub mod sync;
 
 use crate::adapter::ConnectionConfig;
@@ -36,6 +37,7 @@ fn default_launcher_view_mode() -> String {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct AppSettings {
     #[serde(default = "default_auto_check_updates")]
     pub auto_check_updates: bool,
@@ -65,7 +67,6 @@ pub struct AppSettings {
     pub auto_uppercase: bool,
     pub run_behavior: String, // "statement" | "all"
     pub safe_mode: bool,
-    pub prod_confirm: bool,
     pub query_timeout_secs: u64,
     pub keep_alive: bool,
     pub vim_mode: bool,
@@ -100,7 +101,6 @@ impl Default for AppSettings {
             auto_uppercase: true,
             run_behavior: "statement".to_string(),
             safe_mode: true,
-            prod_confirm: true,
             query_timeout_secs: 30,
             keep_alive: true,
             vim_mode: false,
@@ -149,7 +149,6 @@ impl AppSettings {
              vim_mode = {}\n\n\
              [safety]\n\
              safe_mode = {}\n\
-             prod_confirm = {}\n\
              query_timeout_secs = {}\n\
              keep_alive = {}\n\n\
              [keybindings]\n\
@@ -177,7 +176,6 @@ impl AppSettings {
             self.run_behavior,
             self.vim_mode,
             self.safe_mode,
-            self.prod_confirm,
             self.query_timeout_secs,
             self.keep_alive,
             self.keymap_preset,
@@ -230,19 +228,25 @@ pub fn save_settings(settings: &AppSettings) {
 
 pub fn load_connections() -> Vec<ConnectionConfig> {
     let path = config_dir().join("connections.json");
-    if let Ok(s) = fs::read_to_string(&path) {
-        if let Ok(list) = serde_json::from_str::<Vec<ConnectionConfig>>(&s) {
-            return list;
-        }
-        // Gracefully skip entries whose driver was retired instead of dropping all saved connections.
-        if let Ok(raw_list) = serde_json::from_str::<Vec<serde_json::Value>>(&s) {
-            return raw_list
+    let mut list = if let Ok(s) = fs::read_to_string(&path) {
+        if let Ok(parsed) = serde_json::from_str::<Vec<ConnectionConfig>>(&s) {
+            parsed
+        } else if let Ok(raw_list) = serde_json::from_str::<Vec<serde_json::Value>>(&s) {
+            // Gracefully skip entries whose driver was retired instead of dropping all saved connections.
+            raw_list
                 .into_iter()
                 .filter_map(|v| serde_json::from_value::<ConnectionConfig>(v).ok())
-                .collect();
+                .collect()
+        } else {
+            Vec::new()
         }
+    } else {
+        Vec::new()
+    };
+    if secrets::hydrate_connections_from_keyring("conn", &mut list) {
+        save_connections(&list);
     }
-    Vec::new()
+    list
 }
 
 pub fn save_connections(conns: &[ConnectionConfig]) {
@@ -250,8 +254,9 @@ pub fn save_connections(conns: &[ConnectionConfig]) {
 }
 
 fn try_save_connections(dir: &std::path::Path, conns: &[ConnectionConfig]) -> anyhow::Result<()> {
+    let redacted = secrets::redact_connections_for_disk("conn", conns);
     let mut file = tempfile::NamedTempFile::new_in(dir)?;
-    serde_json::to_writer_pretty(file.as_file_mut(), conns)?;
+    serde_json::to_writer_pretty(file.as_file_mut(), &redacted)?;
     file.persist(dir.join("connections.json"))?;
     Ok(())
 }
@@ -345,24 +350,48 @@ pub fn upsert_recent_quick_connection(
 
 pub fn load_recent_quick_connections() -> Vec<RecentQuickConnection> {
     let path = config_dir().join("recent_quick_connections.json");
-    if let Ok(s) = fs::read_to_string(&path) {
-        if let Ok(list) = serde_json::from_str::<Vec<RecentQuickConnection>>(&s) {
-            return list;
-        }
-        if let Ok(raw_list) = serde_json::from_str::<Vec<serde_json::Value>>(&s) {
-            return raw_list
+    let mut list = if let Ok(s) = fs::read_to_string(&path) {
+        if let Ok(parsed) = serde_json::from_str::<Vec<RecentQuickConnection>>(&s) {
+            parsed
+        } else if let Ok(raw_list) = serde_json::from_str::<Vec<serde_json::Value>>(&s) {
+            raw_list
                 .into_iter()
                 .filter_map(|v| serde_json::from_value::<RecentQuickConnection>(v).ok())
-                .collect();
+                .collect()
+        } else {
+            Vec::new()
+        }
+    } else {
+        Vec::new()
+    };
+    let mut configs: Vec<ConnectionConfig> = list.iter().map(|item| item.config.clone()).collect();
+    if secrets::hydrate_connections_from_keyring("recent", &mut configs) {
+        for (item, cfg) in list.iter_mut().zip(configs) {
+            item.config = cfg;
+        }
+        save_recent_quick_connections(&list);
+    } else {
+        for (item, cfg) in list.iter_mut().zip(configs) {
+            item.config = cfg;
         }
     }
-    Vec::new()
+    list
 }
 
 pub fn save_recent_quick_connections(items: &[RecentQuickConnection]) {
     let dir = config_dir();
+    let configs: Vec<ConnectionConfig> = items.iter().map(|item| item.config.clone()).collect();
+    let redacted_configs = secrets::redact_connections_for_disk("recent", &configs);
+    let redacted_items: Vec<RecentQuickConnection> = items
+        .iter()
+        .zip(redacted_configs)
+        .map(|(item, config)| RecentQuickConnection {
+            config,
+            connected_at: item.connected_at,
+        })
+        .collect();
     if let Ok(mut file) = tempfile::NamedTempFile::new_in(&dir) {
-        if serde_json::to_writer_pretty(file.as_file_mut(), items).is_ok() {
+        if serde_json::to_writer_pretty(file.as_file_mut(), &redacted_items).is_ok() {
             let _ = file.persist(dir.join("recent_quick_connections.json"));
         }
     }

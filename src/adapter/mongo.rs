@@ -89,6 +89,85 @@ impl MongoAdapter {
     }
 }
 
+fn infer_bson_type(val: &Value) -> &'static str {
+    match val {
+        Value::Null => "Null",
+        Value::Bool(_) => "Boolean",
+        Value::Number(_) => "Number",
+        Value::String(_) => "String",
+        Value::Array(_) => "Array",
+        Value::Object(map) => {
+            if map.contains_key("$oid") {
+                "ObjectId"
+            } else if map.contains_key("$date") {
+                "Date"
+            } else if map.contains_key("$numberDecimal") || map.contains_key("$numberLong") {
+                "Number"
+            } else {
+                "JSON"
+            }
+        }
+    }
+}
+
+fn format_mongo_cell(val: &Value) -> Option<String> {
+    match val {
+        Value::Null => None,
+        Value::Bool(b) => Some(b.to_string()),
+        Value::Number(n) => Some(n.to_string()),
+        Value::String(s) => Some(s.clone()),
+        Value::Object(map) => {
+            if let Some(oid) = map.get("$oid").and_then(Value::as_str) {
+                return Some(oid.to_string());
+            }
+            if let Some(date) = map.get("$date") {
+                if let Some(s) = date.as_str() {
+                    return Some(s.to_string());
+                }
+                if let Some(ms) = date
+                    .get("$numberLong")
+                    .and_then(Value::as_str)
+                    .and_then(|s| s.parse::<i64>().ok())
+                {
+                    if let Some(dt) = chrono::DateTime::from_timestamp_millis(ms) {
+                        return Some(dt.to_rfc3339());
+                    }
+                }
+            }
+            if let Some(dec) = map
+                .get("$numberDecimal")
+                .or_else(|| map.get("$numberLong"))
+                .and_then(Value::as_str)
+            {
+                return Some(dec.to_string());
+            }
+            Some(serde_json::to_string(val).unwrap_or_else(|_| val.to_string()))
+        }
+        Value::Array(_) => Some(serde_json::to_string(val).unwrap_or_else(|_| val.to_string())),
+    }
+}
+
+fn parse_mongo_id_bson(raw: &Value) -> Bson {
+    match raw {
+        Value::String(s) => {
+            if let Ok(oid) = mongodb::bson::oid::ObjectId::parse_str(s.trim()) {
+                Bson::ObjectId(oid)
+            } else {
+                Bson::String(s.clone())
+            }
+        }
+        Value::Object(map) => {
+            if let Some(oid_str) = map.get("$oid").and_then(Value::as_str) {
+                if let Ok(oid) = mongodb::bson::oid::ObjectId::parse_str(oid_str.trim()) {
+                    return Bson::ObjectId(oid);
+                }
+            }
+            mongodb::bson::to_bson(raw).unwrap_or(Bson::Null)
+        }
+        other => mongodb::bson::to_bson(other).unwrap_or(Bson::Null),
+    }
+}
+
 #[async_trait]
 impl DatabaseAdapter for MongoAdapter {
     fn driver(&self) -> DbDriver {
@@ -147,18 +226,114 @@ impl DatabaseAdapter for MongoAdapter {
             .await
             .map_err(|e| AdapterError::Query(format!("列举集合失败: {e}")))?;
         names.sort();
-        let items = names.into_iter().map(|n| (n, "集合".to_string())).collect();
+        let mut items = Vec::with_capacity(names.len());
+        for name in names {
+            let count = db
+                .collection::<Document>(&name)
+                .estimated_document_count()
+                .await
+                .ok();
+            let meta = count
+                .map(|c| format!("{c} 文档"))
+                .unwrap_or_else(|| "集合".to_string());
+            items.push((name, meta));
+        }
         Ok(single_group_objects(self.active_db_name(), "集合", items))
     }
 
     async fn get_table_structure(&self, _schema: &str, table: &str) -> AdapterResult<TableStructure> {
-        Ok(json_document_structure(self.active_db_name(), table))
+        let docs = self
+            .fetch_docs(table, Map::new(), None, true, 0, 50)
+            .await
+            .unwrap_or_default();
+        let mut field_order: Vec<String> = Vec::new();
+        let mut field_types: std::collections::HashMap<String, String> =
+            std::collections::HashMap::new();
+        for raw in &docs {
+            if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(raw) {
+                for (k, v) in map {
+                    if !field_types.contains_key(&k) {
+                        field_order.push(k.clone());
+                        field_types.insert(k, infer_bson_type(&v).to_string());
+                    } else if field_types.get(&k).map(String::as_str) == Some("Null")
+                        && !v.is_null()
+                    {
+                        field_types.insert(k, infer_bson_type(&v).to_string());
+                    }
+                }
+            }
+        }
+        if field_order.is_empty() {
+            return Ok(json_document_structure(self.active_db_name(), table));
+        }
+        // Always put `_id` first
+        if let Some(pos) = field_order.iter().position(|f| f == "_id") {
+            let id_col = field_order.remove(pos);
+            field_order.insert(0, id_col);
+        }
+        let columns: Vec<ColumnDef> = field_order
+            .into_iter()
+            .map(|name| {
+                let is_pk = name == "_id";
+                let data_type = field_types
+                    .get(&name)
+                    .cloned()
+                    .unwrap_or_else(|| "String".into());
+                ColumnDef {
+                    name,
+                    data_type,
+                    is_pk,
+                    fk_table: None,
+                    fk_column: None,
+                    nullable: !is_pk,
+                    default_expr: None,
+                    comment: None,
+                    enum_values: Vec::new(),
+                }
+            })
+            .collect();
+        let mut indexes = Vec::new();
+        if let Ok(client) = self.get_client().await {
+            let coll = client.database(self.active_db_name()).collection::<Document>(table);
+            if let Ok(mut cursor) = coll.list_indexes().await {
+                while let Ok(Some(idx)) = cursor.try_next().await {
+                    let name = idx
+                        .options
+                        .as_ref()
+                        .and_then(|o| o.name.clone())
+                        .unwrap_or_else(|| "index".to_string());
+                    let unique = idx
+                        .options
+                        .as_ref()
+                        .and_then(|o| o.unique)
+                        .unwrap_or(false)
+                        || name == "_id_";
+                    let cols: Vec<String> = idx.keys.keys().cloned().collect();
+                    indexes.push(IndexDef {
+                        name,
+                        columns: cols.join(", "),
+                        is_unique: unique,
+                        method: "B-Tree".to_string(),
+                        size: String::new(),
+                        scans: String::new(),
+                    });
+                }
+            }
+        }
+        Ok(TableStructure {
+            schema: self.active_db_name().to_string(),
+            table: table.to_string(),
+            columns: columns.into(),
+            indexes,
+            constraints: Vec::new(),
+            ddl: String::new(),
+        })
     }
 
     async fn query_table_page(
         &self,
         query: &TableDataQuery,
-        _: &[ColumnDef],
+        columns: &[ColumnDef],
     ) -> AdapterResult<TablePage> {
         let start = Instant::now();
         let where_map = parse_where_json(query.where_clause.as_deref())?;
@@ -167,7 +342,7 @@ impl DatabaseAdapter for MongoAdapter {
                 "请在 JSON 查询中指定具体排序字段".into(),
             ));
         }
-        let docs = self
+        let mut docs = self
             .fetch_docs(
                 &query.table,
                 where_map,
@@ -177,16 +352,194 @@ impl DatabaseAdapter for MongoAdapter {
                 query.limit.saturating_add(1),
             )
             .await?;
-        Ok(build_doc_page(
-            docs,
-            query.limit,
-            query.offset,
-            start.elapsed().as_secs_f64() * 1000.0,
-        ))
+        let is_single_doc_col = columns.is_empty()
+            || (columns.len() == 1 && columns[0].name == "document");
+        if is_single_doc_col {
+            return Ok(build_doc_page(
+                docs,
+                query.limit,
+                query.offset,
+                start.elapsed().as_secs_f64() * 1000.0,
+            ));
+        }
+        let has_more = docs.len() > query.limit;
+        docs.truncate(query.limit);
+        let total_estimate = (query.offset + docs.len() + usize::from(has_more)) as i64;
+        let rows: Vec<Vec<Option<String>>> = docs
+            .into_iter()
+            .map(|raw| {
+                let parsed = serde_json::from_str::<Value>(&raw).ok();
+                let map = parsed.as_ref().and_then(Value::as_object);
+                columns
+                    .iter()
+                    .map(|col| map.and_then(|m| m.get(&col.name)).and_then(format_mongo_cell))
+                    .collect()
+            })
+            .collect();
+        Ok(TablePage {
+            rows,
+            has_more,
+            total_estimate,
+            elapsed_ms: start.elapsed().as_secs_f64() * 1000.0,
+        })
     }
 
-    async fn execute_sql(&self, sql: &str, _: bool) -> AdapterResult<QueryResult> {
+    async fn execute_sql(&self, sql: &str, read_only_override: bool) -> AdapterResult<QueryResult> {
         let start = Instant::now();
+        if let Ok(val) = serde_json::from_str::<Value>(sql) {
+            if let Some(op) = val.get("op").and_then(Value::as_str) {
+                let is_read_op = op == "find_one";
+                if !is_read_op && (self.config.read_only || read_only_override) {
+                    return Err(AdapterError::ReadOnlyViolation);
+                }
+                let client = self.get_client().await?;
+                let db = client.database(self.active_db_name());
+                let collection = val
+                    .get("collection")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                    .ok_or_else(|| AdapterError::Query("缺少 collection 字段".into()))?;
+                match op {
+                    "find_one" => {
+                        let id_val = val
+                            .get("id")
+                            .ok_or_else(|| AdapterError::Query("缺少 id 字段".into()))?;
+                        let id_bson = parse_mongo_id_bson(id_val);
+                        let found = db
+                            .collection::<Document>(collection)
+                            .find_one(doc! { "_id": id_bson })
+                            .await
+                            .map_err(|e| AdapterError::Query(format!("读取文档失败: {e}")))?
+                            .ok_or_else(|| AdapterError::Query("未找到匹配该 _id 的文档".into()))?;
+                        let json_val = Bson::Document(found).into_relaxed_extjson();
+                        let rendered =
+                            serde_json::to_string_pretty(&json_val).unwrap_or_else(|_| json_val.to_string());
+                        let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
+                        return Ok(QueryResult {
+                            columns: vec!["document".into()],
+                            column_types: vec!["JSON".into()],
+                            rows: vec![vec![Some(rendered)]],
+                            affected_rows: 1,
+                            elapsed_ms,
+                            message: "✓ 已加载文档".into(),
+                        });
+                    }
+                    "insert_one" => {
+                        let doc_val = val
+                            .get("document")
+                            .ok_or_else(|| AdapterError::Query("缺少 document 字段".into()))?;
+                        let doc = mongodb::bson::to_document(doc_val)
+                            .map_err(|e| AdapterError::Query(format!("文档 JSON 无效: {e}")))?;
+                        let res = db
+                            .collection::<Document>(collection)
+                            .insert_one(doc)
+                            .await
+                            .map_err(|e| AdapterError::Query(format!("插入文档失败: {e}")))?;
+                        let id_str = format!("{}", res.inserted_id);
+                        let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
+                        return Ok(QueryResult {
+                            columns: vec!["inserted_id".into()],
+                            column_types: vec!["String".into()],
+                            rows: vec![vec![Some(id_str.clone())]],
+                            affected_rows: 1,
+                            elapsed_ms,
+                            message: format!("✓ 已插入文档 ({id_str})"),
+                        });
+                    }
+                    "replace_one" => {
+                        let id_val = val
+                            .get("id")
+                            .ok_or_else(|| AdapterError::Query("缺少 id 字段".into()))?;
+                        let doc_val = val
+                            .get("document")
+                            .ok_or_else(|| AdapterError::Query("缺少 document 字段".into()))?;
+                        let mut doc = mongodb::bson::to_document(doc_val)
+                            .map_err(|e| AdapterError::Query(format!("文档 JSON 无效: {e}")))?;
+                        let id_bson = parse_mongo_id_bson(id_val);
+                        doc.remove("_id");
+                        let res = db
+                            .collection::<Document>(collection)
+                            .replace_one(doc! { "_id": id_bson }, doc)
+                            .await
+                            .map_err(|e| AdapterError::Query(format!("更新文档失败: {e}")))?;
+                        if res.matched_count == 0 {
+                            return Err(AdapterError::Query(
+                                "未找到匹配该 _id 的文档，未执行更新".into(),
+                            ));
+                        }
+                        let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
+                        return Ok(QueryResult {
+                            columns: vec!["matched".into(), "modified".into()],
+                            column_types: vec!["Number".into(), "Number".into()],
+                            rows: vec![vec![
+                                Some(res.matched_count.to_string()),
+                                Some(res.modified_count.to_string()),
+                            ]],
+                            affected_rows: res.modified_count,
+                            elapsed_ms,
+                            message: format!("✓ 已更新 {} 条文档", res.modified_count),
+                        });
+                    }
+                    "delete_one" => {
+                        let id_val = val
+                            .get("id")
+                            .ok_or_else(|| AdapterError::Query("缺少 id 字段".into()))?;
+                        let id_bson = parse_mongo_id_bson(id_val);
+                        let res = db
+                            .collection::<Document>(collection)
+                            .delete_one(doc! { "_id": id_bson })
+                            .await
+                            .map_err(|e| AdapterError::Query(format!("删除文档失败: {e}")))?;
+                        if res.deleted_count == 0 {
+                            return Err(AdapterError::Query(
+                                "未找到匹配该 _id 的文档，未执行删除".into(),
+                            ));
+                        }
+                        let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
+                        return Ok(QueryResult {
+                            columns: vec!["deleted".into()],
+                            column_types: vec!["Number".into()],
+                            rows: vec![vec![Some(res.deleted_count.to_string())]],
+                            affected_rows: res.deleted_count,
+                            elapsed_ms,
+                            message: format!("✓ 已删除 {} 条文档", res.deleted_count),
+                        });
+                    }
+                    "create_collection" => {
+                        db.create_collection(collection)
+                            .await
+                            .map_err(|e| AdapterError::Query(format!("新建集合失败: {e}")))?;
+                        let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
+                        return Ok(QueryResult {
+                            columns: Vec::new(),
+                            column_types: Vec::new(),
+                            rows: Vec::new(),
+                            affected_rows: 1,
+                            elapsed_ms,
+                            message: format!("✓ 已创建集合 {collection}"),
+                        });
+                    }
+                    "drop_collection" => {
+                        db.collection::<Document>(collection)
+                            .drop()
+                            .await
+                            .map_err(|e| AdapterError::Query(format!("删除集合失败: {e}")))?;
+                        let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
+                        return Ok(QueryResult {
+                            columns: Vec::new(),
+                            column_types: Vec::new(),
+                            rows: Vec::new(),
+                            affected_rows: 1,
+                            elapsed_ms,
+                            message: format!("✓ 已删除集合 {collection}"),
+                        });
+                    }
+                    other => {
+                        return Err(AdapterError::Query(format!("不支持的 MongoDB 操作: {other}")));
+                    }
+                }
+            }
+        }
         let spec = parse_doc_query_spec(sql)?;
         let docs = self
             .fetch_docs(
@@ -218,5 +571,21 @@ impl DatabaseAdapter for MongoAdapter {
 
     async fn cancel_session(&self, _: i32, _: bool) -> AdapterResult<bool> {
         Err(AdapterError::Query("此驱动未提供会话管理".into()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn parses_mongo_object_id_and_scalar_ids() {
+        let oid = parse_mongo_id_bson(&json!("507f1f77bcf86cd799439011"));
+        assert!(matches!(oid, Bson::ObjectId(_)));
+        let wrapped = parse_mongo_id_bson(&json!({"$oid": "507f1f77bcf86cd799439011"}));
+        assert_eq!(oid, wrapped);
+        let str_id = parse_mongo_id_bson(&json!("custom-id-123"));
+        assert_eq!(str_id, Bson::String("custom-id-123".into()));
     }
 }

@@ -1,0 +1,2435 @@
+use crate::adapter::TableDataQuery;
+use crate::ui::app::VeloDbApp;
+use crate::ui::code_editor::{
+    new_code_editor_state, render_code_editor_box, sync_json_editor, CodeEditorBoxOptions,
+    CodeEditorOptions,
+};
+use crate::ui::icons::hgi;
+use crate::ui::modals::dialog_button;
+use crate::ui::state::{ActiveModal, RedisKeyItem, RedisKeyModalState, TableTabState};
+use crate::ui::theme::{with_alpha, VeloTheme};
+use gpui::{
+    div, prelude::*, px, AnyElement, Context, Focusable, Hsla, InteractiveElement, ParentElement,
+    Styled, Window,
+};
+use gpui_component::input::{Input, InputEvent, InputState};
+use gpui_component::scroll::ScrollableElement;
+use serde_json::{json, Value};
+use std::collections::{BTreeMap, HashSet};
+
+fn redis_type_requires_json(key_type: &str) -> bool {
+    matches!(key_type, "hash" | "list" | "set" | "zset")
+}
+
+pub(super) fn build_redis_save_commands(
+    key: &str,
+    key_type: &str,
+    raw_value: &str,
+    ttl_secs: Option<i64>,
+    keep_ttl_if_empty: bool,
+) -> Result<Vec<Vec<Value>>, String> {
+    let key = key.trim();
+    if key.is_empty() {
+        return Err("键名不能为空".into());
+    }
+    let mut cmds = Vec::new();
+    match key_type {
+        "string" => {
+            if keep_ttl_if_empty && ttl_secs.is_none() {
+                cmds.push(vec![
+                    json!("SET"),
+                    json!(key),
+                    json!(raw_value),
+                    json!("KEEPTTL"),
+                ]);
+            } else {
+                cmds.push(vec![json!("SET"), json!(key), json!(raw_value)]);
+            }
+        }
+        "hash" => {
+            let parsed: Value = serde_json::from_str(raw_value.trim())
+                .map_err(|e| format!("Hash 值需要 JSON 对象，如 {{\"field\":\"val\"}}：{e}"))?;
+            let Value::Object(map) = parsed else {
+                return Err("Hash 值必须为 JSON 对象".into());
+            };
+            if map.is_empty() {
+                return Err("Hash 至少需要一个字段".into());
+            }
+            cmds.push(vec![json!("DEL"), json!(key)]);
+            let mut argv = vec![json!("HSET"), json!(key)];
+            for (k, v) in map {
+                let val_str = match v {
+                    Value::String(s) => s,
+                    Value::Null => String::new(),
+                    other => other.to_string(),
+                };
+                argv.push(json!(k));
+                argv.push(json!(val_str));
+            }
+            cmds.push(argv);
+        }
+        "list" | "set" => {
+            let parsed: Value = serde_json::from_str(raw_value.trim())
+                .map_err(|e| format!("列表/集合需要 JSON 数组，如 [\"a\",\"b\"]：{e}"))?;
+            let Value::Array(items) = parsed else {
+                return Err("列表/集合值必须为 JSON 数组".into());
+            };
+            if items.is_empty() {
+                return Err("至少需要一个元素".into());
+            }
+            cmds.push(vec![json!("DEL"), json!(key)]);
+            let op = if key_type == "list" { "RPUSH" } else { "SADD" };
+            let mut argv = vec![json!(op), json!(key)];
+            for item in items {
+                let s = match item {
+                    Value::String(s) => s,
+                    Value::Null => String::new(),
+                    other => other.to_string(),
+                };
+                argv.push(json!(s));
+            }
+            cmds.push(argv);
+        }
+        "zset" => {
+            let parsed: Value = serde_json::from_str(raw_value.trim()).map_err(|e| {
+                format!("ZSet 需要二维数组 [[\"member\", score], ...]：{e}")
+            })?;
+            let Value::Array(items) = parsed else {
+                return Err("ZSet 值必须为 JSON 数组".into());
+            };
+            if items.is_empty() {
+                return Err("ZSet 至少需要一个成员".into());
+            }
+            cmds.push(vec![json!("DEL"), json!(key)]);
+            let mut argv = vec![json!("ZADD"), json!(key)];
+            for item in items {
+                let Value::Array(pair) = item else {
+                    return Err("ZSet 每项必须是 [\"member\", score]".into());
+                };
+                if pair.len() != 2 {
+                    return Err("ZSet 每项必须是 [\"member\", score]".into());
+                }
+                let member = match &pair[0] {
+                    Value::String(s) => s.clone(),
+                    other => other.to_string(),
+                };
+                let score = pair[1]
+                    .as_f64()
+                    .or_else(|| pair[1].as_str().and_then(|s| s.parse::<f64>().ok()))
+                    .ok_or_else(|| format!("ZSet 分数无效：{:?}", pair[1]))?;
+                argv.push(json!(score));
+                argv.push(json!(member));
+            }
+            cmds.push(argv);
+        }
+        other => return Err(format!("暂不支持编辑 {other} 类型的键")),
+    }
+
+    if let Some(ttl) = ttl_secs {
+        if ttl > 0 {
+            cmds.push(vec![json!("EXPIRE"), json!(key), json!(ttl)]);
+        } else {
+            cmds.push(vec![json!("PERSIST"), json!(key)]);
+        }
+    }
+    Ok(cmds)
+}
+
+fn format_loaded_redis_value(key_type: &str, raw_json_result: &str) -> String {
+    let Ok(val) = serde_json::from_str::<Value>(raw_json_result) else {
+        return raw_json_result.to_string();
+    };
+    match key_type {
+        "string" => match val {
+            Value::String(s) => s,
+            Value::Null => String::new(),
+            other => other.to_string(),
+        },
+        "hash" => {
+            if let Value::Array(items) = val {
+                let mut map = serde_json::Map::new();
+                // HGETALL in RESP2/3 may come as flat [k, v, ...] or [[k, v], ...]
+                if items.first().is_some_and(Value::is_array) {
+                    for pair in items {
+                        if let Value::Array(kv) = pair {
+                            if kv.len() >= 2 {
+                                let k = kv[0].as_str().map(str::to_string).unwrap_or_else(|| kv[0].to_string());
+                                map.insert(k, kv[1].clone());
+                            }
+                        }
+                    }
+                } else {
+                    for chunk in items.chunks(2) {
+                        if chunk.len() == 2 {
+                            let k = chunk[0]
+                                .as_str()
+                                .map(str::to_string)
+                                .unwrap_or_else(|| chunk[0].to_string());
+                            map.insert(k, chunk[1].clone());
+                        }
+                    }
+                }
+                return serde_json::to_string_pretty(&Value::Object(map))
+                    .unwrap_or_else(|_| "{}".into());
+            }
+            serde_json::to_string_pretty(&val).unwrap_or_else(|_| raw_json_result.to_string())
+        }
+        "zset" => {
+            if let Value::Array(items) = val {
+                let pairs: Vec<Value> = if items.first().is_some_and(Value::is_array) {
+                    items
+                } else {
+                    items
+                        .chunks(2)
+                        .filter(|c| c.len() == 2)
+                        .map(|c| {
+                            let score = c[1]
+                                .as_str()
+                                .and_then(|s| s.parse::<f64>().ok())
+                                .map(|n| json!(n))
+                                .unwrap_or_else(|| c[1].clone());
+                            json!([c[0], score])
+                        })
+                        .collect()
+                };
+                return serde_json::to_string_pretty(&Value::Array(pairs))
+                    .unwrap_or_else(|_| "[]".into());
+            }
+            serde_json::to_string_pretty(&val).unwrap_or_else(|_| raw_json_result.to_string())
+        }
+        _ => serde_json::to_string_pretty(&val).unwrap_or_else(|_| raw_json_result.to_string()),
+    }
+}
+
+impl VeloDbApp {
+    pub fn open_redis_new_key_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.data.active_conn.as_ref().is_some_and(|c| c.read_only) {
+            self.show_toast("当前连接为只读模式，无法新增键", cx);
+            return;
+        }
+        let key_input = cx.new(|cx| InputState::new(window, cx).placeholder("例如 session:user:1"));
+        let ttl_input = cx.new(|cx| InputState::new(window, cx).placeholder("-1（永不过期）"));
+        let value_input = new_code_editor_state(
+            CodeEditorOptions::json(self.data.settings.show_line_numbers).language("text"),
+            window,
+            cx,
+        );
+        cx.subscribe_in(&value_input, window, |this, ed, ev: &InputEvent, _, cx| {
+            if matches!(ev, InputEvent::Change) {
+                let force_json = this
+                    .redis_key_state
+                    .as_ref()
+                    .is_some_and(|st| redis_type_requires_json(&st.key_type));
+                sync_json_editor(&ed, force_json, cx);
+            }
+        })
+        .detach();
+        self.redis_key_state = Some(RedisKeyModalState {
+            is_new: true,
+            key_type: "string".to_string(),
+            key_input: key_input.clone(),
+            ttl_input,
+            value_input,
+            loading: false,
+            busy: false,
+            error: None,
+        });
+        self.data.active_modal = ActiveModal::RedisKeyEditor;
+        key_input.focus_handle(cx).focus(window, cx);
+        cx.notify();
+    }
+
+    pub fn open_redis_edit_key_modal(
+        &mut self,
+        key: String,
+        key_type: String,
+        ttl: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.data.active_conn.as_ref().is_some_and(|c| c.read_only) {
+            self.show_toast("当前连接为只读模式，无法编辑键", cx);
+            return;
+        }
+        let Some(adapter) = self.data.adapter.clone() else {
+            return;
+        };
+        let normalized_type = match key_type.trim().to_ascii_lowercase().as_str() {
+            "string" | "hash" | "list" | "set" | "zset" => key_type.trim().to_ascii_lowercase(),
+            other => other.to_string(),
+        };
+        let key_input = cx.new(|cx| InputState::new(window, cx).default_value(key.clone()));
+        let ttl_input = cx.new(|cx| InputState::new(window, cx).default_value(ttl));
+        let force_json = redis_type_requires_json(&normalized_type);
+        let value_input = new_code_editor_state(
+            CodeEditorOptions::json(self.data.settings.show_line_numbers)
+                .language(if force_json { "json" } else { "text" }),
+            window,
+            cx,
+        );
+        cx.subscribe_in(&value_input, window, |this, ed, ev: &InputEvent, _, cx| {
+            if matches!(ev, InputEvent::Change) {
+                let force_json = this
+                    .redis_key_state
+                    .as_ref()
+                    .is_some_and(|st| redis_type_requires_json(&st.key_type));
+                sync_json_editor(&ed, force_json, cx);
+            }
+        })
+        .detach();
+
+        let read_cmd = match normalized_type.as_str() {
+            "string" => json!({ "command": ["GET", key] }),
+            "hash" => json!({ "command": ["HGETALL", key] }),
+            "list" => json!({ "command": ["LRANGE", key, "0", "-1"] }),
+            "set" => json!({ "command": ["SMEMBERS", key] }),
+            "zset" => json!({ "command": ["ZRANGE", key, "0", "-1", "WITHSCORES"] }),
+            _ => json!({ "command": ["TYPE", key] }),
+        };
+
+        self.redis_key_state = Some(RedisKeyModalState {
+            is_new: false,
+            key_type: normalized_type.clone(),
+            key_input,
+            ttl_input,
+            value_input: value_input.clone(),
+            loading: true,
+            busy: false,
+            error: None,
+        });
+        self.data.active_modal = ActiveModal::RedisKeyEditor;
+        cx.notify();
+
+        let session = self.session_generation;
+        let rt = self.rt.clone();
+        let payload = read_cmd.to_string();
+        let this = cx.weak_entity();
+        self.window_cx
+            .spawn(async move |cx| {
+                let res = rt
+                    .spawn(async move { adapter.execute_sql(&payload, true).await })
+                    .await;
+                let _ = this.update_in(cx, |app, window, cx| {
+                    if app.session_generation != session {
+                        return;
+                    }
+                    let Some(st) = app.redis_key_state.as_mut() else {
+                        return;
+                    };
+                    if st.value_input != value_input {
+                        return;
+                    }
+                    st.loading = false;
+                    match res {
+                        Ok(Ok(qres)) => {
+                            let raw = qres
+                                .rows
+                                .first()
+                                .and_then(|r| r.first())
+                                .and_then(|c| c.as_deref())
+                                .unwrap_or("");
+                            let formatted = format_loaded_redis_value(&normalized_type, raw);
+                            value_input.update(cx, |ed, cx| ed.set_value(formatted, window, cx));
+                            sync_json_editor(
+                                &value_input,
+                                redis_type_requires_json(&normalized_type),
+                                cx,
+                            );
+                        }
+                        Ok(Err(e)) => st.error = Some(format!("读取键值失败：{e}")),
+                        Err(e) => st.error = Some(format!("读取键值失败：{e}")),
+                    }
+                    cx.notify();
+                });
+            })
+            .detach();
+    }
+
+    pub fn delete_redis_key(&mut self, key: String, cx: &mut Context<Self>) {
+        if self.data.active_conn.as_ref().is_some_and(|c| c.read_only) {
+            self.show_toast("当前连接为只读模式，无法删除键", cx);
+            return;
+        }
+        let Some(adapter) = self.data.adapter.clone() else {
+            return;
+        };
+        let payload = json!({ "command": ["DEL", key] }).to_string();
+        let session = self.session_generation;
+        let rt = self.rt.clone();
+        cx.spawn(async move |this, cx| {
+            let res = rt
+                .spawn(async move { adapter.execute_sql(&payload, false).await })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                if app.session_generation != session {
+                    return;
+                }
+                match res {
+                    Ok(Ok(_)) => {
+                        app.data.active_modal = ActiveModal::None;
+                        app.redis_key_state = None;
+                        app.reload_active_table(cx);
+                        app.load_redis_keys(cx);
+                        app.show_toast(format!("已删除键 {key}"), cx);
+                    }
+                    Ok(Err(e)) => app.show_toast(format!("删除失败：{e}"), cx),
+                    Err(e) => app.show_toast(format!("删除失败：{e}"), cx),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn save_redis_key(&mut self, cx: &mut Context<Self>) {
+        if self.data.active_conn.as_ref().is_some_and(|c| c.read_only) {
+            self.show_toast("当前连接为只读模式，无法保存键", cx);
+            return;
+        }
+        let Some(adapter) = self.data.adapter.clone() else {
+            return;
+        };
+        let cmds = {
+            let Some(st) = self.redis_key_state.as_ref() else {
+                return;
+            };
+            if st.busy || st.loading {
+                return;
+            }
+            let key = st.key_input.read(cx).value().to_string();
+            let ttl_raw = st.ttl_input.read(cx).value().trim().to_string();
+            let ttl_secs = if ttl_raw.is_empty() {
+                None
+            } else {
+                match ttl_raw.parse::<i64>() {
+                    Ok(v) => Some(v),
+                    Err(_) => {
+                        if let Some(st) = self.redis_key_state.as_mut() {
+                            st.error = Some("TTL 必须为整数（秒），-1 表示永不过期".into());
+                        }
+                        cx.notify();
+                        return;
+                    }
+                }
+            };
+            let val_text = st.value_input.read(cx).text().to_string();
+            match build_redis_save_commands(&key, &st.key_type, &val_text, ttl_secs, !st.is_new) {
+                Ok(c) => c,
+                Err(err) => {
+                    if let Some(st) = self.redis_key_state.as_mut() {
+                        st.error = Some(err);
+                    }
+                    cx.notify();
+                    return;
+                }
+            }
+        };
+
+        if let Some(st) = self.redis_key_state.as_mut() {
+            if st.busy || st.loading {
+                return;
+            }
+            st.busy = true;
+            st.error = None;
+        }
+        cx.notify();
+
+        let session = self.session_generation;
+        let rt = self.rt.clone();
+        let payload = if cmds.len() == 1 {
+            json!({ "command": cmds[0] }).to_string()
+        } else {
+            json!({ "commands": cmds }).to_string()
+        };
+        cx.spawn(async move |this, cx| {
+            let res: Result<(), String> = rt
+                .spawn(async move {
+                    adapter
+                        .execute_sql(&payload, false)
+                        .await
+                        .map(|_| ())
+                        .map_err(|e| e.to_string())
+                })
+                .await
+                .map_err(|e| e.to_string())
+                .and_then(|r| r);
+
+            let _ = this.update(cx, |app, cx| {
+                if app.session_generation != session {
+                    return;
+                }
+                if let Some(st) = app.redis_key_state.as_mut() {
+                    st.busy = false;
+                }
+                match res {
+                    Ok(()) => {
+                        app.data.active_modal = ActiveModal::None;
+                        app.redis_key_state = None;
+                        app.reload_active_table(cx);
+                        app.load_redis_keys(cx);
+                        app.show_toast("Redis 键值已保存", cx);
+                    }
+                    Err(e) => {
+                        if let Some(st) = app.redis_key_state.as_mut() {
+                            st.error = Some(format!("保存失败：{e}"));
+                        }
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn modal_redis_key_editor(
+        &self,
+        t: &VeloTheme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let Some(st) = self.redis_key_state.as_ref() else {
+            return div().into_any_element();
+        };
+        let is_new = st.is_new;
+        let current_key = st.key_input.read(cx).value().to_string();
+
+        let type_btn = |ty: &'static str| {
+            let active = st.key_type == ty;
+            div()
+                .id(gpui::SharedString::from(format!("redis-type-{ty}")))
+                .px(px(9.0))
+                .py(px(3.0))
+                .rounded(px(4.0))
+                .text_size(t.fs_xs())
+                .cursor_pointer()
+                .bg(if active { t.panel_bg } else { gpui::transparent_black() })
+                .text_color(if active { t.text_1 } else { t.text_3 })
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    let editor_to_sync = if let Some(s) = this.redis_key_state.as_mut() {
+                        if s.is_new {
+                            s.key_type = ty.to_string();
+                            Some(s.value_input.clone())
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                    if let Some(ed) = editor_to_sync {
+                        sync_json_editor(&ed, redis_type_requires_json(ty), cx);
+                    }
+                    cx.notify();
+                }))
+                .child(ty)
+        };
+
+        let hint = match st.key_type.as_str() {
+            "hash" => "输入 JSON 对象，例如：{\"name\":\"alice\",\"role\":\"admin\"}",
+            "list" | "set" => "输入 JSON 数组，例如：[\"item1\",\"item2\"]",
+            "zset" => "输入二维 JSON 数组，例如：[[\"alice\",100],[\"bob\",80]]",
+            _ => "输入字符串内容（支持多行文本或 JSON 字符串）",
+        };
+
+        let body = div()
+            .p(px(16.0))
+            .flex()
+            .flex_col()
+            .gap(px(12.0))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_size(t.fs_sm())
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .text_color(t.text_2)
+                            .child("数据类型"),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .p(px(2.0))
+                            .rounded(px(6.0))
+                            .bg(t.surface_2)
+                            .border_1()
+                            .border_color(t.border)
+                            .child(type_btn("string"))
+                            .child(type_btn("hash"))
+                            .child(type_btn("list"))
+                            .child(type_btn("set"))
+                            .child(type_btn("zset")),
+                    ),
+            )
+            .child(
+                div()
+                    .grid()
+                    .grid_cols(3)
+                    .gap(px(10.0))
+                    .child(
+                        div()
+                            .col_span(2)
+                            .flex()
+                            .flex_col()
+                            .gap(px(4.0))
+                            .child(div().text_size(t.fs_xs()).text_color(t.text_3).child("键名 (Key)"))
+                            .child(
+                                div()
+                                    .h(t.control_h())
+                                    .px(px(10.0))
+                                    .rounded(px(6.0))
+                                    .bg(t.panel_bg)
+                                    .border_1()
+                                    .border_color(t.border)
+                                    .flex()
+                                    .items_center()
+                                    .child(
+                                        Input::new(&st.key_input)
+                                            .appearance(false)
+                                            .px_0()
+                                            .py_0()
+                                            .h(t.control_h())
+                                            .text_size(t.fs_md())
+                                            .disabled(!is_new),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(4.0))
+                            .child(div().text_size(t.fs_xs()).text_color(t.text_3).child("TTL（秒，-1 永久）"))
+                            .child(
+                                div()
+                                    .h(t.control_h())
+                                    .px(px(10.0))
+                                    .rounded(px(6.0))
+                                    .bg(t.panel_bg)
+                                    .border_1()
+                                    .border_color(t.border)
+                                    .flex()
+                                    .items_center()
+                                    .child(
+                                        Input::new(&st.ttl_input)
+                                            .appearance(false)
+                                            .px_0()
+                                            .py_0()
+                                            .h(t.control_h())
+                                            .text_size(t.fs_md()),
+                                    ),
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.0))
+                    .child(div().text_size(t.fs_xs()).text_color(t.text_3).child(hint))
+                    .child(if st.loading {
+                        div()
+                            .h(px(210.0))
+                            .rounded(px(6.0))
+                            .bg(t.panel_bg)
+                            .border_1()
+                            .border_color(t.border)
+                            .overflow_hidden()
+                            .p(px(12.0))
+                            .text_size(t.fs_sm())
+                            .text_color(t.text_3)
+                            .child("正在读取键值…")
+                            .into_any_element()
+                    } else {
+                        render_code_editor_box(
+                            &st.value_input,
+                            CodeEditorBoxOptions::from_theme(t)
+                                .bg(t.panel_bg)
+                                .radius(px(6.0))
+                                .font_size(t.fs_sm())
+                                .fixed_height(px(210.0)),
+                        )
+                    }),
+            )
+            .when_some(st.error.as_ref(), |d, err| {
+                d.child(
+                    div()
+                        .px(px(10.0))
+                        .py(px(7.0))
+                        .rounded(px(6.0))
+                        .bg(t.red_soft)
+                        .text_color(t.red)
+                        .text_size(t.fs_sm())
+                        .child(err.clone()),
+                )
+            })
+            .into_any_element();
+
+        let busy = st.busy;
+        let loading = st.loading;
+        let disabled = busy || loading;
+        let footer = div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .w_full()
+            .child(div().when(!is_new, |d| {
+                d.child(
+                    dialog_button("redis-del-btn", "删除此键", false, t)
+                        .when(disabled, |b| b.opacity(0.45).cursor_default())
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if !disabled {
+                                this.delete_redis_key(current_key.clone(), cx);
+                            }
+                        })),
+                )
+            }))
+            .child(
+                div()
+                    .flex()
+                    .gap(px(8.0))
+                    .child(
+                        dialog_button("redis-cancel-btn", "取消", false, t).on_click(
+                            cx.listener(|this, _, _, cx| {
+                                this.data.active_modal = ActiveModal::None;
+                                this.redis_key_state = None;
+                                cx.notify();
+                            }),
+                        ),
+                    )
+                    .child(
+                        dialog_button(
+                            "redis-save-btn",
+                            if loading {
+                                "读取中…"
+                            } else if busy {
+                                "保存中…"
+                            } else {
+                                "保存键值"
+                            },
+                            true,
+                            t,
+                        )
+                        .when(disabled, |b| b.opacity(0.45).cursor_default())
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if !disabled {
+                                this.save_redis_key(cx);
+                            }
+                        })),
+                    ),
+            )
+            .into_any_element();
+
+        self.modal_shell(
+            "redis-key-modal",
+            640.0,
+            if is_new {
+                "新增 Redis / Valkey 键".into()
+            } else {
+                "编辑 Redis / Valkey 键".into()
+            },
+            body,
+            Some(footer),
+            t,
+            cx,
+        )
+    }
+
+    pub fn load_redis_keys(&mut self, cx: &mut Context<Self>) {
+        let Some(adapter) = self.data.adapter.clone() else {
+            return;
+        };
+        self.redis_browser.keys_req_id = self.redis_browser.keys_req_id.wrapping_add(1);
+        let req_id = self.redis_browser.keys_req_id;
+        self.redis_browser.loading_keys = true;
+        self.redis_browser.keys_error = None;
+        let schema = self.data.current_db.clone();
+        let session = self.session_generation;
+        let rt = self.rt.clone();
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let query = TableDataQuery {
+                schema,
+                table: "keys".to_string(),
+                where_clause: None,
+                sort_col: None,
+                sort_asc: true,
+                limit: 500,
+                offset: 0,
+            };
+            let res = rt
+                .spawn(async move { adapter.query_table_page(&query, &[]).await })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                if app.session_generation != session || app.redis_browser.keys_req_id != req_id {
+                    return;
+                }
+                app.redis_browser.loading_keys = false;
+                match res {
+                    Ok(Ok(page)) => {
+                        app.redis_browser.keys_elapsed_ms = page.elapsed_ms;
+                        app.redis_browser.keys = page
+                            .rows
+                            .into_iter()
+                            .filter_map(|row| {
+                                let key = row.first().and_then(|v| v.clone())?;
+                                if key.is_empty() {
+                                    return None;
+                                }
+                                let key_type = row
+                                    .get(1)
+                                    .and_then(|v| v.clone())
+                                    .unwrap_or_else(|| "string".into())
+                                    .to_ascii_lowercase();
+                                let preview =
+                                    row.get(2).and_then(|v| v.clone()).unwrap_or_default();
+                                let ttl = row
+                                    .get(3)
+                                    .and_then(|v| v.clone())
+                                    .unwrap_or_else(|| "-1".into());
+                                Some(RedisKeyItem {
+                                    key,
+                                    key_type,
+                                    preview,
+                                    ttl,
+                                })
+                            })
+                            .collect();
+                    }
+                    Ok(Err(e)) => {
+                        app.redis_browser.keys_error = Some(format!("加载键列表失败：{e}"));
+                    }
+                    Err(e) => {
+                        app.redis_browser.keys_error = Some(format!("加载键列表失败：{e}"));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn select_redis_key(
+        &mut self,
+        key: String,
+        key_type: String,
+        ttl: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(adapter) = self.data.adapter.clone() else {
+            return;
+        };
+        // Switch main workspace back to the Redis Key Detail view if currently on a SQL/Monitor tab
+        if self.active_tab().is_some() {
+            self.data.active_tab_id.clear();
+        }
+        let normalized_type = key_type.trim().to_ascii_lowercase();
+        self.redis_browser.type_dropdown_open = false;
+        self.redis_browser.detail_req_id = self.redis_browser.detail_req_id.wrapping_add(1);
+        let req_id = self.redis_browser.detail_req_id;
+        self.redis_browser.selected_key = Some(key.clone());
+        self.redis_browser.selected_type = normalized_type.clone();
+        self.redis_browser.selected_ttl = ttl.clone();
+        self.redis_browser.loading_detail = true;
+        self.redis_browser.saving_detail = false;
+        self.redis_browser.detail_error = None;
+        self.redis_browser.edit_mode = normalized_type == "string";
+        self.redis_browser.parsed_hash.clear();
+        self.redis_browser.parsed_list.clear();
+        self.redis_browser.parsed_zset.clear();
+        self.redis_browser.raw_value.clear();
+
+        let ttl_input = match self.redis_browser.ttl_input.clone() {
+            Some(inp) => {
+                inp.update(cx, |s, cx| s.set_value(ttl.clone(), window, cx));
+                inp
+            }
+            None => {
+                let inp = cx.new(|cx| InputState::new(window, cx).default_value(ttl.clone()));
+                self.redis_browser.ttl_input = Some(inp.clone());
+                inp
+            }
+        };
+        let _ = ttl_input;
+
+        let force_json = redis_type_requires_json(&normalized_type);
+        let value_editor = match self.redis_browser.value_editor.clone() {
+            Some(ed) => {
+                ed.update(cx, |e, cx| e.set_value(String::new(), window, cx));
+                sync_json_editor(&ed, force_json, cx);
+                ed
+            }
+            None => {
+                let ed = new_code_editor_state(
+                    CodeEditorOptions::json(self.data.settings.show_line_numbers)
+                        .language(if force_json { "json" } else { "text" }),
+                    window,
+                    cx,
+                );
+                cx.subscribe_in(&ed, window, |this, ed, ev: &InputEvent, _, cx| {
+                    if matches!(ev, InputEvent::Change) {
+                        let force_json =
+                            redis_type_requires_json(&this.redis_browser.selected_type);
+                        sync_json_editor(&ed, force_json, cx);
+                    }
+                })
+                .detach();
+                self.redis_browser.value_editor = Some(ed.clone());
+                ed
+            }
+        };
+        cx.notify();
+
+        let read_cmd = match normalized_type.as_str() {
+            "string" => json!({ "command": ["GET", key] }),
+            "hash" => json!({ "command": ["HGETALL", key] }),
+            "list" => json!({ "command": ["LRANGE", key, "0", "-1"] }),
+            "set" => json!({ "command": ["SMEMBERS", key] }),
+            "zset" => json!({ "command": ["ZRANGE", key, "0", "-1", "WITHSCORES"] }),
+            _ => json!({ "command": ["TYPE", key] }),
+        };
+        let ttl_cmd = json!({ "command": ["TTL", key] }).to_string();
+        let payload = read_cmd.to_string();
+        let session = self.session_generation;
+        let rt = self.rt.clone();
+        let this = cx.weak_entity();
+        self.window_cx
+            .spawn(async move |cx| {
+                let res = rt
+                    .spawn(async move {
+                        let val_res = adapter.execute_sql(&payload, true).await;
+                        let ttl_res = adapter.execute_sql(&ttl_cmd, true).await.ok();
+                        (val_res, ttl_res)
+                    })
+                    .await;
+                let _ = this.update_in(cx, |app, window, cx| {
+                    if app.session_generation != session || app.redis_browser.detail_req_id != req_id {
+                        return;
+                    }
+                    app.redis_browser.loading_detail = false;
+                    match res {
+                        Ok((Ok(qres), ttl_res)) => {
+                            if let Some(tq) = ttl_res {
+                                if let Some(t_str) = tq
+                                    .rows
+                                    .first()
+                                    .and_then(|r| r.first())
+                                    .and_then(|c| c.as_deref())
+                                {
+                                    app.redis_browser.selected_ttl = t_str.to_string();
+                                    if let Some(inp) = app.redis_browser.ttl_input.clone() {
+                                        inp.update(cx, |s, cx| {
+                                            s.set_value(t_str.to_string(), window, cx)
+                                        });
+                                    }
+                                }
+                            }
+                            let raw = qres
+                                .rows
+                                .first()
+                                .and_then(|r| r.first())
+                                .and_then(|c| c.as_deref())
+                                .unwrap_or("");
+                            let formatted = format_loaded_redis_value(&normalized_type, raw);
+                            app.redis_browser.raw_value = formatted.clone();
+                            populate_parsed_redis_structures(
+                                &normalized_type,
+                                &formatted,
+                                &mut app.redis_browser.parsed_hash,
+                                &mut app.redis_browser.parsed_list,
+                                &mut app.redis_browser.parsed_zset,
+                            );
+                            let editor_text = if normalized_type == "string"
+                                && app.redis_browser.string_pretty_json
+                            {
+                                serde_json::from_str::<Value>(&formatted)
+                                    .ok()
+                                    .and_then(|v| serde_json::to_string_pretty(&v).ok())
+                                    .unwrap_or(formatted)
+                            } else {
+                                formatted
+                            };
+                            value_editor.update(cx, |ed, cx| ed.set_value(editor_text, window, cx));
+                            sync_json_editor(
+                                &value_editor,
+                                redis_type_requires_json(&normalized_type),
+                                cx,
+                            );
+                        }
+                        Ok((Err(e), _)) => {
+                            app.redis_browser.detail_error = Some(format!("读取键值失败：{e}"));
+                        }
+                        Err(e) => {
+                            app.redis_browser.detail_error = Some(format!("读取键值失败：{e}"));
+                        }
+                    }
+                    cx.notify();
+                });
+            })
+            .detach();
+    }
+
+    fn save_redis_browser_detail(&mut self, cx: &mut Context<Self>) {
+        if self.data.active_conn.as_ref().is_some_and(|c| c.read_only) {
+            self.show_toast("当前连接为只读模式，无法保存", cx);
+            return;
+        }
+        if self.redis_browser.loading_detail || self.redis_browser.saving_detail {
+            return;
+        }
+        let Some(adapter) = self.data.adapter.clone() else {
+            return;
+        };
+        let Some(key) = self.redis_browser.selected_key.clone() else {
+            return;
+        };
+        let key_type = self.redis_browser.selected_type.clone();
+        let ttl_raw = self
+            .redis_browser
+            .ttl_input
+            .as_ref()
+            .map(|i| i.read(cx).value().trim().to_string())
+            .unwrap_or_default();
+        let ttl_secs = if ttl_raw.is_empty() {
+            None
+        } else {
+            match ttl_raw.parse::<i64>() {
+                Ok(v) => Some(v),
+                Err(_) => {
+                    self.redis_browser.detail_error =
+                        Some("TTL 必须为整数（秒），-1 表示永不过期".into());
+                    cx.notify();
+                    return;
+                }
+            }
+        };
+        let val_text = self
+            .redis_browser
+            .value_editor
+            .as_ref()
+            .map(|e| e.read(cx).text().to_string())
+            .unwrap_or_else(|| self.redis_browser.raw_value.clone());
+        let cmds = match build_redis_save_commands(&key, &key_type, &val_text, ttl_secs, true) {
+            Ok(c) => c,
+            Err(err) => {
+                self.redis_browser.detail_error = Some(err);
+                cx.notify();
+                return;
+            }
+        };
+        self.redis_browser.saving_detail = true;
+        self.redis_browser.detail_error = None;
+        cx.notify();
+
+        let payload = if cmds.len() == 1 {
+            json!({ "command": cmds[0] }).to_string()
+        } else {
+            json!({ "commands": cmds }).to_string()
+        };
+        let session = self.session_generation;
+        let rt = self.rt.clone();
+        let val_clone = val_text.clone();
+        let ttl_clone = ttl_raw.clone();
+        cx.spawn(async move |this, cx| {
+            let res: Result<(), String> = rt
+                .spawn(async move {
+                    adapter
+                        .execute_sql(&payload, false)
+                        .await
+                        .map(|_| ())
+                        .map_err(|e| e.to_string())
+                })
+                .await
+                .map_err(|e| e.to_string())
+                .and_then(|r| r);
+            let _ = this.update(cx, |app, cx| {
+                if app.session_generation != session {
+                    return;
+                }
+                app.redis_browser.saving_detail = false;
+                match res {
+                    Ok(()) => {
+                        app.redis_browser.raw_value = val_clone.clone();
+                        if !ttl_clone.is_empty() {
+                            app.redis_browser.selected_ttl = ttl_clone;
+                        }
+                        populate_parsed_redis_structures(
+                            &key_type,
+                            &val_clone,
+                            &mut app.redis_browser.parsed_hash,
+                            &mut app.redis_browser.parsed_list,
+                            &mut app.redis_browser.parsed_zset,
+                        );
+                        app.reload_active_table(cx);
+                        app.load_redis_keys(cx);
+                        app.show_toast(format!("已保存键 {key}"), cx);
+                    }
+                    Err(e) => {
+                        app.redis_browser.detail_error = Some(format!("保存失败：{e}"));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn render_redis_sidebar_body(
+        &self,
+        t: &VeloTheme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let rb = &self.redis_browser;
+        let query = self.data.sidebar_filter.trim().to_ascii_lowercase();
+
+        let mut type_counts: BTreeMap<String, usize> = BTreeMap::new();
+        for item in &rb.keys {
+            *type_counts.entry(item.key_type.clone()).or_insert(0) += 1;
+        }
+        let total_loaded = rb.keys.len();
+        let filtered_keys: Vec<RedisKeyItem> = rb
+            .keys
+            .iter()
+            .filter(|k| {
+                let type_ok = rb
+                    .type_filter
+                    .as_deref()
+                    .is_none_or(|tf| k.key_type == tf);
+                let text_ok = query.is_empty()
+                    || k.key.to_ascii_lowercase().contains(&query)
+                    || k.key_type.contains(&query);
+                type_ok && text_ok
+            })
+            .cloned()
+            .collect();
+
+        let current_type_label = match rb.type_filter.as_deref() {
+            None => format!("全部类型 ({total_loaded})"),
+            Some(ty) => {
+                let cnt = type_counts.get(ty).copied().unwrap_or(0);
+                format!("{} ({cnt})", ty.to_ascii_uppercase())
+            }
+        };
+        let mut type_options: Vec<(Option<String>, String, usize)> =
+            vec![(None, "全部类型".to_string(), total_loaded)];
+        for (ty, cnt) in &type_counts {
+            type_options.push((Some(ty.clone()), ty.to_ascii_uppercase(), *cnt));
+        }
+
+        let tree_nodes = if rb.tree_mode {
+            build_redis_key_tree(&filtered_keys, &rb.collapsed_prefixes)
+        } else {
+            filtered_keys
+                .iter()
+                .map(|item| RedisTreeRow::Leaf {
+                    depth: 0,
+                    label: item.key.clone(),
+                    item: item.clone(),
+                })
+                .collect()
+        };
+
+        let key_list = div()
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scrollbar()
+            .p(px(6.0))
+            .flex()
+            .flex_col()
+            .gap(px(2.0))
+            .children(tree_nodes.into_iter().enumerate().map(|(idx, node)| match node {
+                RedisTreeRow::Folder {
+                    depth,
+                    prefix,
+                    label,
+                    count,
+                    collapsed,
+                } => {
+                    let prefix_click = prefix.clone();
+                    div()
+                        .id(("rd-folder", idx))
+                        .h(px(28.0))
+                        .pl(px(6.0 + depth as f32 * 13.0))
+                        .pr(px(6.0))
+                        .rounded(px(6.0))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .cursor_pointer()
+                        .hover(|s| s.bg(t.row_hover))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if !this.redis_browser.collapsed_prefixes.remove(&prefix_click) {
+                                this.redis_browser
+                                    .collapsed_prefixes
+                                    .insert(prefix_click.clone());
+                            }
+                            cx.notify();
+                        }))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .items_center()
+                                .gap(px(5.0))
+                                .child(div().text_size(t.fs_xs()).text_color(t.text_3).child(
+                                    if collapsed { "▸" } else { "▾" },
+                                ))
+                                .child(hgi("folder", 13.0, t.amber))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_size(t.fs_sm())
+                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                        .text_color(t.text_1)
+                                        .child(label),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .px(px(5.0))
+                                .py(px(1.0))
+                                .rounded(px(99.0))
+                                .bg(t.surface_2)
+                                .text_size(t.fs_xs())
+                                .text_color(t.text_3)
+                                .child(count.to_string()),
+                        )
+                        .into_any_element()
+                }
+                RedisTreeRow::Leaf { depth, label, item } => {
+                    let is_sel = rb.selected_key.as_deref() == Some(item.key.as_str());
+                    let (short_ty, bg, fg) = redis_type_badge(&item.key_type, t);
+                    let ttl_badge = format_short_ttl(&item.ttl);
+                    let k_click = item.key.clone();
+                    let ty_click = item.key_type.clone();
+                    let ttl_click = item.ttl.clone();
+                    div()
+                        .id(("rd-leaf", idx))
+                        .h(px(28.0))
+                        .pl(px(6.0 + depth as f32 * 13.0))
+                        .pr(px(6.0))
+                        .rounded(px(6.0))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(5.0))
+                        .cursor_pointer()
+                        .bg(if is_sel {
+                            t.row_selected
+                        } else {
+                            gpui::transparent_black()
+                        })
+                        .hover(|s| {
+                            s.bg(if is_sel {
+                                t.row_selected
+                            } else {
+                                t.row_hover
+                            })
+                        })
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.select_redis_key(
+                                k_click.clone(),
+                                ty_click.clone(),
+                                ttl_click.clone(),
+                                window,
+                                cx,
+                            );
+                        }))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .items_center()
+                                .gap(px(5.0))
+                                .child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .w(px(32.0))
+                                        .py(px(1.0))
+                                        .rounded(px(4.0))
+                                        .bg(bg)
+                                        .text_color(fg)
+                                        .text_size(px(9.0))
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .flex()
+                                        .justify_center()
+                                        .child(short_ty),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_size(t.fs_sm())
+                                        .text_color(if is_sel { t.text_1 } else { t.text_2 })
+                                        .font_weight(if is_sel {
+                                            gpui::FontWeight::MEDIUM
+                                        } else {
+                                            gpui::FontWeight::NORMAL
+                                        })
+                                        .child(label),
+                                ),
+                        )
+                        .when_some(ttl_badge, |d, tb| {
+                            d.child(
+                                div()
+                                    .flex_shrink_0()
+                                    .text_size(t.fs_xs())
+                                    .text_color(t.amber)
+                                    .child(tb),
+                            )
+                        })
+                        .into_any_element()
+                }
+            }));
+
+        div()
+            .flex_1()
+            .w_full()
+            .min_w_0()
+            .min_h_0()
+            .relative()
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .px(px(10.0))
+                    .py(px(8.0))
+                    .border_b_1()
+                    .border_color(t.border)
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .w_full()
+                            .h(t.control_h())
+                            .px(px(8.0))
+                            .rounded(px(6.0))
+                            .bg(t.surface_1)
+                            .border_1()
+                            .border_color(if !query.is_empty() { t.accent } else { t.border })
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(hgi("search", 13.0, t.text_3))
+                            .child(
+                                div().flex_1().min_w_0().h_full().flex().items_center().child(
+                                    Input::new(&self.sidebar_filter_input)
+                                        .appearance(false)
+                                        .cleanable(true)
+                                        .px_0()
+                                        .py_0()
+                                        .h_full()
+                                        .text_size(t.fs_sm()),
+                                ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .id("rd-type-select-btn")
+                                    .flex_1()
+                                    .min_w_0()
+                                    .h(t.control_h())
+                                    .px(px(8.0))
+                                    .rounded(px(6.0))
+                                    .bg(t.surface_1)
+                                    .border_1()
+                                    .border_color(if rb.type_dropdown_open || rb.type_filter.is_some() {
+                                        t.accent
+                                    } else {
+                                        t.border
+                                    })
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(6.0))
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(t.surface_2))
+                                    .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
+                                        cx.stop_propagation();
+                                    })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.redis_browser.type_dropdown_open =
+                                            !this.redis_browser.type_dropdown_open;
+                                        cx.notify();
+                                    }))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .truncate()
+                                            .text_size(t.fs_xs())
+                                            .font_weight(gpui::FontWeight::MEDIUM)
+                                            .text_color(if rb.type_filter.is_some() {
+                                                t.accent
+                                            } else {
+                                                t.text_2
+                                            })
+                                            .child(current_type_label),
+                                    )
+                                    .child(hgi("arrow-down", 11.0, t.text_3)),
+                            )
+                            .child({
+                                let tree_tip_theme = *t;
+                                let is_tree = rb.tree_mode;
+                                div()
+                                    .id("rd-tree-toggle")
+                                    .flex_shrink_0()
+                                    .h(t.control_h())
+                                    .w(t.control_h())
+                                    .rounded(px(6.0))
+                                    .bg(if is_tree { t.surface_2 } else { t.accent_soft })
+                                    .border_1()
+                                    .border_color(if is_tree { t.border } else { t.accent })
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(t.surface_3))
+                                    .tooltip_show_delay(crate::ui::sidebar::SIDEBAR_TOOLTIP_DELAY)
+                                    .tooltip(move |window, cx| {
+                                        crate::ui::sidebar::build_sidebar_tooltip(
+                                            if is_tree {
+                                                "切换为扁平列表".to_string()
+                                            } else {
+                                                "切换为命名空间树".to_string()
+                                            },
+                                            tree_tip_theme,
+                                            window,
+                                            cx,
+                                        )
+                                    })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.redis_browser.tree_mode = !this.redis_browser.tree_mode;
+                                        cx.notify();
+                                    }))
+                                    .child(hgi(
+                                        if is_tree { "folder" } else { "table" },
+                                        13.0,
+                                        if is_tree { t.text_2 } else { t.accent },
+                                    ))
+                            }),
+                    ),
+            )
+            .when(rb.type_dropdown_open, |d| {
+                d.child(
+                    gpui::deferred(
+                        div()
+                            .id("rd-type-select-popover")
+                            .absolute()
+                            .top(t.control_h() * 2.0 + px(22.0))
+                            .left(px(10.0))
+                            .right(px(10.0))
+                            .occlude()
+                            .p(px(4.0))
+                            .rounded(px(8.0))
+                            .bg(t.panel_bg)
+                            .border_1()
+                            .border_color(t.border_strong)
+                            .shadow_lg()
+                            .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| {
+                                cx.stop_propagation();
+                            })
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .children(type_options.into_iter().enumerate().map(
+                                |(idx, (opt_val, opt_label, opt_cnt))| {
+                                    let is_cur = rb.type_filter == opt_val;
+                                    let opt_click = opt_val.clone();
+                                    let badge = opt_val.as_deref().map(|ty| redis_type_badge(ty, t));
+                                    div()
+                                        .id(("rd-type-opt", idx))
+                                        .px(px(8.0))
+                                        .py(px(5.0))
+                                        .rounded(px(5.0))
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .cursor_pointer()
+                                        .bg(if is_cur {
+                                            t.accent_soft
+                                        } else {
+                                            gpui::transparent_black()
+                                        })
+                                        .hover(|s| {
+                                            s.bg(if is_cur {
+                                                t.accent_soft
+                                            } else {
+                                                t.row_hover
+                                            })
+                                        })
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.redis_browser.type_filter = opt_click.clone();
+                                            this.redis_browser.type_dropdown_open = false;
+                                            cx.notify();
+                                        }))
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(6.0))
+                                                .when_some(badge, |b, (short, bg, fg)| {
+                                                    b.child(
+                                                        div()
+                                                            .px(px(5.0))
+                                                            .py(px(1.0))
+                                                            .rounded(px(4.0))
+                                                            .bg(bg)
+                                                            .text_color(fg)
+                                                            .text_size(px(9.5))
+                                                            .font_weight(
+                                                                gpui::FontWeight::SEMIBOLD,
+                                                            )
+                                                            .child(short),
+                                                    )
+                                                })
+                                                .child(
+                                                    div()
+                                                        .text_size(t.fs_sm())
+                                                        .text_color(if is_cur {
+                                                            t.accent
+                                                        } else {
+                                                            t.text_1
+                                                        })
+                                                        .child(opt_label),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(t.fs_xs())
+                                                .text_color(t.text_3)
+                                                .child(opt_cnt.to_string()),
+                                        )
+                                },
+                            )),
+                    )
+                    .with_priority(10),
+                )
+            })
+            .when(rb.loading_keys, |d| {
+                d.child(
+                    div()
+                        .w_full()
+                        .h(px(2.0))
+                        .bg(t.accent_soft)
+                        .child(div().w(px(90.0)).h_full().bg(t.accent)),
+                )
+            })
+            .when_some(rb.keys_error.as_ref(), |d, err| {
+                d.child(
+                    div()
+                        .px(px(8.0))
+                        .py(px(6.0))
+                        .bg(t.red_soft)
+                        .text_color(t.red)
+                        .text_size(t.fs_xs())
+                        .child(err.clone()),
+                )
+            })
+            .child(key_list)
+            .child(
+                div()
+                    .h(px(26.0))
+                    .px(px(10.0))
+                    .border_t_1()
+                    .border_color(t.border)
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .text_size(t.fs_xs())
+                    .text_color(t.text_3)
+                    .child(format!("{} / {} 键", filtered_keys.len(), total_loaded))
+                    .child(format!("{:.0} ms", rb.keys_elapsed_ms)),
+            )
+            .into_any_element()
+    }
+
+    pub(super) fn render_redis_workspace(
+        &self,
+        _ts: &TableTabState,
+        t: &VeloTheme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let is_ro = self.data.active_conn.as_ref().is_some_and(|c| c.read_only);
+        self.render_redis_detail_pane(self.redis_browser.keys.len(), is_ro, t, cx)
+    }
+
+    pub(super) fn render_redis_detail_pane(
+        &self,
+        total_keys: usize,
+        is_ro: bool,
+        t: &VeloTheme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let rb = &self.redis_browser;
+        let Some(key) = rb.selected_key.as_ref() else {
+            return div()
+                .flex_1()
+                .min_w_0()
+                .h_full()
+                .bg(t.panel_bg)
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .gap(px(10.0))
+                .child(
+                    div()
+                        .w(px(46.0))
+                        .h(px(46.0))
+                        .rounded(px(12.0))
+                        .bg(t.red_soft)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(hgi("database", 22.0, t.red)),
+                )
+                .child(
+                    div()
+                        .text_size(t.fs_md())
+                        .text_color(t.text_2)
+                        .child(format!("共加载 {total_keys} 个键，在左侧点击任意键查看详情")),
+                )
+                .when(!is_ro, |d| {
+                    d.child(
+                        div()
+                            .id("rd-empty-new-key")
+                            .px(px(12.0))
+                            .py(px(6.0))
+                            .rounded(px(7.0))
+                            .bg(t.accent_soft)
+                            .border_1()
+                            .border_color(with_alpha(t.accent, 0.35))
+                            .text_size(t.fs_sm())
+                            .text_color(t.accent)
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.open_redis_new_key_modal(window, cx);
+                            }))
+                            .child("+ 新增 Redis 键"),
+                    )
+                })
+                .into_any_element();
+        };
+
+        let key_owned = key.clone();
+        let key_type = rb.selected_type.clone();
+        let (short_ty, badge_bg, badge_fg) = redis_type_badge(&key_type, t);
+        let is_string = key_type == "string";
+        let can_save = !is_ro && !rb.loading_detail && !rb.saving_detail && (is_string || rb.edit_mode);
+        let size_meta = match key_type.as_str() {
+            "string" => format!("{} B", rb.raw_value.len()),
+            "hash" => format!("{} fields", rb.parsed_hash.len()),
+            "list" => format!("{} items", rb.parsed_list.len()),
+            "set" => format!("{} members", rb.parsed_list.len()),
+            "zset" => format!("{} entries", rb.parsed_zset.len()),
+            _ => String::new(),
+        };
+
+        let key_copy = key_owned.clone();
+        let key_reload = key_owned.clone();
+        let ty_reload = key_type.clone();
+        let ttl_reload = rb.selected_ttl.clone();
+        let key_del = key_owned.clone();
+
+        let header = div()
+            .px(px(14.0))
+            .py(px(10.0))
+            .bg(t.surface_1)
+            .border_b_1()
+            .border_color(t.border)
+            .flex()
+            .flex_col()
+            .gap(px(8.0))
+            // Row 1: Type + Key Name + Copy + Refresh + Delete
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .px(px(7.0))
+                                    .py(px(2.0))
+                                    .rounded(px(5.0))
+                                    .bg(badge_bg)
+                                    .text_color(badge_fg)
+                                    .text_size(t.fs_xs())
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .child(short_ty),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(t.fs_lg())
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(t.text_1)
+                                    .child(key_owned.clone()),
+                            )
+                            .child(
+                                div()
+                                    .id("rd-copy-key-name")
+                                    .px(px(6.0))
+                                    .py(px(2.0))
+                                    .rounded(px(4.0))
+                                    .bg(t.surface_2)
+                                    .text_size(t.fs_xs())
+                                    .text_color(t.text_2)
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(t.surface_3).text_color(t.text_1))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        cx.write_to_clipboard(gpui::ClipboardItem::new_string(
+                                            key_copy.clone(),
+                                        ));
+                                        this.show_toast("已复制键名", cx);
+                                    }))
+                                    .child("复制"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .id("rd-detail-reload")
+                                    .h(t.control_h())
+                                    .px(px(8.0))
+                                    .rounded(px(6.0))
+                                    .bg(t.surface_2)
+                                    .border_1()
+                                    .border_color(t.border)
+                                    .text_size(t.fs_sm())
+                                    .text_color(t.text_2)
+                                    .flex()
+                                    .items_center()
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(t.surface_3).text_color(t.text_1))
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.select_redis_key(
+                                            key_reload.clone(),
+                                            ty_reload.clone(),
+                                            ttl_reload.clone(),
+                                            window,
+                                            cx,
+                                        );
+                                    }))
+                                    .child("刷新"),
+                            )
+                            .when(!is_ro, |d| {
+                                d.child(
+                                    div()
+                                        .id("rd-detail-delete")
+                                        .h(t.control_h())
+                                        .px(px(8.0))
+                                        .rounded(px(6.0))
+                                        .bg(t.red_soft)
+                                        .border_1()
+                                        .border_color(with_alpha(t.red, 0.3))
+                                        .text_size(t.fs_sm())
+                                        .text_color(t.red)
+                                        .flex()
+                                        .items_center()
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.redis_browser.selected_key = None;
+                                            this.delete_redis_key(key_del.clone(), cx);
+                                        }))
+                                        .child("删除键"),
+                                )
+                            }),
+                    ),
+            )
+            // Row 2: TTL + Size + Mode Toggle + Save
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(div().text_size(t.fs_xs()).text_color(t.text_3).child("TTL (秒)"))
+                            .when_some(rb.ttl_input.as_ref(), |d, inp| {
+                                d.child(
+                                    div()
+                                        .w(px(90.0))
+                                        .h(px(24.0))
+                                        .px(px(7.0))
+                                        .rounded(px(5.0))
+                                        .bg(t.panel_bg)
+                                        .border_1()
+                                        .border_color(t.border)
+                                        .flex()
+                                        .items_center()
+                                        .child(
+                                            Input::new(inp)
+                                                .appearance(false)
+                                                .px_0()
+                                                .py_0()
+                                                .h_full()
+                                                .text_size(t.fs_sm())
+                                                .disabled(is_ro),
+                                        ),
+                                )
+                            })
+                            .child(
+                                div()
+                                    .text_size(t.fs_xs())
+                                    .text_color(if rb.selected_ttl == "-1" {
+                                        t.text_3
+                                    } else {
+                                        t.amber
+                                    })
+                                    .child(
+                                        format_short_ttl(&rb.selected_ttl)
+                                            .unwrap_or_else(|| "永久".into()),
+                                    ),
+                            )
+                            .when(!size_meta.is_empty(), |d| {
+                                d.child(div().w(px(1.0)).h(px(11.0)).bg(t.border_strong)).child(
+                                    div()
+                                        .text_size(t.fs_xs())
+                                        .text_color(t.text_3)
+                                        .child(size_meta),
+                                )
+                            }),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .when(is_string, |d| {
+                                d.child(
+                                    div()
+                                        .id("rd-toggle-json-pretty")
+                                        .px(px(8.0))
+                                        .py(px(3.0))
+                                        .rounded(px(5.0))
+                                        .bg(if rb.string_pretty_json {
+                                            t.purple_soft
+                                        } else {
+                                            t.surface_2
+                                        })
+                                        .text_size(t.fs_xs())
+                                        .text_color(if rb.string_pretty_json {
+                                            t.purple
+                                        } else {
+                                            t.text_2
+                                        })
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.redis_browser.string_pretty_json =
+                                                !this.redis_browser.string_pretty_json;
+                                            if let Some(ed) =
+                                                this.redis_browser.value_editor.clone()
+                                            {
+                                                let raw = this.redis_browser.raw_value.clone();
+                                                let next = if this.redis_browser.string_pretty_json
+                                                {
+                                                    serde_json::from_str::<Value>(&raw)
+                                                        .ok()
+                                                        .and_then(|v| {
+                                                            serde_json::to_string_pretty(&v).ok()
+                                                        })
+                                                        .unwrap_or(raw)
+                                                } else {
+                                                    raw
+                                                };
+                                                ed.update(cx, |e, cx| {
+                                                    e.set_value(next, window, cx)
+                                                });
+                                                sync_json_editor(&ed, false, cx);
+                                            }
+                                            cx.notify();
+                                        }))
+                                        .child(if rb.string_pretty_json {
+                                            "JSON 美化"
+                                        } else {
+                                            "原始文本"
+                                        }),
+                                )
+                            })
+                            .when(!is_string, |d| {
+                                d.child(
+                                    div()
+                                        .id("rd-toggle-edit-mode")
+                                        .px(px(8.0))
+                                        .py(px(3.0))
+                                        .rounded(px(5.0))
+                                        .bg(if rb.edit_mode {
+                                            t.accent_soft
+                                        } else {
+                                            t.surface_2
+                                        })
+                                        .text_size(t.fs_xs())
+                                        .text_color(if rb.edit_mode {
+                                            t.accent
+                                        } else {
+                                            t.text_2
+                                        })
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.redis_browser.edit_mode =
+                                                !this.redis_browser.edit_mode;
+                                            cx.notify();
+                                        }))
+                                        .child(if rb.edit_mode {
+                                            "切换表格视图"
+                                        } else {
+                                            "编辑 JSON"
+                                        }),
+                                )
+                            })
+                            .when(!is_ro && (is_string || rb.edit_mode), |d| {
+                                d.child(
+                                    div()
+                                        .id("rd-detail-save")
+                                        .px(px(10.0))
+                                        .py(px(4.0))
+                                        .rounded(px(5.0))
+                                        .bg(t.accent)
+                                        .text_color(gpui::white())
+                                        .text_size(t.fs_xs())
+                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                        .when(!can_save, |b| b.opacity(0.45).cursor_default())
+                                        .when(can_save, |b| b.cursor_pointer())
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            if can_save {
+                                                this.save_redis_browser_detail(cx);
+                                            }
+                                        }))
+                                        .child(if rb.saving_detail {
+                                            "保存中…"
+                                        } else {
+                                            "保存修改"
+                                        }),
+                                )
+                            }),
+                    ),
+            );
+
+        let body: AnyElement = if rb.loading_detail {
+            div()
+                .flex_1()
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(t.fs_sm())
+                .text_color(t.text_3)
+                .child("正在读取键值…")
+                .into_any_element()
+        } else if is_string || rb.edit_mode {
+            let hint = match key_type.as_str() {
+                "hash" => "编辑 JSON 对象后点击「保存修改」（原子事务提交）",
+                "list" | "set" => "编辑 JSON 数组后点击「保存修改」（原子事务提交）",
+                "zset" => "编辑二维数组 [[\"member\", score], ...] 后点击「保存修改」",
+                _ => "直接编辑文本或 JSON，留空 TTL 将保留原过期时间 (KEEPTTL)",
+            };
+            div()
+                .flex_1()
+                .min_h_0()
+                .p(px(12.0))
+                .flex()
+                .flex_col()
+                .gap(px(8.0))
+                .child(div().text_size(t.fs_xs()).text_color(t.text_3).child(hint))
+                .when_some(rb.value_editor.as_ref(), |d, ed| {
+                    d.child(render_code_editor_box(
+                        ed,
+                        CodeEditorBoxOptions::from_theme(t),
+                    ))
+                })
+                .into_any_element()
+        } else {
+            match key_type.as_str() {
+                "hash" => render_redis_kv_table("Field", "Value", &rb.parsed_hash, false, t, cx),
+                "zset" => render_redis_kv_table("Member", "Score", &rb.parsed_zset, true, t, cx),
+                "list" | "set" => render_redis_list_table(
+                    key_type == "list",
+                    &rb.parsed_list,
+                    t,
+                    cx,
+                ),
+                _ => div()
+                    .p(px(14.0))
+                    .text_size(t.fs_sm())
+                    .text_color(t.text_2)
+                    .child(rb.raw_value.clone())
+                    .into_any_element(),
+            }
+        };
+
+        div()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .bg(t.panel_bg)
+            .flex()
+            .flex_col()
+            .child(header)
+            .when_some(rb.detail_error.as_ref(), |d, err| {
+                d.child(
+                    div()
+                        .px(px(14.0))
+                        .py(px(6.0))
+                        .bg(t.red_soft)
+                        .text_color(t.red)
+                        .text_size(t.fs_sm())
+                        .child(err.clone()),
+                )
+            })
+            .child(body)
+            .into_any_element()
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum RedisTreeRow {
+    Folder {
+        depth: usize,
+        prefix: String,
+        label: String,
+        count: usize,
+        collapsed: bool,
+    },
+    Leaf {
+        depth: usize,
+        label: String,
+        item: RedisKeyItem,
+    },
+}
+
+#[derive(Default)]
+struct PrefixNode {
+    children: BTreeMap<String, PrefixNode>,
+    leaves: Vec<(String, RedisKeyItem)>,
+}
+
+impl PrefixNode {
+    fn total_count(&self) -> usize {
+        self.leaves.len()
+            + self
+                .children
+                .values()
+                .map(PrefixNode::total_count)
+                .sum::<usize>()
+    }
+
+    fn flatten(
+        &self,
+        depth: usize,
+        parent_prefix: &str,
+        collapsed_prefixes: &HashSet<String>,
+        out: &mut Vec<RedisTreeRow>,
+    ) {
+        for (seg, child) in &self.children {
+            let prefix = if parent_prefix.is_empty() {
+                seg.clone()
+            } else {
+                format!("{parent_prefix}:{seg}")
+            };
+            let collapsed = collapsed_prefixes.contains(&prefix);
+            out.push(RedisTreeRow::Folder {
+                depth,
+                prefix: prefix.clone(),
+                label: seg.clone(),
+                count: child.total_count(),
+                collapsed,
+            });
+            if !collapsed {
+                child.flatten(depth + 1, &prefix, collapsed_prefixes, out);
+            }
+        }
+        for (label, item) in &self.leaves {
+            out.push(RedisTreeRow::Leaf {
+                depth,
+                label: label.clone(),
+                item: item.clone(),
+            });
+        }
+    }
+}
+
+fn build_redis_key_tree(
+    items: &[RedisKeyItem],
+    collapsed_prefixes: &HashSet<String>,
+) -> Vec<RedisTreeRow> {
+    let mut root = PrefixNode::default();
+    let mut sorted = items.to_vec();
+    sorted.sort_by(|a, b| a.key.cmp(&b.key));
+    for item in sorted {
+        let parts: Vec<&str> = item.key.split(':').collect();
+        if parts.len() <= 1 {
+            root.leaves.push((item.key.clone(), item));
+        } else {
+            let mut cur = &mut root;
+            for seg in &parts[..parts.len() - 1] {
+                cur = cur.children.entry((*seg).to_string()).or_default();
+            }
+            let leaf_label = parts.last().copied().unwrap_or(&item.key).to_string();
+            cur.leaves.push((leaf_label, item));
+        }
+    }
+    let mut out = Vec::new();
+    root.flatten(0, "", collapsed_prefixes, &mut out);
+    out
+}
+
+fn redis_type_badge(ty: &str, t: &VeloTheme) -> (&'static str, Hsla, Hsla) {
+    match ty {
+        "string" => ("STR", t.cyan_soft, t.cyan),
+        "hash" => ("HASH", t.purple_soft, t.purple),
+        "list" => ("LIST", t.amber_soft, t.amber),
+        "set" => ("SET", t.green_soft, t.green),
+        "zset" => ("ZSET", t.accent_soft, t.accent),
+        _ => ("KEY", t.surface_2, t.text_2),
+    }
+}
+
+fn format_short_ttl(raw: &str) -> Option<String> {
+    let secs = raw.trim().parse::<i64>().ok()?;
+    if secs < 0 {
+        return None;
+    }
+    if secs < 60 {
+        Some(format!("{secs}s"))
+    } else if secs < 3600 {
+        Some(format!("{}m", secs / 60))
+    } else if secs < 86400 {
+        Some(format!("{}h", secs / 3600))
+    } else {
+        Some(format!("{}d", secs / 86400))
+    }
+}
+
+fn populate_parsed_redis_structures(
+    key_type: &str,
+    formatted_json: &str,
+    hash_out: &mut Vec<(String, String)>,
+    list_out: &mut Vec<String>,
+    zset_out: &mut Vec<(String, String)>,
+) {
+    hash_out.clear();
+    list_out.clear();
+    zset_out.clear();
+    let Ok(val) = serde_json::from_str::<Value>(formatted_json) else {
+        return;
+    };
+    match key_type {
+        "hash" => {
+            if let Value::Object(map) = val {
+                for (k, v) in map {
+                    let s = v.as_str().map(str::to_string).unwrap_or_else(|| v.to_string());
+                    hash_out.push((k, s));
+                }
+            }
+        }
+        "list" | "set" => {
+            if let Value::Array(items) = val {
+                for item in items {
+                    let s = item
+                        .as_str()
+                        .map(str::to_string)
+                        .unwrap_or_else(|| item.to_string());
+                    list_out.push(s);
+                }
+            }
+        }
+        "zset" => {
+            if let Value::Array(items) = val {
+                for pair in items {
+                    if let Value::Array(p) = pair {
+                        if p.len() >= 2 {
+                            let member = p[0]
+                                .as_str()
+                                .map(str::to_string)
+                                .unwrap_or_else(|| p[0].to_string());
+                            let score = p[1]
+                                .as_str()
+                                .map(str::to_string)
+                                .unwrap_or_else(|| p[1].to_string());
+                            zset_out.push((member, score));
+                        }
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn render_redis_kv_table(
+    col1: &'static str,
+    col2: &'static str,
+    rows: &[(String, String)],
+    right_align_val: bool,
+    t: &VeloTheme,
+    cx: &mut Context<VeloDbApp>,
+) -> AnyElement {
+    div()
+        .flex_1()
+        .min_h_0()
+        .flex()
+        .flex_col()
+        .child(
+            div()
+                .h(px(30.0))
+                .px(px(14.0))
+                .bg(t.titlebar_bg)
+                .border_b_1()
+                .border_color(t.border_strong)
+                .flex()
+                .items_center()
+                .gap(px(12.0))
+                .text_size(t.fs_xs())
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .text_color(t.text_3)
+                .child(div().w(px(40.0)).child("#"))
+                .child(div().w(px(200.0)).child(col1))
+                .child(
+                    div()
+                        .flex_1()
+                        .when(right_align_val, |d| d.flex().justify_end())
+                        .child(col2),
+                ),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_h_0()
+                .overflow_y_scrollbar()
+                .flex()
+                .flex_col()
+                .children(rows.iter().enumerate().map(|(i, (k, v))| {
+                    let copy_val = v.clone();
+                    div()
+                        .id(("rd-kv-row", i))
+                        .min_h(px(32.0))
+                        .px(px(14.0))
+                        .py(px(6.0))
+                        .border_b_1()
+                        .border_color(t.border)
+                        .bg(if i % 2 == 1 {
+                            t.zebra_row
+                        } else {
+                            gpui::transparent_black()
+                        })
+                        .hover(|s| s.bg(t.row_hover))
+                        .flex()
+                        .items_center()
+                        .gap(px(12.0))
+                        .text_size(t.fs_sm())
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.write_to_clipboard(gpui::ClipboardItem::new_string(
+                                copy_val.clone(),
+                            ));
+                            this.show_toast("已复制该字段值", cx);
+                        }))
+                        .child(div().w(px(40.0)).text_color(t.text_3).child((i + 1).to_string()))
+                        .child(
+                            div()
+                                .w(px(200.0))
+                                .truncate()
+                                .text_color(t.accent)
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .child(k.clone()),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .when(right_align_val, |d| {
+                                    d.flex().justify_end().text_color(t.amber)
+                                })
+                                .when(!right_align_val, |d| d.text_color(t.text_1))
+                                .child(v.clone()),
+                        )
+                })),
+        )
+        .into_any_element()
+}
+
+fn render_redis_list_table(
+    is_list: bool,
+    items: &[String],
+    t: &VeloTheme,
+    cx: &mut Context<VeloDbApp>,
+) -> AnyElement {
+    div()
+        .flex_1()
+        .min_h_0()
+        .flex()
+        .flex_col()
+        .child(
+            div()
+                .h(px(30.0))
+                .px(px(14.0))
+                .bg(t.titlebar_bg)
+                .border_b_1()
+                .border_color(t.border_strong)
+                .flex()
+                .items_center()
+                .gap(px(12.0))
+                .text_size(t.fs_xs())
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .text_color(t.text_3)
+                .child(div().w(px(56.0)).child(if is_list { "Index" } else { "#" }))
+                .child(div().flex_1().child(if is_list { "Element" } else { "Member" })),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_h_0()
+                .overflow_y_scrollbar()
+                .flex()
+                .flex_col()
+                .children(items.iter().enumerate().map(|(i, item)| {
+                    let copy_val = item.clone();
+                    div()
+                        .id(("rd-list-row", i))
+                        .min_h(px(32.0))
+                        .px(px(14.0))
+                        .py(px(6.0))
+                        .border_b_1()
+                        .border_color(t.border)
+                        .bg(if i % 2 == 1 {
+                            t.zebra_row
+                        } else {
+                            gpui::transparent_black()
+                        })
+                        .hover(|s| s.bg(t.row_hover))
+                        .flex()
+                        .items_center()
+                        .gap(px(12.0))
+                        .text_size(t.fs_sm())
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.write_to_clipboard(gpui::ClipboardItem::new_string(
+                                copy_val.clone(),
+                            ));
+                            this.show_toast("已复制元素值", cx);
+                        }))
+                        .child(
+                            div()
+                                .w(px(56.0))
+                                .text_color(t.text_3)
+                                .child(if is_list {
+                                    format!("[{i}]")
+                                } else {
+                                    (i + 1).to_string()
+                                }),
+                        )
+                        .child(div().flex_1().min_w_0().text_color(t.text_1).child(item.clone()))
+                })),
+        )
+        .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn builds_redis_write_commands_for_string_hash_zset_and_ttl() {
+        let str_cmds =
+            build_redis_save_commands("k1", "string", "hello", Some(60), false).unwrap();
+        assert_eq!(str_cmds[0], vec![json!("SET"), json!("k1"), json!("hello")]);
+        assert_eq!(str_cmds[1], vec![json!("EXPIRE"), json!("k1"), json!(60)]);
+
+        let keep_ttl_cmds =
+            build_redis_save_commands("k1", "string", "updated", None, true).unwrap();
+        assert_eq!(
+            keep_ttl_cmds[0],
+            vec![json!("SET"), json!("k1"), json!("updated"), json!("KEEPTTL")]
+        );
+
+        let hash_cmds =
+            build_redis_save_commands("user:1", "hash", r#"{"name":"alice"}"#, Some(-1), true)
+                .unwrap();
+        assert_eq!(hash_cmds[0], vec![json!("DEL"), json!("user:1")]);
+        assert_eq!(
+            hash_cmds[1],
+            vec![json!("HSET"), json!("user:1"), json!("name"), json!("alice")]
+        );
+        assert_eq!(hash_cmds[2], vec![json!("PERSIST"), json!("user:1")]);
+
+        let zset_cmds =
+            build_redis_save_commands("rank", "zset", r#"[["alice", 10.5]]"#, None, false)
+                .unwrap();
+        assert_eq!(zset_cmds[0], vec![json!("DEL"), json!("rank")]);
+        assert_eq!(
+            zset_cmds[1],
+            vec![json!("ZADD"), json!("rank"), json!(10.5), json!("alice")]
+        );
+    }
+
+    #[test]
+    fn builds_redis_namespace_tree_by_colon() {
+        let items = vec![
+            RedisKeyItem {
+                key: "user:session:1001".into(),
+                key_type: "hash".into(),
+                preview: "4 fields".into(),
+                ttl: "1800".into(),
+            },
+            RedisKeyItem {
+                key: "user:session:1002".into(),
+                key_type: "hash".into(),
+                preview: "4 fields".into(),
+                ttl: "-1".into(),
+            },
+            RedisKeyItem {
+                key: "standalone".into(),
+                key_type: "string".into(),
+                preview: "ok".into(),
+                ttl: "-1".into(),
+            },
+        ];
+        let rows = build_redis_key_tree(&items, &HashSet::new());
+        assert_eq!(rows.len(), 5); // folder user -> folder session -> 2 leaves + 1 standalone leaf
+        assert!(matches!(
+            &rows[0],
+            RedisTreeRow::Folder {
+                label,
+                count: 2,
+                depth: 0,
+                ..
+            } if label == "user"
+        ));
+        let mut collapsed = HashSet::new();
+        collapsed.insert("user".to_string());
+        let rows_collapsed = build_redis_key_tree(&items, &collapsed);
+        assert_eq!(rows_collapsed.len(), 2); // collapsed folder user + standalone leaf
+    }
+}

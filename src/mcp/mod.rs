@@ -1,4 +1,4 @@
-use crate::adapter::{create_adapter, ConnectionConfig, DatabaseAdapter, DbDriver};
+use crate::adapter::{create_adapter_async, ConnectionConfig, DatabaseAdapter, DbDriver};
 use crate::config::{load_connections, load_settings};
 use anyhow::{ensure, Context as _};
 use serde::{Deserialize, Serialize};
@@ -69,9 +69,14 @@ pub async fn stdio_main() -> anyhow::Result<()> {
             .find(|c| c.id == key)
             .or_else(|| saved.iter().find(|c| c.name == key))
             .context("Connection not found in VeloDB")?;
+        ensure!(
+            config.mcp_allowed,
+            "MCP access is disabled for connection '{}'",
+            config.name
+        );
         let mut config = config.clone();
         config.read_only |= read_only;
-        run_stdio_mcp(create_adapter(config)?, read_only).await?;
+        run_stdio_mcp(create_adapter_async(config).await?, read_only).await?;
     } else {
         run_session(McpSession {
             active: None,
@@ -90,6 +95,7 @@ enum Tool {
     ListDatabases,
     ConnectDatabase,
     ListSchemas,
+    SearchObjects,
     DescribeTable,
     RunReadQuery,
     ExplainQuery,
@@ -101,15 +107,19 @@ struct McpSession {
     read_only: bool,
 }
 
+fn filter_mcp_connections(conns: Vec<ConnectionConfig>) -> Vec<ConnectionConfig> {
+    conns
+        .into_iter()
+        .filter(|c| c.driver.is_supported() && c.mcp_allowed)
+        .collect()
+}
+
 impl McpSession {
     fn connections(&self) -> Vec<ConnectionConfig> {
         if self.pinned {
             return self.active.iter().map(|a| a.config().clone()).collect();
         }
-        load_connections()
-            .into_iter()
-            .filter(|c| c.driver.is_supported())
-            .collect()
+        filter_mcp_connections(load_connections())
     }
 
     fn connection(&self, args: &Value) -> anyhow::Result<ConnectionConfig> {
@@ -162,7 +172,7 @@ impl McpSession {
                 if self.pinned {
                     return Ok(json!([config.database]));
                 }
-                Ok(json!(create_adapter(config)?.list_databases().await?))
+                Ok(json!(create_adapter_async(config).await?.list_databases().await?))
             }
             Tool::ConnectDatabase => {
                 let mut config = self.connection(args)?;
@@ -181,7 +191,7 @@ impl McpSession {
                 let result = json!({"connection_id": config.id, "database": config.database,
                                     "read_only": self.read_only || config.read_only});
                 config.read_only |= self.read_only;
-                let next = create_adapter(config)?;
+                let next = create_adapter_async(config).await?;
                 next.test_connection().await?;
                 self.active = Some(next);
                 Ok(result)
@@ -194,6 +204,49 @@ impl McpSession {
                 )),
                 None => Ok(json!(self.selected()?.list_schemas().await?)),
             },
+            Tool::SearchObjects => {
+                let adapter = self.selected()?;
+                let query = required_string(args, "query")?.trim().to_ascii_lowercase();
+                let limit = args
+                    .get("limit")
+                    .and_then(Value::as_u64)
+                    .map(|n| n.clamp(1, 200) as usize)
+                    .unwrap_or(50);
+                let explicit_schema = args.get("schema").is_some();
+                let target_schemas: Vec<String> = match args.get("schema") {
+                    Some(_) => vec![required_string(args, "schema")?.to_string()],
+                    None => adapter
+                        .list_schemas()
+                        .await?
+                        .into_iter()
+                        .take(20)
+                        .collect(),
+                };
+                let mut matches = Vec::new();
+                for sch in target_schemas {
+                    let objs = match adapter.list_schema_objects(&sch).await {
+                        Ok(o) => o,
+                        Err(e) if explicit_schema => return Err(e.into()),
+                        Err(_) => continue,
+                    };
+                    for group_objs in objs.groups.values() {
+                        for obj in group_objs {
+                            if obj.name.to_ascii_lowercase().contains(&query) {
+                                matches.push(json!({
+                                    "schema": obj.schema,
+                                    "name": obj.name,
+                                    "type": obj.object_type,
+                                    "meta": obj.meta,
+                                }));
+                                if matches.len() >= limit {
+                                    return Ok(json!(matches));
+                                }
+                            }
+                        }
+                    }
+                }
+                Ok(json!(matches))
+            }
             Tool::DescribeTable => {
                 let adapter = self.selected()?;
                 let schema = match args.get("schema") {
@@ -317,6 +370,19 @@ fn tool_catalog() -> Value {
                 }
             },
             {
+                "name": "search_objects",
+                "description": "Search tables, views, functions, and other objects by name across schemas",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "query": { "type": "string", "description": "Case-insensitive substring to match object names" },
+                        "schema": { "type": "string", "description": "Optional schema name to restrict search" },
+                        "limit": { "type": "integer", "description": "Max results (default 50, max 200)" }
+                    },
+                    "required": ["query"]
+                }
+            },
+            {
                 "name": "describe_table",
                 "description": "Get columns, indexes, constraints, and DDL for a table",
                 "inputSchema": {
@@ -409,6 +475,7 @@ async fn handle_request(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::adapter::create_adapter;
 
     #[tokio::test]
     async fn pinned_clients_only_discover_the_original_database_without_credentials() {
@@ -454,6 +521,9 @@ mod tests {
         session.call(Tool::ConnectDatabase, &json!({"connection_id": id})).await?;
         assert_eq!(session.call(Tool::ListSchemas, &json!({})).await?, json!(["main"]));
         assert_eq!(session.call(Tool::DescribeTable, &json!({"table":"notes"})).await?["schema"], "main");
+        let found = session.call(Tool::SearchObjects, &json!({"query":"not"})).await?;
+        assert_eq!(found.as_array().unwrap().len(), 1);
+        assert_eq!(found[0]["name"], "notes");
         assert_eq!(session.call(Tool::RunReadQuery, &json!({"sql":"SELECT count(*) FROM notes"})).await?["rows"], json!([["0"]]));
         assert!(session.call(Tool::RunReadQuery, &json!({"sql":"INSERT INTO notes DEFAULT VALUES"})).await.is_err());
         assert!(session.call(Tool::ConnectDatabase, &json!({"connection_id":id, "database":"/other.db"})).await.is_err());
@@ -472,7 +542,7 @@ mod tests {
             .as_array()
             .unwrap()
             .clone();
-        for name in ["list_connections", "list_databases", "connect_database"] {
+        for name in ["list_connections", "list_databases", "connect_database", "search_objects"] {
             assert!(tools.iter().any(|tool| tool["name"] == name));
         }
         let error = session
@@ -480,5 +550,16 @@ mod tests {
             .await
             .unwrap_err();
         assert!(error.to_string().contains("connect_database"));
+    }
+
+    #[test]
+    fn mcp_allowed_filters_out_disabled_connections() {
+        let mut allowed = ConnectionConfig::from_uri("postgres://u@localhost/a").unwrap();
+        allowed.mcp_allowed = true;
+        let mut blocked = ConnectionConfig::from_uri("postgres://u@localhost/b").unwrap();
+        blocked.mcp_allowed = false;
+        let visible = filter_mcp_connections(vec![allowed.clone(), blocked]);
+        assert_eq!(visible.len(), 1);
+        assert_eq!(visible[0].database, "a");
     }
 }

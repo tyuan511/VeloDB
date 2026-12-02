@@ -145,7 +145,16 @@ impl DbDriver {
             )
     }
     pub fn supports_monitor(self) -> bool {
-        matches!(self, Self::Postgres | Self::Supabase | Self::Mysql | Self::Mariadb)
+        matches!(
+            self,
+            Self::Postgres
+                | Self::Supabase
+                | Self::Mysql
+                | Self::Mariadb
+                | Self::Clickhouse
+                | Self::Redis
+                | Self::Valkey
+        )
     }
     pub fn matches_search(self, search: &str) -> bool {
         let p = self.profile();

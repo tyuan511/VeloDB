@@ -131,6 +131,226 @@ impl LauncherViewMode {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExportTarget {
+    Table,
+    SqlResult,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExportScope {
+    CurrentRows,
+    FullTable,
+}
+
+#[derive(Clone, Debug)]
+pub struct ExportModalState {
+    pub target: ExportTarget,
+    pub scope: ExportScope,
+    pub busy: bool,
+    pub status: Option<String>,
+}
+
+impl Default for ExportModalState {
+    fn default() -> Self {
+        Self {
+            target: ExportTarget::Table,
+            scope: ExportScope::CurrentRows,
+            busy: false,
+            status: None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ImportDataFormat {
+    Csv,
+    Json,
+}
+
+#[derive(Clone, Debug)]
+pub struct ImportColumnMapping {
+    pub source_name: String,
+    pub target_col: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+pub struct ImportModalState {
+    pub source_name: String,
+    pub format: ImportDataFormat,
+    pub source_headers: Vec<String>,
+    pub rows: Vec<Vec<Option<String>>>,
+    pub mappings: Vec<ImportColumnMapping>,
+    pub empty_as_null: bool,
+    pub on_conflict_ignore: bool,
+    pub busy: bool,
+    pub error: Option<String>,
+}
+
+impl Default for ImportModalState {
+    fn default() -> Self {
+        Self {
+            source_name: String::new(),
+            format: ImportDataFormat::Csv,
+            source_headers: Vec::new(),
+            rows: Vec::new(),
+            mappings: Vec::new(),
+            empty_as_null: true,
+            on_conflict_ignore: true,
+            busy: false,
+            error: None,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct CreateTableColRow {
+    pub name_input: gpui::Entity<gpui_component::input::InputState>,
+    pub type_input: gpui::Entity<gpui_component::input::InputState>,
+    pub default_input: gpui::Entity<gpui_component::input::InputState>,
+    pub is_pk: bool,
+    pub nullable: bool,
+    pub auto_increment: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct CreateTableModalState {
+    pub schema: String,
+    pub table_input: gpui::Entity<gpui_component::input::InputState>,
+    pub columns: Vec<CreateTableColRow>,
+    pub busy: bool,
+    pub error: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AlterStructureMode {
+    AddColumn,
+    ModifyColumn { original_name: String },
+    DropColumn { column_name: String },
+    CreateIndex,
+    DropIndex { index_name: String },
+}
+
+#[derive(Clone, Debug)]
+pub struct AlterStructureModalState {
+    pub schema: String,
+    pub table: String,
+    pub mode: AlterStructureMode,
+    pub orig_type: String,
+    pub orig_nullable: bool,
+    pub orig_default: String,
+    pub col_name_input: gpui::Entity<gpui_component::input::InputState>,
+    pub col_type_input: gpui::Entity<gpui_component::input::InputState>,
+    pub col_default_input: gpui::Entity<gpui_component::input::InputState>,
+    pub nullable: bool,
+    pub idx_name_input: gpui::Entity<gpui_component::input::InputState>,
+    pub idx_cols_input: gpui::Entity<gpui_component::input::InputState>,
+    pub idx_unique: bool,
+    pub busy: bool,
+    pub error: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+pub struct GlobalSearchHit {
+    pub schema: String,
+    pub table: String,
+    pub column: String,
+    pub value: String,
+    pub where_clause: String,
+}
+
+pub struct GlobalSearchState {
+    pub query_input: gpui::Entity<gpui_component::input::InputState>,
+    pub hits: Vec<GlobalSearchHit>,
+    pub searched_tables: usize,
+    pub busy: bool,
+    pub error: Option<String>,
+    pub req_id: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SchemaDiffKind {
+    Added,
+    Removed,
+    Changed,
+}
+
+#[derive(Clone, Debug)]
+pub struct SchemaDiffItem {
+    pub kind: SchemaDiffKind,
+    pub category: &'static str,
+    pub name: String,
+    pub detail: String,
+}
+
+pub struct SchemaDiffState {
+    pub tables: Vec<(String, String)>,
+    pub source: (String, String),
+    pub target: (String, String),
+    pub items: Vec<SchemaDiffItem>,
+    pub migration_sql: String,
+    pub busy: bool,
+    pub compared: bool,
+    pub error: Option<String>,
+    pub req_id: u64,
+}
+
+pub struct MongoDocModalState {
+    pub collection: String,
+    pub doc_id: Option<String>,
+    pub editor: gpui::Entity<gpui_component::input::EditorState>,
+    pub loading: bool,
+    pub busy: bool,
+    pub error: Option<String>,
+}
+
+pub struct RedisKeyModalState {
+    pub is_new: bool,
+    pub key_type: String,
+    pub key_input: gpui::Entity<gpui_component::input::InputState>,
+    pub ttl_input: gpui::Entity<gpui_component::input::InputState>,
+    pub value_input: gpui::Entity<gpui_component::input::EditorState>,
+    pub loading: bool,
+    pub busy: bool,
+    pub error: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RedisKeyItem {
+    pub key: String,
+    pub key_type: String,
+    pub preview: String,
+    pub ttl: String,
+}
+
+#[derive(Default)]
+pub struct RedisBrowserState {
+    pub keys: Vec<RedisKeyItem>,
+    pub loading_keys: bool,
+    pub keys_elapsed_ms: f64,
+    pub keys_error: Option<String>,
+    pub keys_req_id: u64,
+    pub tree_mode: bool,
+    pub collapsed_prefixes: std::collections::HashSet<String>,
+    pub type_filter: Option<String>,
+    pub type_dropdown_open: bool,
+    pub selected_key: Option<String>,
+    pub selected_type: String,
+    pub selected_ttl: String,
+    pub raw_value: String,
+    pub parsed_hash: Vec<(String, String)>,
+    pub parsed_list: Vec<String>,
+    pub parsed_zset: Vec<(String, String)>,
+    pub string_pretty_json: bool,
+    pub edit_mode: bool,
+    pub loading_detail: bool,
+    pub saving_detail: bool,
+    pub detail_error: Option<String>,
+    pub detail_req_id: u64,
+    pub ttl_input: Option<gpui::Entity<gpui_component::input::InputState>>,
+    pub value_editor: Option<gpui::Entity<gpui_component::input::EditorState>>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ActiveModal {
     None,
@@ -151,6 +371,13 @@ pub enum ActiveModal {
         schema: String,
         table: String,
     },
+    CreateTable,
+    AlterStructure,
+    RedisKeyEditor,
+    MongoDocEditor,
+    SchemaDiff,
+    GlobalSearch,
+    CreateDatabase,
 }
 
 #[derive(Debug)]
@@ -222,21 +449,46 @@ impl TableTabState {
     }
 }
 
+#[derive(Debug)]
+pub(super) struct SqlExecution {
+    pub task: tokio::task::AbortHandle,
+    pub generation: u64,
+}
+
+impl Drop for SqlExecution {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct SqlTabState {
     pub editor: gpui::Entity<gpui_component::input::EditorState>,
     pub result_tab: SqlResultTab,
-    pub result: Option<QueryResult>,
+    pub results: Vec<QueryResult>,
+    pub active_result_idx: usize,
+    pub file_path: Option<std::path::PathBuf>,
     pub explainable_sql: Option<Arc<str>>,
     pub explain: Option<ExplainPlan>,
     pub messages: Vec<String>,
     pub show_snippets_menu: bool,
     pub is_loading: bool,
+    pub(super) pending_query: Option<std::rc::Rc<SqlExecution>>,
+    pub(super) query_generation: u64,
     pub selected_row: Option<usize>,
     pub selected_col_idx: Option<usize>,
+    pub col_summary_cache: Option<(usize, usize, Option<String>)>,
     pub col_widths: HashMap<usize, f32>,
     pub vertical_scroll: gpui::UniformListScrollHandle,
     pub horizontal_scroll: gpui::ScrollHandle,
+}
+
+impl SqlTabState {
+    pub fn active_result(&self) -> Option<&QueryResult> {
+        self.results
+            .get(self.active_result_idx)
+            .or_else(|| self.results.first())
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -252,7 +504,7 @@ impl TabItem {
     pub(super) fn cell_value(&self, row: usize, column: usize) -> Option<&str> {
         let rows = match self.kind {
             TabKind::Table => &self.table_state.as_ref()?.rows,
-            TabKind::Sql => &self.sql_state.as_ref()?.result.as_ref()?.rows,
+            TabKind::Sql => &self.sql_state.as_ref()?.active_result()?.rows,
             TabKind::Monitor => return None,
         };
         rows.get(row)?.get(column)?.as_deref()
@@ -283,7 +535,10 @@ pub struct NewConnForm {
     pub ssh_user: String,
     pub ssh_auth: String,
     pub ssh_key_path: String,
+    pub ssh_password: String,
+    pub ssh_passphrase: String,
     pub read_only: bool,
+    pub mcp_allowed: bool,
     pub test_status: Option<String>,
 }
 
@@ -312,7 +567,10 @@ impl Default for NewConnForm {
             ssh_user: "ops".to_string(),
             ssh_auth: "key".to_string(),
             ssh_key_path: "~/.ssh/id_ed25519".to_string(),
+            ssh_password: String::new(),
+            ssh_passphrase: String::new(),
             read_only: false,
+            mcp_allowed: true,
             test_status: None,
         }
     }
@@ -430,6 +688,8 @@ pub struct AppData {
     pub cmd_query: String,
     pub cmd_selected_idx: usize,
     pub export_fmt: ExportFormat,
+    pub export_state: ExportModalState,
+    pub import_state: ImportModalState,
     pub new_conn: NewConnForm,
     pub ctx_menu: ContextMenuState,
     pub sidebar_ctx_menu: SidebarContextMenu,

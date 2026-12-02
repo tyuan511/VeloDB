@@ -47,6 +47,21 @@ async fn query_rows(client: &tokio_postgres::Client, sql: &str, start: Instant) 
 pub struct PostgresAdapter {
     config: ConnectionConfig,
     pool: Pool,
+    active_cancels: Arc<std::sync::Mutex<Vec<(u64, tokio_postgres::CancelToken)>>>,
+    next_cancel_id: std::sync::atomic::AtomicU64,
+}
+
+struct PgCancelGuard {
+    id: u64,
+    list: Arc<std::sync::Mutex<Vec<(u64, tokio_postgres::CancelToken)>>>,
+}
+
+impl Drop for PgCancelGuard {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.list.lock() {
+            guard.retain(|(id, _)| *id != self.id);
+        }
+    }
 }
 
 impl PostgresAdapter {
@@ -90,7 +105,12 @@ impl PostgresAdapter {
         }
         .map_err(|e| AdapterError::Connection(format!("Failed to create pool: {e}")))?;
 
-        Ok(Self { config, pool })
+        Ok(Self {
+            config,
+            pool,
+            active_cancels: Arc::new(std::sync::Mutex::new(Vec::new())),
+            next_cancel_id: std::sync::atomic::AtomicU64::new(1),
+        })
     }
 
     async fn get_client(&self) -> AdapterResult<deadpool_postgres::Object> {
@@ -176,15 +196,24 @@ pub fn generate_staged_sql(changes: &[StagedChange]) -> String {
     lines.join("\n")
 }
 
+fn pk_where_clause(ch: &StagedChange) -> String {
+    let pairs = ch.pk_pairs();
+    if pairs.is_empty() || pairs.iter().any(|(_, v)| v.is_none()) {
+        return "FALSE /* missing PK */".to_string();
+    }
+    pairs
+        .into_iter()
+        .map(|(col, val)| format!("{} = {}", quote_ident(col), sql_literal(&val.map(str::to_string))))
+        .collect::<Vec<_>>()
+        .join(" AND ")
+}
+
 /// PostgreSQL and SQLite share this SQL syntax for row edits.
 pub(super) fn staged_statement(ch: &StagedChange) -> String {
     let fq = format!("{}.{}", quote_ident(&ch.schema), quote_ident(&ch.table));
     match &ch.kind {
         StagedChangeKind::Update { col, new_val, .. } => {
-            let pk_cond = match &ch.pk_val {
-                Some(v) => format!("{} = {}", quote_ident(&ch.pk_col), sql_literal(&Some(v.clone()))),
-                None => "FALSE /* missing PK */".to_string(),
-            };
+            let pk_cond = pk_where_clause(ch);
             format!(
                 "UPDATE {fq} SET {} = {} WHERE {pk_cond};",
                 quote_ident(col),
@@ -205,10 +234,7 @@ pub(super) fn staged_statement(ch: &StagedChange) -> String {
             }
         }
         StagedChangeKind::Delete => {
-            let pk_cond = match &ch.pk_val {
-                Some(v) => format!("{} = {}", quote_ident(&ch.pk_col), sql_literal(&Some(v.clone()))),
-                None => "FALSE".to_string(),
-            };
+            let pk_cond = pk_where_clause(ch);
             format!("DELETE FROM {fq} WHERE {pk_cond};")
         }
     }
@@ -224,6 +250,14 @@ pub fn export_rows(
     export_rows_for_driver(DbDriver::Postgres, columns, rows, schema, table, fmt)
 }
 
+fn csv_escape(cell: &str) -> String {
+    if cell.contains(',') || cell.contains('"') || cell.contains('\n') || cell.contains('\r') {
+        format!("\"{}\"", cell.replace('"', "\"\""))
+    } else {
+        cell.to_string()
+    }
+}
+
 pub fn export_rows_for_driver(
     driver: DbDriver,
     columns: &[String],
@@ -235,19 +269,19 @@ pub fn export_rows_for_driver(
     match fmt {
         ExportFormat::Csv => {
             let mut out = Vec::with_capacity(rows.len() + 1);
-            out.push(columns.join(","));
+            out.push(
+                columns
+                    .iter()
+                    .map(|c| csv_escape(c))
+                    .collect::<Vec<_>>()
+                    .join(","),
+            );
             for r in rows {
                 let line: Vec<String> = r
                     .iter()
                     .map(|cell| match cell {
                         None => String::new(),
-                        Some(s) => {
-                            if s.contains(',') || s.contains('"') || s.contains('\n') {
-                                format!("\"{}\"", s.replace('"', "\"\""))
-                            } else {
-                                s.clone()
-                            }
-                        }
+                        Some(s) => csv_escape(s),
                     })
                     .collect();
                 out.push(line.join(","));
@@ -273,7 +307,11 @@ pub fn export_rows_for_driver(
             serde_json::to_string_pretty(&json_rows).unwrap_or_else(|_| "[]".to_string())
         }
         ExportFormat::SqlInsert => {
-            let fq = format!("{}.{}", driver.quote_ident(schema), driver.quote_ident(table));
+            let fq = if schema.trim().is_empty() {
+                driver.quote_ident(table)
+            } else {
+                format!("{}.{}", driver.quote_ident(schema), driver.quote_ident(table))
+            };
             let col_list = columns.iter().map(|c| driver.quote_ident(c)).collect::<Vec<_>>().join(", ");
             rows.iter()
                 .map(|r| {
@@ -1026,6 +1064,16 @@ impl DatabaseAdapter for PostgresAdapter {
 
         let start = Instant::now();
         let mut client = self.get_client().await?;
+        let cancel_id = self
+            .next_cancel_id
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if let Ok(mut list) = self.active_cancels.lock() {
+            list.push((cancel_id, client.cancel_token()));
+        }
+        let _cancel_guard = PgCancelGuard {
+            id: cancel_id,
+            list: Arc::clone(&self.active_cancels),
+        };
         let trimmed = sql.trim();
 
         if is_read_only_sql(trimmed) {
@@ -1163,17 +1211,13 @@ impl DatabaseAdapter for PostgresAdapter {
             .await
             .map_err(query_error)?;
 
-        let sql_script = generate_staged_sql(changes);
         let mut affected = 0u64;
-        for line in sql_script.lines() {
-            let l = line.trim();
-            if l == "BEGIN;" || l == "COMMIT;" || l.is_empty() {
-                continue;
-            }
+        for ch in changes {
+            let stmt = staged_statement(ch);
             let n = tx
-                .execute(l, &[])
+                .execute(&stmt, &[])
                 .await
-                .map_err(|e| AdapterError::Query(format!("Commit failed on `{l}`: {e}")))?;
+                .map_err(|e| AdapterError::Query(format!("Commit failed on `{stmt}`: {e}")))?;
             affected += n;
         }
         tx.commit()
@@ -1299,6 +1343,41 @@ impl DatabaseAdapter for PostgresAdapter {
             .map_err(query_error)?;
         Ok(row.get(0))
     }
+
+    async fn cancel_active_queries(&self) -> AdapterResult<usize> {
+        let tokens: Vec<tokio_postgres::CancelToken> = self
+            .active_cancels
+            .lock()
+            .map(|list| list.iter().map(|(_, t)| t.clone()).collect())
+            .unwrap_or_default();
+        let mut count = 0usize;
+        for token in tokens {
+            let res = match self.config.ssl_mode {
+                SslMode::Disable => token.cancel_query(NoTls).await,
+                SslMode::Prefer | SslMode::Require => {
+                    if let Ok(tls) = TlsConnector::builder()
+                        .danger_accept_invalid_certs(true)
+                        .build()
+                    {
+                        token.cancel_query(MakeTlsConnector::new(tls)).await
+                    } else {
+                        token.cancel_query(NoTls).await
+                    }
+                }
+                SslMode::VerifyFull => {
+                    if let Ok(tls) = TlsConnector::builder().build() {
+                        token.cancel_query(MakeTlsConnector::new(tls)).await
+                    } else {
+                        token.cancel_query(NoTls).await
+                    }
+                }
+            };
+            if res.is_ok() {
+                count += 1;
+            }
+        }
+        Ok(count)
+    }
 }
 
 #[cfg(test)]
@@ -1403,6 +1482,7 @@ mod tests {
                 row_idx: 0,
                 pk_col: "id".into(),
                 pk_val: Some("42".into()),
+                extra_pk: Vec::new(),
                 kind: StagedChangeKind::Update {
                     col: "plan".into(),
                     old_val: Some("free".into()),
@@ -1411,17 +1491,18 @@ mod tests {
             },
             StagedChange {
                 schema: "public".into(),
-                table: "users".into(),
+                table: "order_items".into(),
                 row_idx: 1,
-                pk_col: "id".into(),
-                pk_val: Some("99".into()),
+                pk_col: "order_id".into(),
+                pk_val: Some("10".into()),
+                extra_pk: vec![("item_id".into(), Some("3".into()))],
                 kind: StagedChangeKind::Delete,
             },
         ];
         let sql = generate_staged_sql(&changes);
         assert!(sql.starts_with("BEGIN;"));
         assert!(sql.contains("UPDATE \"public\".\"users\" SET \"plan\" = 'enterprise' WHERE \"id\" = '42';"));
-        assert!(sql.contains("DELETE FROM \"public\".\"users\" WHERE \"id\" = '99';"));
+        assert!(sql.contains("DELETE FROM \"public\".\"order_items\" WHERE \"order_id\" = '10' AND \"item_id\" = '3';"));
         assert!(sql.ends_with("COMMIT;"));
     }
 

@@ -11,6 +11,49 @@ impl VeloDbApp {
         let m = self.data.monitor_metrics.as_ref();
         let driver = self.active_driver();
         let mysql = driver.is_mysql_family();
+        let ch = driver == crate::adapter::DbDriver::Clickhouse;
+        let redis = matches!(
+            driver,
+            crate::adapter::DbDriver::Redis | crate::adapter::DbDriver::Valkey
+        );
+
+        let subtitle = if mysql {
+            "PROCESSLIST 与服务器状态采样"
+        } else if ch {
+            "system.processes 与 system.parts 实时采样"
+        } else if redis {
+            "INFO 与 CLIENT LIST 实时采样"
+        } else {
+            "pg_stat_activity 与 pg_stat_database 实时采样"
+        };
+        let cache_label = if mysql {
+            "InnoDB 缓冲池"
+        } else if ch {
+            "MarkCache 命中"
+        } else if redis {
+            "Keyspace 命中"
+        } else {
+            "共享缓冲区健康"
+        };
+        let size_title = if redis { "内存占用" } else { "数据库体积" };
+        let size_sub = if mysql {
+            "采样表的数据与索引"
+        } else if ch {
+            "system.parts 活跃分区"
+        } else if redis {
+            "used_memory_human"
+        } else {
+            "pg_database_size"
+        };
+        let throughput_title = if mysql {
+            "平均查询数 / 秒"
+        } else if ch {
+            "累计查询数"
+        } else if redis {
+            "每秒操作数 (OPS)"
+        } else {
+            "累计事务数"
+        };
 
         let card = |label: &'static str, val: String, sub: String, color: gpui::Hsla| {
             div()
@@ -65,7 +108,7 @@ impl VeloDbApp {
                                 div()
                                     .text_size(t.fs_md())
                                     .text_color(t.text_3)
-                                    .child(if mysql { "PROCESSLIST 与服务器状态采样" } else { "pg_stat_activity 与 pg_stat_database 实时采样" }),
+                                    .child(subtitle),
                             ),
                     )
                     .child(
@@ -113,17 +156,17 @@ impl VeloDbApp {
                         "缓存命中率",
                         m.map(|x| format!("{:.2}%", x.cache_hit_ratio))
                             .unwrap_or_else(|| "-".into()),
-                        if mysql { "InnoDB 缓冲池" } else { "共享缓冲区健康" }.into(),
+                        cache_label.into(),
                         t.green,
                     ))
                     .child(card(
-                        "数据库体积",
+                        size_title,
                         m.map(|x| x.db_size.clone()).unwrap_or_else(|| "-".into()),
-                        if mysql { "采样表的数据与索引" } else { "pg_database_size" }.into(),
+                        size_sub.into(),
                         t.text_1,
                     ))
                     .child(card(
-                        if mysql { "平均查询数 / 秒" } else { "累计事务数" },
+                        throughput_title,
                         m.map(|x| format!("{}", x.tps)).unwrap_or_else(|| "-".into()),
                         m.map(|x| format!("平均延迟 {:.1}ms", x.avg_latency_ms))
                             .unwrap_or_default(),
@@ -215,6 +258,58 @@ impl VeloDbApp {
                                 )
                         }))
                     }),
+            )
+            .when(
+                m.is_some_and(|metrics| !metrics.top_tables.is_empty()),
+                |d| {
+                    let top_tables = m.map(|x| x.top_tables.as_slice()).unwrap_or(&[]);
+                    d.child(
+                        div()
+                            .text_size(t.fs_lg())
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .child(if redis { "键空间分布" } else { "存储占用排行" }),
+                    )
+                    .child(
+                        div()
+                            .border_1()
+                            .border_color(t.border)
+                            .rounded(px(9.0))
+                            .overflow_hidden()
+                            .flex()
+                            .flex_col()
+                            .child(
+                                div()
+                                    .flex()
+                                    .bg(t.titlebar_bg)
+                                    .border_b_1()
+                                    .border_color(t.border_strong)
+                                    .px(px(10.0))
+                                    .py(px(7.0))
+                                    .text_size(t.fs_md())
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .child(div().w(px(130.0)).child("Schema"))
+                                    .child(div().flex_1().child("对象"))
+                                    .child(div().w(px(180.0)).child(if redis { "详情" } else { "总大小" }))
+                                    .child(div().w(px(110.0)).child("数据"))
+                                    .child(div().w(px(110.0)).child("索引")),
+                            )
+                            .children(top_tables.iter().map(|tbl| {
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .px(px(10.0))
+                                    .py(px(7.0))
+                                    .border_b_1()
+                                    .border_color(t.border)
+                                    .text_size(t.fs_md())
+                                    .child(div().w(px(130.0)).text_color(t.text_3).child(tbl.schema.clone()))
+                                    .child(div().flex_1().truncate().child(tbl.name.clone()))
+                                    .child(div().w(px(180.0)).truncate().text_color(t.text_2).child(tbl.total_size.clone()))
+                                    .child(div().w(px(110.0)).text_color(t.text_2).child(tbl.data_size.clone()))
+                                    .child(div().w(px(110.0)).text_color(t.text_2).child(tbl.index_size.clone()))
+                            })),
+                    )
+                },
             )
             .into_any_element()
     }

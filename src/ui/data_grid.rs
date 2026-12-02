@@ -11,7 +11,7 @@ use gpui::{
     ParentElement, Pixels, ScrollHandle, Styled, UniformListScrollHandle,
 };
 use gpui_component::input::Input;
-use gpui_component::scroll::Scrollbar;
+use gpui_component::scroll::{ScrollableElement, Scrollbar};
 use gpui_component::InteractiveElementExt;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::rc::Rc;
@@ -107,16 +107,24 @@ pub(super) fn grid_rows(
 
 fn is_json_type(data_type: &str) -> bool {
     let dt = data_type.trim();
-    dt.eq_ignore_ascii_case("json") || dt.eq_ignore_ascii_case("jsonb")
+    dt.eq_ignore_ascii_case("json")
+        || dt.eq_ignore_ascii_case("jsonb")
+        || dt.eq_ignore_ascii_case("array")
 }
 
 fn default_column_width(col: &crate::adapter::ColumnDef) -> f32 {
-    if is_json_type(&col.data_type) {
-        230.0
-    } else if col.name == "email" {
-        200.0
-    } else {
-        155.0
+    match col.data_type.as_str() {
+        "REDIS_KEY" => 260.0,
+        "REDIS_TYPE" => 92.0,
+        "REDIS_VALUE" => 360.0,
+        "REDIS_TTL" => 96.0,
+        "ObjectId" => 210.0,
+        "Date" => 195.0,
+        "Boolean" => 92.0,
+        "Number" => 115.0,
+        _ if is_json_type(&col.data_type) => 230.0,
+        _ if col.name == "email" => 200.0,
+        _ => 155.0,
     }
 }
 
@@ -235,7 +243,205 @@ pub(super) fn grid_viewport(
         .into_any_element()
 }
 
+fn parse_redis_row_info(
+    columns: &[crate::adapter::ColumnDef],
+    row: &[Option<String>],
+) -> Option<(String, String, String)> {
+    // RedisAdapter::query_table_page returns a single JSON `document` column:
+    // {"key":"...","type":"string","ttl":-1}
+    let doc_idx = columns.iter().position(|c| c.name == "document");
+    if let Some(raw_doc) = doc_idx
+        .or_else(|| (columns.len() == 1).then_some(0))
+        .and_then(|idx| row.get(idx))
+        .and_then(|v| v.as_deref())
+    {
+        if let Ok(serde_json::Value::Object(map)) = serde_json::from_str::<serde_json::Value>(raw_doc)
+        {
+            if let Some(key) = map.get("key").and_then(|v| v.as_str()).map(str::to_string) {
+                let key_type = map
+                    .get("type")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("string")
+                    .to_string();
+                let ttl = match map.get("ttl") {
+                    Some(serde_json::Value::Number(n)) => n.to_string(),
+                    Some(serde_json::Value::String(s)) => s.clone(),
+                    _ => "-1".to_string(),
+                };
+                return Some((key, key_type, ttl));
+            }
+        }
+    }
+    let key_idx = columns.iter().position(|c| c.name == "key").unwrap_or(0);
+    let type_idx = columns.iter().position(|c| c.name == "type").unwrap_or(1);
+    let ttl_idx = columns.iter().position(|c| c.name == "ttl").unwrap_or(2);
+    let key = row.get(key_idx).and_then(|v| v.clone())?;
+    let key_type = row
+        .get(type_idx)
+        .and_then(|v| v.clone())
+        .unwrap_or_else(|| "string".into());
+    let ttl = row
+        .get(ttl_idx)
+        .and_then(|v| v.clone())
+        .unwrap_or_else(|| "-1".into());
+    Some((key, key_type, ttl))
+}
+
+fn extract_redis_row_info(
+    ts: &crate::ui::state::TableTabState,
+    row_idx: usize,
+) -> Option<(String, String, String)> {
+    parse_redis_row_info(&ts.columns, ts.rows.get(row_idx)?)
+}
+
+fn is_clickhouse_numeric_type(data_type: &str) -> bool {
+    let mut ty = data_type.trim();
+    while let Some(inner) = ty
+        .strip_prefix("Nullable(")
+        .or_else(|| ty.strip_prefix("LowCardinality("))
+        .and_then(|s| s.strip_suffix(')'))
+    {
+        ty = inner.trim();
+    }
+    ty.starts_with("Int")
+        || ty.starts_with("UInt")
+        || ty.starts_with("Float")
+        || ty.starts_with("Decimal")
+}
+
+fn is_bool_type(data_type: &str) -> bool {
+    let ty = data_type.trim().to_ascii_lowercase();
+    ty == "bool" || ty == "boolean" || ty == "tinyint(1)" || ty == "bit"
+}
+
+fn is_int_type(data_type: &str) -> bool {
+    let ty = data_type.trim().to_ascii_lowercase();
+    let base = ty.split('(').next().unwrap_or(&ty).trim();
+    matches!(
+        base,
+        "int"
+            | "int2"
+            | "int4"
+            | "int8"
+            | "int16"
+            | "int32"
+            | "int64"
+            | "int128"
+            | "uint8"
+            | "uint16"
+            | "uint32"
+            | "uint64"
+            | "integer"
+            | "bigint"
+            | "smallint"
+            | "tinyint"
+            | "mediumint"
+            | "serial"
+            | "bigserial"
+            | "smallserial"
+    ) || is_clickhouse_numeric_type(data_type) && (ty.contains("int"))
+}
+
+fn is_numeric_type(data_type: &str) -> bool {
+    if is_int_type(data_type) || is_clickhouse_numeric_type(data_type) {
+        return true;
+    }
+    let ty = data_type.trim().to_ascii_lowercase();
+    let base = ty.split('(').next().unwrap_or(&ty).trim();
+    matches!(
+        base,
+        "float"
+            | "float4"
+            | "float8"
+            | "double"
+            | "double precision"
+            | "real"
+            | "numeric"
+            | "decimal"
+            | "money"
+            | "number"
+    )
+}
+
+fn format_redis_ttl(raw: &str) -> String {
+    let Ok(secs) = raw.trim().parse::<i64>() else {
+        return raw.to_string();
+    };
+    if secs < 0 {
+        return "永久".to_string();
+    }
+    if secs < 60 {
+        return format!("{secs}s");
+    }
+    let mins = secs / 60;
+    let rem_s = secs % 60;
+    if mins < 60 {
+        return format!("{mins}m {rem_s}s");
+    }
+    let hours = mins / 60;
+    let rem_m = mins % 60;
+    if hours < 24 {
+        return format!("{hours}h {rem_m}m");
+    }
+    let days = hours / 24;
+    let rem_h = hours % 24;
+    format!("{days}d {rem_h}h")
+}
+
 impl VeloDbApp {
+    fn apply_cell_quick_filter(
+        &mut self,
+        row_idx: usize,
+        col_idx: usize,
+        negate: bool,
+        window: &mut gpui::Window,
+        cx: &mut Context<Self>,
+    ) {
+        let driver = self.active_driver();
+        let Some(ts) = self.active_tab_mut().and_then(|t| t.table_state.as_mut()) else {
+            return;
+        };
+        let Some(col) = ts.columns.get(col_idx) else {
+            return;
+        };
+        let Some(cell) = ts.rows.get(row_idx).and_then(|r| r.get(col_idx)) else {
+            return;
+        };
+        let col_q = driver.quote_ident(&col.name);
+        let cond = match cell {
+            None => {
+                if negate {
+                    format!("{col_q} IS NOT NULL")
+                } else {
+                    format!("{col_q} IS NULL")
+                }
+            }
+            Some(raw) => {
+                let op = if negate { "!=" } else { "=" };
+                let literal = if driver == crate::adapter::DbDriver::Clickhouse
+                    && is_clickhouse_numeric_type(&col.data_type)
+                    && raw.trim().parse::<f64>().is_ok_and(f64::is_finite)
+                {
+                    raw.trim().to_string()
+                } else {
+                    driver.sql_literal(cell)
+                };
+                format!("{col_q} {op} {literal}")
+            }
+        };
+        let prev = ts.where_clause.trim();
+        let next_where = if prev.is_empty() {
+            cond
+        } else {
+            format!("({prev}) AND {cond}")
+        };
+        ts.where_clause = next_where.clone();
+        ts.applied_where_clause = next_where.clone();
+        ts.page = 0;
+        self.where_input
+            .update(cx, |s, cx| s.set_value(next_where, window, cx));
+        self.query_active_table(cx);
+    }
     pub(super) fn grid_header(
         &self,
         height: Pixels,
@@ -279,6 +485,15 @@ impl VeloDbApp {
         let Some(ts) = self.active_tab().and_then(|tab| tab.table_state.as_ref()) else {
             return div().into_any_element();
         };
+        let driver = self.active_driver();
+        let is_redis = matches!(
+            driver,
+            crate::adapter::DbDriver::Redis | crate::adapter::DbDriver::Valkey
+        );
+        if is_redis {
+            return self.render_redis_workspace(ts, t, cx);
+        }
+        let is_mongo = driver == crate::adapter::DbDriver::Mongodb;
         let is_data = ts.subview == TableSubview::Data;
 
         let subtoolbar = div()
@@ -290,56 +505,58 @@ impl VeloDbApp {
             .flex()
             .items_center()
             .gap(px(8.0))
-            .child(
-                div()
-                    .flex()
-                    .p(px(2.0))
-                    .rounded(px(6.0))
-                    .bg(t.surface_2)
-                    .border_1()
-                    .border_color(t.border)
-                    .child(
-                        div()
-                            .id("subview-data")
-                            .px(px(10.0))
-                            .py(px(4.0))
-                            .rounded(px(4.0))
-                            .text_size(t.fs_sm())
-                            .font_weight(gpui::FontWeight::MEDIUM)
-                            .cursor_pointer()
-                            .bg(if is_data {
-                                t.panel_bg
-                            } else {
-                                gpui::transparent_black()
-                            })
-                            .text_color(if is_data { t.text_1 } else { t.text_2 })
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.select_table_subview(TableSubview::Data, window, cx);
-                            }))
-                            .child("数据"),
-                    )
-                    .child(
-                        div()
-                            .id("subview-structure")
-                            .px(px(10.0))
-                            .py(px(4.0))
-                            .rounded(px(4.0))
-                            .text_size(t.fs_sm())
-                            .font_weight(gpui::FontWeight::MEDIUM)
-                            .cursor_pointer()
-                            .bg(if !is_data {
-                                t.panel_bg
-                            } else {
-                                gpui::transparent_black()
-                            })
-                            .text_color(if !is_data { t.text_1 } else { t.text_2 })
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.select_table_subview(TableSubview::Structure, window, cx);
-                            }))
-                            .child("表结构"),
-                    ),
-            )
-            .when(is_data, |d| {
+            .when(!is_redis, |d| {
+                d.child(
+                    div()
+                        .flex()
+                        .p(px(2.0))
+                        .rounded(px(6.0))
+                        .bg(t.surface_2)
+                        .border_1()
+                        .border_color(t.border)
+                        .child(
+                            div()
+                                .id("subview-data")
+                                .px(px(10.0))
+                                .py(px(4.0))
+                                .rounded(px(4.0))
+                                .text_size(t.fs_sm())
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .cursor_pointer()
+                                .bg(if is_data {
+                                    t.panel_bg
+                                } else {
+                                    gpui::transparent_black()
+                                })
+                                .text_color(if is_data { t.text_1 } else { t.text_2 })
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.select_table_subview(TableSubview::Data, window, cx);
+                                }))
+                                .child(if is_mongo { "表格" } else { "数据" }),
+                        )
+                        .child(
+                            div()
+                                .id("subview-structure")
+                                .px(px(10.0))
+                                .py(px(4.0))
+                                .rounded(px(4.0))
+                                .text_size(t.fs_sm())
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .cursor_pointer()
+                                .bg(if !is_data {
+                                    t.panel_bg
+                                } else {
+                                    gpui::transparent_black()
+                                })
+                                .text_color(if !is_data { t.text_1 } else { t.text_2 })
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.select_table_subview(TableSubview::Structure, window, cx);
+                                }))
+                                .child(if is_mongo { "文档" } else { "表结构" }),
+                        ),
+                )
+            })
+            .when(is_data || is_mongo, |d| {
                 let has_where = !ts.where_clause.is_empty() || !ts.applied_where_clause.is_empty();
                 let filter_changed = ts.where_clause != ts.applied_where_clause;
                 let refresh_tip_theme = *t;
@@ -359,8 +576,14 @@ impl VeloDbApp {
                             div()
                                 .text_size(t.fs_xs())
                                 .font_weight(gpui::FontWeight::SEMIBOLD)
-                                .text_color(t.purple)
-                                .child(if self.active_driver().uses_json() { "JSON" } else { "WHERE" }),
+                                .text_color(if is_redis { t.red } else { t.purple })
+                                .child(if is_redis {
+                                    "MATCH"
+                                } else if driver.uses_json() {
+                                    "FILTER"
+                                } else {
+                                    "WHERE"
+                                }),
                         )
                         .child(
                             div().flex_1().min_w_0().h_full().flex().items_center().child(
@@ -455,7 +678,9 @@ impl VeloDbApp {
                                 cx.notify();
                             }),
                         ))
-                        .when(self.active_driver().supports_grid_edit(), |d| d.child(self.toolbar_btn(
+                        .when(self.active_driver().supports_grid_edit(), |d| d
+                            .child(div().w(px(1.0)).h(px(14.0)).bg(t.border_strong).mx(px(2.0)))
+                            .child(self.toolbar_btn(
                             "add-row-btn",
                             "+ 新增行",
                             t,
@@ -483,6 +708,7 @@ impl VeloDbApp {
                                     row_idx,
                                     pk_col: "id".into(),
                                     pk_val: None,
+                                    extra_pk: Vec::new(),
                                     kind: StagedChangeKind::Insert { values: BTreeMap::new() },
                                 });
                                 cx.notify();
@@ -504,6 +730,7 @@ impl VeloDbApp {
                                 .items_center()
                                 .cursor_pointer()
                                 .on_click(cx.listener(|this, _, _, cx| {
+                                    let staged_snapshot = this.data.staged_changes.clone();
                                     let Some(tab) = this.active_tab_mut() else {
                                         return;
                                     };
@@ -515,29 +742,38 @@ impl VeloDbApp {
                                     } else {
                                         vec![ts.selected_row]
                                     };
-                                    let pk_idx = ts.columns.iter().position(|c| c.is_pk).unwrap_or(0);
-                                    let pk_col = ts
-                                        .columns
-                                        .get(pk_idx)
-                                        .map(|c| c.name.clone())
-                                        .unwrap_or_else(|| "id".into());
                                     let schema = ts.schema.clone();
                                     let table = ts.table.clone();
+                                    if !ts.columns.iter().any(|c| c.is_pk) {
+                                        this.show_toast("当前表没有主键，暂不支持网格删除（请使用 SQL 删除）", cx);
+                                        return;
+                                    }
                                     let mut new_changes = Vec::new();
                                     let mut count = 0;
                                     for i in targets {
                                         if i < ts.rows.len() && !ts.deleted_rows.contains(&i) {
-                                            ts.deleted_rows.insert(i);
-                                            let pk_val = ts.rows[i].get(pk_idx).cloned().flatten();
-                                            new_changes.push(StagedChange {
-                                                schema: schema.clone(),
-                                                table: table.clone(),
-                                                row_idx: i,
-                                                pk_col: pk_col.clone(),
-                                                pk_val,
-                                                kind: StagedChangeKind::Delete,
-                                            });
-                                            count += 1;
+                                            if let Some((pk_col, pk_val, extra_pk)) =
+                                                StagedChange::extract_row_pks(
+                                                    &ts.columns,
+                                                    &ts.rows[i],
+                                                    &schema,
+                                                    &table,
+                                                    i,
+                                                    &staged_snapshot,
+                                                )
+                                            {
+                                                ts.deleted_rows.insert(i);
+                                                new_changes.push(StagedChange {
+                                                    schema: schema.clone(),
+                                                    table: table.clone(),
+                                                    row_idx: i,
+                                                    pk_col,
+                                                    pk_val,
+                                                    extra_pk,
+                                                    kind: StagedChangeKind::Delete,
+                                                });
+                                                count += 1;
+                                            }
                                         }
                                     }
                                     ts.checked_rows.clear();
@@ -545,32 +781,104 @@ impl VeloDbApp {
                                     this.show_toast(format!("已标记删除 {count} 行"), cx);
                                 }))
                                 .child("删除"),
+                        ))
+                        .when(
+                            matches!(
+                                self.active_driver(),
+                                crate::adapter::DbDriver::Redis | crate::adapter::DbDriver::Valkey
+                            ) && !self.data.active_conn.as_ref().is_some_and(|c| c.read_only),
+                            |d| {
+                                d.child(div().w(px(1.0)).h(px(14.0)).bg(t.border_strong).mx(px(2.0)))
+                                .child(self.toolbar_btn(
+                                    "redis-new-key-btn",
+                                    "+ 新增键",
+                                    t,
+                                    cx.listener(|this, _, window, cx| {
+                                        this.open_redis_new_key_modal(window, cx);
+                                    }),
+                                ))
+                                .child(self.toolbar_btn(
+                                    "redis-edit-key-btn",
+                                    "编辑键",
+                                    t,
+                                    cx.listener(|this, _, window, cx| {
+                                        let info = this
+                                            .active_tab()
+                                            .and_then(|t| t.table_state.as_ref())
+                                            .and_then(|ts| extract_redis_row_info(ts, ts.selected_row));
+                                        if let Some((key, ty, ttl)) = info {
+                                            this.open_redis_edit_key_modal(key, ty, ttl, window, cx);
+                                        } else {
+                                            this.show_toast("请先选中一个键", cx);
+                                        }
+                                    }),
+                                ))
+                                .child(self.toolbar_btn(
+                                    "redis-del-key-btn",
+                                    "删除键",
+                                    t,
+                                    cx.listener(|this, _, _, cx| {
+                                        let key = this
+                                            .active_tab()
+                                            .and_then(|t| t.table_state.as_ref())
+                                            .and_then(|ts| extract_redis_row_info(ts, ts.selected_row))
+                                            .map(|(k, _, _)| k);
+                                        if let Some(k) = key {
+                                            this.delete_redis_key(k, cx);
+                                        } else {
+                                            this.show_toast("请先选中一个键", cx);
+                                        }
+                                    }),
+                                ))
+                            },
                         )
-                        .child(self.toolbar_btn(
-                            "import-btn",
-                            "导入",
-                            t,
-                            cx.listener(|this, _, _, cx| {
-                                this.data.active_modal =
-                                    ActiveModal::ExportImport { is_import: true };
-                                cx.notify();
-                            }),
-                        )))
+                        .when(
+                            is_mongo
+                                && !self.data.active_conn.as_ref().is_some_and(|c| c.read_only),
+                            |d| {
+                                let coll = ts.table.clone();
+                                d.child(div().w(px(1.0)).h(px(14.0)).bg(t.border_strong).mx(px(2.0)))
+                                    .child(self.toolbar_btn(
+                                        "mongo-new-doc-btn",
+                                        "+ 新增文档",
+                                        t,
+                                        cx.listener(move |this, _, window, cx| {
+                                            this.open_mongo_new_doc_modal(coll.clone(), window, cx);
+                                        }),
+                                    ))
+                            },
+                        )
+                        .when(!is_redis && !is_mongo, |d| {
+                            d.child(div().w(px(1.0)).h(px(14.0)).bg(t.border_strong).mx(px(2.0)))
+                                .child(self.toolbar_btn(
+                                    "import-btn",
+                                    "导入",
+                                    t,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.open_import_modal(cx);
+                                    }),
+                                ))
+                        })
                         .child(self.toolbar_btn(
                             "export-btn",
                             "导出",
                             t,
                             cx.listener(|this, _, _, cx| {
-                                this.data.active_modal =
-                                    ActiveModal::ExportImport { is_import: false };
-                                cx.notify();
+                                this.open_export_modal(
+                                    crate::ui::state::ExportTarget::Table,
+                                    cx,
+                                );
                             }),
                         )),
                 )
             });
 
         let body = if !is_data {
-            self.render_structure_view(t, cx)
+            if is_mongo {
+                self.render_mongo_doc_cards(t, cx)
+            } else {
+                self.render_structure_view(t, cx)
+            }
         } else {
             self.render_data_grid(t, cx)
         };
@@ -581,6 +889,9 @@ impl VeloDbApp {
             .flex_col()
             .min_h_0()
             .child(subtoolbar)
+            .when(ts.is_loading(), |d| {
+                d.child(div().w_full().h(px(2.0)).bg(t.accent_soft).child(div().w(px(140.0)).h_full().bg(t.accent)))
+            })
             .when_some(ts.load_error(), |d, error| {
                 d.child(
                     div()
@@ -631,6 +942,242 @@ impl VeloDbApp {
             .hover(|s| s.bg(t.surface_3).border_color(t.border_strong))
             .on_click(on_click)
             .child(label)
+            .into_any_element()
+    }
+
+    fn render_mongo_doc_cards(&self, t: &VeloTheme, cx: &mut Context<Self>) -> AnyElement {
+        let Some(ts) = self.active_tab().and_then(|tab| tab.table_state.as_ref()) else {
+            return div().into_any_element();
+        };
+        if ts.rows.is_empty() {
+            return div()
+                .flex_1()
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(t.fs_md())
+                .text_color(t.text_3)
+                .child(if ts.is_loading() { "正在加载文档…" } else { "当前集合没有匹配的文档" })
+                .into_any_element();
+        }
+        let is_ro = self.data.active_conn.as_ref().is_some_and(|c| c.read_only);
+        let coll_name = ts.table.clone();
+        let id_col_idx = ts.columns.iter().position(|c| c.name == "_id");
+        let cards = ts.rows.iter().enumerate().map(|(ri, row)| {
+            let is_sel = ts.selected_row == ri;
+            let doc_id = id_col_idx
+                .and_then(|i| row.get(i))
+                .and_then(|v| v.as_deref())
+                .unwrap_or("—")
+                .to_string();
+            let mut full_json = serde_json::Map::new();
+            let mut edit_json_map = serde_json::Map::new();
+            let mut kv_rows: Vec<(String, String, String, bool)> = Vec::new();
+            for (ci, col) in ts.columns.iter().enumerate() {
+                if let Some(Some(val)) = row.get(ci) {
+                    let json_v = serde_json::from_str::<serde_json::Value>(val)
+                        .unwrap_or_else(|_| serde_json::Value::String(val.clone()));
+                    full_json.insert(col.name.clone(), json_v.clone());
+                    if col.name != "_id" {
+                        edit_json_map.insert(col.name.clone(), json_v);
+                    }
+                    kv_rows.push((col.name.clone(), col.data_type.clone(), val.clone(), false));
+                } else {
+                    full_json.insert(col.name.clone(), serde_json::Value::Null);
+                    kv_rows.push((col.name.clone(), col.data_type.clone(), self.data.settings.null_label.clone(), true));
+                }
+            }
+            let copy_json = serde_json::to_string_pretty(&full_json).unwrap_or_default();
+            let edit_json = serde_json::to_string_pretty(&edit_json_map).unwrap_or_else(|_| "{}".into());
+            let edit_coll = coll_name.clone();
+            let edit_id = doc_id.clone();
+            let del_coll = coll_name.clone();
+            let del_id = doc_id.clone();
+            let can_edit_doc = !is_ro && doc_id != "—";
+            let field_count = kv_rows.iter().filter(|(_, _, _, is_null)| !is_null).count();
+
+            div()
+                .id(("mongo-doc-card", ri))
+                .rounded(px(9.0))
+                .bg(t.panel_bg)
+                .border_1()
+                .border_color(if is_sel { t.accent } else { t.border })
+                .overflow_hidden()
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    if let Some(ts) = this.active_tab_mut().and_then(|t| t.table_state.as_mut()) {
+                        ts.selected_row = ri;
+                        ts.selected_col_idx = 0;
+                    }
+                    this.sync_inspector_for_active_cell(window, cx);
+                    cx.notify();
+                }))
+                .child(
+                    div()
+                        .px(px(12.0))
+                        .py(px(7.0))
+                        .bg(t.surface_1)
+                        .border_b_1()
+                        .border_color(t.border)
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(8.0))
+                                .child(
+                                    div()
+                                        .text_size(t.fs_xs())
+                                        .text_color(t.text_3)
+                                        .child(format!("#{}", ri + 1)),
+                                )
+                                .child(
+                                    div()
+                                        .px(px(6.0))
+                                        .py(px(1.0))
+                                        .rounded(px(4.0))
+                                        .bg(t.green_soft)
+                                        .text_color(t.green)
+                                        .text_size(t.fs_xs())
+                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                        .child(format!("_id: {doc_id}")),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(t.fs_xs())
+                                        .text_color(t.text_3)
+                                        .child(format!("{field_count} 字段")),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.0))
+                                .when(can_edit_doc, |d| {
+                                    d.child(
+                                        div()
+                                            .id(("mongo-edit-doc", ri))
+                                            .px(px(8.0))
+                                            .py(px(2.0))
+                                            .rounded(px(4.0))
+                                            .bg(t.accent_soft)
+                                            .text_size(t.fs_xs())
+                                            .text_color(t.accent)
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                cx.stop_propagation();
+                                                this.open_mongo_edit_doc_modal(
+                                                    edit_coll.clone(),
+                                                    edit_id.clone(),
+                                                    edit_json.clone(),
+                                                    window,
+                                                    cx,
+                                                );
+                                            }))
+                                            .child("编辑"),
+                                    )
+                                    .child(
+                                        div()
+                                            .id(("mongo-del-doc", ri))
+                                            .px(px(8.0))
+                                            .py(px(2.0))
+                                            .rounded(px(4.0))
+                                            .bg(t.red_soft)
+                                            .text_size(t.fs_xs())
+                                            .text_color(t.red)
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                this.delete_mongo_doc(
+                                                    del_coll.clone(),
+                                                    del_id.clone(),
+                                                    cx,
+                                                );
+                                            }))
+                                            .child("删除"),
+                                    )
+                                })
+                                .child(
+                                    div()
+                                        .id(("mongo-copy-doc", ri))
+                                        .px(px(8.0))
+                                        .py(px(2.0))
+                                        .rounded(px(4.0))
+                                        .bg(t.surface_2)
+                                        .border_1()
+                                        .border_color(t.border)
+                                        .text_size(t.fs_xs())
+                                        .text_color(t.text_2)
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(t.surface_3).text_color(t.text_1))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            cx.write_to_clipboard(gpui::ClipboardItem::new_string(
+                                                copy_json.clone(),
+                                            ));
+                                            this.show_toast("已复制完整文档 JSON", cx);
+                                        }))
+                                        .child("复制 JSON"),
+                                ),
+                        ),
+                )
+                .child(
+                    div()
+                        .px(px(12.0))
+                        .py(px(8.0))
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.0))
+                        .children(kv_rows.into_iter().filter(|(k, _, _, is_null)| k != "_id" && !*is_null).map(
+                            |(k, ty, v, _)| {
+                                let val_color = if is_bool_type(&ty) {
+                                    t.green
+                                } else if is_numeric_type(&ty) {
+                                    t.amber
+                                } else if is_json_type(&ty) {
+                                    t.purple
+                                } else if ty == "Date" {
+                                    t.cyan
+                                } else {
+                                    t.text_1
+                                };
+                                div()
+                                    .flex()
+                                    .items_start()
+                                    .gap(px(10.0))
+                                    .text_size(t.fs_sm())
+                                    .child(
+                                        div()
+                                            .w(px(140.0))
+                                            .flex_shrink_0()
+                                            .truncate()
+                                            .text_color(t.accent)
+                                            .font_weight(gpui::FontWeight::MEDIUM)
+                                            .child(k),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .text_color(val_color)
+                                            .child(compact_cell_preview(&v, 220)),
+                                    )
+                            },
+                        )),
+                )
+        });
+
+        div()
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scrollbar()
+            .p(px(12.0))
+            .flex()
+            .flex_col()
+            .gap(px(10.0))
+            .children(cards)
             .into_any_element()
     }
 
@@ -1089,6 +1636,8 @@ impl VeloDbApp {
             t.accent_soft
         } else if is_sel_row {
             t.row_selected
+        } else if ri % 2 == 1 {
+            t.zebra_row
         } else {
             gpui::transparent_black()
         };
@@ -1214,13 +1763,60 @@ impl VeloDbApp {
             } else {
                 match val {
                     None => div()
-                        .w_full()
-                        .min_w_0()
-                        .truncate()
+                        .px(px(5.0))
+                        .py(px(1.0))
+                        .rounded(px(4.0))
+                        .bg(t.surface_2)
+                        .text_size(t.fs_xs())
                         .text_color(t.text_3)
                         .italic()
                         .child(self.data.settings.null_label.clone())
                         .into_any_element(),
+                    Some(s) if col.data_type == "REDIS_TYPE" => {
+                        let (bg, fg) = match s.as_str() {
+                            "string" => (t.cyan_soft, t.cyan),
+                            "hash" => (t.purple_soft, t.purple),
+                            "list" => (t.amber_soft, t.amber),
+                            "set" => (t.green_soft, t.green),
+                            "zset" => (t.accent_soft, t.accent),
+                            _ => (t.surface_2, t.text_2),
+                        };
+                        div()
+                            .px(px(7.0))
+                            .py(px(1.0))
+                            .rounded(px(4.0))
+                            .bg(bg)
+                            .text_color(fg)
+                            .text_size(t.fs_xs())
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .child(s.clone())
+                            .into_any_element()
+                    }
+                    Some(s) if col.data_type == "REDIS_TTL" => {
+                        let label = format_redis_ttl(s);
+                        let is_perm = s.trim() == "-1";
+                        div()
+                            .w_full()
+                            .flex()
+                            .justify_end()
+                            .text_size(t.fs_sm())
+                            .text_color(if is_perm { t.text_3 } else { t.amber })
+                            .child(label)
+                            .into_any_element()
+                    }
+                    Some(s) if is_bool_type(&col.data_type) => {
+                        let is_true = matches!(s.trim().to_ascii_lowercase().as_str(), "true" | "t" | "1");
+                        div()
+                            .px(px(6.0))
+                            .py(px(1.0))
+                            .rounded(px(99.0))
+                            .bg(if is_true { t.green_soft } else { t.surface_2 })
+                            .text_color(if is_true { t.green } else { t.text_3 })
+                            .text_size(t.fs_xs())
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .child(if is_true { "true" } else { "false" })
+                            .into_any_element()
+                    }
                     Some(s) if col.fk_table.is_some() && self.data.settings.show_fk_jump => {
                         let target = col.fk_table.clone().unwrap_or_default();
                         let fk_col = col.fk_column.clone().unwrap_or_else(|| "id".into());
@@ -1290,8 +1886,8 @@ impl VeloDbApp {
                             .into_any_element()
                     }
                     Some(s) => {
-                        let display = if self.data.settings.thousand_sep
-                            && (col.data_type == "int4" || col.data_type == "int8")
+                        let is_num = is_numeric_type(&col.data_type);
+                        let display = if self.data.settings.thousand_sep && is_int_type(&col.data_type)
                         {
                             if let Ok(n) = s.parse::<i64>() {
                                 format_thousands(n)
@@ -1304,6 +1900,7 @@ impl VeloDbApp {
                         div()
                             .w_full()
                             .min_w_0()
+                            .when(is_num, |d| d.flex().justify_end())
                             .truncate()
                             .child(display)
                             .into_any_element()
@@ -1343,6 +1940,20 @@ impl VeloDbApp {
                             ts.editing_cell = None;
                         }
                         if ev.click_count() >= 2 {
+                            let is_writable_redis = matches!(
+                                this.active_driver(),
+                                crate::adapter::DbDriver::Redis | crate::adapter::DbDriver::Valkey
+                            ) && !this.data.active_conn.as_ref().is_some_and(|c| c.read_only);
+                            if is_writable_redis {
+                                if let Some((k, ty, ttl)) = this
+                                    .active_tab()
+                                    .and_then(|t| t.table_state.as_ref())
+                                    .and_then(|ts| extract_redis_row_info(ts, ri))
+                                {
+                                    this.open_redis_edit_key_modal(k, ty, ttl, window, cx);
+                                    return;
+                                }
+                            }
                             this.data.drawer_open = true;
                             this.data.drawer_tab = DrawerTab::Cell;
                         }
@@ -1487,7 +2098,7 @@ impl VeloDbApp {
         let is_sql = cm.is_sql;
         let vp = window.viewport_size();
         let max_x = (f32::from(vp.width) - 204.0).max(8.0);
-        let max_y = (f32::from(vp.height) - 200.0).max(8.0);
+        let max_y = (f32::from(vp.height) - 280.0).max(8.0);
 
         let item = |id: &'static str,
                     label: &'static str,
@@ -1542,7 +2153,7 @@ impl VeloDbApp {
                     let val = if is_sql {
                         this.active_tab()
                             .and_then(|t| t.sql_state.as_ref())
-                            .and_then(|ss| ss.result.as_ref())
+                            .and_then(|ss| ss.active_result())
                             .and_then(|r| r.rows.get(row_idx))
                             .and_then(|row| row.get(col_idx))
                             .and_then(|v| v.as_deref())
@@ -1572,7 +2183,7 @@ impl VeloDbApp {
                         if let Some(res) = this
                             .active_tab()
                             .and_then(|t| t.sql_state.as_ref())
-                            .and_then(|ss| ss.result.as_ref())
+                            .and_then(|ss| ss.active_result())
                         {
                             if let Some(row) = res.rows.get(row_idx) {
                                 for (i, col_name) in res.columns.iter().enumerate() {
@@ -1605,6 +2216,255 @@ impl VeloDbApp {
                     }
                 })),
             ))
+            .when(!self.active_driver().uses_json(), |d| {
+                d.when(!is_sql, |d2| {
+                    d2.child(item(
+                        "ctx-copy-insert-sql",
+                        "复制为 INSERT SQL",
+                        false,
+                        Box::new(cx.listener(move |this, _, _, cx| {
+                            this.data.ctx_menu.open = false;
+                            let driver = this.active_driver();
+                            let Some(ts) = this.active_tab().and_then(|t| t.table_state.as_ref())
+                            else {
+                                return;
+                            };
+                            let target_rows: Vec<usize> = if !ts.checked_rows.is_empty() {
+                                let mut v: Vec<usize> = ts.checked_rows.iter().copied().collect();
+                                v.sort_unstable();
+                                v
+                            } else {
+                                vec![row_idx]
+                            };
+                            let q_tbl = if ts.schema.is_empty()
+                                || driver == crate::adapter::DbDriver::Sqlite
+                            {
+                                driver.quote_ident(&ts.table)
+                            } else {
+                                format!(
+                                    "{}.{}",
+                                    driver.quote_ident(&ts.schema),
+                                    driver.quote_ident(&ts.table)
+                                )
+                            };
+                            let cols_sql = ts
+                                .columns
+                                .iter()
+                                .map(|c| driver.quote_ident(&c.name))
+                                .collect::<Vec<_>>()
+                                .join(", ");
+                            let mut stmts = Vec::new();
+                            for ri in target_rows {
+                                if let Some(row) = ts.rows.get(ri) {
+                                    let vals = ts
+                                        .columns
+                                        .iter()
+                                        .enumerate()
+                                        .map(|(ci, _)| {
+                                            driver.sql_literal(row.get(ci).unwrap_or(&None))
+                                        })
+                                        .collect::<Vec<_>>()
+                                        .join(", ");
+                                    stmts.push(format!(
+                                        "INSERT INTO {q_tbl} ({cols_sql}) VALUES ({vals});"
+                                    ));
+                                }
+                            }
+                            if !stmts.is_empty() {
+                                let count = stmts.len();
+                                cx.write_to_clipboard(gpui::ClipboardItem::new_string(
+                                    stmts.join("\n"),
+                                ));
+                                this.show_toast(format!("已复制 {count} 条 INSERT SQL"), cx);
+                            }
+                        })),
+                    ))
+                })
+                .child(item(
+                    "ctx-copy-in-clause",
+                    "复制该列为 IN (…)",
+                    false,
+                    Box::new(cx.listener(move |this, _, _, cx| {
+                        this.data.ctx_menu.open = false;
+                        let driver = this.active_driver();
+                        let mut seen = std::collections::HashSet::new();
+                        let mut literals = Vec::new();
+                        let col_name: String = if is_sql {
+                            if let Some(res) = this
+                                .active_tab()
+                                .and_then(|t| t.sql_state.as_ref())
+                                .and_then(|ss| ss.active_result())
+                            {
+                                for row in &res.rows {
+                                    if let Some(Some(v)) = row.get(col_idx) {
+                                        if seen.insert(v.clone()) {
+                                            literals.push(driver.sql_literal(&Some(v.clone())));
+                                        }
+                                    }
+                                }
+                                res.columns.get(col_idx).cloned().unwrap_or_default()
+                            } else {
+                                String::new()
+                            }
+                        } else if let Some(ts) =
+                            this.active_tab().and_then(|t| t.table_state.as_ref())
+                        {
+                            let indices: Vec<usize> = if !ts.checked_rows.is_empty() {
+                                let mut v: Vec<usize> = ts.checked_rows.iter().copied().collect();
+                                v.sort_unstable();
+                                v
+                            } else {
+                                (0..ts.rows.len()).collect()
+                            };
+                            for ri in indices {
+                                if let Some(Some(v)) =
+                                    ts.rows.get(ri).and_then(|r| r.get(col_idx))
+                                {
+                                    if seen.insert(v.clone()) {
+                                        literals.push(driver.sql_literal(&Some(v.clone())));
+                                    }
+                                }
+                            }
+                            ts.columns
+                                .get(col_idx)
+                                .map(|c| c.name.clone())
+                                .unwrap_or_default()
+                        } else {
+                            String::new()
+                        };
+                        if literals.is_empty() {
+                            this.show_toast("该列没有非空值可复制", cx);
+                            return;
+                        }
+                        let expr = if col_name.is_empty() {
+                            format!("IN ({})", literals.join(", "))
+                        } else {
+                            format!(
+                                "{} IN ({})",
+                                driver.quote_ident(&col_name),
+                                literals.join(", ")
+                            )
+                        };
+                        let count = literals.len();
+                        cx.write_to_clipboard(gpui::ClipboardItem::new_string(expr));
+                        this.show_toast(format!("已复制 {count} 个值的 IN 条件"), cx);
+                    })),
+                ))
+            })
+            .when(!is_sql && !self.active_driver().uses_json(), |d| {
+                d.child(div().h(px(1.0)).bg(t.border).my(px(4.0)))
+                    .child(item(
+                        "ctx-filter-eq",
+                        "筛选：仅看此值",
+                        false,
+                        Box::new(cx.listener(move |this, _, window, cx| {
+                            this.data.ctx_menu.open = false;
+                            this.apply_cell_quick_filter(row_idx, col_idx, false, window, cx);
+                        })),
+                    ))
+                    .child(item(
+                        "ctx-filter-neq",
+                        "筛选：排除此值",
+                        false,
+                        Box::new(cx.listener(move |this, _, window, cx| {
+                            this.data.ctx_menu.open = false;
+                            this.apply_cell_quick_filter(row_idx, col_idx, true, window, cx);
+                        })),
+                    ))
+            })
+            .when(
+                !is_sql
+                    && self.active_driver() == crate::adapter::DbDriver::Mongodb
+                    && !self.data.active_conn.as_ref().is_some_and(|c| c.read_only),
+                |d| {
+                    d.child(div().h(px(1.0)).bg(t.border).my(px(4.0)))
+                        .child(item(
+                            "ctx-mongo-edit",
+                            "编辑 MongoDB 文档",
+                            false,
+                            Box::new(cx.listener(move |this, _, window, cx| {
+                                this.data.ctx_menu.open = false;
+                                if let Some((coll, doc_id)) = this
+                                    .active_tab()
+                                    .and_then(|t| t.table_state.as_ref())
+                                    .and_then(|ts| {
+                                        let id_idx = ts.columns.iter().position(|c| c.name == "_id")?;
+                                        let id = ts.rows.get(row_idx)?.get(id_idx)?.clone()?;
+                                        Some((ts.table.clone(), id))
+                                    })
+                                {
+                                    this.open_mongo_edit_doc_modal(
+                                        coll,
+                                        doc_id,
+                                        "{}".into(),
+                                        window,
+                                        cx,
+                                    );
+                                }
+                            })),
+                        ))
+                        .child(item(
+                            "ctx-mongo-del",
+                            "删除 MongoDB 文档",
+                            true,
+                            Box::new(cx.listener(move |this, _, _, cx| {
+                                this.data.ctx_menu.open = false;
+                                if let Some((coll, doc_id)) = this
+                                    .active_tab()
+                                    .and_then(|t| t.table_state.as_ref())
+                                    .and_then(|ts| {
+                                        let id_idx = ts.columns.iter().position(|c| c.name == "_id")?;
+                                        let id = ts.rows.get(row_idx)?.get(id_idx)?.clone()?;
+                                        Some((ts.table.clone(), id))
+                                    })
+                                {
+                                    this.delete_mongo_doc(coll, doc_id, cx);
+                                }
+                            })),
+                        ))
+                },
+            )
+            .when(
+                !is_sql
+                    && matches!(
+                        self.active_driver(),
+                        crate::adapter::DbDriver::Redis | crate::adapter::DbDriver::Valkey
+                    )
+                    && !self.data.active_conn.as_ref().is_some_and(|c| c.read_only),
+                |d| {
+                    d.child(div().h(px(1.0)).bg(t.border).my(px(4.0)))
+                        .child(item(
+                            "ctx-redis-edit",
+                            "编辑 Redis 键",
+                            false,
+                            Box::new(cx.listener(move |this, _, window, cx| {
+                                this.data.ctx_menu.open = false;
+                                if let Some((k, ty, ttl)) = this
+                                    .active_tab()
+                                    .and_then(|t| t.table_state.as_ref())
+                                    .and_then(|ts| extract_redis_row_info(ts, row_idx))
+                                {
+                                    this.open_redis_edit_key_modal(k, ty, ttl, window, cx);
+                                }
+                            })),
+                        ))
+                        .child(item(
+                            "ctx-redis-del",
+                            "删除 Redis 键",
+                            true,
+                            Box::new(cx.listener(move |this, _, _, cx| {
+                                this.data.ctx_menu.open = false;
+                                if let Some((k, _, _)) = this
+                                    .active_tab()
+                                    .and_then(|t| t.table_state.as_ref())
+                                    .and_then(|ts| extract_redis_row_info(ts, row_idx))
+                                {
+                                    this.delete_redis_key(k, cx);
+                                }
+                            })),
+                        ))
+                },
+            )
             .when(!is_sql && self.active_driver().supports_grid_edit(), |d| {
                 d.child(div().h(px(1.0)).bg(t.border).my(px(4.0)))
                     .child(item(
@@ -1622,27 +2482,34 @@ impl VeloDbApp {
                         true,
                         Box::new(cx.listener(move |this, _, _, cx| {
                             this.data.ctx_menu.open = false;
+                            let staged_snapshot = this.data.staged_changes.clone();
                             if let Some(ts) =
                                 this.active_tab_mut().and_then(|t| t.table_state.as_mut())
                             {
                                 if row_idx < ts.rows.len() && !ts.deleted_rows.contains(&row_idx) {
-                                    ts.deleted_rows.insert(row_idx);
-                                    let pk_idx =
-                                        ts.columns.iter().position(|c| c.is_pk).unwrap_or(0);
-                                    let pk_col = ts
-                                        .columns
-                                        .get(pk_idx)
-                                        .map(|c| c.name.clone())
-                                        .unwrap_or_else(|| "id".into());
-                                    let pk_val = ts.rows[row_idx].get(pk_idx).cloned().flatten();
                                     let schema = ts.schema.clone();
                                     let table = ts.table.clone();
+                                    let Some((pk_col, pk_val, extra_pk)) =
+                                        StagedChange::extract_row_pks(
+                                            &ts.columns,
+                                            &ts.rows[row_idx],
+                                            &schema,
+                                            &table,
+                                            row_idx,
+                                            &staged_snapshot,
+                                        )
+                                    else {
+                                        this.show_toast("当前表没有主键，暂不支持网格删除（请使用 SQL 删除）", cx);
+                                        return;
+                                    };
+                                    ts.deleted_rows.insert(row_idx);
                                     this.data.staged_changes.push(StagedChange {
                                         schema,
                                         table,
                                         row_idx,
                                         pk_col,
                                         pk_val,
+                                        extra_pk,
                                         kind: StagedChangeKind::Delete,
                                     });
                                     this.show_toast("已标记删除该行", cx);
@@ -1710,5 +2577,33 @@ mod tests {
         let visible = columns.visible_at(px(0.), px(800.));
         assert_eq!(visible.cells.len(), 3);
         assert_eq!(visible.leading_space, px(0.));
+    }
+
+    #[test]
+    fn extracts_redis_row_from_json_document_column() {
+        let cols = vec![crate::adapter::ColumnDef {
+            name: "document".into(),
+            data_type: "JSON".into(),
+            is_pk: false,
+            fk_table: None,
+            fk_column: None,
+            nullable: true,
+            default_expr: None,
+            comment: None,
+            enum_values: Vec::new(),
+        }];
+        let row = vec![Some(
+            r#"{"key":"session:42","type":"hash","ttl":120}"#.into(),
+        )];
+        let info = parse_redis_row_info(&cols, &row).expect("redis row");
+        assert_eq!(info, ("session:42".into(), "hash".into(), "120".into()));
+        assert!(is_clickhouse_numeric_type("Nullable(UInt64)"));
+        assert!(!is_clickhouse_numeric_type("String"));
+        assert!(is_bool_type("boolean"));
+        assert!(is_int_type("BIGINT(20)"));
+        assert!(is_numeric_type("decimal(10,2)"));
+        assert_eq!(format_redis_ttl("-1"), "永久");
+        assert_eq!(format_redis_ttl("125"), "2m 5s");
+        assert_eq!(format_redis_ttl("3665"), "1h 1m");
     }
 }

@@ -487,15 +487,23 @@ impl DatabaseAdapter for SqliteAdapter {
             for ch in &changes {
                 main_schema(&ch.schema)?;
                 if !matches!(ch.kind, StagedChangeKind::Insert { .. }) {
-                    let pk: Option<String> = tx.query_row(
-                        "SELECT CASE WHEN count(*) = 1 THEN min(name) END
-                         FROM pragma_table_xinfo(?1, 'main') WHERE pk > 0",
-                        [&ch.table],
-                        |r| r.get(0),
+                    let mut stmt = tx.prepare(
+                        "SELECT name FROM pragma_table_xinfo(?1, 'main') WHERE pk > 0 ORDER BY pk",
                     )?;
-                    if ch.pk_val.is_none() || pk.as_ref() != Some(&ch.pk_col) {
+                    let pk_cols: Vec<String> = stmt
+                        .query_map([&ch.table], |r| r.get(0))?
+                        .collect::<Result<Vec<_>, _>>()?;
+                    let provided = ch.pk_pairs();
+                    let valid = !pk_cols.is_empty()
+                        && pk_cols.len() == provided.len()
+                        && pk_cols.iter().all(|expected| {
+                            provided
+                                .iter()
+                                .any(|(col, val)| col == expected && val.is_some())
+                        });
+                    if !valid {
                         return Err(AdapterError::Query(
-                            "编辑或删除行需要单列主键，且主键值不能为空".into(),
+                            "编辑或删除行需要完整的主键列，且主键值不能为空".into(),
                         ));
                     }
                 }
@@ -589,6 +597,7 @@ mod tests {
             row_idx: 0,
             pk_col: "id".into(),
             pk_val: Some("1".into()),
+            extra_pk: Vec::new(),
             kind: StagedChangeKind::Update {
                 col: "name".into(),
                 old_val: Some("first".into()),

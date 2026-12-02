@@ -9,6 +9,7 @@ pub mod redis;
 pub mod search;
 pub mod sqlite;
 pub mod sqlserver;
+pub mod ssh_tunnel;
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
@@ -76,6 +77,14 @@ pub struct SshTunnelConfig {
     pub password: Option<String>,
 }
 
+fn default_true() -> bool {
+    true
+}
+
+fn is_true(v: &bool) -> bool {
+    *v
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ConnectionConfig {
     pub id: String,
@@ -95,6 +104,8 @@ pub struct ConnectionConfig {
     pub ssl_mode: SslMode,
     pub ssh: Option<SshTunnelConfig>,
     pub read_only: bool,
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub mcp_allowed: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub group: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -348,6 +359,7 @@ impl ConnectionConfig {
             ssl_mode,
             ssh: None,
             read_only: false,
+            mcp_allowed: true,
             group: None,
             pinned: false,
         })
@@ -389,6 +401,7 @@ impl ConnectionConfig {
             ssl_mode: SslMode::Disable,
             ssh: None,
             read_only,
+            mcp_allowed: true,
             group: None,
             pinned: false,
         })
@@ -554,7 +567,67 @@ pub struct StagedChange {
     pub row_idx: usize,
     pub pk_col: String,
     pub pk_val: Option<String>,
+    #[serde(default)]
+    pub extra_pk: Vec<(String, Option<String>)>,
     pub kind: StagedChangeKind,
+}
+
+impl StagedChange {
+    pub fn pk_pairs(&self) -> Vec<(&str, Option<&str>)> {
+        let mut out = Vec::with_capacity(1 + self.extra_pk.len());
+        out.push((self.pk_col.as_str(), self.pk_val.as_deref()));
+        for (col, val) in &self.extra_pk {
+            out.push((col.as_str(), val.as_deref()));
+        }
+        out
+    }
+
+    /// Extracts `(primary_pk_col, primary_pk_val, extra_pk_pairs)` from a table row,
+    /// returning `None` if the table has no primary key columns defined.
+    /// If `prior_updates` contains an earlier staged `Update` on a PK column for the
+    /// same row, its `old_val` is preferred so all statements target the original row.
+    pub fn extract_row_pks(
+        columns: &[ColumnDef],
+        row: &[Option<String>],
+        schema: &str,
+        table: &str,
+        row_idx: usize,
+        prior_changes: &[StagedChange],
+    ) -> Option<(String, Option<String>, Vec<(String, Option<String>)>)> {
+        let pk_indices: Vec<usize> = columns
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| c.is_pk)
+            .map(|(i, _)| i)
+            .collect();
+        if pk_indices.is_empty() {
+            return None;
+        }
+        let resolve_val = |idx: usize| -> Option<String> {
+            let col_name = &columns[idx].name;
+            if let Some(orig) = prior_changes.iter().find_map(|ch| {
+                if ch.schema == schema && ch.table == table && ch.row_idx == row_idx {
+                    if let StagedChangeKind::Update { col, old_val, .. } = &ch.kind {
+                        if col == col_name {
+                            return Some(old_val.clone());
+                        }
+                    }
+                }
+                None
+            }) {
+                return orig;
+            }
+            row.get(idx).cloned().flatten()
+        };
+        let first_idx = pk_indices[0];
+        let pk_col = columns[first_idx].name.clone();
+        let pk_val = resolve_val(first_idx);
+        let extra_pk = pk_indices[1..]
+            .iter()
+            .map(|&idx| (columns[idx].name.clone(), resolve_val(idx)))
+            .collect();
+        Some((pk_col, pk_val, extra_pk))
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -628,6 +701,9 @@ pub trait DatabaseAdapter: Send + Sync {
     async fn commit_staged_changes(&self, changes: &[StagedChange]) -> AdapterResult<u64>;
     async fn get_server_metrics(&self) -> AdapterResult<ServerMetrics>;
     async fn cancel_session(&self, pid: i32, terminate: bool) -> AdapterResult<bool>;
+    async fn cancel_active_queries(&self) -> AdapterResult<usize> {
+        Ok(0)
+    }
 }
 
 /// Factory function creating the appropriate `DatabaseAdapter` for the given `ConnectionConfig`.
@@ -648,6 +724,90 @@ pub fn create_adapter(config: ConnectionConfig) -> AdapterResult<Arc<dyn Databas
         DbDriver::Neo4j => Ok(Arc::new(neo4j::Neo4jAdapter::new(config)?)),
         DbDriver::Cassandra => Ok(Arc::new(cassandra::CassandraAdapter::new(config)?)),
     }
+}
+
+struct TunneledAdapter {
+    inner: Arc<dyn DatabaseAdapter>,
+    original_config: ConnectionConfig,
+    _tunnel: ssh_tunnel::SshTunnelGuard,
+}
+
+#[async_trait]
+impl DatabaseAdapter for TunneledAdapter {
+    fn driver(&self) -> DbDriver {
+        self.inner.driver()
+    }
+
+    fn config(&self) -> &ConnectionConfig {
+        &self.original_config
+    }
+
+    async fn test_connection(&self) -> AdapterResult<ConnectionTestInfo> {
+        self.inner.test_connection().await
+    }
+
+    async fn list_databases(&self) -> AdapterResult<Vec<String>> {
+        self.inner.list_databases().await
+    }
+
+    async fn list_schemas(&self) -> AdapterResult<Vec<String>> {
+        self.inner.list_schemas().await
+    }
+
+    async fn list_schema_objects(&self, schema: &str) -> AdapterResult<SchemaObjects> {
+        self.inner.list_schema_objects(schema).await
+    }
+
+    async fn get_table_structure(&self, schema: &str, table: &str) -> AdapterResult<TableStructure> {
+        self.inner.get_table_structure(schema, table).await
+    }
+
+    async fn query_table_page(&self, query: &TableDataQuery, columns: &[ColumnDef]) -> AdapterResult<TablePage> {
+        self.inner.query_table_page(query, columns).await
+    }
+
+    async fn query_table_data(&self, query: &TableDataQuery) -> AdapterResult<TableDataResult> {
+        self.inner.query_table_data(query).await
+    }
+
+    async fn execute_sql(&self, sql: &str, read_only_override: bool) -> AdapterResult<QueryResult> {
+        self.inner.execute_sql(sql, read_only_override).await
+    }
+
+    async fn explain_sql(&self, sql: &str) -> AdapterResult<ExplainPlan> {
+        self.inner.explain_sql(sql).await
+    }
+
+    async fn commit_staged_changes(&self, changes: &[StagedChange]) -> AdapterResult<u64> {
+        self.inner.commit_staged_changes(changes).await
+    }
+
+    async fn get_server_metrics(&self) -> AdapterResult<ServerMetrics> {
+        self.inner.get_server_metrics().await
+    }
+
+    async fn cancel_session(&self, pid: i32, terminate: bool) -> AdapterResult<bool> {
+        self.inner.cancel_session(pid, terminate).await
+    }
+
+    async fn cancel_active_queries(&self) -> AdapterResult<usize> {
+        self.inner.cancel_active_queries().await
+    }
+}
+
+/// Async adapter factory that establishes an SSH port-forwarding tunnel when configured.
+pub async fn create_adapter_async(
+    config: ConnectionConfig,
+) -> AdapterResult<Arc<dyn DatabaseAdapter>> {
+    if let Some((tunneled_cfg, guard)) = ssh_tunnel::open_tunnel_for_config(&config).await? {
+        let inner = create_adapter(tunneled_cfg)?;
+        return Ok(Arc::new(TunneledAdapter {
+            inner,
+            original_config: config,
+            _tunnel: guard,
+        }));
+    }
+    create_adapter(config)
 }
 
 #[cfg(test)]

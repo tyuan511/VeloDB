@@ -1,10 +1,10 @@
 use crate::adapter::{
     mysql::generate_mysql_staged_sql,
-    postgres::{export_rows_for_driver, generate_staged_sql},
-    ExportFormat, SchemaObjectType, SslMode,
+    postgres::generate_staged_sql,
+    SchemaObjectType, SslMode,
 };
 use crate::config::sync::{save_sync_config, SyncProvider, SyncPullStrategy};
-use crate::config::{save_connections, save_settings, save_snippets, AppSettings, SqlSnippet};
+use crate::config::{save_settings, save_snippets, AppSettings, SqlSnippet};
 use crate::ui::app::{build_danger_table_sql, build_rename_table_sql, VeloDbApp};
 use crate::ui::icons::{db_driver_icon, hgi, macos_icon};
 use crate::ui::sidebar::{build_sidebar_tooltip, matches_search_query, SIDEBAR_TOOLTIP_DELAY};
@@ -69,6 +69,13 @@ impl VeloDbApp {
                 schema,
                 table,
             } => self.modal_confirm_table_action(*action, schema, table, t, cx),
+            ActiveModal::CreateTable => self.modal_create_table(t, cx),
+            ActiveModal::AlterStructure => self.modal_alter_structure(t, cx),
+            ActiveModal::RedisKeyEditor => self.modal_redis_key_editor(t, cx),
+            ActiveModal::MongoDocEditor => self.modal_mongo_doc_editor(t, cx),
+            ActiveModal::SchemaDiff => self.modal_schema_diff(t, cx),
+            ActiveModal::GlobalSearch => self.modal_global_search(t, cx),
+            ActiveModal::CreateDatabase => self.modal_create_database(t, cx),
         };
 
         div()
@@ -418,6 +425,89 @@ impl VeloDbApp {
             "rename-table-modal",
             460.0,
             format!("重命名表 · {table}"),
+            body,
+            Some(footer),
+            t,
+            cx,
+        )
+    }
+
+    fn modal_create_database(&self, t: &VeloTheme, cx: &mut Context<Self>) -> AnyElement {
+        let name = self.create_db_input.read(cx).value().trim().to_string();
+        let preview = if name.is_empty() {
+            "-- 请输入数据库名称".to_string()
+        } else {
+            format!(
+                "CREATE DATABASE {};",
+                self.active_driver().quote_ident(&name)
+            )
+        };
+        let body = div()
+            .p(px(16.0))
+            .flex()
+            .flex_col()
+            .gap(px(10.0))
+            .child(
+                div()
+                    .text_size(t.fs_sm())
+                    .text_color(t.text_2)
+                    .child("新数据库名称"),
+            )
+            .child(
+                div()
+                    .px(px(10.0))
+                    .py(px(4.0))
+                    .rounded(px(6.0))
+                    .bg(t.surface_1)
+                    .border_1()
+                    .border_color(t.border)
+                    .child(
+                        Input::new(&self.create_db_input)
+                            .appearance(false)
+                            .px_0()
+                            .py_0()
+                            .h(t.control_h())
+                            .text_size(t.fs_md()),
+                    ),
+            )
+            .child(
+                div()
+                    .p(px(8.0))
+                    .rounded(px(6.0))
+                    .bg(t.surface_1)
+                    .border_1()
+                    .border_color(t.border)
+                    .text_size(t.fs_xs())
+                    .text_color(t.text_3)
+                    .child(preview),
+            )
+            .into_any_element();
+
+        let footer = div()
+            .flex()
+            .gap(px(8.0))
+            .child(
+                dialog_button("create-db-cancel", "取消", false, t).on_click(
+                    cx.listener(|this, _, window, cx| {
+                        this.data.active_modal = ActiveModal::None;
+                        this.focus_handle.focus(window, cx);
+                        cx.notify();
+                    }),
+                ),
+            )
+            .child(
+                dialog_button("create-db-confirm", "创建并切换", true, t).on_click(
+                    cx.listener(|this, _, window, cx| {
+                        this.confirm_create_database(window, cx);
+                    }),
+                ),
+            )
+            .into_any_element();
+
+        self.modal_shell(
+            "create-database-modal",
+            440.0,
+            "新建数据库".into(),
             body,
             Some(footer),
             t,
@@ -865,10 +955,7 @@ impl VeloDbApp {
                                     })
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         cx.stop_propagation();
-                                        this.data.connections.retain(|x| x.id != del_id);
-                                        save_connections(&this.data.connections);
-                                        this.maybe_auto_push_sync(cx);
-                                        this.show_toast("已删除连接", cx);
+                                        this.delete_connection(&del_id, cx);
                                     }))
                                     .child(hgi("trash", 13.0, t.text_3)),
                             ),
@@ -1683,101 +1770,278 @@ impl VeloDbApp {
                                 cx,
                             )),
                     ),
-            )
-            .child(
-                div()
-                    .rounded(px(9.0))
-                    .bg(t.surface_1)
-                    .border_1()
-                    .border_color(t.border)
-                    .overflow_hidden()
-                    .child(
-                        div()
-                            .px(px(12.0))
-                            .py(px(10.0))
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .child(
+            ))
+            .when(!nc.driver.is_file_based(), |d| {
+                let is_pwd_auth = nc.ssh_auth == "password";
+                d.child(
+                    div()
+                        .rounded(px(9.0))
+                        .bg(t.surface_1)
+                        .border_1()
+                        .border_color(t.border)
+                        .overflow_hidden()
+                        .child(
+                            div()
+                                .px(px(12.0))
+                                .py(px(10.0))
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .child(
+                                            div()
+                                                .text_size(t.fs_md())
+                                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                .child("SSH 跳板机转发 (SSH Tunnel)"),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(t.fs_sm())
+                                                .text_color(t.text_3)
+                                                .child("通过 Bastion 跳板机加密转发内网数据库端口"),
+                                        ),
+                                )
+                                .child(self.toggle_pill(
+                                    "nc-ssh-toggle",
+                                    nc.ssh_enabled,
+                                    t,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.data.new_conn.ssh_enabled =
+                                            !this.data.new_conn.ssh_enabled;
+                                        cx.notify();
+                                    }),
+                                )),
+                        )
+                        .when(nc.ssh_enabled, |d| {
+                            d.child(
                                 div()
+                                    .p(px(12.0))
+                                    .border_t_1()
+                                    .border_color(t.border)
                                     .flex()
                                     .flex_col()
+                                    .gap(px(10.0))
                                     .child(
                                         div()
-                                            .text_size(t.fs_md())
-                                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                                            .child("SSH 跳板机转发 (SSH Tunnel)"),
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .child(
+                                                div()
+                                                    .text_size(t.fs_sm())
+                                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                                    .text_color(t.text_2)
+                                                    .child("认证方式"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .p(px(2.0))
+                                                    .rounded(px(6.0))
+                                                    .bg(t.surface_2)
+                                                    .border_1()
+                                                    .border_color(t.border)
+                                                    .child(
+                                                        div()
+                                                            .id("ssh-auth-key")
+                                                            .px(px(10.0))
+                                                            .py(px(3.0))
+                                                            .rounded(px(4.0))
+                                                            .text_size(t.fs_sm())
+                                                            .cursor_pointer()
+                                                            .bg(if !is_pwd_auth {
+                                                                t.panel_bg
+                                                            } else {
+                                                                gpui::transparent_black()
+                                                            })
+                                                            .text_color(if !is_pwd_auth {
+                                                                t.text_1
+                                                            } else {
+                                                                t.text_3
+                                                            })
+                                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                                if this.data.new_conn.ssh_auth != "key" {
+                                                                    this.data.new_conn.ssh_password = this
+                                                                        .nc_ssh_secret_input
+                                                                        .read(cx)
+                                                                        .value()
+                                                                        .to_string();
+                                                                    this.data.new_conn.ssh_auth =
+                                                                        "key".to_string();
+                                                                    let next_val = this
+                                                                        .data
+                                                                        .new_conn
+                                                                        .ssh_passphrase
+                                                                        .clone();
+                                                                    this.nc_ssh_secret_input.update(
+                                                                        cx,
+                                                                        |s, cx| {
+                                                                            s.set_value(
+                                                                                next_val, window,
+                                                                                cx,
+                                                                            )
+                                                                        },
+                                                                    );
+                                                                    cx.notify();
+                                                                }
+                                                            }))
+                                                            .child("私钥认证"),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .id("ssh-auth-password")
+                                                            .px(px(10.0))
+                                                            .py(px(3.0))
+                                                            .rounded(px(4.0))
+                                                            .text_size(t.fs_sm())
+                                                            .cursor_pointer()
+                                                            .bg(if is_pwd_auth {
+                                                                t.panel_bg
+                                                            } else {
+                                                                gpui::transparent_black()
+                                                            })
+                                                            .text_color(if is_pwd_auth {
+                                                                t.text_1
+                                                            } else {
+                                                                t.text_3
+                                                            })
+                                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                                if this.data.new_conn.ssh_auth != "password" {
+                                                                    this.data.new_conn.ssh_passphrase = this
+                                                                        .nc_ssh_secret_input
+                                                                        .read(cx)
+                                                                        .value()
+                                                                        .to_string();
+                                                                    this.data.new_conn.ssh_auth =
+                                                                        "password".to_string();
+                                                                    let next_val = this
+                                                                        .data
+                                                                        .new_conn
+                                                                        .ssh_password
+                                                                        .clone();
+                                                                    this.nc_ssh_secret_input.update(
+                                                                        cx,
+                                                                        |s, cx| {
+                                                                            s.set_value(
+                                                                                next_val, window,
+                                                                                cx,
+                                                                            )
+                                                                        },
+                                                                    );
+                                                                    cx.notify();
+                                                                }
+                                                            }))
+                                                            .child("密码认证"),
+                                                    ),
+                                            ),
                                     )
                                     .child(
                                         div()
-                                            .text_size(t.fs_sm())
-                                            .text_color(t.text_3)
-                                            .child("通过 Bastion 跳板机加密转发内网数据库端口"),
+                                            .grid()
+                                            .grid_cols(2)
+                                            .gap(px(10.0))
+                                            .child(field_box(
+                                                "跳板机地址 (SSH Host)",
+                                                Input::new(&self.nc_ssh_host_input)
+                                                    .appearance(false)
+                                                    .px_0()
+                                                    .py_0()
+                                                    .h(t.control_h())
+                                                    .text_size(t.fs_md())
+                                                    .into_any_element(),
+                                            ))
+                                            .child(field_box(
+                                                "SSH 端口",
+                                                Input::new(&self.nc_ssh_port_input)
+                                                    .appearance(false)
+                                                    .px_0()
+                                                    .py_0()
+                                                    .h(t.control_h())
+                                                    .text_size(t.fs_md())
+                                                    .into_any_element(),
+                                            ))
+                                            .child(field_box(
+                                                "SSH 用户名",
+                                                Input::new(&self.nc_ssh_user_input)
+                                                    .appearance(false)
+                                                    .px_0()
+                                                    .py_0()
+                                                    .h(t.control_h())
+                                                    .text_size(t.fs_md())
+                                                    .into_any_element(),
+                                            ))
+                                            .when(!is_pwd_auth, |g| {
+                                                g.child(field_box(
+                                                    "私钥路径",
+                                                    div()
+                                                        .flex()
+                                                        .items_center()
+                                                        .gap(px(6.0))
+                                                        .child(
+                                                            div().flex_1().min_w_0().child(
+                                                                Input::new(&self.nc_ssh_key_input)
+                                                                    .appearance(false)
+                                                                    .px_0()
+                                                                    .py_0()
+                                                                    .h(t.control_h())
+                                                                    .text_size(t.fs_md()),
+                                                            ),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .id("choose-ssh-key")
+                                                                .cursor_pointer()
+                                                                .text_size(t.fs_sm())
+                                                                .text_color(t.accent)
+                                                                .on_click(cx.listener(|_, _, _, cx| {
+                                                                    let picker = cx.prompt_for_paths(
+                                                                        gpui::PathPromptOptions {
+                                                                            files: true,
+                                                                            directories: false,
+                                                                            multiple: false,
+                                                                            prompt: Some("选择 SSH 私钥文件".into()),
+                                                                        },
+                                                                    );
+                                                                    cx.spawn(async move |this, cx| {
+                                                                        if let Ok(Ok(Some(paths))) = picker.await {
+                                                                            if let Some(path) = paths.first() {
+                                                                                let _ = this.update_in(cx, |app, window, cx| {
+                                                                                    app.nc_ssh_key_input.update(cx, |s, cx| {
+                                                                                        s.set_value(path.to_string_lossy().into_owned(), window, cx);
+                                                                                    });
+                                                                                });
+                                                                            }
+                                                                        }
+                                                                    })
+                                                                    .detach();
+                                                                }))
+                                                                .child("选择…"),
+                                                        )
+                                                        .into_any_element(),
+                                                ))
+                                            })
+                                            .child(field_box(
+                                                if is_pwd_auth {
+                                                    "SSH 密码"
+                                                } else {
+                                                    "私钥口令（可选）"
+                                                },
+                                                Input::new(&self.nc_ssh_secret_input)
+                                                    .appearance(false)
+                                                    .px_0()
+                                                    .py_0()
+                                                    .h(t.control_h())
+                                                    .text_size(t.fs_md())
+                                                    .into_any_element(),
+                                            )),
                                     ),
                             )
-                            .child(self.toggle_pill(
-                                "nc-ssh-toggle",
-                                nc.ssh_enabled,
-                                t,
-                                cx.listener(|this, _, _, cx| {
-                                    this.data.new_conn.ssh_enabled =
-                                        !this.data.new_conn.ssh_enabled;
-                                    cx.notify();
-                                }),
-                            )),
-                    )
-                    .when(nc.ssh_enabled, |d| {
-                        d.child(
-                            div()
-                                .p(px(12.0))
-                                .border_t_1()
-                                .border_color(t.border)
-                                .grid()
-                                .grid_cols(2)
-                                .gap(px(10.0))
-                                .child(field_box(
-                                    "跳板机地址 (SSH Host)",
-                                    Input::new(&self.nc_ssh_host_input)
-                                        .appearance(false)
-                                        .px_0()
-                                        .py_0()
-                                        .h(t.control_h())
-                                        .text_size(t.fs_md())
-                                        .into_any_element(),
-                                ))
-                                .child(field_box(
-                                    "SSH 端口",
-                                    Input::new(&self.nc_ssh_port_input)
-                                        .appearance(false)
-                                        .px_0()
-                                        .py_0()
-                                        .h(t.control_h())
-                                        .text_size(t.fs_md())
-                                        .into_any_element(),
-                                ))
-                                .child(field_box(
-                                    "SSH 用户名",
-                                    Input::new(&self.nc_ssh_user_input)
-                                        .appearance(false)
-                                        .px_0()
-                                        .py_0()
-                                        .h(t.control_h())
-                                        .text_size(t.fs_md())
-                                        .into_any_element(),
-                                ))
-                                .child(field_box(
-                                    "私钥路径",
-                                    Input::new(&self.nc_ssh_key_input)
-                                        .appearance(false)
-                                        .px_0()
-                                        .py_0()
-                                        .h(t.control_h())
-                                        .text_size(t.fs_md())
-                                        .into_any_element(),
-                                )),
-                        )
-                    }),
-            ))
+                        }),
+                )
+            })
             // Read-Only lock
             .child(
                 div()
@@ -1802,6 +2066,34 @@ impl VeloDbApp {
                         t,
                         cx.listener(|this, _, _, cx| {
                             this.data.new_conn.read_only = !this.data.new_conn.read_only;
+                            cx.notify();
+                        }),
+                    )),
+            )
+            // MCP access toggle
+            .child(
+                div()
+                    .px(px(12.0))
+                    .py(px(9.0))
+                    .rounded(px(9.0))
+                    .bg(t.surface_1)
+                    .border_1()
+                    .border_color(t.border)
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_size(t.fs_md())
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .child("允许 MCP 服务访问此连接"),
+                    )
+                    .child(self.toggle_pill(
+                        "nc-mcp-toggle",
+                        nc.mcp_allowed,
+                        t,
+                        cx.listener(|this, _, _, cx| {
+                            this.data.new_conn.mcp_allowed = !this.data.new_conn.mcp_allowed;
                             cx.notify();
                         }),
                     )),
@@ -2077,154 +2369,6 @@ impl VeloDbApp {
             "preview-sql-modal",
             580.0,
             "预览事务 SQL".into(),
-            body,
-            Some(footer),
-            t,
-            cx,
-        )
-    }
-
-    fn modal_export_import(
-        &self,
-        is_import: bool,
-        t: &VeloTheme,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        if is_import {
-            let body = div()
-                .p(px(16.0))
-                .child(
-                    div()
-                        .id("import-dropzone")
-                        .p(px(28.0))
-                        .rounded(px(9.0))
-                        .border_1()
-                        .border_color(t.border_strong)
-                        .bg(t.surface_1)
-                        .flex()
-                        .flex_col()
-                        .items_center()
-                        .gap(px(8.0))
-                        .cursor_pointer()
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.show_toast("请将 CSV / JSON 文件拖入窗口或粘贴数据导入", cx);
-                        }))
-                        .child(
-                            div()
-                                .text_size(t.fs_lg())
-                                .font_weight(gpui::FontWeight::SEMIBOLD)
-                                .child("拖拽 CSV / JSON 文件到此处"),
-                        )
-                        .child(
-                            div()
-                                .text_size(t.fs_sm())
-                                .text_color(t.text_3)
-                                .child("支持自动推断列名、NULL 映射与冲突策略 (ON CONFLICT DO NOTHING)"),
-                        ),
-                )
-                .into_any_element();
-            return self.modal_shell(
-                "import-modal",
-                560.0,
-                "导入 CSV / JSON 到数据表".into(),
-                body,
-                None,
-                t,
-                cx,
-            );
-        }
-
-        let preview = if let Some(ts) = self.active_tab().and_then(|tab| tab.table_state.as_ref()) {
-            let cols: Vec<String> = ts.columns.iter().map(|c| c.name.clone()).collect();
-            let sample_rows: Vec<Vec<Option<String>>> = ts.rows.iter().take(20).cloned().collect();
-            export_rows_for_driver(self.active_driver(), &cols, &sample_rows, &ts.schema, &ts.table, self.data.export_fmt)
-        } else {
-            String::new()
-        };
-        let preview_copy = preview.clone();
-
-        let fmt_btn = |id: &'static str, label: &'static str, fmt: ExportFormat| {
-            let active = self.data.export_fmt == fmt;
-            div()
-                .id(id)
-                .px(px(10.0))
-                .py(px(4.0))
-                .rounded(px(4.0))
-                .text_size(t.fs_sm())
-                .cursor_pointer()
-                .bg(if active {
-                    t.panel_bg
-                } else {
-                    gpui::transparent_black()
-                })
-                .text_color(if active { t.text_1 } else { t.text_2 })
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.data.export_fmt = fmt;
-                    cx.notify();
-                }))
-                .child(label)
-        };
-
-        let body = div()
-            .p(px(16.0))
-            .flex()
-            .flex_col()
-            .gap(px(12.0))
-            .child(
-                div()
-                    .flex()
-                    .self_start()
-                    .p(px(2.0))
-                    .rounded(px(6.0))
-                    .bg(t.surface_2)
-                    .border_1()
-                    .border_color(t.border)
-                    .child(fmt_btn("exp-csv", "CSV", ExportFormat::Csv))
-                    .child(fmt_btn("exp-json", "JSON", ExportFormat::Json))
-                    .child(fmt_btn("exp-sql", "SQL INSERT", ExportFormat::SqlInsert)),
-            )
-            .child(
-                div()
-                    .p(px(12.0))
-                    .rounded(px(6.0))
-                    .bg(t.surface_1)
-                    .border_1()
-                    .border_color(t.border)
-                    .max_h(px(240.0))
-                    .overflow_y_scrollbar()
-                    .text_size(t.fs_sm())
-                    .child(preview),
-            )
-            .into_any_element();
-
-        let footer = div()
-            .flex()
-            .gap(px(8.0))
-            .child(
-                div()
-                    .id("copy-export-btn")
-                    .h(px(28.0))
-                    .px(px(12.0))
-                    .rounded(px(6.0))
-                    .bg(t.accent)
-                    .text_color(gpui::white())
-                    .text_size(t.fs_md())
-                    .flex()
-                    .items_center()
-                    .cursor_pointer()
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        cx.write_to_clipboard(gpui::ClipboardItem::new_string(preview_copy.clone()));
-                        this.data.active_modal = ActiveModal::None;
-                        this.show_toast("已复制导出内容", cx);
-                    }))
-                    .child("复制输出内容"),
-            )
-            .into_any_element();
-
-        self.modal_shell(
-            "export-modal",
-            580.0,
-            "导出表数据".into(),
             body,
             Some(footer),
             t,
@@ -2691,18 +2835,9 @@ impl VeloDbApp {
                         cx.listener(|this, _, window, cx| {
                             this.data.settings.show_line_numbers =
                                 !this.data.settings.show_line_numbers;
-                            let show = this.data.settings.show_line_numbers;
-                            for sql in this.data.tabs.iter().filter_map(|tab| tab.sql_state.as_ref()) {
-                                sql.editor.update(cx, |ed, cx| ed.set_line_number(show, window, cx));
-                            }
-                            for ts in this.data.tabs.iter().filter_map(|tab| tab.table_state.as_ref()) {
-                                ts.ddl_editor
-                                    .update(cx, |ed, cx| ed.set_line_number(show, window, cx));
-                            }
-                            this.inspector_editor_input
-                                .update(cx, |ed, cx| ed.set_line_number(show, window, cx));
+                            this.sync_all_editor_line_numbers(window, cx);
                             save_settings(&this.data.settings);
-                                    this.maybe_auto_push_sync(cx);
+                            this.maybe_auto_push_sync(cx);
                             cx.notify();
                         }),
                     ),
@@ -2720,6 +2855,40 @@ impl VeloDbApp {
                                     this.maybe_auto_push_sync(cx);
                             cx.notify();
                         }),
+                    ),
+                ))
+                .child(row(
+                    "默认执行范围",
+                    "无选中文本时按 ⌘⏎ 执行光标所在语句还是全部语句",
+                    self.select_dropdown(
+                        "set-run-behavior",
+                        if s.run_behavior == "all" {
+                            "全部语句".to_string()
+                        } else {
+                            "光标所在语句".to_string()
+                        },
+                        false,
+                        [
+                            ("statement", "光标所在语句"),
+                            ("all", "全部语句"),
+                        ]
+                        .into_iter()
+                        .map(|(val, label)| {
+                            (
+                                label,
+                                s.run_behavior == val,
+                                Box::new(cx.listener(move |this, _, _, cx| {
+                                    this.data.settings.run_behavior = val.to_string();
+                                    this.data.open_dropdown = None;
+                                    save_settings(&this.data.settings);
+                                    this.maybe_auto_push_sync(cx);
+                                    cx.notify();
+                                })) as Box<dyn Fn(&gpui::MouseDownEvent, &mut gpui::Window, &mut gpui::App)>,
+                            )
+                        })
+                        .collect(),
+                        t,
+                        cx,
                     ),
                 ))
                 .into_any_element(),
@@ -2746,18 +2915,40 @@ impl VeloDbApp {
                     ),
                 ))
                 .child(row(
-                    "生产环境提交二次确认",
-                    "PROD 环境提交事务前强制弹出 SQL 预览确认",
-                    self.toggle_pill(
-                        "set-prod-confirm",
-                        s.prod_confirm,
-                        t,
-                        cx.listener(|this, _, _, cx| {
-                            this.data.settings.prod_confirm = !this.data.settings.prod_confirm;
-                            save_settings(&this.data.settings);
+                    "SQL 查询超时",
+                    "超过指定时间后自动中止 SQL 工作台查询",
+                    self.select_dropdown(
+                        "set-query-timeout",
+                        if s.query_timeout_secs == 0 {
+                            "不限时".to_string()
+                        } else {
+                            format!("{} 秒", s.query_timeout_secs)
+                        },
+                        false,
+                        [
+                            (10_u64, "10 秒"),
+                            (30_u64, "30 秒"),
+                            (60_u64, "60 秒"),
+                            (120_u64, "120 秒"),
+                            (0_u64, "不限时"),
+                        ]
+                        .into_iter()
+                        .map(|(secs, label)| {
+                            (
+                                label,
+                                s.query_timeout_secs == secs,
+                                Box::new(cx.listener(move |this, _, _, cx| {
+                                    this.data.settings.query_timeout_secs = secs;
+                                    this.data.open_dropdown = None;
+                                    save_settings(&this.data.settings);
                                     this.maybe_auto_push_sync(cx);
-                            cx.notify();
-                        }),
+                                    cx.notify();
+                                })) as Box<dyn Fn(&gpui::MouseDownEvent, &mut gpui::Window, &mut gpui::App)>,
+                            )
+                        })
+                        .collect(),
+                        t,
+                        cx,
                     ),
                 ))
                 .into_any_element(),

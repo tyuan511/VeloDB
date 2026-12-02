@@ -1,8 +1,8 @@
 use crate::adapter::{SchemaObject, SchemaObjectType};
-use crate::ui::app::VeloDbApp;
+use crate::ui::app::{ConnectionLoadKind, VeloDbApp};
 use crate::ui::icons::hgi;
 use crate::ui::state::{TabKind, TableDangerAction, TableSubview};
-use crate::ui::theme::VeloTheme;
+use crate::ui::theme::{with_alpha, VeloTheme};
 use gpui::{
     deferred, div, prelude::*, px, uniform_list, AnyElement, AnyView, App, Context, InteractiveElement,
     MouseButton, ParentElement, Styled, Window,
@@ -585,6 +585,45 @@ impl VeloDbApp {
         let has_schema_picker = self.active_driver().is_postgres() || (self.active_driver().uses_uri_form() && !self.active_driver().uses_json());
         let has_selected_db = !self.data.current_db.trim().is_empty();
 
+        let (
+            switching_db,
+            switching_schema,
+            is_refreshing_meta,
+            sidebar_bar,
+            sidebar_spinner,
+            sidebar_switch_label,
+        ) = match self.pending_connection.as_ref() {
+            Some(load) if load.kind.is_sidebar_inline() => match &load.kind {
+                ConnectionLoadKind::SwitchDatabase { target_db } => (
+                    Some(target_db.clone()),
+                    None,
+                    false,
+                    Some(load.bar.clone()),
+                    Some(load.spinner.clone()),
+                    Some(format!("正在切换至 {target_db}…")),
+                ),
+                ConnectionLoadKind::SwitchSchema { target_schema } => (
+                    None,
+                    Some(target_schema.clone()),
+                    false,
+                    Some(load.bar.clone()),
+                    Some(load.spinner.clone()),
+                    Some(format!("正在切换至 {target_schema}…")),
+                ),
+                ConnectionLoadKind::RefreshMetadata => (
+                    None,
+                    None,
+                    true,
+                    Some(load.bar.clone()),
+                    Some(load.spinner.clone()),
+                    None,
+                ),
+                _ => (None, None, false, None, None, None),
+            },
+            _ => (None, None, false, None, None, None),
+        };
+        let is_switching_scope = switching_db.is_some() || switching_schema.is_some();
+
         let sidebar_w = self.data.settings.sidebar_width.clamp(180.0, 520.0);
         let resizing = self.data.sidebar_resizing;
 
@@ -612,26 +651,59 @@ impl VeloDbApp {
                             .flex()
                             .items_center()
                             .gap(px(6.0))
-                            .child(
+                            .child({
+                                let is_switching_db = switching_db.is_some();
+                                let db_label = if let Some(target_db) = switching_db.as_ref() {
+                                    format!("db: {target_db}")
+                                } else if has_selected_db {
+                                    format!("db: {}", self.data.current_db)
+                                } else {
+                                    "请选择数据库".to_string()
+                                };
+                                let db_tip = if let Some(target_db) = switching_db.as_ref() {
+                                    format!("正在切换至 {target_db}…")
+                                } else if has_selected_db {
+                                    self.data.current_db.clone()
+                                } else {
+                                    "请选择数据库".to_string()
+                                };
+                                let db_spinner =
+                                    is_switching_db.then(|| sidebar_spinner.clone()).flatten();
                                 div()
                                     .id("db-dropdown-btn")
                                     .flex_1()
                                     .min_w_0()
+                                    .h(t.control_h())
                                     .px(px(8.0))
-                                    .py(px(6.0))
                                     .rounded(px(6.0))
-                                    .bg(t.surface_2)
+                                    .bg(if is_switching_db {
+                                        t.accent_soft
+                                    } else {
+                                        t.surface_2
+                                    })
                                     .border_1()
-                                    .border_color(if self.data.db_dropdown_open {
+                                    .border_color(if self.data.db_dropdown_open || is_switching_db {
                                         t.accent
                                     } else {
                                         t.border
                                     })
                                     .text_size(t.fs_md())
                                     .font_weight(gpui::FontWeight::MEDIUM)
-                                    .text_color(if has_selected_db { t.text_1 } else { t.text_3 })
+                                    .text_color(if is_switching_db {
+                                        t.accent
+                                    } else if has_selected_db {
+                                        t.text_1
+                                    } else {
+                                        t.text_3
+                                    })
                                     .cursor_pointer()
-                                    .hover(|s| s.bg(t.surface_3))
+                                    .hover(|s| {
+                                        s.bg(if is_switching_db {
+                                            t.accent_soft
+                                        } else {
+                                            t.surface_3
+                                        })
+                                    })
                                     .flex()
                                     .items_center()
                                     .justify_between()
@@ -647,14 +719,14 @@ impl VeloDbApp {
                                     }))
                                     .tooltip_show_delay(SIDEBAR_TOOLTIP_DELAY)
                                     .tooltip({
-                                        let db_tip = if has_selected_db {
-                                            self.data.current_db.clone()
-                                        } else {
-                                            "请选择数据库".to_string()
-                                        };
                                         let tip_theme = *t;
                                         move |window, cx| {
-                                            build_sidebar_tooltip(db_tip.clone(), tip_theme, window, cx)
+                                            build_sidebar_tooltip(
+                                                db_tip.clone(),
+                                                tip_theme,
+                                                window,
+                                                cx,
+                                            )
                                         }
                                     })
                                     .child(
@@ -665,69 +737,195 @@ impl VeloDbApp {
                                             .items_center()
                                             .gap(px(5.0))
                                             .child(
-                                                div()
-                                                    .flex_shrink_0()
-                                                    .child(hgi("database", 12.0, t.text_3)),
+                                                div().flex_shrink_0().child(
+                                                    if let Some(spinner) = db_spinner {
+                                                        spinner.into_any_element()
+                                                    } else {
+                                                        hgi("database", 12.0, t.text_3)
+                                                            .into_any_element()
+                                                    },
+                                                ),
                                             )
                                             .child(
                                                 div()
                                                     .flex_1()
                                                     .min_w_0()
                                                     .truncate()
-                                                    .child(if has_selected_db {
-                                                        format!("db: {}", self.data.current_db)
-                                                    } else {
-                                                        "请选择数据库".to_string()
-                                                    }),
+                                                    .child(db_label),
                                             ),
                                     )
-                                    .child(
+                                    .child(if is_switching_db {
                                         div()
                                             .flex_shrink_0()
-                                            .child(hgi("arrow-down", 12.0, t.text_3)),
-                                    ),
+                                            .text_size(t.fs_xs())
+                                            .text_color(t.accent)
+                                            .child("切换中")
+                                            .into_any_element()
+                                    } else {
+                                        div()
+                                            .flex_shrink_0()
+                                            .child(hgi("arrow-down", 12.0, t.text_3))
+                                            .into_any_element()
+                                    })
+                            })
+                            .when(
+                                (self.active_driver().supports_ddl() && has_selected_db)
+                                    || (matches!(
+                                        self.active_driver(),
+                                        crate::adapter::DbDriver::Redis
+                                            | crate::adapter::DbDriver::Valkey
+                                    ) && !self
+                                        .data
+                                        .active_conn
+                                        .as_ref()
+                                        .is_some_and(|c| c.read_only)),
+                                |d| {
+                                    let ct_tip_theme = *t;
+                                    let is_rd = matches!(
+                                        self.active_driver(),
+                                        crate::adapter::DbDriver::Redis
+                                            | crate::adapter::DbDriver::Valkey
+                                    );
+                                    d.child(
+                                        div()
+                                            .id("create-table-btn")
+                                            .flex_shrink_0()
+                                            .h(t.control_h())
+                                            .w(t.control_h())
+                                            .rounded(px(6.0))
+                                            .bg(t.surface_2)
+                                            .border_1()
+                                            .border_color(t.border)
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .cursor_pointer()
+                                            .hover(|s| s.bg(t.surface_3))
+                                            .tooltip_show_delay(SIDEBAR_TOOLTIP_DELAY)
+                                            .tooltip(move |window, cx| {
+                                                build_sidebar_tooltip(
+                                                    if is_rd {
+                                                        "新增 Redis 键".to_string()
+                                                    } else {
+                                                        "新建数据表".to_string()
+                                                    },
+                                                    ct_tip_theme,
+                                                    window,
+                                                    cx,
+                                                )
+                                            })
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                if is_rd {
+                                                    this.open_redis_new_key_modal(window, cx);
+                                                } else {
+                                                    this.open_create_table_modal(window, cx);
+                                                }
+                                            }))
+                                            .child(hgi("plus", 14.0, t.text_2)),
+                                    )
+                                },
                             )
-                            .child(
+                            .child({
+                                let refresh_spinner = is_refreshing_meta
+                                    .then(|| sidebar_spinner.clone())
+                                    .flatten();
                                 div()
                                     .id("refresh-schema-btn")
-                                    .h(px(28.0))
-                                    .w(px(28.0))
+                                    .flex_shrink_0()
+                                    .h(t.control_h())
+                                    .w(t.control_h())
                                     .rounded(px(6.0))
-                                    .bg(t.surface_2)
+                                    .bg(if is_refreshing_meta {
+                                        t.accent_soft
+                                    } else {
+                                        t.surface_2
+                                    })
                                     .border_1()
-                                    .border_color(t.border)
+                                    .border_color(if is_refreshing_meta {
+                                        t.accent
+                                    } else {
+                                        t.border
+                                    })
                                     .flex()
                                     .items_center()
                                     .justify_center()
                                     .cursor_pointer()
-                                    .hover(|s| s.bg(t.surface_3))
+                                    .hover(|s| {
+                                        s.bg(if is_refreshing_meta {
+                                            t.accent_soft
+                                        } else {
+                                            t.surface_3
+                                        })
+                                    })
                                     .on_click(cx.listener(|this, _, _, cx| {
-                                        let s = this.data.current_schema.clone();
-                                        this.refresh_schema(s, cx);
+                                        if matches!(
+                                            this.active_driver(),
+                                            crate::adapter::DbDriver::Redis
+                                                | crate::adapter::DbDriver::Valkey
+                                        ) {
+                                            this.load_redis_keys(cx);
+                                        } else {
+                                            let s = this.data.current_schema.clone();
+                                            this.refresh_schema(s, cx);
+                                        }
                                     }))
-                                    .child(hgi("refresh", 14.0, t.text_2)),
-                            ),
+                                    .child(if let Some(spinner) = refresh_spinner {
+                                        spinner.into_any_element()
+                                    } else {
+                                        hgi("refresh", 14.0, t.text_2).into_any_element()
+                                    })
+                            }),
                     )
                     .when(has_schema_picker && has_selected_db, |d| {
+                        let is_switching_schema = switching_schema.is_some();
+                        let schema_label = if let Some(target_schema) = switching_schema.as_ref() {
+                            format!("schema: {target_schema}")
+                        } else {
+                            format!("schema: {}", self.data.current_schema)
+                        };
+                        let sch_tip = if let Some(target_schema) = switching_schema.as_ref() {
+                            format!("正在切换至 {target_schema}…")
+                        } else {
+                            self.data.current_schema.clone()
+                        };
+                        let schema_spinner = is_switching_schema
+                            .then(|| sidebar_spinner.clone())
+                            .flatten();
                         d.child(
                             div()
                                 .id("schema-dropdown-btn")
                                 .w_full()
+                                .h(t.control_h())
                                 .px(px(8.0))
-                                .py(px(5.0))
                                 .rounded(px(6.0))
-                                .bg(t.surface_1)
-                                .border_1()
-                                .border_color(if self.data.schema_dropdown_open {
-                                    t.accent
+                                .bg(if is_switching_schema {
+                                    t.accent_soft
                                 } else {
-                                    t.border
+                                    t.surface_1
                                 })
+                                .border_1()
+                                .border_color(
+                                    if self.data.schema_dropdown_open || is_switching_schema {
+                                        t.accent
+                                    } else {
+                                        t.border
+                                    },
+                                )
                                 .text_size(t.fs_sm())
                                 .font_weight(gpui::FontWeight::MEDIUM)
-                                .text_color(t.text_2)
+                                .text_color(if is_switching_schema {
+                                    t.accent
+                                } else {
+                                    t.text_2
+                                })
                                 .cursor_pointer()
-                                .hover(|s| s.bg(t.surface_2).text_color(t.text_1))
+                                .hover(|s| {
+                                    if is_switching_schema {
+                                        s.bg(t.accent_soft)
+                                    } else {
+                                        s.bg(t.surface_2).text_color(t.text_1)
+                                    }
+                                })
                                 .flex()
                                 .items_center()
                                 .justify_between()
@@ -744,7 +942,6 @@ impl VeloDbApp {
                                 }))
                                 .tooltip_show_delay(SIDEBAR_TOOLTIP_DELAY)
                                 .tooltip({
-                                    let sch_tip = self.data.current_schema.clone();
                                     let tip_theme = *t;
                                     move |window, cx| {
                                         build_sidebar_tooltip(sch_tip.clone(), tip_theme, window, cx)
@@ -754,17 +951,42 @@ impl VeloDbApp {
                                     div()
                                         .flex_1()
                                         .min_w_0()
-                                        .truncate()
-                                        .child(format!("schema: {}", self.data.current_schema)),
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(5.0))
+                                        .when_some(schema_spinner, |d, spinner| {
+                                            d.child(div().flex_shrink_0().child(spinner))
+                                        })
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .truncate()
+                                                .child(schema_label),
+                                        ),
                                 )
-                                .child(
+                                .child(if is_switching_schema {
                                     div()
                                         .flex_shrink_0()
-                                        .child(hgi("arrow-down", 12.0, t.text_3)),
-                                ),
+                                        .text_size(t.fs_xs())
+                                        .text_color(t.accent)
+                                        .child("切换中")
+                                        .into_any_element()
+                                } else {
+                                    div()
+                                        .flex_shrink_0()
+                                        .child(hgi("arrow-down", 12.0, t.text_3))
+                                        .into_any_element()
+                                }),
                         )
                     })
-                    .child({
+                    .when(
+                        !matches!(
+                            self.active_driver(),
+                            crate::adapter::DbDriver::Redis | crate::adapter::DbDriver::Valkey
+                        ),
+                        |d| {
+                            d.child({
                         let fav_only = self.data.sidebar_favorites_only;
                         let is_filtering =
                             !self.data.sidebar_filter.trim().is_empty() || fav_only;
@@ -867,99 +1089,167 @@ impl VeloDbApp {
                                         if fav_only { t.amber } else { t.text_2 },
                                     )),
                             )
-                    }),
+                    })
+                        },
+                    ),
             )
+            // Inline loading bar directly below the sidebar header
+            .when_some(sidebar_bar, |d, bar| {
+                d.child(div().w_full().flex_shrink_0().child(bar))
+            })
             // Tree
             .child(
+                if matches!(
+                    self.active_driver(),
+                    crate::adapter::DbDriver::Redis | crate::adapter::DbDriver::Valkey
+                ) {
+                    self.render_redis_sidebar_body(t, cx)
+                } else {
                 div()
                     .flex_1()
                     .w_full()
                     .min_w_0()
                     .min_h_0()
+                    .relative()
                     .overflow_hidden()
-                    .when(has_selected_db && !self.data.schema_objects.is_empty(), |d| {
-                        d.child(self.render_object_tree(t, cx))
-                    })
-                    .when(!has_selected_db, |d| {
-                        d.child(
-                            div()
-                                .px(px(16.0))
-                                .py(px(36.0))
-                                .flex()
-                                .flex_col()
-                                .items_center()
-                                .justify_center()
-                                .gap(px(10.0))
-                                .child(
+                    .child(
+                        div()
+                            .size_full()
+                            .when(is_switching_scope, |d| d.opacity(0.32))
+                            .when(!is_switching_scope && is_refreshing_meta, |d| d.opacity(0.6))
+                            .when(has_selected_db && !self.data.schema_objects.is_empty(), |d| {
+                                d.child(self.render_object_tree(t, cx))
+                            })
+                            .when(!has_selected_db && switching_db.is_none(), |d| {
+                                d.child(
                                     div()
-                                        .w(px(36.0))
-                                        .h(px(36.0))
-                                        .rounded(px(9.0))
-                                        .bg(t.surface_2)
-                                        .border_1()
-                                        .border_color(t.border)
+                                        .px(px(16.0))
+                                        .py(px(36.0))
                                         .flex()
+                                        .flex_col()
                                         .items_center()
                                         .justify_center()
-                                        .child(hgi("database", 16.0, t.text_3)),
+                                        .gap(px(10.0))
+                                        .child(
+                                            div()
+                                                .w(px(36.0))
+                                                .h(px(36.0))
+                                                .rounded(px(9.0))
+                                                .bg(t.surface_2)
+                                                .border_1()
+                                                .border_color(t.border)
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .child(hgi("database", 16.0, t.text_3)),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(t.fs_md())
+                                                .font_weight(gpui::FontWeight::MEDIUM)
+                                                .text_color(t.text_2)
+                                                .child("尚未选择数据库"),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(t.fs_sm())
+                                                .text_color(t.text_3)
+                                                .text_center()
+                                                .child("请先选择一个数据库以浏览数据表与对象"),
+                                        )
+                                        .when(!self.data.databases.is_empty(), |d| {
+                                            d.child(
+                                                div()
+                                                    .id("sidebar-pick-db-btn")
+                                                    .mt(px(4.0))
+                                                    .h(t.control_h())
+                                                    .px(px(12.0))
+                                                    .rounded(px(6.0))
+                                                    .bg(t.accent_soft)
+                                                    .border_1()
+                                                    .border_color(t.accent)
+                                                    .text_size(t.fs_md())
+                                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                                    .text_color(t.accent)
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap(px(5.0))
+                                                    .cursor_pointer()
+                                                    .hover(|s| s.opacity(0.9))
+                                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                                        cx.stop_propagation();
+                                                    })
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        cx.stop_propagation();
+                                                        this.data.db_dropdown_open = true;
+                                                        this.data.schema_dropdown_open = false;
+                                                        cx.notify();
+                                                    }))
+                                                    .child("选择数据库"),
+                                            )
+                                        }),
                                 )
-                                .child(
-                                    div()
-                                        .text_size(t.fs_md())
-                                        .font_weight(gpui::FontWeight::MEDIUM)
-                                        .text_color(t.text_2)
-                                        .child("尚未选择数据库"),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(t.fs_sm())
-                                        .text_color(t.text_3)
-                                        .text_center()
-                                        .child("请先选择一个数据库以浏览数据表与对象"),
-                                )
-                                .when(!self.data.databases.is_empty(), |d| {
+                            })
+                            .when(
+                                has_selected_db
+                                    && self.data.schema_objects.is_empty()
+                                    && !is_switching_scope,
+                                |d| {
                                     d.child(
                                         div()
-                                            .id("sidebar-pick-db-btn")
-                                            .mt(px(4.0))
-                                            .h(t.control_h())
-                                            .px(px(12.0))
-                                            .rounded(px(6.0))
-                                            .bg(t.accent_soft)
-                                            .border_1()
-                                            .border_color(t.accent)
-                                            .text_size(t.fs_md())
-                                            .font_weight(gpui::FontWeight::MEDIUM)
-                                            .text_color(t.accent)
-                                            .flex()
-                                            .items_center()
-                                            .gap(px(5.0))
-                                            .cursor_pointer()
-                                            .hover(|s| s.opacity(0.9))
-                                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                                cx.stop_propagation();
-                                            })
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                cx.stop_propagation();
-                                                this.data.db_dropdown_open = true;
-                                                this.data.schema_dropdown_open = false;
-                                                cx.notify();
-                                            }))
-                                            .child("选择数据库"),
+                                            .p(px(16.0))
+                                            .text_center()
+                                            .text_size(t.fs_sm())
+                                            .text_color(t.text_3)
+                                            .child("当前数据库暂无对象"),
                                     )
-                                }),
-                        )
-                    })
-                    .when(has_selected_db && self.data.schema_objects.is_empty(), |d| {
+                                },
+                            ),
+                    )
+                    .when_some(sidebar_switch_label, |d, switch_label| {
                         d.child(
                             div()
-                                .p(px(16.0))
-                                .text_center()
-                                .text_size(t.fs_sm())
-                                .text_color(t.text_3)
-                                .child("当前数据库暂无对象"),
+                                .id("sidebar-switching-overlay")
+                                .absolute()
+                                .inset_0()
+                                .bg(with_alpha(t.sidebar_bg, 0.25))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .px(px(12.0))
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                    cx.stop_propagation();
+                                })
+                                .child(
+                                    div()
+                                        .max_w_full()
+                                        .px(px(12.0))
+                                        .py(px(8.0))
+                                        .rounded(px(8.0))
+                                        .bg(t.panel_bg)
+                                        .border_1()
+                                        .border_color(t.border_strong)
+                                        .shadow_md()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(8.0))
+                                        .when_some(sidebar_spinner, |d, spinner| {
+                                            d.child(div().flex_shrink_0().child(spinner))
+                                        })
+                                        .child(
+                                            div()
+                                                .min_w_0()
+                                                .truncate()
+                                                .text_size(t.fs_sm())
+                                                .font_weight(gpui::FontWeight::MEDIUM)
+                                                .text_color(t.text_1)
+                                                .child(switch_label),
+                                        ),
+                                ),
                         )
-                    }),
+                    })
+                    .into_any_element()
+                },
             )
             // Database Dropdown Popover (rendered on top via deferred + absolute outer container)
             .when(self.data.db_dropdown_open, |d| {
@@ -968,9 +1258,11 @@ impl VeloDbApp {
                         div()
                             .id("db-dropdown-overlay")
                             .absolute()
-                            .top(px(42.0))
+                            .top(t.control_h() + px(14.0))
                             .left(px(10.0))
                             .right(px(10.0))
+                            .flex()
+                            .flex_col()
                             .occlude()
                             .rounded(px(8.0))
                             .bg(t.panel_bg)
@@ -984,6 +1276,7 @@ impl VeloDbApp {
                                 div()
                                     .id("db-dropdown-scroll")
                                     .w_full()
+                                    .h_auto()
                                     .min_w_0()
                                     .max_h(px(280.0))
                                     .overflow_y_scrollbar()
@@ -1096,6 +1389,38 @@ impl VeloDbApp {
                                                 })
                                         },
                                     )),
+                            )
+                            .when(
+                                self.active_driver().supports_ddl()
+                                    && self.active_driver().can_switch_database()
+                                    && !self.data.active_conn.as_ref().is_some_and(|c| c.read_only),
+                                |d| {
+                                    d.child(div().h(px(1.0)).bg(t.border).mx(px(4.0))).child(
+                                        div().p(px(4.0)).child(
+                                            div()
+                                                .id("sb-create-database")
+                                                .px(px(8.0))
+                                                .py(px(6.0))
+                                                .rounded(px(5.0))
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(6.0))
+                                                .text_size(t.fs_md())
+                                                .text_color(t.accent)
+                                                .cursor_pointer()
+                                                .hover(|s| s.bg(t.surface_2))
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(|this, _, window, cx| {
+                                                        cx.stop_propagation();
+                                                        this.open_create_database_modal(window, cx);
+                                                    }),
+                                                )
+                                                .child(hgi("plus", 12.0, t.accent))
+                                                .child("新建数据库…"),
+                                        ),
+                                    )
+                                },
                             ),
                     )
                     .with_priority(10),
@@ -1108,9 +1433,11 @@ impl VeloDbApp {
                         div()
                             .id("schema-dropdown-overlay")
                             .absolute()
-                            .top(px(76.0))
+                            .top(t.control_h() + t.control_h() + px(22.0))
                             .left(px(10.0))
                             .right(px(10.0))
+                            .flex()
+                            .flex_col()
                             .occlude()
                             .rounded(px(8.0))
                             .bg(t.panel_bg)
@@ -1124,6 +1451,7 @@ impl VeloDbApp {
                                 div()
                                     .id("schema-dropdown-scroll")
                                     .w_full()
+                                    .h_auto()
                                     .min_w_0()
                                     .max_h(px(240.0))
                                     .overflow_y_scrollbar()
@@ -1204,7 +1532,7 @@ impl VeloDbApp {
                                                 })
                                         },
                                     )),
-                            ),
+                            )
                     )
                     .with_priority(10),
                 )
@@ -1599,18 +1927,37 @@ impl VeloDbApp {
                         );
                     })),
                 ))
-                .when(self.active_driver().supports_ddl(), |d| d.child(menu_item(
-                    "sb-ctx-open-ddl",
-                    "file-code",
-                    t.text_2,
-                    "查看建表语句 (DDL)",
-                    false,
-                    false,
-                    Box::new(cx.listener(move |this, _, window, cx| {
-                        this.data.sidebar_ctx_menu.open = false;
-                        this.open_table_ddl_tab(&s_ddl, &n_ddl, window, cx);
-                    })),
-                )))
+                .when(self.active_driver().supports_ddl(), |d| {
+                    let s_diff = s_ddl.clone();
+                    let n_diff = n_ddl.clone();
+                    d.child(menu_item(
+                        "sb-ctx-open-ddl",
+                        "file-code",
+                        t.text_2,
+                        "查看建表语句 (DDL)",
+                        false,
+                        false,
+                        Box::new(cx.listener(move |this, _, window, cx| {
+                            this.data.sidebar_ctx_menu.open = false;
+                            this.open_table_ddl_tab(&s_ddl, &n_ddl, window, cx);
+                        })),
+                    ))
+                    .child(menu_item(
+                        "sb-ctx-schema-diff",
+                        "columns",
+                        t.accent,
+                        "对比表结构 (Schema Diff)…",
+                        false,
+                        false,
+                        Box::new(cx.listener(move |this, _, _, cx| {
+                            this.data.sidebar_ctx_menu.open = false;
+                            this.open_schema_diff_modal(
+                                Some((s_diff.clone(), n_diff.clone())),
+                                cx,
+                            );
+                        })),
+                    ))
+                })
             })
             .child(menu_item(
                 "sb-ctx-toggle-fav",

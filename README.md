@@ -42,20 +42,112 @@ VeloDB 默认在启动时检查更新。macOS 上点击标题栏的 **发现新�
 
 可迁移 PostgreSQL、CockroachDB、MySQL、MariaDB、SQLite、SQL Server、ClickHouse、MongoDB、Redis 和 Valkey 的基本连接设置。预览只列出可直接导入的新连接。首次连接前，在「编辑连接」中补全用户名和密码。
 
-## 数据库类型
+## 支持的数据库（15 种原生驱动）
 
-| 类别 | 数据库与服务 |
-| --- | --- |
-| 关系型 | PostgreSQL、MySQL、MariaDB、Microsoft SQL Server、CockroachDB、Supabase（Postgres） |
-| 嵌入式 | SQLite |
-| 分析与数仓 | ClickHouse |
-| 文档 | MongoDB（含 Atlas） |
-| 键值 | Redis、Valkey |
-| 搜索 | Elasticsearch、OpenSearch |
-| 图数据库 | Neo4j |
-| 宽列 | Apache Cassandra |
+<table>
+  <thead>
+    <tr>
+      <th>Logo</th>
+      <th>数据库 / 服务</th>
+      <th>类别</th>
+      <th>核心能力</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <td align="center"><img src="assets/databases/postgresql.svg" width="24" height="24" alt="PostgreSQL"></td>
+      <td><strong>PostgreSQL</strong></td>
+      <td>关系型</td>
+      <td>网格暂存编辑、DDL/改结构、Schema Diff、EXPLAIN、会话监控、SSH 隧道</td>
+    </tr>
+    <tr>
+      <td align="center"><img src="assets/databases/mysql.svg" width="24" height="24" alt="MySQL"></td>
+      <td><strong>MySQL</strong></td>
+      <td>关系型</td>
+      <td>网格暂存编辑、DDL/改结构、Schema Diff、EXPLAIN、导入导出、SSH 隧道</td>
+    </tr>
+    <tr>
+      <td align="center"><img src="assets/databases/mariadb.png" width="24" height="24" alt="MariaDB"></td>
+      <td><strong>MariaDB</strong></td>
+      <td>关系型</td>
+      <td>网格暂存编辑、DDL/改结构、Schema Diff、EXPLAIN、导入导出、SSH 隧道</td>
+    </tr>
+    <tr>
+      <td align="center"><img src="assets/databases/sqlserver.svg" width="24" height="24" alt="Microsoft SQL Server"></td>
+      <td><strong>Microsoft SQL Server</strong></td>
+      <td>关系型</td>
+      <td>对象浏览、分页筛选、DDL 与 SQL 查询执行、Schema Diff、跨表搜索</td>
+    </tr>
+    <tr>
+      <td align="center"><img src="assets/databases/cockroachdb.png" width="24" height="24" alt="CockroachDB"></td>
+      <td><strong>CockroachDB</strong></td>
+      <td>关系型</td>
+      <td>网格暂存编辑、DDL、Schema Diff、EXPLAIN、跨表搜索</td>
+    </tr>
+    <tr>
+      <td align="center"><img src="assets/databases/supabase.svg" width="24" height="24" alt="Supabase"></td>
+      <td><strong>Supabase（Postgres）</strong></td>
+      <td>关系型</td>
+      <td>网格暂存编辑、DDL、Schema Diff、EXPLAIN、会话监控</td>
+    </tr>
+    <tr>
+      <td align="center"><img src="assets/databases/sqlite.gif" width="24" height="24" alt="SQLite"></td>
+      <td><strong>SQLite</strong></td>
+      <td>嵌入式</td>
+      <td>本地文件直连、网格暂存编辑、DDL、EXPLAIN、导入导出</td>
+    </tr>
+    <tr>
+      <td align="center"><img src="assets/databases/clickhouse.svg" width="24" height="24" alt="ClickHouse"></td>
+      <td><strong>ClickHouse</strong></td>
+      <td>分析与数仓</td>
+      <td>对象浏览、DDL 与写入 SQL 执行、服务监控、跨表搜索</td>
+    </tr>
+    <tr>
+      <td align="center"><img src="assets/databases/mongodb.png" width="24" height="24" alt="MongoDB"></td>
+      <td><strong>MongoDB（含 Atlas）</strong></td>
+      <td>文档</td>
+      <td>字段自动推断多列表格、文档卡片视图、文档无损增删改、索引查看</td>
+    </tr>
+    <tr>
+      <td align="center"><img src="assets/databases/redis.png" width="24" height="24" alt="Redis"></td>
+      <td><strong>Redis</strong></td>
+      <td>键值</td>
+      <td>左侧命名空间键树、类型下拉筛选、TTL/键值内联编辑、原子事务保存、监控</td>
+    </tr>
+    <tr>
+      <td align="center"><img src="assets/databases/valkey.png" width="24" height="24" alt="Valkey"></td>
+      <td><strong>Valkey</strong></td>
+      <td>键值</td>
+      <td>左侧命名空间键树、类型下拉筛选、TTL/键值内联编辑、原子事务保存、监控</td>
+    </tr>
+    <tr>
+      <td align="center"><img src="assets/databases/elasticsearch.svg" width="24" height="24" alt="Elasticsearch"></td>
+      <td><strong>Elasticsearch</strong></td>
+      <td>搜索</td>
+      <td>索引浏览、Query DSL 只读查询、JSON 文档检视（默认 HTTPS）</td>
+    </tr>
+    <tr>
+      <td align="center"><img src="assets/databases/opensearch.webp" width="24" height="24" alt="OpenSearch"></td>
+      <td><strong>OpenSearch</strong></td>
+      <td>搜索</td>
+      <td>索引浏览、Query DSL 只读查询、JSON 文档检视（默认 HTTPS）</td>
+    </tr>
+    <tr>
+      <td align="center"><img src="assets/databases/neo4j.png" width="24" height="24" alt="Neo4j"></td>
+      <td><strong>Neo4j</strong></td>
+      <td>图数据库</td>
+      <td>节点/标签浏览、筛选与 Cypher/JSON 只读查询</td>
+    </tr>
+    <tr>
+      <td align="center"><img src="assets/databases/cassandra.png" width="24" height="24" alt="Apache Cassandra"></td>
+      <td><strong>Apache Cassandra</strong></td>
+      <td>宽列</td>
+      <td>Keyspace/表浏览、字段等值筛选与 JSON 只读查询</td>
+    </tr>
+  </tbody>
+</table>
 
-所有 15 种数据库驱动均以纯 Rust 原生内置，开箱即用，无需外部运行时或联网下载驱动。PostgreSQL、Supabase、CockroachDB、MySQL、MariaDB 和 SQLite 支持网格暂存编辑；其他连接支持对象浏览、分页和查询，网格为只读。ClickHouse 与 SQL Server 在可写连接上可以直接执行写入语句。文档、键值、搜索、图和宽列驱动使用只读 JSON 查询：MongoDB 的 `filter` 接受查询条件，Elasticsearch 和 OpenSearch 接受 Query DSL，Neo4j 和 Cassandra 可按字段等值筛选，Redis 和 Valkey 支持键模式筛选和常用只读命令。Elasticsearch 和 OpenSearch 默认使用 HTTPS，本地 HTTP 服务可用 `elasticsearch+http://localhost:9200` 或 `opensearch+http://localhost:9200`。
+所有 15 种数据库驱动均以纯 Rust 原生内置，开箱即用，无需外部运行时或联网下载驱动。Elasticsearch 和 OpenSearch 默认使用 HTTPS，本地 HTTP 服务可用 `elasticsearch+http://localhost:9200` 或 `opensearch+http://localhost:9200`。
 
 ## 工作区功能
 

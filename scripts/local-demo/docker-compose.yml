@@ -1,0 +1,80 @@
+name: velodb-local-demo
+
+services:
+  pg:
+    image: postgres:16-alpine
+    container_name: velodb-demo-pg
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${VELODB_PG_USER:-velo}
+      POSTGRES_DB: ${VELODB_PG_DB:-velodb_demo}
+      POSTGRES_PASSWORD: ${VELODB_PG_PASSWORD:-${VELODB_DEMO_PASSWORD:-velodb_demo}}
+      POSTGRES_HOST_AUTH_METHOD: trust
+    ports:
+      - "127.0.0.1:${VELODB_PG_PORT:-15432}:5432"
+    volumes:
+      - velodb-demo-pg-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${VELODB_PG_USER:-velo} -d ${VELODB_PG_DB:-velodb_demo}"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  mysql:
+    image: mysql:8.4
+    container_name: velodb-demo-mysql
+    restart: unless-stopped
+    environment:
+      MYSQL_DATABASE: ${VELODB_MYSQL_DB:-velodb_demo}
+      MYSQL_ROOT_PASSWORD: ${VELODB_MYSQL_PASSWORD:-${VELODB_DEMO_PASSWORD:-velodb_demo}}
+    command:
+      - --character-set-server=utf8mb4
+      - --collation-server=utf8mb4_unicode_ci
+    ports:
+      - "127.0.0.1:${VELODB_MYSQL_PORT:-13306}:3306"
+    volumes:
+      - velodb-demo-mysql-data:/var/lib/mysql
+    healthcheck:
+      test: ["CMD-SHELL", "mysqladmin ping -h 127.0.0.1 --silent"]
+      interval: 2s
+      timeout: 3s
+      retries: 45
+
+  redis:
+    image: redis:8-alpine
+    container_name: velodb-demo-redis
+    restart: unless-stopped
+    command: ["redis-server", "--appendonly", "yes"]
+    ports:
+      - "127.0.0.1:${VELODB_REDIS_PORT:-16379}:6379"
+    volumes:
+      - velodb-demo-redis-data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 2s
+      timeout: 3s
+      retries: 20
+
+  mongo:
+    image: mongo:7
+    container_name: velodb-demo-mongo
+    restart: unless-stopped
+    environment:
+      MONGO_INITDB_ROOT_USERNAME: ${VELODB_MONGO_USER:-velo}
+      MONGO_INITDB_ROOT_PASSWORD: ${VELODB_MONGO_PASSWORD:-${VELODB_DEMO_PASSWORD:-velodb_demo}}
+      MONGO_INITDB_DATABASE: ${VELODB_MONGO_DB:-velodb_demo}
+    ports:
+      - "127.0.0.1:${VELODB_MONGO_PORT:-17017}:27017"
+    volumes:
+      - velodb-demo-mongo-data:/data/db
+    healthcheck:
+      test: ["CMD", "mongosh", "--quiet", "--eval", "db.adminCommand('ping').ok"]
+      interval: 2s
+      timeout: 5s
+      retries: 30
+
+volumes:
+  velodb-demo-pg-data:
+  velodb-demo-mysql-data:
+  velodb-demo-redis-data:
+  velodb-demo-mongo-data:

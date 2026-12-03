@@ -1104,14 +1104,22 @@ impl VeloDbApp {
     }
 
     fn toggle_filter_builder(&mut self, window: &mut gpui::Window, cx: &mut Context<Self>) {
-        let should_add_first = {
+        let (empty_cols, should_add_first) = {
             let Some(ts) = self.active_tab_mut().and_then(|t| t.table_state.as_mut()) else {
                 return;
             };
-            ts.filter_builder_open = !ts.filter_builder_open;
-            ts.filter_dropdown = None;
-            ts.filter_builder_open && ts.filter_conditions.is_empty()
+            if !ts.filter_builder_open && ts.columns.is_empty() {
+                (true, false)
+            } else {
+                ts.filter_builder_open = !ts.filter_builder_open;
+                ts.filter_dropdown = None;
+                (false, ts.filter_builder_open && ts.filter_conditions.is_empty())
+            }
         };
+        if empty_cols {
+            self.show_toast("表结构尚未加载完成，请稍后再试", cx);
+            return;
+        }
         if should_add_first {
             self.add_filter_condition(window, cx);
         } else {
@@ -3252,6 +3260,101 @@ fn format_thousands(n: i64) -> String {
     out.chars().rev().collect()
 }
 
+pub(crate) fn build_filter_builder_where(
+    driver: DbDriver,
+    columns: &[ColumnDef],
+    specs: &[(String, FilterOp, String)],
+    match_all: bool,
+) -> String {
+    let mut clauses = Vec::new();
+    for (col_name, op, raw_val) in specs {
+        let q_col = driver.quote_ident(col_name);
+        let col_type = columns
+            .iter()
+            .find(|c| c.name == *col_name)
+            .map(|c| c.data_type.as_str())
+            .unwrap_or("");
+        let is_num_col = is_numeric_type(col_type) || is_clickhouse_numeric_type(col_type);
+        let format_scalar = |v: &str| -> String {
+            let trimmed = v.trim();
+            if is_num_col && trimmed.parse::<f64>().is_ok_and(f64::is_finite) {
+                trimmed.to_string()
+            } else {
+                driver.sql_literal(&Some(trimmed.to_string()))
+            }
+        };
+
+        let val = raw_val.trim();
+        let clause = match op {
+            FilterOp::IsNull => format!("{q_col} IS NULL"),
+            FilterOp::IsNotNull => format!("{q_col} IS NOT NULL"),
+            FilterOp::Eq
+            | FilterOp::Ne
+            | FilterOp::Gt
+            | FilterOp::Gte
+            | FilterOp::Lt
+            | FilterOp::Lte => {
+                if val.is_empty() {
+                    continue;
+                }
+                let sym = match op {
+                    FilterOp::Eq => "=",
+                    FilterOp::Ne => "!=",
+                    FilterOp::Gt => ">",
+                    FilterOp::Gte => ">=",
+                    FilterOp::Lt => "<",
+                    FilterOp::Lte => "<=",
+                    _ => unreachable!(),
+                };
+                format!("{q_col} {sym} {}", format_scalar(val))
+            }
+            FilterOp::Contains | FilterOp::StartsWith => {
+                if val.is_empty() {
+                    continue;
+                }
+                let escaped = val
+                    .replace('\\', "\\\\")
+                    .replace('\'', "''")
+                    .replace('%', "\\%")
+                    .replace('_', "\\_");
+                let pat = if matches!(op, FilterOp::Contains) {
+                    format!("'%{escaped}%'")
+                } else {
+                    format!("'{escaped}%'")
+                };
+                if driver.is_postgres() {
+                    format!("CAST({q_col} AS TEXT) ILIKE {pat} ESCAPE '\\'")
+                } else if driver == DbDriver::Clickhouse {
+                    let safe = val.replace('\\', "\\\\").replace('\'', "''");
+                    if matches!(op, FilterOp::Contains) {
+                        format!("positionCaseInsensitive(toString({q_col}), '{safe}') > 0")
+                    } else {
+                        format!("startsWith(toString({q_col}), '{safe}')")
+                    }
+                } else if driver.is_mysql_family() {
+                    format!("CAST({q_col} AS CHAR) LIKE {pat}")
+                } else {
+                    format!("CAST({q_col} AS TEXT) LIKE {pat} ESCAPE '\\'")
+                }
+            }
+            FilterOp::InList => {
+                let items: Vec<String> = val
+                    .split(',')
+                    .map(|s| s.trim())
+                    .filter(|s| !s.is_empty())
+                    .map(format_scalar)
+                    .collect();
+                if items.is_empty() {
+                    continue;
+                }
+                format!("{q_col} IN ({})", items.join(", "))
+            }
+        };
+        clauses.push(clause);
+    }
+    clauses.join(if match_all { " AND " } else { " OR " })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3367,94 +3470,4 @@ mod tests {
             "`id` = 42 OR CAST(`email` AS CHAR) LIKE 'bob%'"
         );
     }
-}
-
-pub(crate) fn build_filter_builder_where(
-    driver: DbDriver,
-    columns: &[ColumnDef],
-    specs: &[(String, FilterOp, String)],
-    match_all: bool,
-) -> String {
-    let mut clauses = Vec::new();
-    for (col_name, op, raw_val) in specs {
-        let q_col = driver.quote_ident(col_name);
-        let col_type = columns
-            .iter()
-            .find(|c| c.name == *col_name)
-            .map(|c| c.data_type.as_str())
-            .unwrap_or("");
-        let is_num_col = is_numeric_type(col_type) || is_clickhouse_numeric_type(col_type);
-        let format_scalar = |v: &str| -> String {
-            let trimmed = v.trim();
-            if is_num_col && trimmed.parse::<f64>().is_ok_and(f64::is_finite) {
-                trimmed.to_string()
-            } else {
-                driver.sql_literal(&Some(trimmed.to_string()))
-            }
-        };
-
-        let val = raw_val.trim();
-        let clause = match op {
-            FilterOp::IsNull => format!("{q_col} IS NULL"),
-            FilterOp::IsNotNull => format!("{q_col} IS NOT NULL"),
-            FilterOp::Eq | FilterOp::Ne | FilterOp::Gt | FilterOp::Gte | FilterOp::Lt | FilterOp::Lte => {
-                if val.is_empty() {
-                    continue;
-                }
-                let sym = match op {
-                    FilterOp::Eq => "=",
-                    FilterOp::Ne => "!=",
-                    FilterOp::Gt => ">",
-                    FilterOp::Gte => ">=",
-                    FilterOp::Lt => "<",
-                    FilterOp::Lte => "<=",
-                    _ => unreachable!(),
-                };
-                format!("{q_col} {sym} {}", format_scalar(val))
-            }
-            FilterOp::Contains | FilterOp::StartsWith => {
-                if val.is_empty() {
-                    continue;
-                }
-                let escaped = val
-                    .replace('\\', "\\\\")
-                    .replace('\'', "''")
-                    .replace('%', "\\%")
-                    .replace('_', "\\_");
-                let pat = if matches!(op, FilterOp::Contains) {
-                    format!("'%{escaped}%'")
-                } else {
-                    format!("'{escaped}%'")
-                };
-                if driver.is_postgres() {
-                    format!("CAST({q_col} AS TEXT) ILIKE {pat} ESCAPE '\\'")
-                } else if driver == DbDriver::Clickhouse {
-                    let safe = val.replace('\\', "\\\\").replace('\'', "''");
-                    if matches!(op, FilterOp::Contains) {
-                        format!("positionCaseInsensitive(toString({q_col}), '{safe}') > 0")
-                    } else {
-                        format!("startsWith(toString({q_col}), '{safe}')")
-                    }
-                } else if driver.is_mysql_family() {
-                    format!("CAST({q_col} AS CHAR) LIKE {pat}")
-                } else {
-                    format!("CAST({q_col} AS TEXT) LIKE {pat} ESCAPE '\\'")
-                }
-            }
-            FilterOp::InList => {
-                let items: Vec<String> = val
-                    .split(',')
-                    .map(|s| s.trim())
-                    .filter(|s| !s.is_empty())
-                    .map(format_scalar)
-                    .collect();
-                if items.is_empty() {
-                    continue;
-                }
-                format!("{q_col} IN ({})", items.join(", "))
-            }
-        };
-        clauses.push(clause);
-    }
-    clauses.join(if match_all { " AND " } else { " OR " })
 }

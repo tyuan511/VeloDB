@@ -26,6 +26,9 @@ const SD_DST_DB: &str = "sd-dst-db";
 const SD_SRC_TABLE: &str = "sd-source";
 const SD_DST_TABLE: &str = "sd-target";
 
+type DiffPickerCallback = Box<dyn Fn(&mut VeloDbApp, &mut Context<VeloDbApp>)>;
+type DiffPickerOption = (String, Option<String>, bool, DiffPickerCallback);
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SchemaDiffPickerKind {
     Connection { is_source: bool },
@@ -899,26 +902,39 @@ impl VeloDbApp {
         let Some(st) = self.schema_diff_state.as_ref() else {
             return div().into_any_element();
         };
-        let sql_copy = st.migration_sql.clone();
-        let sql_open = st.migration_sql.clone();
+        let active_conn_id = self
+            .data
+            .active_conn
+            .as_ref()
+            .map(|c| c.id.as_str())
+            .unwrap_or("");
+        let target_is_other_conn = st.target.conn_id != active_conn_id;
+        let target_is_other_db = target_is_other_conn || st.target.database != self.data.current_db;
+        let decorated_sql = if st.migration_sql.is_empty() {
+            String::new()
+        } else if target_is_other_db {
+            format!(
+                "-- 目标连接: {} | 目标库: {} | 请确认在目标库中执行\n{}",
+                st.target.conn_name, st.target.database, st.migration_sql
+            )
+        } else {
+            st.migration_sql.clone()
+        };
+        let sql_copy = decorated_sql.clone();
+        let sql_open = decorated_sql;
         let search_query = st.search_input.read(cx).value();
         let swap_tip_theme = *t;
         let cross_driver = st.source.driver != st.target.driver;
         let same_scope =
             st.source.conn_id == st.target.conn_id && st.source.database == st.target.database;
+        let sides_loading = st.source.loading_meta || st.target.loading_meta;
 
-        let searchable_select =
-            |id: &'static str,
-             trigger_text: String,
-             placeholder: &'static str,
-             compact: bool,
-             disabled: bool,
-             options: Vec<(
-                 String,
-                 Option<String>,
-                 bool,
-                 Box<dyn Fn(&mut VeloDbApp, &mut Context<VeloDbApp>)>,
-             )>| {
+        let searchable_select = |id: &'static str,
+                                 trigger_text: String,
+                                 placeholder: &'static str,
+                                 compact: bool,
+                                 disabled: bool,
+                                 options: Vec<DiffPickerOption>| {
                 let is_open = self.data.open_dropdown == Some(id);
                 let highlighted_idx = if options.is_empty() {
                     0
@@ -1146,10 +1162,9 @@ impl VeloDbApp {
                         let active = c.id == side.conn_id;
                         let badge = Some(c.driver.display_name().to_string());
                         let cfg = c.clone();
-                        let cb: Box<dyn Fn(&mut VeloDbApp, &mut Context<VeloDbApp>)> =
-                            Box::new(move |app, cx| {
-                                app.select_schema_diff_connection(is_source, cfg.clone(), cx);
-                            });
+                        let cb: DiffPickerCallback = Box::new(move |app, cx| {
+                            app.select_schema_diff_connection(is_source, cfg.clone(), cx);
+                        });
                         (c.name.clone(), badge, active, cb)
                     })
                     .collect()
@@ -1164,10 +1179,9 @@ impl VeloDbApp {
                     .map(|db| {
                         let active = db == &side.database;
                         let db_target = db.clone();
-                        let cb: Box<dyn Fn(&mut VeloDbApp, &mut Context<VeloDbApp>)> =
-                            Box::new(move |app, cx| {
-                                app.select_schema_diff_database(is_source, db_target.clone(), cx);
-                            });
+                        let cb: DiffPickerCallback = Box::new(move |app, cx| {
+                            app.select_schema_diff_database(is_source, db_target.clone(), cx);
+                        });
                         (db.clone(), None, active, cb)
                     })
                     .collect()
@@ -1185,10 +1199,9 @@ impl VeloDbApp {
                         let is_other =
                             same_scope && other.selected_table.as_ref() == Some(&tbl);
                         let label = format_table_label(&tbl, multi_schema);
-                        let cb: Box<dyn Fn(&mut VeloDbApp, &mut Context<VeloDbApp>)> =
-                            Box::new(move |app, cx| {
-                                app.select_schema_diff_table(is_source, tbl.clone(), cx);
-                            });
+                        let cb: DiffPickerCallback = Box::new(move |app, cx| {
+                            app.select_schema_diff_table(is_source, tbl.clone(), cx);
+                        });
                         (
                             label,
                             is_other.then(|| other_tag.to_string()),
@@ -1295,9 +1308,15 @@ impl VeloDbApp {
                                     cx,
                                 )
                             })
-                            .on_click(cx.listener(|this, _, _, cx| {
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if sides_loading {
+                                    return;
+                                }
                                 this.data.open_dropdown = None;
                                 if let Some(st) = this.schema_diff_state.as_mut() {
+                                    if st.source.loading_meta || st.target.loading_meta {
+                                        return;
+                                    }
                                     std::mem::swap(&mut st.source, &mut st.target);
                                 }
                                 this.run_schema_diff(cx);
@@ -1306,6 +1325,21 @@ impl VeloDbApp {
                     )
                     .child(side_panel("目标表 (Target)", &st.target, &st.source, false)),
             )
+            .when(target_is_other_conn, |d| {
+                d.child(
+                    div()
+                        .px(px(10.0))
+                        .py(px(6.0))
+                        .rounded(px(6.0))
+                        .bg(t.amber_soft)
+                        .text_color(t.amber)
+                        .text_size(t.fs_xs())
+                        .child(format!(
+                            "目标表位于另一连接「{}」（库：{}），请复制迁移 SQL 后在目标连接窗口中执行，避免误改当前连接。",
+                            st.target.conn_name, st.target.database
+                        )),
+                )
+            })
             .when(cross_driver, |d| {
                 d.child(
                     div()
@@ -1470,7 +1504,7 @@ impl VeloDbApp {
                             },
                         )),
                     )
-                    .when(has_sql, |d| {
+                    .when(has_sql && !target_is_other_conn, |d| {
                         d.child(
                             dialog_button("sd-open-sql", "在 SQL 工作台打开", true, t).on_click(
                                 cx.listener(move |this, _, window, cx| {
@@ -1608,5 +1642,51 @@ mod tests {
             pick_matching_table(&single_schema, Some(&single_schema[0]), true),
             Some(("mtp".into(), "agent".into()))
         );
+    }
+
+    #[tokio::test]
+    async fn cross_database_sqlite_schema_diff_generates_alter_sql() {
+        let dir = tempfile::tempdir().unwrap();
+        let dev_path = dir.path().join("dev.sqlite");
+        let prod_path = dir.path().join("prod.sqlite");
+        rusqlite::Connection::open(&dev_path).unwrap();
+        rusqlite::Connection::open(&prod_path).unwrap();
+
+        let dev = crate::adapter::create_adapter(
+            ConnectionConfig::from_uri(&format!("sqlite://{}", dev_path.display())).unwrap(),
+        )
+        .unwrap();
+        let prod = crate::adapter::create_adapter(
+            ConnectionConfig::from_uri(&format!("sqlite://{}", prod_path.display())).unwrap(),
+        )
+        .unwrap();
+
+        dev.execute_sql(
+            "CREATE TABLE users (id INTEGER PRIMARY KEY, email TEXT NOT NULL, nickname TEXT)",
+            false,
+        )
+        .await
+        .unwrap();
+        dev.execute_sql("CREATE INDEX idx_users_email ON users (email)", false)
+            .await
+            .unwrap();
+        prod.execute_sql(
+            "CREATE TABLE users (id INTEGER PRIMARY KEY, email TEXT NOT NULL)",
+            false,
+        )
+        .await
+        .unwrap();
+
+        let src_st = dev.get_table_structure("main", "users").await.unwrap();
+        let dst_st = prod.get_table_structure("main", "users").await.unwrap();
+        let (items, sql) = compute_schema_diff(&src_st, &dst_st, DbDriver::Sqlite);
+        assert!(items
+            .iter()
+            .any(|i| i.kind == SchemaDiffKind::Added && i.name == "nickname"));
+        assert!(items
+            .iter()
+            .any(|i| i.kind == SchemaDiffKind::Added && i.name == "idx_users_email"));
+        assert!(sql.contains("ADD COLUMN \"nickname\""));
+        assert!(sql.contains("CREATE INDEX \"idx_users_email\""));
     }
 }

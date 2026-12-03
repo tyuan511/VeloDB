@@ -461,7 +461,7 @@ impl VeloDbApp {
             }
         }
 
-        let edge_draw_list: Vec<(f32, f32, f32, f32, bool)> = st
+        let edge_draw_list: Vec<(f32, f32, f32, f32, bool, bool)> = st
             .edges
             .iter()
             .filter(|e| visible_set.contains(&e.from_idx) && visible_set.contains(&e.to_idx))
@@ -473,17 +473,19 @@ impl VeloDbApp {
                 let to_left = to.x * zoom + pan_x;
                 let to_right = (to.x + CARD_WIDTH) * zoom + pan_x;
 
-                let (x1, x2) = if from_right + 12.0 <= to_left {
-                    (from_right, to_left)
+                let (x1, x2, same_right_side) = if e.from_idx == e.to_idx {
+                    (from_right, to_right, true)
+                } else if from_right + 12.0 <= to_left {
+                    (from_right, to_left, false)
                 } else if to_right + 12.0 <= from_left {
-                    (from_left, to_right)
+                    (from_left, to_right, false)
                 } else {
-                    (from_right, to_right)
+                    (from_right, to_right, true)
                 };
                 let y1 = col_anchor_y(from, e.from_col_idx, zoom) + pan_y;
                 let y2 = col_anchor_y(to, e.to_col_idx, zoom) + pan_y;
                 let is_hi = selected.is_some_and(|s| e.from_idx == s || e.to_idx == s);
-                Some((x1, y1, x2, y2, is_hi))
+                Some((x1, y1, x2, y2, is_hi, same_right_side))
             })
             .collect();
 
@@ -666,19 +668,26 @@ impl VeloDbApp {
             move |bounds: Bounds<Pixels>, _, window, _| {
                 let ox = f32::from(bounds.origin.x);
                 let oy = f32::from(bounds.origin.y);
-                for (x1, y1, x2, y2, is_hi) in &edge_draw_list {
+                for (x1, y1, x2, y2, is_hi, same_right_side) in &edge_draw_list {
                     let p1 = point(px(ox + x1), px(oy + y1));
                     let p2 = point(px(ox + x2), px(oy + y2));
-                    let dx = (x2 - x1).abs();
-                    let curve = (dx * 0.45).clamp(42.0, 140.0);
-                    let (c1x, c2x) = if x2 >= x1 {
-                        (ox + x1 + curve, ox + x2 - curve)
+                    let (c1, c2) = if *same_right_side {
+                        let arch = ((y2 - y1).abs() * 0.25).clamp(48.0, 110.0);
+                        let ctrl_x = ox + x1.max(*x2) + arch;
+                        (point(px(ctrl_x), px(oy + y1)), point(px(ctrl_x), px(oy + y2)))
                     } else {
-                        (ox + x1 - curve, ox + x2 + curve)
+                        let dx = (x2 - x1).abs();
+                        let curve = (dx * 0.45).clamp(42.0, 140.0);
+                        let (c1x, c2x) = if x2 >= x1 {
+                            (ox + x1 + curve, ox + x2 - curve)
+                        } else {
+                            (ox + x1 - curve, ox + x2 + curve)
+                        };
+                        (point(px(c1x), px(oy + y1)), point(px(c2x), px(oy + y2)))
                     };
                     let mut pb = PathBuilder::stroke(px(if *is_hi { 2.2 } else { 1.3 }));
                     pb.move_to(p1);
-                    pb.cubic_bezier_to(p2, point(px(c1x), px(oy + y1)), point(px(c2x), px(oy + y2)));
+                    pb.cubic_bezier_to(p2, c1, c2);
                     if let Ok(path) = pb.build() {
                         window.paint_path(path, if *is_hi { accent_color } else { line_color });
                     }
@@ -1013,5 +1022,24 @@ mod tests {
         assert!(md.starts_with("erDiagram"));
         assert!(md.contains("bigint id PK"));
         assert!(md.contains("orders }o--|| users : \"user_id -> id\""));
+
+        // Self-referencing FK and schema-qualified FK target
+        let categories = TableStructure {
+            schema: "catalog".into(),
+            table: "categories".into(),
+            columns: vec![
+                col("id", "int", true, None),
+                col("parent_id", "int", false, Some(("catalog.categories", "id"))),
+            ]
+            .into(),
+            indexes: Vec::new(),
+            constraints: Vec::new(),
+            ddl: String::new(),
+        };
+        let (self_nodes, self_edges) = build_er_graph(&[categories]);
+        assert_eq!(self_nodes.len(), 1);
+        assert_eq!(self_edges.len(), 1);
+        assert_eq!(self_edges[0].from_idx, 0);
+        assert_eq!(self_edges[0].to_idx, 0);
     }
 }

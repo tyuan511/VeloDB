@@ -237,6 +237,25 @@ fn sql_top_level_keywords(sql: &str) -> Vec<String> {
             }
             continue;
         }
+        // PostgreSQL dollar-quoted string ($tag$...$tag$)
+        if b == b'$' {
+            let mut j = i + 1;
+            while j < bytes.len() && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_') {
+                j += 1;
+            }
+            if j < bytes.len() && bytes[j] == b'$' {
+                let tag = &bytes[i..=j];
+                i = j + 1;
+                while i + tag.len() <= bytes.len() {
+                    if &bytes[i..i + tag.len()] == tag {
+                        i += tag.len();
+                        break;
+                    }
+                    i += 1;
+                }
+                continue;
+            }
+        }
         // Quoted string or identifier
         if b == b'\'' || b == b'"' || b == b'`' {
             let q = b;
@@ -338,28 +357,36 @@ pub fn detect_dangerous_sql(statements: &[String], uses_json: bool) -> Vec<Strin
         let Some(first) = kws.first().map(|s| s.as_str()) else {
             continue;
         };
-        match first {
+        // For CTEs (`WITH ... DELETE/UPDATE ...`), inspect from the top-level DML verb onward.
+        let (verb, rest): (&str, &[String]) = if first == "WITH" {
+            match kws.iter().position(|k| {
+                matches!(
+                    k.as_str(),
+                    "DELETE" | "UPDATE" | "INSERT" | "SELECT" | "MERGE"
+                )
+            }) {
+                Some(idx) => (kws[idx].as_str(), &kws[idx + 1..]),
+                None => continue,
+            }
+        } else {
+            (first, &kws[1..])
+        };
+        match verb {
             "DROP" => {
-                let target = kws.get(1).map(|s| s.as_str()).unwrap_or("对象");
+                let target = rest.first().map(|s| s.as_str()).unwrap_or("对象");
                 push_unique(format!("包含 DROP {target} 语句（将永久删除对象及数据）"));
             }
             "TRUNCATE" => {
                 push_unique("包含 TRUNCATE 语句（将不可恢复地清空整表数据）".to_string());
             }
-            "DELETE" => {
-                if !kws.iter().any(|k| k == "WHERE") {
-                    push_unique("DELETE 语句缺少 WHERE 条件（将删除整表所有数据）".to_string());
-                }
+            "DELETE" if !rest.iter().any(|k| k == "WHERE") => {
+                push_unique("DELETE 语句缺少 WHERE 条件（将删除整表所有数据）".to_string());
             }
-            "UPDATE" => {
-                if !kws.iter().any(|k| k == "WHERE") {
-                    push_unique("UPDATE 语句缺少 WHERE 条件（将修改整表所有数据）".to_string());
-                }
+            "UPDATE" if !rest.iter().any(|k| k == "WHERE") => {
+                push_unique("UPDATE 语句缺少 WHERE 条件（将修改整表所有数据）".to_string());
             }
-            "ALTER" => {
-                if kws.iter().skip(1).any(|k| k == "DROP") {
-                    push_unique("包含 ALTER ... DROP 语句（将删除表列、索引或约束）".to_string());
-                }
+            "ALTER" if rest.iter().any(|k| k == "DROP") => {
+                push_unique("包含 ALTER ... DROP 语句（将删除表列、索引或约束）".to_string());
             }
             _ => {}
         }
@@ -2143,6 +2170,22 @@ SELECT 42
             !detect_dangerous_sql(&["ALTER TABLE users DROP COLUMN phone".into()], false)
                 .is_empty()
         );
+
+        // Dollar-quoted strings and CTEs
+        assert!(
+            !detect_dangerous_sql(&["UPDATE users SET body = $$WHERE id = 1$$".into()], false)
+                .is_empty()
+        );
+        assert!(!detect_dangerous_sql(
+            &["WITH stale AS (SELECT id FROM users WHERE active = false) DELETE FROM users".into()],
+            false
+        )
+        .is_empty());
+        assert!(detect_dangerous_sql(
+            &["WITH stale AS (SELECT id FROM users) DELETE FROM users WHERE id IN (SELECT id FROM stale)".into()],
+            false
+        )
+        .is_empty());
 
         // Redis FLUSHALL
         assert!(!detect_dangerous_sql(&[r#"{"command":["FLUSHALL"]}"#.into()], true).is_empty());

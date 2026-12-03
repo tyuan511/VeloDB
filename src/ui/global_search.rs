@@ -83,9 +83,9 @@ pub(super) fn build_table_search_sql(
     ))
 }
 
-fn cell_matches_keyword(val: &str, kw: &str, kw_lower: &str, exact: bool) -> bool {
+fn cell_matches_keyword(val: &str, _kw: &str, kw_lower: &str, exact: bool) -> bool {
     if exact {
-        val == kw
+        val.to_lowercase() == kw_lower
     } else {
         val.to_ascii_lowercase().contains(kw_lower)
     }
@@ -363,6 +363,9 @@ impl VeloDbApp {
                     for hit in batch {
                         if st.hits.len() >= GLOBAL_SEARCH_MAX_HITS {
                             cancel_flag.store(true, Ordering::SeqCst);
+                            if let Some(abort) = st.task_abort.take() {
+                                abort.abort();
+                            }
                             should_stop = true;
                             break;
                         }
@@ -765,6 +768,7 @@ mod tests {
         .unwrap();
         assert!(pg_exact.contains("CAST(\"order_no\" AS TEXT) = 'ORD-1'"));
         assert!(cell_matches_keyword("ORD-1", "ORD-1", "ord-1", true));
+        assert!(cell_matches_keyword("ord-1", "ORD-1", "ord-1", true));
         assert!(!cell_matches_keyword("ORD-10", "ORD-1", "ord-1", true));
         assert!(cell_matches_keyword("ORD-10", "ORD-1", "ord-1", false));
     }

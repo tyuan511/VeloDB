@@ -318,18 +318,16 @@ impl VeloDbApp {
         cx.subscribe_in(&db_search_input, window, |this, input, ev: &InputEvent, _, cx| {
             match ev {
                 InputEvent::Change => cx.notify(),
-                InputEvent::PressEnter { .. } => {
-                    if this.data.db_dropdown_open {
-                        let q = input.read(cx).value().to_string();
-                        if let Some(target) = this
-                            .data
-                            .databases
-                            .iter()
-                            .find(|db| super::sidebar::matches_search_query("", db, &q))
-                            .cloned()
-                        {
-                            this.switch_database(target, cx);
-                        }
+                InputEvent::PressEnter { .. } if this.data.db_dropdown_open => {
+                    let q = input.read(cx).value().to_string();
+                    if let Some(target) = this
+                        .data
+                        .databases
+                        .iter()
+                        .find(|db| super::sidebar::matches_search_query("", db, &q))
+                        .cloned()
+                    {
+                        this.switch_database(target, cx);
                     }
                 }
                 _ => {}
@@ -341,18 +339,16 @@ impl VeloDbApp {
             window,
             |this, input, ev: &InputEvent, _, cx| match ev {
                 InputEvent::Change => cx.notify(),
-                InputEvent::PressEnter { .. } => {
-                    if this.data.schema_dropdown_open {
-                        let q = input.read(cx).value().to_string();
-                        if let Some(target) = this
-                            .data
-                            .schemas
-                            .iter()
-                            .find(|sch| super::sidebar::matches_search_query("", sch, &q))
-                            .cloned()
-                        {
-                            this.refresh_schema(target, cx);
-                        }
+                InputEvent::PressEnter { .. } if this.data.schema_dropdown_open => {
+                    let q = input.read(cx).value().to_string();
+                    if let Some(target) = this
+                        .data
+                        .schemas
+                        .iter()
+                        .find(|sch| super::sidebar::matches_search_query("", sch, &q))
+                        .cloned()
+                    {
+                        this.refresh_schema(target, cx);
                     }
                 }
                 _ => {}
@@ -1110,7 +1106,10 @@ impl VeloDbApp {
         if !was_active {
             self.save_active_tab_inputs(cx);
         }
-        self.data.tabs.remove(pos);
+        let removed = self.data.tabs.remove(pos);
+        if removed.kind == TabKind::ErDiagram {
+            self.er_diagram_state = None;
+        }
         if was_active {
             let next_id = if self.data.tabs.is_empty() {
                 String::new()
@@ -1128,6 +1127,9 @@ impl VeloDbApp {
     pub fn close_other_tabs(&mut self, keep_id: &str, window: &mut Window, cx: &mut Context<Self>) {
         self.save_active_tab_inputs(cx);
         self.data.tabs.retain(|t| t.id == keep_id);
+        if !self.data.tabs.iter().any(|t| t.kind == TabKind::ErDiagram) {
+            self.er_diagram_state = None;
+        }
         self.data.active_tab_id = self
             .data
             .tabs
@@ -1135,6 +1137,7 @@ impl VeloDbApp {
             .map(|t| t.id.clone())
             .unwrap_or_default();
         self.sync_inputs_for_active_tab(window, cx);
+        self.persist_sql_drafts(cx);
         cx.notify();
     }
 
@@ -1149,6 +1152,9 @@ impl VeloDbApp {
         };
         self.save_active_tab_inputs(cx);
         self.data.tabs.truncate(pos + 1);
+        if !self.data.tabs.iter().any(|t| t.kind == TabKind::ErDiagram) {
+            self.er_diagram_state = None;
+        }
         if !self.data.tabs.iter().any(|t| t.id == self.data.active_tab_id) {
             self.data.active_tab_id = self
                 .data
@@ -1158,12 +1164,14 @@ impl VeloDbApp {
                 .unwrap_or_default();
             self.sync_inputs_for_active_tab(window, cx);
         }
+        self.persist_sql_drafts(cx);
         cx.notify();
     }
 
     pub fn close_all_tabs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.data.tabs.clear();
         self.data.active_tab_id.clear();
+        self.er_diagram_state = None;
         self.persist_sql_drafts(cx);
         self.sync_inputs_for_active_tab(window, cx);
         cx.notify();
@@ -2789,7 +2797,8 @@ impl VeloDbApp {
                 })
                 .await;
             let _ = this.update_in(cx, |app, window, cx| match read_res {
-                Ok(Ok(content)) => {
+                Ok(Ok(raw_content)) => {
+                    let content = raw_content.trim_start_matches('\u{feff}').to_string();
                     let file_name = path
                         .file_name()
                         .and_then(|n| n.to_str())
@@ -2853,6 +2862,7 @@ impl VeloDbApp {
                             .file_name()
                             .and_then(|n| n.to_str())
                             .unwrap_or("script.sql");
+                        app.persist_sql_drafts(cx);
                         app.show_toast(format!("已保存到 {name}"), cx);
                     }
                     Ok(Err(e)) => app.show_toast(format!("保存失败：{e}"), cx),

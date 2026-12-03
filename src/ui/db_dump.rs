@@ -1,4 +1,4 @@
-use crate::adapter::{DatabaseAdapter, DbDriver, SchemaObjectType, TableDataQuery};
+use crate::adapter::{ColumnDef, DatabaseAdapter, DbDriver, SchemaObjectType, TableDataQuery};
 use crate::ui::app::VeloDbApp;
 use crate::ui::icons::hgi;
 use crate::ui::modals::dialog_button;
@@ -50,31 +50,55 @@ pub(super) fn format_dump_ddl(driver: DbDriver, schema: &str, table: &str, raw_d
     out
 }
 
+fn is_dump_numeric_type(data_type: &str) -> bool {
+    let dt = data_type.to_ascii_lowercase();
+    dt.contains("int")
+        || dt.contains("float")
+        || dt.contains("double")
+        || dt.contains("decimal")
+        || dt.contains("numeric")
+        || dt.contains("real")
+        || dt.contains("serial")
+}
+
 pub(super) fn format_dump_inserts(
     driver: DbDriver,
     schema: &str,
     table: &str,
-    col_names: &[String],
+    columns: &[ColumnDef],
     rows: &[Vec<Option<String>>],
 ) -> String {
-    if col_names.is_empty() || rows.is_empty() {
+    if columns.is_empty() || rows.is_empty() {
         return String::new();
     }
     let q_tbl = format_qualified_table(driver, schema, table);
-    let q_cols = col_names
+    let q_cols = columns
         .iter()
-        .map(|c| driver.quote_ident(c))
+        .map(|c| driver.quote_ident(&c.name))
         .collect::<Vec<_>>()
         .join(", ");
+    let num_flags: Vec<bool> = columns
+        .iter()
+        .map(|c| is_dump_numeric_type(&c.data_type))
+        .collect();
     let mut out = String::new();
     for chunk in rows.chunks(50) {
         let value_tuples: Vec<String> = chunk
             .iter()
             .map(|row| {
-                let vals = (0..col_names.len())
+                let vals = (0..columns.len())
                     .map(|ci| {
-                        let cell = row.get(ci).and_then(|v| v.as_ref()).cloned();
-                        driver.sql_literal(&cell)
+                        let cell = row.get(ci).and_then(|v| v.as_ref());
+                        if let Some(raw) = cell {
+                            let trimmed = raw.trim();
+                            if num_flags[ci]
+                                && !trimmed.is_empty()
+                                && trimmed.parse::<f64>().is_ok_and(f64::is_finite)
+                            {
+                                return trimmed.to_string();
+                            }
+                        }
+                        driver.sql_literal(&cell.cloned())
                     })
                     .collect::<Vec<_>>()
                     .join(", ");
@@ -230,8 +254,9 @@ impl VeloDbApp {
                 };
                 match read_res {
                     Ok(Ok(content)) => {
+                        let cleaned = content.trim_start_matches('\u{feff}');
                         let stmts: Vec<String> =
-                            split_sql_statements_with_escapes(&content, backslash_escapes)
+                            split_sql_statements_with_escapes(cleaned, backslash_escapes)
                                 .into_iter()
                                 .map(|s| s.sql)
                                 .collect();
@@ -1153,6 +1178,8 @@ async fn run_dump_export_task(
     let mut total_rows = 0usize;
     for (idx, (sch, tbl)) in targets.iter().enumerate() {
         if cancel.load(Ordering::Relaxed) {
+            drop(writer);
+            let _ = tokio::fs::remove_file(&dest).await;
             return Ok(());
         }
         let _ = tx.send(DumpProgressEvent::ExportStep {
@@ -1182,6 +1209,8 @@ async fn run_dump_export_task(
             let mut offset = 0usize;
             loop {
                 if cancel.load(Ordering::Relaxed) {
+                    drop(writer);
+                    let _ = tokio::fs::remove_file(&dest).await;
                     return Ok(());
                 }
                 let page = adapter
@@ -1200,8 +1229,7 @@ async fn run_dump_export_task(
                 if page.rows.is_empty() {
                     break;
                 }
-                let col_names: Vec<String> = page.columns.iter().map(|c| c.name.clone()).collect();
-                let inserts = format_dump_inserts(driver, sch, tbl, &col_names, &page.rows);
+                let inserts = format_dump_inserts(driver, sch, tbl, &page.columns, &page.rows);
                 writer
                     .write_all(inserts.as_bytes())
                     .await
@@ -1249,14 +1277,96 @@ mod tests {
         assert!(ddl.contains("DROP TABLE IF EXISTS \"public\".\"users\";"));
         assert!(ddl.contains("CREATE TABLE public.users (id int);"));
 
-        let cols = vec!["id".to_string(), "name".to_string()];
+        let col = |name: &str, data_type: &str| ColumnDef {
+            name: name.into(),
+            data_type: data_type.into(),
+            is_pk: name == "id",
+            fk_table: None,
+            fk_column: None,
+            nullable: true,
+            default_expr: None,
+            comment: None,
+            enum_values: Vec::new(),
+        };
+        let cols = vec![col("id", "bigint"), col("name", "varchar(64)")];
         let rows = vec![
             vec![Some("1".to_string()), Some("Alice".to_string())],
             vec![Some("2".to_string()), None],
         ];
         let sql = format_dump_inserts(DbDriver::Mysql, "shop", "users", &cols, &rows);
         assert!(sql.contains("INSERT INTO `shop`.`users` (`id`, `name`) VALUES"));
-        assert!(sql.contains("('1', 'Alice')"));
-        assert!(sql.contains("('2', NULL)"));
+        assert!(sql.contains("(1, 'Alice')"));
+        assert!(sql.contains("(2, NULL)"));
+    }
+
+    #[tokio::test]
+    async fn sqlite_dump_export_and_script_reimport_roundtrip() {
+        let dir = tempfile::tempdir().unwrap();
+        let src_db = dir.path().join("source.sqlite");
+        let dst_db = dir.path().join("target.sqlite");
+        let dump_file = dir.path().join("backup.sql");
+        rusqlite::Connection::open(&src_db).unwrap();
+        rusqlite::Connection::open(&dst_db).unwrap();
+
+        let src_cfg = crate::adapter::ConnectionConfig::from_uri(&format!(
+            "sqlite://{}",
+            src_db.display()
+        ))
+        .unwrap();
+        let src_adapter = crate::adapter::create_adapter(src_cfg).unwrap();
+        src_adapter
+            .execute_sql(
+                "CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT, score REAL)",
+                false,
+            )
+            .await
+            .unwrap();
+        src_adapter
+            .execute_sql(
+                "INSERT INTO users (id, name, score) VALUES (1, 'O''Brien', 98.5), (2, NULL, 75.0)",
+                false,
+            )
+            .await
+            .unwrap();
+
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        run_dump_export_task(
+            src_adapter,
+            DbDriver::Sqlite,
+            "main",
+            vec![("main".into(), "users".into())],
+            true,
+            true,
+            true,
+            dump_file.clone(),
+            Arc::new(AtomicBool::new(false)),
+            tx,
+        )
+        .await
+        .unwrap();
+
+        let dump_text = std::fs::read_to_string(&dump_file).unwrap();
+        let stmts = split_sql_statements_with_escapes(
+            dump_text.trim_start_matches('\u{feff}'),
+            false,
+        );
+        assert!(stmts.len() >= 3);
+
+        let dst_cfg = crate::adapter::ConnectionConfig::from_uri(&format!(
+            "sqlite://{}",
+            dst_db.display()
+        ))
+        .unwrap();
+        let dst_adapter = crate::adapter::create_adapter(dst_cfg).unwrap();
+        for s in stmts {
+            dst_adapter.execute_sql(&s.sql, false).await.unwrap();
+        }
+        let res = dst_adapter
+            .execute_sql("SELECT id, name, score FROM users ORDER BY id", true)
+            .await
+            .unwrap();
+        assert_eq!(res.rows.len(), 2);
+        assert_eq!(res.rows[0][1].as_deref(), Some("O'Brien"));
+        assert_eq!(res.rows[1][1], None);
     }
 }

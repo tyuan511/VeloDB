@@ -6,15 +6,12 @@ import {
   ExternalLink,
   Copy,
   Check,
-  TerminalSquare,
   Apple,
   Monitor,
   Server,
 } from "lucide-react";
 import {
   GITHUB_RELEASES_URL,
-  GITHUB_REPO_URL,
-  RELEASE_HIGHLIGHTS,
   type LatestReleaseData,
   type PlatformId,
 } from "@/data/velodb";
@@ -27,13 +24,6 @@ const PLATFORM_ICONS: Record<PlatformId, typeof Apple> = {
   "windows-x86_64": Monitor,
   "linux-x86_64": Server,
 };
-
-const SOURCE_COMMAND = `git clone ${GITHUB_REPO_URL}.git
-cd VeloDB
-cargo run --locked --bin velodb`;
-
-const LINUX_DEPS_COMMAND = `sudo apt install libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev \\
-  wayland-protocols libfontconfig1-dev libfreetype6-dev libssl-dev pkg-config`;
 
 function formatPublishDate(publishedAt: string | null): string | null {
   if (!publishedAt) return null;
@@ -208,101 +198,6 @@ export function DownloadSection({ release }: { release: LatestReleaseData }) {
               </div>
             );
           })}
-        </div>
-
-        {/* Build from Source + Release Notes */}
-        <div className="mt-10 grid gap-6 lg:grid-cols-12">
-          <div className="min-w-0 rounded-2xl border border-slate-900/[0.08] bg-white p-6 shadow-card dark:border-white/[0.08] dark:bg-[#151c2c] lg:col-span-5">
-            <div className="flex items-center justify-between">
-              <div className="flex items-center gap-2">
-                <TerminalSquare className="h-4 w-4 text-[#177b5c] dark:text-emerald-400" />
-                <h3 className="text-base font-semibold text-slate-950 dark:text-white">
-                  从源码编译运行
-                </h3>
-              </div>
-              <button
-                type="button"
-                onClick={() => copyText("source", SOURCE_COMMAND)}
-                className="inline-flex items-center gap-1 rounded-lg border border-slate-900/10 bg-slate-50 px-2.5 py-1 text-xs font-medium text-slate-600 transition hover:bg-slate-100 hover:text-slate-900 dark:border-white/10 dark:bg-white/[0.06] dark:text-slate-300 dark:hover:bg-white/10 dark:hover:text-white"
-              >
-                {copiedKey === "source" ? (
-                  <>
-                    <Check className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400" />
-                    <span>已复制</span>
-                  </>
-                ) : (
-                  <>
-                    <Copy className="h-3.5 w-3.5" />
-                    <span>复制命令</span>
-                  </>
-                )}
-              </button>
-            </div>
-
-            <p className="mt-2 text-xs leading-relaxed text-slate-600 dark:text-slate-300">
-              需要 Rust stable 工具链：macOS 需 Xcode 与 Metal 工具链，Windows 需 MSVC Build Tools。
-            </p>
-
-            <pre className="mt-4 overflow-x-auto rounded-xl bg-slate-950 p-4 font-mono text-xs leading-6 text-slate-100 dark:border dark:border-white/10 dark:bg-[#090d16]">
-              <code>{SOURCE_COMMAND}</code>
-            </pre>
-
-            <div className="mt-4">
-              <div className="text-xs font-medium text-slate-700 dark:text-slate-300">
-                Linux 构建系统依赖（Debian / Ubuntu）：
-              </div>
-              <pre className="mt-2 overflow-x-auto rounded-xl bg-slate-100 p-3 font-mono text-[11px] leading-5 text-slate-700 dark:border dark:border-white/10 dark:bg-black/40 dark:text-slate-300">
-                <code>{LINUX_DEPS_COMMAND}</code>
-              </pre>
-            </div>
-          </div>
-
-          <div className="min-w-0 rounded-2xl border border-slate-900/[0.08] bg-white p-6 shadow-card dark:border-white/[0.08] dark:bg-[#151c2c] lg:col-span-7">
-            <div className="flex items-center justify-between">
-              <h3 className="text-base font-semibold text-slate-950 dark:text-white">
-                近期版本更新日志
-              </h3>
-              <a
-                href={GITHUB_RELEASES_URL}
-                target="_blank"
-                rel="noopener noreferrer"
-                className="text-xs font-medium text-[#177b5c] hover:underline dark:text-emerald-400"
-              >
-                查看全部 Release Notes →
-              </a>
-            </div>
-
-            <div className="mt-5 space-y-5">
-              {RELEASE_HIGHLIGHTS.map((rel) => (
-                <div
-                  key={rel.version}
-                  className="border-l-2 border-emerald-600/25 pl-4 dark:border-emerald-400/30"
-                >
-                  <div className="flex flex-wrap items-center gap-2">
-                    <a
-                      href={`${GITHUB_REPO_URL}/releases/tag/${rel.version}`}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className="rounded-md bg-emerald-50 px-2 py-0.5 font-mono text-xs font-semibold text-emerald-800 hover:bg-emerald-100 dark:bg-emerald-500/15 dark:text-emerald-300 dark:hover:bg-emerald-500/25"
-                    >
-                      {rel.version}
-                    </a>
-                    <span className="font-mono text-xs text-slate-400">
-                      {rel.date}
-                    </span>
-                    <span className="text-sm font-semibold text-slate-900 dark:text-white">
-                      {rel.title}
-                    </span>
-                  </div>
-                  <ul className="mt-2 space-y-1 text-xs leading-relaxed text-slate-600 dark:text-slate-300">
-                    {rel.items.map((item) => (
-                      <li key={item}>• {item}</li>
-                    ))}
-                  </ul>
-                </div>
-              ))}
-            </div>
-          </div>
         </div>
       </div>
     </section>

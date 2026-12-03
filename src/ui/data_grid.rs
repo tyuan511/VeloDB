@@ -1,16 +1,18 @@
-use crate::adapter::{StagedChange, StagedChangeKind};
+use crate::adapter::{ColumnDef, DbDriver, StagedChange, StagedChangeKind};
 use crate::ui::app::VeloDbApp;
 use crate::ui::icons::hgi;
-use crate::ui::sidebar::{build_sidebar_tooltip, SIDEBAR_TOOLTIP_DELAY};
+use crate::ui::sidebar::{build_sidebar_tooltip, matches_search_query, SIDEBAR_TOOLTIP_DELAY};
 use crate::ui::state::{
-    ActiveModal, ColResizeState, ColResizeTarget, DrawerTab, TableSubview, TableTabState,
+    ActiveModal, ColResizeState, ColResizeTarget, DrawerTab, FilterCondition, FilterOp,
+    TableSubview, TableTabState,
 };
 use crate::ui::theme::{with_alpha, VeloTheme};
 use gpui::{
-    div, prelude::*, px, uniform_list, AnyElement, Context, Focusable, InteractiveElement,
-    MouseButton, ParentElement, Pixels, ScrollHandle, Styled, UniformListScrollHandle,
+    deferred, div, prelude::*, px, uniform_list, AnyElement, Context, Focusable,
+    InteractiveElement, MouseButton, ParentElement, Pixels, ScrollHandle, Styled,
+    UniformListScrollHandle,
 };
-use gpui_component::input::Input;
+use gpui_component::input::{Input, InputEvent, InputState};
 use gpui_component::scroll::{ScrollableElement, Scrollbar};
 use gpui_component::InteractiveElementExt;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -760,6 +762,57 @@ impl VeloDbApp {
                                 .child(if filter_changed { "应用筛选" } else { "筛选" }),
                         ),
                 )
+                .when(!driver.uses_json(), |d| {
+                    let fb_open = ts.filter_builder_open;
+                    let active_conds = ts.filter_conditions.iter().filter(|c| c.enabled).count();
+                    d.child(
+                        div()
+                            .id("filter-builder-toggle-btn")
+                            .h(t.control_h())
+                            .px(px(9.0))
+                            .rounded(px(6.0))
+                            .bg(if fb_open || active_conds > 0 {
+                                t.accent_soft
+                            } else {
+                                t.surface_2
+                            })
+                            .border_1()
+                            .border_color(if fb_open || active_conds > 0 {
+                                t.accent
+                            } else {
+                                t.border
+                            })
+                            .text_color(if fb_open || active_conds > 0 {
+                                t.accent
+                            } else {
+                                t.text_1
+                            })
+                            .text_size(t.fs_sm())
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .flex()
+                            .items_center()
+                            .gap(px(5.0))
+                            .cursor_pointer()
+                            .hover(|s| s.border_color(t.border_strong))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.toggle_filter_builder(window, cx);
+                            }))
+                            .child(hgi(
+                                "sliders",
+                                12.0,
+                                if fb_open || active_conds > 0 {
+                                    t.accent
+                                } else {
+                                    t.text_2
+                                },
+                            ))
+                            .child(if active_conds > 0 {
+                                format!("条件 ({active_conds})")
+                            } else {
+                                "条件".to_string()
+                            }),
+                    )
+                })
                 .child(
                     div()
                         .flex()
@@ -1018,6 +1071,9 @@ impl VeloDbApp {
             .flex_col()
             .min_h_0()
             .child(subtoolbar)
+            .when(is_data && !driver.uses_json() && ts.filter_builder_open, |d| {
+                d.child(self.render_filter_builder(ts, t, cx))
+            })
             .when(ts.is_loading(), |d| {
                 d.child(div().w_full().h(px(2.0)).bg(t.accent_soft).child(div().w(px(140.0)).h_full().bg(t.accent)))
             })
@@ -1044,6 +1100,640 @@ impl VeloDbApp {
                 )
             })
             .child(body)
+            .into_any_element()
+    }
+
+    fn toggle_filter_builder(&mut self, window: &mut gpui::Window, cx: &mut Context<Self>) {
+        let should_add_first = {
+            let Some(ts) = self.active_tab_mut().and_then(|t| t.table_state.as_mut()) else {
+                return;
+            };
+            ts.filter_builder_open = !ts.filter_builder_open;
+            ts.filter_dropdown = None;
+            ts.filter_builder_open && ts.filter_conditions.is_empty()
+        };
+        if should_add_first {
+            self.add_filter_condition(window, cx);
+        } else {
+            cx.notify();
+        }
+    }
+
+    fn add_filter_condition(&mut self, window: &mut gpui::Window, cx: &mut Context<Self>) {
+        let default_col = self
+            .active_tab()
+            .and_then(|t| t.table_state.as_ref())
+            .and_then(|ts| ts.columns.first().map(|c| c.name.clone()))
+            .unwrap_or_default();
+        let value_input = cx.new(|cx| InputState::new(window, cx).placeholder("输入匹配值…"));
+        cx.subscribe_in(&value_input, window, |this, _, ev: &InputEvent, window, cx| {
+            if matches!(ev, InputEvent::PressEnter { .. }) {
+                this.apply_filter_builder(window, cx);
+            }
+        })
+        .detach();
+        if let Some(ts) = self.active_tab_mut().and_then(|t| t.table_state.as_mut()) {
+            ts.filter_conditions.push(FilterCondition {
+                column: default_col,
+                op: FilterOp::Eq,
+                value_input: value_input.clone(),
+                enabled: true,
+            });
+        }
+        value_input.focus_handle(cx).focus(window, cx);
+        cx.notify();
+    }
+
+    fn apply_filter_builder(&mut self, window: &mut gpui::Window, cx: &mut Context<Self>) {
+        let driver = self.active_driver();
+        let sql_where = {
+            let Some(ts) = self.active_tab().and_then(|t| t.table_state.as_ref()) else {
+                return;
+            };
+            let specs: Vec<(String, FilterOp, String)> = ts
+                .filter_conditions
+                .iter()
+                .filter(|c| c.enabled && !c.column.is_empty())
+                .map(|c| (c.column.clone(), c.op, c.value_input.read(cx).value().to_string()))
+                .collect();
+            build_filter_builder_where(driver, &ts.columns, &specs, ts.filter_match_all)
+        };
+        if let Some(ts) = self.active_tab_mut().and_then(|t| t.table_state.as_mut()) {
+            ts.filter_dropdown = None;
+        }
+        self.where_input
+            .update(cx, |s, cx| s.set_value(sql_where.clone(), window, cx));
+        self.apply_table_filter(sql_where, cx);
+    }
+
+    fn render_filter_builder(
+        &self,
+        ts: &TableTabState,
+        t: &VeloTheme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let col_search = self.columns_search_input.read(cx).value();
+        let all_cols = ts.columns.clone();
+        let cond_count = ts.filter_conditions.len();
+        let match_all = ts.filter_match_all;
+
+        div()
+            .px(px(12.0))
+            .py(px(8.0))
+            .border_b_1()
+            .border_color(t.border)
+            .bg(t.surface_1)
+            .flex()
+            .flex_col()
+            .gap(px(6.0))
+            .children(ts.filter_conditions.iter().enumerate().map(|(idx, cond)| {
+                let col_open = ts.filter_dropdown == Some((idx, true));
+                let op_open = ts.filter_dropdown == Some((idx, false));
+                let needs_val = cond.op.needs_value();
+                let current_col = cond.column.clone();
+                let filtered_cols: Vec<String> = if col_open {
+                    all_cols
+                        .iter()
+                        .filter(|c| {
+                            matches_search_query("", &c.name, &col_search)
+                                || matches_search_query("", &c.data_type, &col_search)
+                        })
+                        .map(|c| c.name.clone())
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+
+                div()
+                    .id(("fb-row", idx))
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .id(("fb-en", idx))
+                            .w(px(20.0))
+                            .h(px(26.0))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .text_size(t.fs_md())
+                            .text_color(if cond.enabled { t.accent } else { t.text_3 })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if let Some(ts) =
+                                    this.active_tab_mut().and_then(|t| t.table_state.as_mut())
+                                {
+                                    if let Some(c) = ts.filter_conditions.get_mut(idx) {
+                                        c.enabled = !c.enabled;
+                                    }
+                                }
+                                cx.notify();
+                            }))
+                            .child(if cond.enabled { "☑" } else { "☐" }),
+                    )
+                    // Column searchable picker
+                    .child(
+                        div()
+                            .relative()
+                            .w(px(180.0))
+                            .child(
+                                div()
+                                    .id(("fb-col-btn", idx))
+                                    .w_full()
+                                    .h(px(26.0))
+                                    .px(px(8.0))
+                                    .rounded(px(5.0))
+                                    .bg(t.panel_bg)
+                                    .border_1()
+                                    .border_color(if col_open { t.accent } else { t.border })
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(4.0))
+                                    .text_size(t.fs_sm())
+                                    .text_color(t.text_1)
+                                    .cursor_pointer()
+                                    .hover(|s| s.border_color(t.border_strong))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _, window, cx| {
+                                            cx.stop_propagation();
+                                            let opening = this
+                                                .active_tab()
+                                                .and_then(|t| t.table_state.as_ref())
+                                                .and_then(|ts| ts.filter_dropdown)
+                                                != Some((idx, true));
+                                            if let Some(ts) = this
+                                                .active_tab_mut()
+                                                .and_then(|t| t.table_state.as_mut())
+                                            {
+                                                ts.filter_dropdown =
+                                                    opening.then_some((idx, true));
+                                            }
+                                            if opening {
+                                                this.columns_search_input.update(cx, |s, cx| {
+                                                    s.set_value("", window, cx)
+                                                });
+                                                this.columns_search_input
+                                                    .focus_handle(cx)
+                                                    .focus(window, cx);
+                                            }
+                                            cx.notify();
+                                        }),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .truncate()
+                                            .child(if current_col.is_empty() {
+                                                "选择列".to_string()
+                                            } else {
+                                                current_col.clone()
+                                            }),
+                                    )
+                                    .child(hgi("arrow-down", 11.0, t.text_3)),
+                            )
+                            .when(col_open, |d| {
+                                d.child(
+                                    deferred(
+                                        div()
+                                            .id(("fb-col-menu", idx))
+                                            .absolute()
+                                            .top(px(30.0))
+                                            .left_0()
+                                            .w(px(220.0))
+                                            .occlude()
+                                            .rounded(px(8.0))
+                                            .bg(t.panel_bg)
+                                            .border_1()
+                                            .border_color(t.border_strong)
+                                            .shadow_lg()
+                                            .flex()
+                                            .flex_col()
+                                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                                cx.stop_propagation();
+                                            })
+                                            .child(
+                                                div()
+                                                    .px(px(8.0))
+                                                    .py(px(5.0))
+                                                    .border_b_1()
+                                                    .border_color(t.border)
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap(px(5.0))
+                                                    .child(hgi("search", 12.0, t.text_3))
+                                                    .child(
+                                                        div().flex_1().min_w_0().child(
+                                                            Input::new(&self.columns_search_input)
+                                                                .appearance(false)
+                                                                .cleanable(true)
+                                                                .px_0()
+                                                                .py_0()
+                                                                .h(px(22.0))
+                                                                .text_size(t.fs_sm()),
+                                                        ),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id(("fb-col-scroll", idx))
+                                                    .max_h(px(220.0))
+                                                    .overflow_y_scrollbar()
+                                                    .p(px(4.0))
+                                                    .flex()
+                                                    .flex_col()
+                                                    .gap(px(2.0))
+                                                    .when(filtered_cols.is_empty(), |d| {
+                                                        d.child(
+                                                            div()
+                                                                .py(px(10.0))
+                                                                .text_center()
+                                                                .text_size(t.fs_xs())
+                                                                .text_color(t.text_3)
+                                                                .child("没有匹配的列"),
+                                                        )
+                                                    })
+                                                    .children(
+                                                        filtered_cols.into_iter().enumerate().map(
+                                                            |(ci, col_name)| {
+                                                                let active =
+                                                                    col_name == current_col;
+                                                                let picked = col_name.clone();
+                                                                div()
+                                                                    .id((
+                                                                        "fb-col-opt",
+                                                                        idx * 1000 + ci,
+                                                                    ))
+                                                                    .px(px(8.0))
+                                                                    .py(px(5.0))
+                                                                    .rounded(px(5.0))
+                                                                    .flex()
+                                                                    .items_center()
+                                                                    .justify_between()
+                                                                    .text_size(t.fs_sm())
+                                                                    .cursor_pointer()
+                                                                    .bg(if active {
+                                                                        t.accent_soft
+                                                                    } else {
+                                                                        gpui::transparent_black()
+                                                                    })
+                                                                    .text_color(if active {
+                                                                        t.accent
+                                                                    } else {
+                                                                        t.text_1
+                                                                    })
+                                                                    .hover(|s| s.bg(t.surface_2))
+                                                                    .on_mouse_down(
+                                                                        MouseButton::Left,
+                                                                        cx.listener(
+                                                                            move |this, _, _, cx| {
+                                                                                cx.stop_propagation(
+                                                                                );
+                                                                                if let Some(ts) = this
+                                                                                    .active_tab_mut(
+                                                                                    )
+                                                                                    .and_then(|t| {
+                                                                                        t.table_state
+                                                                                            .as_mut()
+                                                                                    })
+                                                                                {
+                                                                                    if let Some(c) =
+                                                                                        ts.filter_conditions
+                                                                                            .get_mut(idx)
+                                                                                    {
+                                                                                        c.column = picked.clone();
+                                                                                    }
+                                                                                    ts.filter_dropdown = None;
+                                                                                }
+                                                                                cx.notify();
+                                                                            },
+                                                                        ),
+                                                                    )
+                                                                    .child(
+                                                                        div()
+                                                                            .min_w_0()
+                                                                            .truncate()
+                                                                            .child(col_name),
+                                                                    )
+                                                                    .when(active, |d| {
+                                                                        d.child(
+                                                                            div()
+                                                                                .text_size(t.fs_xs())
+                                                                                .child("✓"),
+                                                                        )
+                                                                    })
+                                                            },
+                                                        ),
+                                                    ),
+                                            ),
+                                    )
+                                    .with_priority(20),
+                                )
+                            }),
+                    )
+                    // Operator dropdown
+                    .child(
+                        div()
+                            .relative()
+                            .w(px(110.0))
+                            .child(
+                                div()
+                                    .id(("fb-op-btn", idx))
+                                    .w_full()
+                                    .h(px(26.0))
+                                    .px(px(8.0))
+                                    .rounded(px(5.0))
+                                    .bg(t.panel_bg)
+                                    .border_1()
+                                    .border_color(if op_open { t.accent } else { t.border })
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(4.0))
+                                    .text_size(t.fs_sm())
+                                    .text_color(t.text_1)
+                                    .cursor_pointer()
+                                    .hover(|s| s.border_color(t.border_strong))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            if let Some(ts) = this
+                                                .active_tab_mut()
+                                                .and_then(|t| t.table_state.as_mut())
+                                            {
+                                                ts.filter_dropdown =
+                                                    if ts.filter_dropdown == Some((idx, false)) {
+                                                        None
+                                                    } else {
+                                                        Some((idx, false))
+                                                    };
+                                            }
+                                            cx.notify();
+                                        }),
+                                    )
+                                    .child(cond.op.label())
+                                    .child(hgi("arrow-down", 11.0, t.text_3)),
+                            )
+                            .when(op_open, |d| {
+                                d.child(
+                                    deferred(
+                                        div()
+                                            .id(("fb-op-menu", idx))
+                                            .absolute()
+                                            .top(px(30.0))
+                                            .left_0()
+                                            .w(px(136.0))
+                                            .occlude()
+                                            .rounded(px(8.0))
+                                            .bg(t.panel_bg)
+                                            .border_1()
+                                            .border_color(t.border_strong)
+                                            .shadow_lg()
+                                            .p(px(4.0))
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(2.0))
+                                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                                cx.stop_propagation();
+                                            })
+                                            .children(FilterOp::ALL.iter().enumerate().map(
+                                                |(oi, &op)| {
+                                                    let active = cond.op == op;
+                                                    div()
+                                                        .id(("fb-op-opt", idx * 100 + oi))
+                                                        .px(px(8.0))
+                                                        .py(px(5.0))
+                                                        .rounded(px(5.0))
+                                                        .flex()
+                                                        .items_center()
+                                                        .justify_between()
+                                                        .text_size(t.fs_sm())
+                                                        .cursor_pointer()
+                                                        .bg(if active {
+                                                            t.accent_soft
+                                                        } else {
+                                                            gpui::transparent_black()
+                                                        })
+                                                        .text_color(if active {
+                                                            t.accent
+                                                        } else {
+                                                            t.text_1
+                                                        })
+                                                        .hover(|s| s.bg(t.surface_2))
+                                                        .on_mouse_down(
+                                                            MouseButton::Left,
+                                                            cx.listener(move |this, _, _, cx| {
+                                                                cx.stop_propagation();
+                                                                if let Some(ts) = this
+                                                                    .active_tab_mut()
+                                                                    .and_then(|t| {
+                                                                        t.table_state.as_mut()
+                                                                    })
+                                                                {
+                                                                    if let Some(c) = ts
+                                                                        .filter_conditions
+                                                                        .get_mut(idx)
+                                                                    {
+                                                                        c.op = op;
+                                                                    }
+                                                                    ts.filter_dropdown = None;
+                                                                }
+                                                                cx.notify();
+                                                            }),
+                                                        )
+                                                        .child(op.label())
+                                                        .when(active, |d| {
+                                                            d.child(
+                                                                div()
+                                                                    .text_size(t.fs_xs())
+                                                                    .child("✓"),
+                                                            )
+                                                        })
+                                                },
+                                            )),
+                                    )
+                                    .with_priority(20),
+                                )
+                            }),
+                    )
+                    // Value input
+                    .when(needs_val, |row| {
+                        row.child(
+                            div()
+                                .flex_1()
+                                .h(px(26.0))
+                                .px(px(8.0))
+                                .rounded(px(5.0))
+                                .bg(t.panel_bg)
+                                .border_1()
+                                .border_color(t.border)
+                                .flex()
+                                .items_center()
+                                .child(
+                                    div().flex_1().min_w_0().child(
+                                        Input::new(&cond.value_input)
+                                            .appearance(false)
+                                            .cleanable(true)
+                                            .px_0()
+                                            .py_0()
+                                            .h(px(22.0))
+                                            .text_size(t.fs_sm()),
+                                    ),
+                                ),
+                        )
+                    })
+                    .when(!needs_val, |row| {
+                        row.child(
+                            div()
+                                .flex_1()
+                                .text_size(t.fs_xs())
+                                .text_color(t.text_3)
+                                .child("无需输入值"),
+                        )
+                    })
+                    // Remove row
+                    .child(
+                        div()
+                            .id(("fb-del", idx))
+                            .w(px(24.0))
+                            .h(px(24.0))
+                            .rounded(px(5.0))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .hover(|s| s.bg(t.red_soft))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if let Some(ts) =
+                                    this.active_tab_mut().and_then(|t| t.table_state.as_mut())
+                                {
+                                    if idx < ts.filter_conditions.len() {
+                                        ts.filter_conditions.remove(idx);
+                                    }
+                                    ts.filter_dropdown = None;
+                                }
+                                cx.notify();
+                            }))
+                            .child(hgi("cancel", 11.0, t.text_3)),
+                    )
+            }))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .id("fb-add-row")
+                                    .px(px(8.0))
+                                    .py(px(3.0))
+                                    .rounded(px(5.0))
+                                    .bg(t.panel_bg)
+                                    .border_1()
+                                    .border_color(t.border)
+                                    .text_size(t.fs_xs())
+                                    .text_color(t.text_1)
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(t.surface_2))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.add_filter_condition(window, cx);
+                                    }))
+                                    .child("+ 添加条件"),
+                            )
+                            .when(cond_count >= 2, |d| {
+                                d.child(
+                                    div()
+                                        .id("fb-logic-toggle")
+                                        .px(px(8.0))
+                                        .py(px(3.0))
+                                        .rounded(px(5.0))
+                                        .bg(t.panel_bg)
+                                        .border_1()
+                                        .border_color(t.border)
+                                        .text_size(t.fs_xs())
+                                        .text_color(t.text_2)
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(t.surface_2).text_color(t.text_1))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            if let Some(ts) = this
+                                                .active_tab_mut()
+                                                .and_then(|t| t.table_state.as_mut())
+                                            {
+                                                ts.filter_match_all = !ts.filter_match_all;
+                                            }
+                                            cx.notify();
+                                        }))
+                                        .child(if match_all {
+                                            "逻辑：AND（全部满足）"
+                                        } else {
+                                            "逻辑：OR（满足任一）"
+                                        }),
+                                )
+                            }),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .when(cond_count > 0, |d| {
+                                d.child(
+                                    div()
+                                        .id("fb-clear")
+                                        .px(px(8.0))
+                                        .py(px(3.0))
+                                        .rounded(px(5.0))
+                                        .bg(t.panel_bg)
+                                        .border_1()
+                                        .border_color(t.border)
+                                        .text_size(t.fs_xs())
+                                        .text_color(t.text_2)
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(t.surface_2).text_color(t.text_1))
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            if let Some(ts) = this
+                                                .active_tab_mut()
+                                                .and_then(|t| t.table_state.as_mut())
+                                            {
+                                                ts.filter_conditions.clear();
+                                                ts.filter_dropdown = None;
+                                            }
+                                            this.where_input
+                                                .update(cx, |s, cx| s.set_value("", window, cx));
+                                            this.apply_table_filter(String::new(), cx);
+                                        }))
+                                        .child("清空"),
+                                )
+                            })
+                            .child(
+                                div()
+                                    .id("fb-apply")
+                                    .px(px(10.0))
+                                    .py(px(3.0))
+                                    .rounded(px(5.0))
+                                    .bg(t.accent)
+                                    .text_size(t.fs_xs())
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .text_color(gpui::white())
+                                    .cursor_pointer()
+                                    .hover(|s| s.opacity(0.88))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.apply_filter_builder(window, cx);
+                                    }))
+                                    .child("应用条件"),
+                            ),
+                    ),
+            )
             .into_any_element()
     }
 
@@ -2630,4 +3320,141 @@ mod tests {
         assert_eq!(format_redis_ttl("125"), "2m 5s");
         assert_eq!(format_redis_ttl("3665"), "1h 1m");
     }
+
+    #[test]
+    fn builds_visual_filter_builder_where_clause_per_driver() {
+        let col = |name: &str, data_type: &str| ColumnDef {
+            name: name.into(),
+            data_type: data_type.into(),
+            is_pk: name == "id",
+            fk_table: None,
+            fk_column: None,
+            nullable: true,
+            default_expr: None,
+            comment: None,
+            enum_values: Vec::new(),
+        };
+        let cols = vec![
+            col("id", "bigint"),
+            col("email", "varchar(255)"),
+            col("status", "varchar(32)"),
+            col("deleted_at", "timestamp"),
+        ];
+        let specs = vec![
+            ("id".into(), FilterOp::Gte, "100".into()),
+            ("email".into(), FilterOp::Contains, "alice".into()),
+            ("status".into(), FilterOp::InList, "active, pending".into()),
+            ("deleted_at".into(), FilterOp::IsNull, String::new()),
+        ];
+
+        let pg = build_filter_builder_where(DbDriver::Postgres, &cols, &specs, true);
+        assert_eq!(
+            pg,
+            "\"id\" >= 100 AND CAST(\"email\" AS TEXT) ILIKE '%alice%' ESCAPE '\\' AND \"status\" IN ('active', 'pending') AND \"deleted_at\" IS NULL"
+        );
+
+        let my_or = build_filter_builder_where(
+            DbDriver::Mysql,
+            &cols,
+            &[
+                ("id".into(), FilterOp::Eq, "42".into()),
+                ("email".into(), FilterOp::StartsWith, "bob".into()),
+            ],
+            false,
+        );
+        assert_eq!(
+            my_or,
+            "`id` = 42 OR CAST(`email` AS CHAR) LIKE 'bob%'"
+        );
+    }
+}
+
+pub(crate) fn build_filter_builder_where(
+    driver: DbDriver,
+    columns: &[ColumnDef],
+    specs: &[(String, FilterOp, String)],
+    match_all: bool,
+) -> String {
+    let mut clauses = Vec::new();
+    for (col_name, op, raw_val) in specs {
+        let q_col = driver.quote_ident(col_name);
+        let col_type = columns
+            .iter()
+            .find(|c| c.name == *col_name)
+            .map(|c| c.data_type.as_str())
+            .unwrap_or("");
+        let is_num_col = is_numeric_type(col_type) || is_clickhouse_numeric_type(col_type);
+        let format_scalar = |v: &str| -> String {
+            let trimmed = v.trim();
+            if is_num_col && trimmed.parse::<f64>().is_ok_and(f64::is_finite) {
+                trimmed.to_string()
+            } else {
+                driver.sql_literal(&Some(trimmed.to_string()))
+            }
+        };
+
+        let val = raw_val.trim();
+        let clause = match op {
+            FilterOp::IsNull => format!("{q_col} IS NULL"),
+            FilterOp::IsNotNull => format!("{q_col} IS NOT NULL"),
+            FilterOp::Eq | FilterOp::Ne | FilterOp::Gt | FilterOp::Gte | FilterOp::Lt | FilterOp::Lte => {
+                if val.is_empty() {
+                    continue;
+                }
+                let sym = match op {
+                    FilterOp::Eq => "=",
+                    FilterOp::Ne => "!=",
+                    FilterOp::Gt => ">",
+                    FilterOp::Gte => ">=",
+                    FilterOp::Lt => "<",
+                    FilterOp::Lte => "<=",
+                    _ => unreachable!(),
+                };
+                format!("{q_col} {sym} {}", format_scalar(val))
+            }
+            FilterOp::Contains | FilterOp::StartsWith => {
+                if val.is_empty() {
+                    continue;
+                }
+                let escaped = val
+                    .replace('\\', "\\\\")
+                    .replace('\'', "''")
+                    .replace('%', "\\%")
+                    .replace('_', "\\_");
+                let pat = if matches!(op, FilterOp::Contains) {
+                    format!("'%{escaped}%'")
+                } else {
+                    format!("'{escaped}%'")
+                };
+                if driver.is_postgres() {
+                    format!("CAST({q_col} AS TEXT) ILIKE {pat} ESCAPE '\\'")
+                } else if driver == DbDriver::Clickhouse {
+                    let safe = val.replace('\\', "\\\\").replace('\'', "''");
+                    if matches!(op, FilterOp::Contains) {
+                        format!("positionCaseInsensitive(toString({q_col}), '{safe}') > 0")
+                    } else {
+                        format!("startsWith(toString({q_col}), '{safe}')")
+                    }
+                } else if driver.is_mysql_family() {
+                    format!("CAST({q_col} AS CHAR) LIKE {pat}")
+                } else {
+                    format!("CAST({q_col} AS TEXT) LIKE {pat} ESCAPE '\\'")
+                }
+            }
+            FilterOp::InList => {
+                let items: Vec<String> = val
+                    .split(',')
+                    .map(|s| s.trim())
+                    .filter(|s| !s.is_empty())
+                    .map(format_scalar)
+                    .collect();
+                if items.is_empty() {
+                    continue;
+                }
+                format!("{q_col} IN ({})", items.join(", "))
+            }
+        };
+        clauses.push(clause);
+    }
+    clauses.join(if match_all { " AND " } else { " OR " })
 }

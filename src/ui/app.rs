@@ -935,6 +935,11 @@ impl VeloDbApp {
                 .schema_diff_state
                 .as_ref()
                 .is_some_and(|st| st.search_input.focus_handle(cx).is_focused(window))
+            || self.active_tab().and_then(|t| t.table_state.as_ref()).is_some_and(|ts| {
+                ts.filter_conditions
+                    .iter()
+                    .any(|c| c.value_input.focus_handle(cx).is_focused(window))
+            })
             || self
                 .redis_browser
                 .ttl_input
@@ -1015,6 +1020,11 @@ impl VeloDbApp {
                 .schema_diff_state
                 .as_ref()
                 .is_some_and(|st| st.search_input.focus_handle(cx).is_focused(window))
+            || self.active_tab().and_then(|t| t.table_state.as_ref()).is_some_and(|ts| {
+                ts.filter_conditions
+                    .iter()
+                    .any(|c| c.value_input.focus_handle(cx).is_focused(window))
+            })
             || self
                 .redis_browser
                 .ttl_input
@@ -2233,6 +2243,10 @@ impl VeloDbApp {
                 elapsed_ms: 0.0,
                 applied_where_clause: where_clause.clone(),
                 where_clause,
+                filter_builder_open: false,
+                filter_match_all: true,
+                filter_conditions: Vec::new(),
+                filter_dropdown: None,
                 sort_col: None,
                 sort_asc: true,
                 limit: self.data.settings.default_limit.max(1),
@@ -4457,6 +4471,10 @@ impl VeloDbApp {
                 || self.data.db_dropdown_open
                 || self.data.schema_dropdown_open
                 || self.data.open_dropdown.is_some()
+                || self
+                    .active_tab()
+                    .and_then(|t| t.table_state.as_ref())
+                    .is_some_and(|ts| ts.filter_dropdown.is_some())
             {
                 self.data.ctx_menu.open = false;
                 self.data.sidebar_ctx_menu.open = false;
@@ -4464,6 +4482,9 @@ impl VeloDbApp {
                 self.data.db_dropdown_open = false;
                 self.data.schema_dropdown_open = false;
                 self.data.open_dropdown = None;
+                if let Some(ts) = self.active_tab_mut().and_then(|t| t.table_state.as_mut()) {
+                    ts.filter_dropdown = None;
+                }
                 cx.notify();
                 return;
             }
@@ -5321,6 +5342,12 @@ impl Render for VeloDbApp {
                     if this.data.open_dropdown.is_some() {
                         this.data.open_dropdown = None;
                         changed = true;
+                    }
+                    if let Some(ts) = this.active_tab_mut().and_then(|t| t.table_state.as_mut()) {
+                        if ts.filter_dropdown.is_some() {
+                            ts.filter_dropdown = None;
+                            changed = true;
+                        }
                     }
                     if changed {
                         cx.notify();

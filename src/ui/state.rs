@@ -426,6 +426,65 @@ impl Drop for TableRead {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FilterOp {
+    Eq,
+    Ne,
+    Gt,
+    Gte,
+    Lt,
+    Lte,
+    Contains,
+    StartsWith,
+    InList,
+    IsNull,
+    IsNotNull,
+}
+
+impl FilterOp {
+    pub const ALL: &'static [FilterOp] = &[
+        FilterOp::Eq,
+        FilterOp::Ne,
+        FilterOp::Gt,
+        FilterOp::Gte,
+        FilterOp::Lt,
+        FilterOp::Lte,
+        FilterOp::Contains,
+        FilterOp::StartsWith,
+        FilterOp::InList,
+        FilterOp::IsNull,
+        FilterOp::IsNotNull,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            FilterOp::Eq => "=",
+            FilterOp::Ne => "!=",
+            FilterOp::Gt => ">",
+            FilterOp::Gte => ">=",
+            FilterOp::Lt => "<",
+            FilterOp::Lte => "<=",
+            FilterOp::Contains => "包含",
+            FilterOp::StartsWith => "开头为",
+            FilterOp::InList => "IN (…)",
+            FilterOp::IsNull => "IS NULL",
+            FilterOp::IsNotNull => "IS NOT NULL",
+        }
+    }
+
+    pub fn needs_value(self) -> bool {
+        !matches!(self, FilterOp::IsNull | FilterOp::IsNotNull)
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct FilterCondition {
+    pub column: String,
+    pub op: FilterOp,
+    pub value_input: gpui::Entity<gpui_component::input::InputState>,
+    pub enabled: bool,
+}
+
 #[derive(Clone, Debug)]
 pub struct TableTabState {
     pub schema: String,
@@ -448,6 +507,10 @@ pub struct TableTabState {
     pub elapsed_ms: f64,
     pub where_clause: String,
     pub applied_where_clause: String,
+    pub filter_builder_open: bool,
+    pub filter_match_all: bool,
+    pub filter_conditions: Vec<FilterCondition>,
+    pub filter_dropdown: Option<(usize, bool)>,
     pub sort_col: Option<String>,
     pub sort_asc: bool,
     pub limit: usize,

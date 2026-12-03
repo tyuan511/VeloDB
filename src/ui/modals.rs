@@ -304,6 +304,13 @@ impl VeloDbApp {
         ));
         if self.data.is_connected && !self.active_driver().uses_json() {
             cmd_items.push((
+                "打开表关系 ER 图 (Schema Visualizer)".into(),
+                "关系图",
+                Box::new(|app, window, cx| {
+                    app.open_er_diagram_tab(window, cx);
+                }),
+            ));
+            cmd_items.push((
                 "整库 / 多表 SQL 备份导出 (.sql)…".into(),
                 "备份",
                 Box::new(|app, window, cx| {

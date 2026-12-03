@@ -28,6 +28,7 @@ actions!(
         CommandPalette,
         Refresh,
         Monitor,
+        ErDiagram,
         ToggleSidebar,
         ToggleInspector,
         NewWindow,
@@ -112,6 +113,7 @@ pub fn init(
             MenuItem::action("命令面板…", CommandPalette),
             MenuItem::action("刷新当前视图", Refresh),
             MenuItem::action("数据库监控", Monitor),
+            MenuItem::action("表关系 ER 图", ErDiagram),
             MenuItem::separator(),
             MenuItem::action("显示或隐藏侧栏", ToggleSidebar),
             MenuItem::action("显示或隐藏检视器", ToggleInspector),
@@ -174,6 +176,13 @@ impl VeloDbApp {
             .when(self.active_driver().supports_monitor(), |el| {
                 el.on_action(cx.listener(|this, _: &Monitor, _, cx| this.open_monitor_tab(cx)))
             })
+            .when(!self.active_driver().uses_json(), |el| {
+                el.on_action(
+                    cx.listener(|this, _: &ErDiagram, window, cx| {
+                        this.open_er_diagram_tab(window, cx)
+                    }),
+                )
+            })
             .on_action(cx.listener(|this, _: &ToggleSidebar, _, cx| this.toggle_sidebar(cx)))
             .when(tab.is_some(), |el| {
                 el.on_action(cx.listener(|this, _: &CloseTab, window, cx| {
@@ -182,12 +191,13 @@ impl VeloDbApp {
                 }))
             })
             .when(
-                matches!(kind, Some(TabKind::Table | TabKind::Monitor)),
+                matches!(kind, Some(TabKind::Table | TabKind::Monitor | TabKind::ErDiagram)),
                 |el| {
                     el.on_action(cx.listener(|this, _: &Refresh, _, cx| {
                         match this.active_tab().map(|tab| tab.kind) {
                             Some(TabKind::Table) => this.reload_active_table(cx),
                             Some(TabKind::Monitor) => this.refresh_monitor(cx),
+                            Some(TabKind::ErDiagram) => this.refresh_er_diagram(cx),
                             _ => {}
                         }
                     }))

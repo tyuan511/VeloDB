@@ -1756,6 +1756,7 @@ impl VeloDbApp {
                 let ico = match tab.kind {
                     TabKind::Table => "table",
                     TabKind::Monitor => "activity",
+                    TabKind::ErDiagram => "layers",
                     TabKind::Sql => "code",
                 };
                 let ico_color = if active { t.text_1 } else { t.text_2 };

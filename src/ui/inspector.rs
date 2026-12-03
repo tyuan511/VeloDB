@@ -295,7 +295,7 @@ impl VeloDbApp {
                     .get(ss.selected_col_idx?)
                     .map(String::as_str)
             }),
-            TabKind::Monitor => None,
+            TabKind::Monitor | TabKind::ErDiagram => None,
         }
         .unwrap_or("text")
     }
@@ -320,7 +320,7 @@ impl VeloDbApp {
                     let ss = tab.sql_state.as_ref()?;
                     (ss.selected_row?, ss.selected_col_idx?)
                 }
-                TabKind::Monitor => return None,
+                TabKind::Monitor | TabKind::ErDiagram => return None,
             };
             tab.cell_value(row, column)
         });

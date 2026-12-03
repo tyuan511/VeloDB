@@ -12,6 +12,7 @@ pub enum TabKind {
     Table,
     Sql,
     Monitor,
+    ErDiagram,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -374,6 +375,55 @@ pub struct RedisBrowserState {
     pub value_editor: Option<gpui::Entity<gpui_component::input::EditorState>>,
 }
 
+#[derive(Clone, Debug)]
+pub struct ErNode {
+    pub schema: String,
+    pub table: String,
+    pub columns: Vec<ColumnDef>,
+    pub x: f32,
+    pub y: f32,
+}
+
+#[derive(Clone, Debug)]
+pub struct ErEdge {
+    pub from_idx: usize,
+    pub from_col: String,
+    pub from_col_idx: usize,
+    pub to_idx: usize,
+    pub to_col: String,
+    pub to_col_idx: usize,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum ErDragMode {
+    Pan { orig_pan_x: f32, orig_pan_y: f32 },
+    Node { node_idx: usize, orig_x: f32, orig_y: f32 },
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct ErDragState {
+    pub start_mouse_x: f32,
+    pub start_mouse_y: f32,
+    pub mode: ErDragMode,
+}
+
+pub struct ErDiagramState {
+    pub nodes: Vec<ErNode>,
+    pub edges: Vec<ErEdge>,
+    pub search_input: gpui::Entity<gpui_component::input::InputState>,
+    pub selected_node: Option<usize>,
+    pub only_related: bool,
+    pub pan_x: f32,
+    pub pan_y: f32,
+    pub zoom: f32,
+    pub drag: Option<ErDragState>,
+    pub loading: bool,
+    pub loaded_count: usize,
+    pub total_count: usize,
+    pub error: Option<String>,
+    pub req_id: u64,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DbDumpMode {
     Export,
@@ -632,7 +682,7 @@ impl TabItem {
         let rows = match self.kind {
             TabKind::Table => &self.table_state.as_ref()?.rows,
             TabKind::Sql => &self.sql_state.as_ref()?.active_result()?.rows,
-            TabKind::Monitor => return None,
+            TabKind::Monitor | TabKind::ErDiagram => return None,
         };
         rows.get(row)?.get(column)?.as_deref()
     }

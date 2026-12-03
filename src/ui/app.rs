@@ -186,6 +186,7 @@ pub struct VeloDbApp {
     pub(super) schema_diff_state: Option<super::state::SchemaDiffState>,
     pub(super) global_search_state: Option<super::state::GlobalSearchState>,
     pub(super) db_dump_state: Option<super::state::DbDumpState>,
+    pub(super) er_diagram_state: Option<super::state::ErDiagramState>,
     pub(super) redis_browser: super::state::RedisBrowserState,
     pub(super) export_task: Option<tokio::task::AbortHandle>,
     pub(super) recent_drivers: crate::config::recent_drivers::RecentDrivers,
@@ -734,6 +735,7 @@ impl VeloDbApp {
             schema_diff_state: None,
             global_search_state: None,
             db_dump_state: None,
+            er_diagram_state: None,
             redis_browser: super::state::RedisBrowserState {
                 tree_mode: true,
                 string_pretty_json: true,
@@ -941,6 +943,10 @@ impl VeloDbApp {
                 .db_dump_state
                 .as_ref()
                 .is_some_and(|st| st.table_search_input.focus_handle(cx).is_focused(window))
+            || self
+                .er_diagram_state
+                .as_ref()
+                .is_some_and(|st| st.search_input.focus_handle(cx).is_focused(window))
             || self.active_tab().and_then(|t| t.table_state.as_ref()).is_some_and(|ts| {
                 ts.filter_conditions
                     .iter()
@@ -1030,6 +1036,10 @@ impl VeloDbApp {
                 .db_dump_state
                 .as_ref()
                 .is_some_and(|st| st.table_search_input.focus_handle(cx).is_focused(window))
+            || self
+                .er_diagram_state
+                .as_ref()
+                .is_some_and(|st| st.search_input.focus_handle(cx).is_focused(window))
             || self.active_tab().and_then(|t| t.table_state.as_ref()).is_some_and(|ts| {
                 ts.filter_conditions
                     .iter()
@@ -1920,6 +1930,11 @@ impl VeloDbApp {
                     .is_some_and(|tab| tab.kind == TabKind::Monitor)
                 {
                     app.refresh_monitor(cx);
+                } else if app
+                    .active_tab()
+                    .is_some_and(|tab| tab.kind == TabKind::ErDiagram)
+                {
+                    app.refresh_er_diagram(cx);
                 }
                 let win_title = if app.data.current_db.is_empty() {
                     format!("VeloDB — {}", cfg_name_for_title)
@@ -2041,6 +2056,7 @@ impl VeloDbApp {
         self.data.staged_changes.clear();
         self.data.active_modal = ActiveModal::None;
         self.data.monitor_metrics = None;
+        self.er_diagram_state = None;
         self.data.current_db.clear();
         self.data.databases.clear();
         self.data.current_schema.clear();
@@ -4725,6 +4741,7 @@ impl VeloDbApp {
                                         .when(!self.active_driver().uses_json(), |d2| {
                                             let gs_tip_theme = *t;
                                             let sd_tip_theme = *t;
+                                            let er_tip_theme = *t;
                                             d2.child(
                                                 div()
                                                     .id("global-search-titlebar-btn")
@@ -4791,6 +4808,39 @@ impl VeloDbApp {
                                                         );
                                                     }))
                                                     .child(hgi("columns", 15.0, t.text_2)),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id("er-diagram-titlebar-btn")
+                                                    .h(px(28.0))
+                                                    .w(px(28.0))
+                                                    .rounded(px(6.0))
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .cursor_pointer()
+                                                    .hover(|s| s.bg(t.surface_2))
+                                                    .tooltip_show_delay(SIDEBAR_TOOLTIP_DELAY)
+                                                    .tooltip(move |window, cx| {
+                                                        build_sidebar_tooltip(
+                                                            "表关系 ER 图 (Schema Visualizer)"
+                                                                .to_string(),
+                                                            er_tip_theme,
+                                                            window,
+                                                            cx,
+                                                        )
+                                                    })
+                                                    .on_mouse_down(
+                                                        MouseButton::Left,
+                                                        |_, window, _| {
+                                                            window.prevent_default();
+                                                        },
+                                                    )
+                                                    .on_click(cx.listener(|this, _, window, cx| {
+                                                        cx.stop_propagation();
+                                                        this.open_er_diagram_tab(window, cx);
+                                                    }))
+                                                    .child(hgi("layers", 15.0, t.text_2)),
                                             )
                                         })
                                         .child({
@@ -5180,6 +5230,7 @@ impl Render for VeloDbApp {
                 Some(TabKind::Table) => self.render_table_view(&t, cx),
                 Some(TabKind::Sql) => self.render_sql_workbench(&t, cx),
                 Some(TabKind::Monitor) => self.render_monitor_view(&t, cx),
+                Some(TabKind::ErDiagram) => self.render_er_diagram_view(&t, cx),
                 None if matches!(
                     self.active_driver(),
                     DbDriver::Redis | DbDriver::Valkey
@@ -5365,6 +5416,9 @@ impl Render for VeloDbApp {
                 }),
             )
             .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, window, cx| {
+                if this.handle_er_mouse_move(ev, cx) {
+                    return;
+                }
                 if this.data.sidebar_resizing {
                     let new_w = f32::from(ev.position.x).clamp(180.0, 520.0);
                     if (new_w - this.data.settings.sidebar_width).abs() > 0.5 {
@@ -5445,6 +5499,7 @@ impl Render for VeloDbApp {
                         this.data.col_resizing = None;
                         changed = true;
                     }
+                    this.clear_er_drag();
                     if persist {
                         save_settings(&this.data.settings);
                     }
@@ -5477,6 +5532,7 @@ impl Render for VeloDbApp {
                         this.data.col_resizing = None;
                         changed = true;
                     }
+                    this.clear_er_drag();
                     if persist {
                         save_settings(&this.data.settings);
                     }

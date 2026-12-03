@@ -1045,8 +1045,24 @@ impl DatabaseAdapter for PostgresAdapter {
             ),
         );
         let (rows, has_more) = page?;
-        let total_estimate = estimate.ok().flatten()
-            .map(|r| r.get::<_, i64>(0)).unwrap_or(rows.len() as i64);
+        let where_empty = query
+            .where_clause
+            .as_deref()
+            .unwrap_or("")
+            .trim()
+            .is_empty();
+        let total_estimate = if !has_more {
+            (query.offset + rows.len()) as i64
+        } else if where_empty {
+            estimate
+                .ok()
+                .flatten()
+                .map(|r| r.get::<_, i64>(0))
+                .filter(|&n| n > 0)
+                .unwrap_or(0)
+        } else {
+            0
+        };
 
         Ok(TablePage {
             rows,

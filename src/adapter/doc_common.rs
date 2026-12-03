@@ -142,7 +142,11 @@ pub(crate) fn build_doc_page(
 ) -> TablePage {
     let has_more = docs.len() > limit;
     docs.truncate(limit);
-    let total_estimate = (offset + docs.len() + usize::from(has_more)) as i64;
+    let total_estimate = if has_more {
+        0
+    } else {
+        (offset + docs.len()) as i64
+    };
     let rows = docs.into_iter().map(|d| vec![Some(d)]).collect();
     TablePage {
         rows,

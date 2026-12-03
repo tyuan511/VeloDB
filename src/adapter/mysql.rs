@@ -772,19 +772,28 @@ impl DatabaseAdapter for MySqlAdapter {
             .await
             .map_err(|e| AdapterError::Query(e.to_string()))?;
 
-        let est: Option<Row> = conn
-            .exec_first(
-                "SELECT COALESCE(TABLE_ROWS, 0) FROM information_schema.TABLES \
-                 WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ?",
-                (&query.schema, &query.table),
-            )
-            .await
-            .ok()
-            .flatten();
-        let total_estimate = est
-            .map(|r| row_i64(&r, 0))
-            .unwrap_or(rows.len() as i64)
-            .max(rows.len() as i64);
+        let where_empty = query
+            .where_clause
+            .as_deref()
+            .unwrap_or("")
+            .trim()
+            .is_empty();
+        let total_estimate = if !has_more {
+            (query.offset + rows.len()) as i64
+        } else if where_empty {
+            let est: Option<Row> = conn
+                .exec_first(
+                    "SELECT COALESCE(TABLE_ROWS, 0) FROM information_schema.TABLES \
+                     WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ?",
+                    (&query.schema, &query.table),
+                )
+                .await
+                .ok()
+                .flatten();
+            est.map(|r| row_i64(&r, 0)).filter(|&n| n > 0).unwrap_or(0)
+        } else {
+            0
+        };
 
         let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
         Ok(TablePage {

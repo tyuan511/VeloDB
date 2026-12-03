@@ -445,7 +445,11 @@ impl DatabaseAdapter for RedisAdapter {
             .await?;
         let has_more = entries.len() > query.limit;
         entries.truncate(query.limit);
-        let total_estimate = (query.offset + entries.len() + usize::from(has_more)) as i64;
+        let total_estimate = if has_more {
+            0
+        } else {
+            (query.offset + entries.len()) as i64
+        };
         let rows = entries
             .into_iter()
             .map(|(k, ty, preview, ttl)| vec![Some(k), Some(ty), Some(preview), Some(ttl.to_string())])

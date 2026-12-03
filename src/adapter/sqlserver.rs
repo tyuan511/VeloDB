@@ -377,7 +377,39 @@ impl DatabaseAdapter for SqlServerAdapter {
         let mut rows: Vec<Vec<Option<String>>> = raw_rows.into_iter().map(row_to_cells).collect();
         let has_more = rows.len() > query.limit;
         rows.truncate(query.limit);
-        let total_estimate = (query.offset + rows.len() + usize::from(has_more)) as i64;
+        let where_empty = query
+            .where_clause
+            .as_deref()
+            .unwrap_or("")
+            .trim()
+            .is_empty();
+        let total_estimate = if !has_more {
+            (query.offset + rows.len()) as i64
+        } else if where_empty {
+            match client
+                .query(
+                    "SELECT CAST(COALESCE(SUM(p.rows), 0) AS BIGINT) \
+                     FROM sys.partitions p \
+                     JOIN sys.tables t ON p.object_id = t.object_id \
+                     JOIN sys.schemas s ON t.schema_id = s.schema_id \
+                     WHERE s.name = @P1 AND t.name = @P2 AND p.index_id IN (0, 1)",
+                    &[&schema, &query.table],
+                )
+                .await
+            {
+                Ok(stream) => stream
+                    .into_row()
+                    .await
+                    .ok()
+                    .flatten()
+                    .and_then(|r| r.get::<i64, _>(0))
+                    .filter(|&n| n > 0)
+                    .unwrap_or(0),
+                Err(_) => 0,
+            }
+        } else {
+            0
+        };
         Ok(TablePage {
             rows,
             has_more,

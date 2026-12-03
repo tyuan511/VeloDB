@@ -405,7 +405,35 @@ impl DatabaseAdapter for ClickHouseAdapter {
         let (_, _, mut rows) = self.query_json(&sql, Some(db), true).await?;
         let has_more = rows.len() > query.limit;
         rows.truncate(query.limit);
-        let total_estimate = (query.offset + rows.len() + usize::from(has_more)) as i64;
+        let where_empty = query
+            .where_clause
+            .as_deref()
+            .unwrap_or("")
+            .trim()
+            .is_empty();
+        let total_estimate = if !has_more {
+            (query.offset + rows.len()) as i64
+        } else if where_empty {
+            let est_sql = format!(
+                "SELECT total_rows FROM system.tables WHERE database = '{}' AND name = '{}'",
+                escape_ch_str(db),
+                escape_ch_str(&query.table)
+            );
+            self.query_json(&est_sql, Some(db), true)
+                .await
+                .ok()
+                .and_then(|(_, _, est_rows)| {
+                    est_rows
+                        .into_iter()
+                        .next()
+                        .and_then(|mut r| r.pop().flatten())
+                        .and_then(|s| s.parse::<i64>().ok())
+                })
+                .filter(|&n| n > 0)
+                .unwrap_or(0)
+        } else {
+            0
+        };
         Ok(TablePage {
             rows,
             has_more,

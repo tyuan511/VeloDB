@@ -2069,7 +2069,15 @@ impl VeloDbApp {
         } else if ts.load_error().is_some() {
             if ts.rows.is_empty() { "查询失败" } else { "查询失败 · 保留上次结果" }.to_string()
         } else if ts.checked_rows.is_empty() {
-            format!("显示 {} 行 · {:.1} ms", ts.rows.len(), ts.elapsed_ms)
+            format_loaded_row_summary(
+                ts.rows.len(),
+                ts.page,
+                ts.limit,
+                ts.has_next_page,
+                !ts.applied_where_clause.trim().is_empty(),
+                ts.total_estimate,
+                ts.elapsed_ms,
+            )
         } else {
             format!(
                 "已选 {} 行 / 共 {} 行",
@@ -3245,6 +3253,43 @@ impl VeloDbApp {
     }
 }
 
+fn format_loaded_row_summary(
+    rows_len: usize,
+    page: usize,
+    limit: usize,
+    has_next_page: bool,
+    has_where: bool,
+    total_estimate: i64,
+    elapsed_ms: f64,
+) -> String {
+    let seen_total = page.saturating_mul(limit).saturating_add(rows_len);
+    if !has_next_page {
+        if page == 0 {
+            format!(
+                "共 {} 行 · {:.1} ms",
+                format_thousands(seen_total as i64),
+                elapsed_ms
+            )
+        } else {
+            format!(
+                "显示 {} 行 / 共 {} 行 · {:.1} ms",
+                rows_len,
+                format_thousands(seen_total as i64),
+                elapsed_ms
+            )
+        }
+    } else if !has_where && total_estimate > seen_total as i64 {
+        format!(
+            "显示 {} 行 / 约 {} 行 · {:.1} ms",
+            rows_len,
+            format_thousands(total_estimate),
+            elapsed_ms
+        )
+    } else {
+        format!("显示 {} 行 · {:.1} ms", rows_len, elapsed_ms)
+    }
+}
+
 fn format_thousands(n: i64) -> String {
     let s = n.abs().to_string();
     let mut out = String::new();
@@ -3468,6 +3513,39 @@ mod tests {
         assert_eq!(
             my_or,
             "`id` = 42 OR CAST(`email` AS CHAR) LIKE 'bob%'"
+        );
+    }
+
+    #[test]
+    fn formats_loaded_row_summary_with_exact_or_estimated_total() {
+        // Single page (exact total)
+        assert_eq!(
+            format_loaded_row_summary(42, 0, 100, false, false, 42, 3.2),
+            "共 42 行 · 3.2 ms"
+        );
+        // Last page after paging (exact total)
+        assert_eq!(
+            format_loaded_row_summary(42, 1, 100, false, false, 142, 4.1),
+            "显示 42 行 / 共 142 行 · 4.1 ms"
+        );
+        // Multi-page without filter and valid estimate
+        assert_eq!(
+            format_loaded_row_summary(100, 0, 100, true, false, 150_000, 5.0),
+            "显示 100 行 / 约 150,000 行 · 5.0 ms"
+        );
+        // Multi-page with filter hides unfiltered table estimate
+        assert_eq!(
+            format_loaded_row_summary(100, 0, 100, true, true, 150_000, 5.0),
+            "显示 100 行 · 5.0 ms"
+        );
+        // Multi-page with missing or stale estimate <= seen_total
+        assert_eq!(
+            format_loaded_row_summary(100, 0, 100, true, false, 0, 5.0),
+            "显示 100 行 · 5.0 ms"
+        );
+        assert_eq!(
+            format_loaded_row_summary(100, 0, 100, true, false, 100, 5.0),
+            "显示 100 行 · 5.0 ms"
         );
     }
 }

@@ -397,6 +397,7 @@ impl DatabaseAdapter for MongoAdapter {
     ) -> AdapterResult<TablePage> {
         let start = Instant::now();
         let where_map = parse_where_json(query.where_clause.as_deref())?;
+        let where_empty = where_map.is_empty();
         if query.sort_col.as_deref() == Some("document") {
             return Err(AdapterError::Query(
                 "请在 JSON 查询中指定具体排序字段".into(),
@@ -414,17 +415,42 @@ impl DatabaseAdapter for MongoAdapter {
             .await?;
         let is_single_doc_col = columns.is_empty()
             || (columns.len() == 1 && columns[0].name == "document");
+        let has_more = docs.len() > query.limit;
+        let est_total = if has_more && where_empty {
+            if let Ok(client) = self.get_client().await {
+                let coll = client
+                    .database(self.active_db_name())
+                    .collection::<Document>(&query.table);
+                coll.estimated_document_count()
+                    .await
+                    .ok()
+                    .and_then(|n| i64::try_from(n).ok())
+                    .filter(|&n| n > 0)
+                    .unwrap_or(0)
+            } else {
+                0
+            }
+        } else {
+            0
+        };
         if is_single_doc_col {
-            return Ok(build_doc_page(
+            let mut page = build_doc_page(
                 docs,
                 query.limit,
                 query.offset,
                 start.elapsed().as_secs_f64() * 1000.0,
-            ));
+            );
+            if has_more {
+                page.total_estimate = est_total;
+            }
+            return Ok(page);
         }
-        let has_more = docs.len() > query.limit;
         docs.truncate(query.limit);
-        let total_estimate = (query.offset + docs.len() + usize::from(has_more)) as i64;
+        let total_estimate = if !has_more {
+            (query.offset + docs.len()) as i64
+        } else {
+            est_total
+        };
         let rows = project_mongo_docs(&docs, columns.iter().map(|c| c.name.as_str()));
         Ok(TablePage {
             rows,

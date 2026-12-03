@@ -383,12 +383,13 @@ impl DatabaseAdapter for SqliteAdapter {
             let mut rows = read_rows(&mut db.prepare(&sql)?)?;
             let has_more = rows.len() > q.limit;
             rows.truncate(q.limit);
-            let total_estimate =
-                if has_more && q.where_clause.as_deref().unwrap_or("").trim().is_empty() {
-                    db.query_row(&format!("SELECT count(*) FROM {fq}"), [], |r| r.get(0))?
-                } else {
-                    (q.offset + rows.len() + usize::from(has_more)) as i64
-                };
+            let total_estimate = if !has_more {
+                (q.offset + rows.len()) as i64
+            } else if q.where_clause.as_deref().unwrap_or("").trim().is_empty() {
+                db.query_row(&format!("SELECT count(*) FROM {fq}"), [], |r| r.get(0))?
+            } else {
+                0
+            };
             Ok(TablePage {
                 rows,
                 has_more,

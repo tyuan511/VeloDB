@@ -668,7 +668,10 @@ pub struct ServerMetrics {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExportFormat {
     Csv,
+    Tsv,
     Json,
+    Ndjson,
+    Markdown,
     SqlInsert,
 }
 

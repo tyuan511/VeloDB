@@ -288,6 +288,19 @@ pub fn export_rows_for_driver(
             }
             out.join("\n")
         }
+        ExportFormat::Tsv => {
+            let clean = |s: &str| s.replace('\t', " ").replace('\r', "").replace('\n', " ");
+            let mut out = Vec::with_capacity(rows.len() + 1);
+            out.push(columns.iter().map(|c| clean(c)).collect::<Vec<_>>().join("\t"));
+            for r in rows {
+                let line: Vec<String> = r
+                    .iter()
+                    .map(|cell| cell.as_deref().map(clean).unwrap_or_default())
+                    .collect();
+                out.push(line.join("\t"));
+            }
+            out.join("\n")
+        }
         ExportFormat::Json => {
             let json_rows: Vec<serde_json::Value> = rows
                 .iter()
@@ -305,6 +318,47 @@ pub fn export_rows_for_driver(
                 })
                 .collect();
             serde_json::to_string_pretty(&json_rows).unwrap_or_else(|_| "[]".to_string())
+        }
+        ExportFormat::Ndjson => rows
+            .iter()
+            .map(|r| {
+                let mut map = serde_json::Map::new();
+                for (idx, col) in columns.iter().enumerate() {
+                    let jv = match r.get(idx).and_then(|v| v.as_ref()) {
+                        None => serde_json::Value::Null,
+                        Some(s) => serde_json::Value::String(s.clone()),
+                    };
+                    map.insert(col.clone(), jv);
+                }
+                serde_json::to_string(&serde_json::Value::Object(map))
+                    .unwrap_or_else(|_| "{}".to_string())
+            })
+            .collect::<Vec<_>>()
+            .join("\n"),
+        ExportFormat::Markdown => {
+            if columns.is_empty() {
+                return String::new();
+            }
+            let esc = |s: &str| s.replace('|', "\\|").replace('\r', "").replace('\n', "<br>");
+            let mut out = Vec::with_capacity(rows.len() + 2);
+            out.push(format!(
+                "| {} |",
+                columns.iter().map(|c| esc(c)).collect::<Vec<_>>().join(" | ")
+            ));
+            out.push(format!("| {} |", vec!["---"; columns.len()].join(" | ")));
+            for r in rows {
+                let line = (0..columns.len())
+                    .map(|idx| {
+                        r.get(idx)
+                            .and_then(|v| v.as_deref())
+                            .map(esc)
+                            .unwrap_or_else(|| "NULL".to_string())
+                    })
+                    .collect::<Vec<_>>()
+                    .join(" | ");
+                out.push(format!("| {line} |"));
+            }
+            out.join("\n")
         }
         ExportFormat::SqlInsert => {
             let fq = if schema.trim().is_empty() {
@@ -1534,6 +1588,13 @@ mod tests {
             sql,
             "INSERT INTO \"public\".\"users\" (\"id\", \"email\") VALUES ('1', 'a@b.com');"
         );
+        let tsv = export_rows(&cols, &rows, "public", "users", ExportFormat::Tsv);
+        assert_eq!(tsv, "id\temail\n1\ta@b.com");
+        let md = export_rows(&cols, &rows, "public", "users", ExportFormat::Markdown);
+        assert_eq!(md, "| id | email |\n| --- | --- |\n| 1 | a@b.com |");
+        let ndjson = export_rows(&cols, &rows, "public", "users", ExportFormat::Ndjson);
+        let parsed: serde_json::Value = serde_json::from_str(&ndjson).unwrap();
+        assert_eq!(parsed["email"], "a@b.com");
 
         assert!(is_read_only_sql("SELECT * FROM public.users"));
         assert!(is_read_only_sql("EXPLAIN ANALYZE SELECT 1"));

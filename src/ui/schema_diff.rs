@@ -315,19 +315,51 @@ pub(super) fn compute_schema_diff(
 
     for idx in source.indexes.iter().filter(|i| !is_pk_index(&i.name)) {
         let key = idx.name.to_ascii_lowercase();
-        if !dst_idx.contains_key(&key) {
-            let uniq = if idx.is_unique { "UNIQUE " } else { "" };
-            let q_idx = driver.quote_ident(&idx.name);
-            items.push(SchemaDiffItem {
-                kind: SchemaDiffKind::Added,
-                category: "索引",
-                name: idx.name.clone(),
-                detail: format!("{uniq}({})", idx.columns),
-            });
-            sql_lines.push(format!(
-                "CREATE {uniq}INDEX {q_idx} ON {q_tbl} ({});",
-                idx.columns
-            ));
+        let uniq = if idx.is_unique { "UNIQUE " } else { "" };
+        let q_idx = driver.quote_ident(&idx.name);
+        match dst_idx.get(&key) {
+            None => {
+                items.push(SchemaDiffItem {
+                    kind: SchemaDiffKind::Added,
+                    category: "索引",
+                    name: idx.name.clone(),
+                    detail: format!("{uniq}({})", idx.columns),
+                });
+                sql_lines.push(format!(
+                    "CREATE {uniq}INDEX {q_idx} ON {q_tbl} ({});",
+                    idx.columns
+                ));
+            }
+            Some(dst) => {
+                let norm_cols = |s: &str| {
+                    s.split(',')
+                        .map(|c| c.trim().trim_matches('"').trim_matches('`').to_ascii_lowercase())
+                        .collect::<Vec<_>>()
+                        .join(",")
+                };
+                if idx.is_unique != dst.is_unique || norm_cols(&idx.columns) != norm_cols(&dst.columns)
+                {
+                    let dst_uniq = if dst.is_unique { "UNIQUE " } else { "" };
+                    items.push(SchemaDiffItem {
+                        kind: SchemaDiffKind::Changed,
+                        category: "索引",
+                        name: idx.name.clone(),
+                        detail: format!(
+                            "{dst_uniq}({}) → {uniq}({})",
+                            dst.columns, idx.columns
+                        ),
+                    });
+                    if driver.is_mysql_family() {
+                        sql_lines.push(format!("DROP INDEX {q_idx} ON {q_tbl};"));
+                    } else {
+                        sql_lines.push(format!("DROP INDEX {q_idx};"));
+                    }
+                    sql_lines.push(format!(
+                        "CREATE {uniq}INDEX {q_idx} ON {q_tbl} ({});",
+                        idx.columns
+                    ));
+                }
+            }
         }
     }
     for idx in target.indexes.iter().filter(|i| !is_pk_index(&i.name)) {
@@ -1688,5 +1720,17 @@ mod tests {
             .any(|i| i.kind == SchemaDiffKind::Added && i.name == "idx_users_email"));
         assert!(sql.contains("ADD COLUMN \"nickname\""));
         assert!(sql.contains("CREATE INDEX \"idx_users_email\""));
+
+        // Same-name index whose uniqueness/columns changed should emit DROP + CREATE
+        prod.execute_sql("CREATE UNIQUE INDEX idx_users_email ON users (email)", false)
+            .await
+            .unwrap();
+        let dst_st2 = prod.get_table_structure("main", "users").await.unwrap();
+        let (items2, sql2) = compute_schema_diff(&src_st, &dst_st2, DbDriver::Sqlite);
+        assert!(items2
+            .iter()
+            .any(|i| i.kind == SchemaDiffKind::Changed && i.name == "idx_users_email"));
+        assert!(sql2.contains("DROP INDEX \"idx_users_email\";"));
+        assert!(sql2.contains("CREATE INDEX \"idx_users_email\""));
     }
 }

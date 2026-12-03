@@ -148,6 +148,7 @@ pub enum ExportScope {
 pub struct ExportModalState {
     pub target: ExportTarget,
     pub scope: ExportScope,
+    pub only_visible_cols: bool,
     pub busy: bool,
     pub status: Option<String>,
 }
@@ -157,6 +158,7 @@ impl Default for ExportModalState {
         Self {
             target: ExportTarget::Table,
             scope: ExportScope::CurrentRows,
+            only_visible_cols: false,
             busy: false,
             status: None,
         }
@@ -916,6 +918,9 @@ pub struct AppData {
     pub inspector_is_null: bool,
 
     pub monitor_metrics: Option<ServerMetrics>,
+    pub monitor_refresh_secs: Option<u64>,
+    pub monitor_hide_idle: bool,
+    pub monitor_armed_terminate_pid: Option<i32>,
     pub settings: AppSettings,
     pub settings_cat: SettingsCategory,
     pub sync_config: SyncConfig,

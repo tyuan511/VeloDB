@@ -199,6 +199,7 @@ pub struct VeloDbApp {
     pub(super) sidebar_scroll: gpui::UniformListScrollHandle,
     pub(super) pending_connection: Option<ConnectionLoad>,
     toast_timer: Option<gpui::Task<()>>,
+    monitor_timer: Option<gpui::Task<()>>,
     pub(super) session_generation: u64,
     pub rt: TokioHandle,
     pub focus_handle: FocusHandle,
@@ -766,6 +767,9 @@ impl VeloDbApp {
             inspector_soft_wrap: true,
             inspector_is_null: false,
             monitor_metrics: None,
+            monitor_refresh_secs: None,
+            monitor_hide_idle: false,
+            monitor_armed_terminate_pid: None,
             settings,
             settings_cat: SettingsCategory::General,
             sync_status_msg: sync_config.last_sync_status.clone(),
@@ -825,6 +829,7 @@ impl VeloDbApp {
             pending_connection: None,
             mcp_page,
             toast_timer: None,
+            monitor_timer: None,
             session_generation: 0,
             focus_handle: cx.focus_handle(),
             data,
@@ -2335,6 +2340,9 @@ impl VeloDbApp {
         self.data.staged_changes.clear();
         self.data.active_modal = ActiveModal::None;
         self.data.monitor_metrics = None;
+        self.data.monitor_refresh_secs = None;
+        self.data.monitor_armed_terminate_pid = None;
+        self.monitor_timer = None;
         self.er_diagram_state = None;
         self.data.current_db.clear();
         self.data.databases.clear();
@@ -2954,6 +2962,40 @@ impl VeloDbApp {
         self.sync_inputs_for_active_tab(window, cx);
         cx.notify();
         id
+    }
+
+    pub fn set_monitor_refresh_interval(&mut self, secs: Option<u64>, cx: &mut Context<Self>) {
+        self.data.monitor_refresh_secs = secs;
+        self.monitor_timer = None;
+        if let Some(interval) = secs {
+            let session = self.session_generation;
+            self.monitor_timer = Some(cx.spawn(async move |this, cx| loop {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_secs(interval))
+                    .await;
+                let keep_going = this
+                    .update(cx, |app, cx| {
+                        if app.session_generation != session
+                            || !app.data.is_connected
+                            || app.data.monitor_refresh_secs != Some(interval)
+                        {
+                            return false;
+                        }
+                        if app.active_tab().is_some_and(|t| t.kind == TabKind::Monitor) {
+                            app.refresh_monitor(cx);
+                        }
+                        true
+                    })
+                    .unwrap_or(false);
+                if !keep_going {
+                    break;
+                }
+            }));
+            self.show_toast(format!("已开启每 {interval} 秒自动刷新监控"), cx);
+        } else {
+            self.show_toast("已切换为手动刷新监控", cx);
+        }
+        cx.notify();
     }
 
     pub fn open_monitor_tab(&mut self, cx: &mut Context<Self>) {

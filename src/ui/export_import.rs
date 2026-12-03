@@ -306,6 +306,25 @@ async fn write_rows_chunk<W: tokio::io::AsyncWrite + Unpin>(
                 *written_so_far += 1;
             }
         }
+        ExportFormat::Tsv => {
+            let clean = |s: &str| s.replace('\t', " ").replace('\r', "").replace('\n', " ");
+            for r in rows {
+                let line = r
+                    .iter()
+                    .map(|cell| cell.as_deref().map(clean).unwrap_or_default())
+                    .collect::<Vec<_>>()
+                    .join("\t");
+                writer
+                    .write_all(b"\n")
+                    .await
+                    .map_err(|e| format!("写入文件失败：{e}"))?;
+                writer
+                    .write_all(line.as_bytes())
+                    .await
+                    .map_err(|e| format!("写入文件失败：{e}"))?;
+                *written_so_far += 1;
+            }
+        }
         ExportFormat::Json => {
             for r in rows {
                 let mut map = serde_json::Map::new();
@@ -326,6 +345,51 @@ async fn write_rows_chunk<W: tokio::io::AsyncWrite + Unpin>(
                     .unwrap_or_else(|_| "{}".to_string());
                 writer
                     .write_all(encoded.as_bytes())
+                    .await
+                    .map_err(|e| format!("写入文件失败：{e}"))?;
+                *written_so_far += 1;
+            }
+        }
+        ExportFormat::Ndjson => {
+            for r in rows {
+                let mut map = serde_json::Map::new();
+                for (idx, col) in columns.iter().enumerate() {
+                    let jv = match r.get(idx).and_then(|v| v.as_ref()) {
+                        None => serde_json::Value::Null,
+                        Some(s) => serde_json::Value::String(s.clone()),
+                    };
+                    map.insert(col.clone(), jv);
+                }
+                if *written_so_far > 0 {
+                    writer
+                        .write_all(b"\n")
+                        .await
+                        .map_err(|e| format!("写入文件失败：{e}"))?;
+                }
+                let encoded = serde_json::to_string(&serde_json::Value::Object(map))
+                    .unwrap_or_else(|_| "{}".to_string());
+                writer
+                    .write_all(encoded.as_bytes())
+                    .await
+                    .map_err(|e| format!("写入文件失败：{e}"))?;
+                *written_so_far += 1;
+            }
+        }
+        ExportFormat::Markdown => {
+            let esc = |s: &str| s.replace('|', "\\|").replace('\r', "").replace('\n', "<br>");
+            for r in rows {
+                let line = (0..columns.len())
+                    .map(|idx| {
+                        r.get(idx)
+                            .and_then(|v| v.as_deref())
+                            .map(esc)
+                            .unwrap_or_else(|| "NULL".to_string())
+                    })
+                    .collect::<Vec<_>>()
+                    .join(" | ");
+                let row_str = format!("\n| {line} |");
+                writer
+                    .write_all(row_str.as_bytes())
                     .await
                     .map_err(|e| format!("写入文件失败：{e}"))?;
                 *written_so_far += 1;
@@ -374,6 +438,7 @@ async fn stream_export_to_file(
     table: &str,
     fmt: ExportFormat,
     full_query: Option<(Arc<dyn DatabaseAdapter>, TableDataQuery, Vec<ColumnDef>)>,
+    col_projection: Option<Vec<usize>>,
     snapshot_rows: Vec<Vec<Option<String>>>,
 ) -> Result<usize, String> {
     use tokio::io::AsyncWriteExt;
@@ -395,13 +460,33 @@ async fn stream_export_to_file(
                 .await
                 .map_err(|e| format!("写入文件失败：{e}"))?;
         }
+        ExportFormat::Tsv => {
+            let clean = |s: &str| s.replace('\t', " ").replace('\r', "").replace('\n', " ");
+            let header = columns.iter().map(|c| clean(c)).collect::<Vec<_>>().join("\t");
+            writer
+                .write_all(header.as_bytes())
+                .await
+                .map_err(|e| format!("写入文件失败：{e}"))?;
+        }
+        ExportFormat::Markdown => {
+            let esc = |s: &str| s.replace('|', "\\|").replace('\r', "").replace('\n', "<br>");
+            let header = format!(
+                "| {} |\n| {} |",
+                columns.iter().map(|c| esc(c)).collect::<Vec<_>>().join(" | "),
+                vec!["---"; columns.len()].join(" | ")
+            );
+            writer
+                .write_all(header.as_bytes())
+                .await
+                .map_err(|e| format!("写入文件失败：{e}"))?;
+        }
         ExportFormat::Json => {
             writer
                 .write_all(b"[\n")
                 .await
                 .map_err(|e| format!("写入文件失败：{e}"))?;
         }
-        ExportFormat::SqlInsert => {}
+        ExportFormat::Ndjson | ExportFormat::SqlInsert => {}
     }
 
     if let Some((adapter, mut query, col_defs)) = full_query {
@@ -414,11 +499,22 @@ async fn stream_export_to_file(
                 .map_err(|e| e.to_string())?;
             let fetched = page.rows.len();
             if fetched > 0 {
+                let projected: Vec<Vec<Option<String>>>;
+                let chunk_rows: &[Vec<Option<String>>] = if let Some(ref idxs) = col_projection {
+                    projected = page
+                        .rows
+                        .iter()
+                        .map(|r| idxs.iter().map(|&i| r.get(i).cloned().unwrap_or(None)).collect())
+                        .collect();
+                    &projected
+                } else {
+                    &page.rows
+                };
                 write_rows_chunk(
                     &mut writer,
                     driver,
                     columns,
-                    &page.rows,
+                    chunk_rows,
                     schema,
                     table,
                     fmt,
@@ -481,16 +577,25 @@ async fn fetch_all_table_rows(
 fn export_extension(fmt: ExportFormat) -> &'static str {
     match fmt {
         ExportFormat::Csv => "csv",
+        ExportFormat::Tsv => "tsv",
         ExportFormat::Json => "json",
+        ExportFormat::Ndjson => "jsonl",
+        ExportFormat::Markdown => "md",
         ExportFormat::SqlInsert => "sql",
     }
 }
 
 impl VeloDbApp {
     pub fn open_export_modal(&mut self, target: ExportTarget, cx: &mut Context<Self>) {
+        let has_hidden = target == ExportTarget::Table
+            && self
+                .active_tab()
+                .and_then(|t| t.table_state.as_ref())
+                .is_some_and(|ts| !ts.hidden_cols.is_empty());
         self.data.export_state = ExportModalState {
             target,
             scope: ExportScope::CurrentRows,
+            only_visible_cols: has_hidden,
             busy: false,
             status: None,
         };
@@ -504,12 +609,41 @@ impl VeloDbApp {
         cx.notify();
     }
 
+    fn export_visible_col_indices(&self) -> Option<Vec<usize>> {
+        if self.data.export_state.target != ExportTarget::Table
+            || !self.data.export_state.only_visible_cols
+        {
+            return None;
+        }
+        let ts = self.active_tab().and_then(|tab| tab.table_state.as_ref())?;
+        if ts.hidden_cols.is_empty() {
+            return None;
+        }
+        let idxs: Vec<usize> = ts
+            .columns
+            .iter()
+            .enumerate()
+            .filter_map(|(i, c)| (!ts.hidden_cols.contains(&c.name)).then_some(i))
+            .collect();
+        (!idxs.is_empty()).then_some(idxs)
+    }
+
     fn export_snapshot_data(&self) -> Option<(Vec<String>, Vec<Vec<Option<String>>>, String, String)> {
         match self.data.export_state.target {
             ExportTarget::Table => {
                 let ts = self.active_tab().and_then(|tab| tab.table_state.as_ref())?;
-                let cols: Vec<String> = ts.columns.iter().map(|c| c.name.clone()).collect();
-                Some((cols, ts.rows.clone(), ts.schema.clone(), ts.table.clone()))
+                if let Some(idxs) = self.export_visible_col_indices() {
+                    let cols = idxs.iter().map(|&i| ts.columns[i].name.clone()).collect();
+                    let rows = ts
+                        .rows
+                        .iter()
+                        .map(|r| idxs.iter().map(|&i| r.get(i).cloned().unwrap_or(None)).collect())
+                        .collect();
+                    Some((cols, rows, ts.schema.clone(), ts.table.clone()))
+                } else {
+                    let cols: Vec<String> = ts.columns.iter().map(|c| c.name.clone()).collect();
+                    Some((cols, ts.rows.clone(), ts.schema.clone(), ts.table.clone()))
+                }
             }
             ExportTarget::SqlResult => {
                 let res = self
@@ -554,6 +688,7 @@ impl VeloDbApp {
                 offset: 0,
             };
             let col_defs = ts.columns.to_vec();
+            let col_proj = self.export_visible_col_indices();
             self.data.export_state.busy = true;
             self.data.export_state.status = Some("正在拉取全量表数据…".into());
             cx.notify();
@@ -572,9 +707,17 @@ impl VeloDbApp {
                     app.data.export_state.status = None;
                     match fetched {
                         Ok(Ok(all_rows)) => {
-                            let count = all_rows.len();
+                            let final_rows: Vec<Vec<Option<String>>> = if let Some(ref idxs) = col_proj {
+                                all_rows
+                                    .iter()
+                                    .map(|r| idxs.iter().map(|&i| r.get(i).cloned().unwrap_or(None)).collect())
+                                    .collect()
+                            } else {
+                                all_rows
+                            };
+                            let count = final_rows.len();
                             let text = export_rows_for_driver(
-                                driver, &cols, &all_rows, &schema, &table, fmt,
+                                driver, &cols, &final_rows, &schema, &table, fmt,
                             );
                             cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
                             app.data.active_modal = ActiveModal::None;
@@ -651,6 +794,7 @@ impl VeloDbApp {
             None
         };
 
+        let col_projection = self.export_visible_col_indices();
         let picker = cx.prompt_for_new_path(&start_dir, Some(&suggested));
         let rt = self.rt.clone();
         let session = self.session_generation;
@@ -668,6 +812,7 @@ impl VeloDbApp {
                     &table,
                     fmt,
                     full_query,
+                    col_projection,
                     rows,
                 )
                 .await
@@ -1293,7 +1438,10 @@ impl VeloDbApp {
                             .border_1()
                             .border_color(t.border)
                             .child(fmt_btn("exp-csv", "CSV", ExportFormat::Csv))
+                            .child(fmt_btn("exp-tsv", "TSV", ExportFormat::Tsv))
                             .child(fmt_btn("exp-json", "JSON", ExportFormat::Json))
+                            .child(fmt_btn("exp-ndjson", "JSONL", ExportFormat::Ndjson))
+                            .child(fmt_btn("exp-md", "Markdown", ExportFormat::Markdown))
                             .child(fmt_btn("exp-sql", "SQL INSERT", ExportFormat::SqlInsert)),
                     )
                     .when(is_table, |d| {
@@ -1317,6 +1465,31 @@ impl VeloDbApp {
                                 )),
                         )
                     }),
+            )
+            .when(
+                is_table
+                    && self
+                        .active_tab()
+                        .and_then(|tab| tab.table_state.as_ref())
+                        .is_some_and(|ts| !ts.hidden_cols.is_empty()),
+                |d| {
+                    let only_vis = self.data.export_state.only_visible_cols;
+                    let hidden_cnt = self
+                        .active_tab()
+                        .and_then(|tab| tab.table_state.as_ref())
+                        .map(|ts| ts.hidden_cols.len())
+                        .unwrap_or(0);
+                    d.child(checkbox_control(
+                        "exp-only-visible-cols",
+                        format!("仅导出当前显示的列（已隐藏 {hidden_cnt} 列）"),
+                        only_vis,
+                        t,
+                        cx.listener(|this, checked: &bool, _, cx| {
+                            this.data.export_state.only_visible_cols = *checked;
+                            cx.notify();
+                        }),
+                    ))
+                },
             )
             .child(
                 div()

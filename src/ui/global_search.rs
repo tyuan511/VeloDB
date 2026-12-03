@@ -60,6 +60,8 @@ pub(super) fn build_table_search_sql(
                 format!("toString({q_col}) = {sql_lit}")
             } else if driver.is_mysql_family() {
                 format!("CAST({q_col} AS CHAR) = {sql_lit}")
+            } else if driver == DbDriver::Sqlserver {
+                format!("CAST({q_col} AS NVARCHAR(MAX)) = {sql_lit}")
             } else {
                 format!("CAST({q_col} AS TEXT) = {sql_lit}")
             }
@@ -70,6 +72,8 @@ pub(super) fn build_table_search_sql(
             format!("positionCaseInsensitive(toString({q_col}), '{safe_kw}') > 0")
         } else if driver.is_mysql_family() {
             format!("CAST({q_col} AS CHAR) LIKE {pattern}")
+        } else if driver == DbDriver::Sqlserver {
+            format!("CAST({q_col} AS NVARCHAR(MAX)) LIKE {pattern} ESCAPE '\\'")
         } else {
             format!("CAST({q_col} AS TEXT) LIKE {pattern} ESCAPE '\\'")
         };
@@ -78,10 +82,17 @@ pub(super) fn build_table_search_sql(
     if predicates.is_empty() {
         return None;
     }
-    Some(format!(
-        "SELECT * FROM {q_tbl} WHERE {} LIMIT {limit}",
-        predicates.join(" OR ")
-    ))
+    if driver == DbDriver::Sqlserver {
+        Some(format!(
+            "SELECT TOP ({limit}) * FROM {q_tbl} WHERE {}",
+            predicates.join(" OR ")
+        ))
+    } else {
+        Some(format!(
+            "SELECT * FROM {q_tbl} WHERE {} LIMIT {limit}",
+            predicates.join(" OR ")
+        ))
+    }
 }
 
 fn cell_matches_keyword(val: &str, _kw: &str, kw_lower: &str, exact: bool) -> bool {
@@ -762,6 +773,19 @@ mod tests {
         )
         .unwrap();
         assert!(pg_exact.contains("CAST(\"order_no\" AS TEXT) = 'ORD-1'"));
+        let mssql = build_table_search_sql(
+            DbDriver::Sqlserver,
+            "dbo",
+            "orders",
+            &cols,
+            "ORD-1",
+            5,
+            false,
+        )
+        .unwrap();
+        assert!(mssql.starts_with("SELECT TOP (5) * FROM [dbo].[orders] WHERE "));
+        assert!(mssql.contains("CAST([order_no] AS NVARCHAR(MAX)) LIKE '%ORD-1%'"));
+        assert!(!mssql.contains("LIMIT"));
         assert!(cell_matches_keyword("ORD-1", "ORD-1", "ord-1", true));
         assert!(cell_matches_keyword("ord-1", "ORD-1", "ord-1", true));
         assert!(!cell_matches_keyword("ORD-10", "ORD-1", "ord-1", true));

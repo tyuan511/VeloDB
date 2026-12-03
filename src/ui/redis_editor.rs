@@ -1605,21 +1605,20 @@ impl VeloDbApp {
                 )
                 .when(!is_ro, |d| {
                     d.child(
-                        div()
-                            .id("rd-empty-new-key")
-                            .px(px(12.0))
-                            .py(px(6.0))
-                            .rounded(px(7.0))
-                            .bg(t.accent_soft)
-                            .border_1()
-                            .border_color(with_alpha(t.accent, 0.35))
-                            .text_size(t.fs_sm())
-                            .text_color(t.accent)
-                            .cursor_pointer()
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.open_redis_new_key_modal(window, cx);
-                            }))
-                            .child("+ 新增 Redis 键"),
+                        redis_detail_btn(
+                            "rd-empty-new-key",
+                            "+ 新增 Redis 键",
+                            t.control_h(),
+                            px(6.0),
+                            t.fs_sm(),
+                            RedisBtnTone::Accent,
+                            true,
+                            t,
+                        )
+                        .px(px(12.0))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.open_redis_new_key_modal(window, cx);
+                        })),
                     )
                 })
                 .into_any_element();
@@ -1644,6 +1643,7 @@ impl VeloDbApp {
         let ty_reload = key_type.clone();
         let ttl_reload = rb.selected_ttl.clone();
         let key_del = key_owned.clone();
+        let compact_h = (t.control_h() - px(4.0)).max(px(24.0));
 
         let header = div()
             .px(px(14.0))
@@ -1689,78 +1689,69 @@ impl VeloDbApp {
                                     .font_weight(gpui::FontWeight::SEMIBOLD)
                                     .text_color(t.text_1)
                                     .child(key_owned.clone()),
-                            )
-                            .child(
-                                div()
-                                    .id("rd-copy-key-name")
-                                    .px(px(6.0))
-                                    .py(px(2.0))
-                                    .rounded(px(4.0))
-                                    .bg(t.surface_2)
-                                    .text_size(t.fs_xs())
-                                    .text_color(t.text_2)
-                                    .cursor_pointer()
-                                    .hover(|s| s.bg(t.surface_3).text_color(t.text_1))
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        cx.write_to_clipboard(gpui::ClipboardItem::new_string(
-                                            key_copy.clone(),
-                                        ));
-                                        this.show_toast("已复制键名", cx);
-                                    }))
-                                    .child("复制"),
                             ),
                     )
                     .child(
                         div()
+                            .flex_shrink_0()
                             .flex()
                             .items_center()
                             .gap(px(6.0))
                             .child(
-                                div()
-                                    .id("rd-detail-reload")
-                                    .h(t.control_h())
-                                    .px(px(8.0))
-                                    .rounded(px(6.0))
-                                    .bg(t.surface_2)
-                                    .border_1()
-                                    .border_color(t.border)
-                                    .text_size(t.fs_sm())
-                                    .text_color(t.text_2)
-                                    .flex()
-                                    .items_center()
-                                    .cursor_pointer()
-                                    .hover(|s| s.bg(t.surface_3).text_color(t.text_1))
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.select_redis_key(
-                                            key_reload.clone(),
-                                            ty_reload.clone(),
-                                            ttl_reload.clone(),
-                                            window,
-                                            cx,
-                                        );
-                                    }))
-                                    .child("刷新"),
+                                redis_detail_btn(
+                                    "rd-copy-key-name",
+                                    "复制",
+                                    t.control_h(),
+                                    px(6.0),
+                                    t.fs_sm(),
+                                    RedisBtnTone::Neutral,
+                                    true,
+                                    t,
+                                )
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(
+                                        key_copy.clone(),
+                                    ));
+                                    this.show_toast("已复制键名", cx);
+                                })),
+                            )
+                            .child(
+                                redis_detail_btn(
+                                    "rd-detail-reload",
+                                    "刷新",
+                                    t.control_h(),
+                                    px(6.0),
+                                    t.fs_sm(),
+                                    RedisBtnTone::Neutral,
+                                    true,
+                                    t,
+                                )
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.select_redis_key(
+                                        key_reload.clone(),
+                                        ty_reload.clone(),
+                                        ttl_reload.clone(),
+                                        window,
+                                        cx,
+                                    );
+                                })),
                             )
                             .when(!is_ro, |d| {
                                 d.child(
-                                    div()
-                                        .id("rd-detail-delete")
-                                        .h(t.control_h())
-                                        .px(px(8.0))
-                                        .rounded(px(6.0))
-                                        .bg(t.red_soft)
-                                        .border_1()
-                                        .border_color(with_alpha(t.red, 0.3))
-                                        .text_size(t.fs_sm())
-                                        .text_color(t.red)
-                                        .flex()
-                                        .items_center()
-                                        .cursor_pointer()
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.redis_browser.selected_key = None;
-                                            this.delete_redis_key(key_del.clone(), cx);
-                                        }))
-                                        .child("删除键"),
+                                    redis_detail_btn(
+                                        "rd-detail-delete",
+                                        "删除键",
+                                        t.control_h(),
+                                        px(6.0),
+                                        t.fs_sm(),
+                                        RedisBtnTone::Danger,
+                                        true,
+                                        t,
+                                    )
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.redis_browser.selected_key = None;
+                                        this.delete_redis_key(key_del.clone(), cx);
+                                    })),
                                 )
                             }),
                     ),
@@ -1782,7 +1773,7 @@ impl VeloDbApp {
                                 d.child(
                                     div()
                                         .w(px(90.0))
-                                        .h(px(24.0))
+                                        .h(compact_h)
                                         .px(px(7.0))
                                         .rounded(px(5.0))
                                         .bg(t.panel_bg)
@@ -1825,114 +1816,105 @@ impl VeloDbApp {
                     )
                     .child(
                         div()
+                            .flex_shrink_0()
                             .flex()
                             .items_center()
                             .gap(px(6.0))
                             .when(is_string, |d| {
                                 d.child(
-                                    div()
-                                        .id("rd-toggle-json-pretty")
-                                        .px(px(8.0))
-                                        .py(px(3.0))
-                                        .rounded(px(5.0))
-                                        .bg(if rb.string_pretty_json {
-                                            t.purple_soft
-                                        } else {
-                                            t.surface_2
-                                        })
-                                        .text_size(t.fs_xs())
-                                        .text_color(if rb.string_pretty_json {
-                                            t.purple
-                                        } else {
-                                            t.text_2
-                                        })
-                                        .cursor_pointer()
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            this.redis_browser.string_pretty_json =
-                                                !this.redis_browser.string_pretty_json;
-                                            if let Some(ed) =
-                                                this.redis_browser.value_editor.clone()
-                                            {
-                                                let raw = this.redis_browser.raw_value.clone();
-                                                let next = if this.redis_browser.string_pretty_json
-                                                {
-                                                    serde_json::from_str::<Value>(&raw)
-                                                        .ok()
-                                                        .and_then(|v| {
-                                                            serde_json::to_string_pretty(&v).ok()
-                                                        })
-                                                        .unwrap_or(raw)
-                                                } else {
-                                                    raw
-                                                };
-                                                ed.update(cx, |e, cx| {
-                                                    e.set_value(next, window, cx)
-                                                });
-                                                sync_json_editor(&ed, false, cx);
-                                            }
-                                            cx.notify();
-                                        }))
-                                        .child(if rb.string_pretty_json {
+                                    redis_detail_btn(
+                                        "rd-toggle-json-pretty",
+                                        if rb.string_pretty_json {
                                             "JSON 美化"
                                         } else {
                                             "原始文本"
-                                        }),
+                                        },
+                                        compact_h,
+                                        px(5.0),
+                                        t.fs_sm(),
+                                        if rb.string_pretty_json {
+                                            RedisBtnTone::Purple
+                                        } else {
+                                            RedisBtnTone::Neutral
+                                        },
+                                        true,
+                                        t,
+                                    )
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.redis_browser.string_pretty_json =
+                                            !this.redis_browser.string_pretty_json;
+                                        if let Some(ed) =
+                                            this.redis_browser.value_editor.clone()
+                                        {
+                                            let raw = this.redis_browser.raw_value.clone();
+                                            let next = if this.redis_browser.string_pretty_json
+                                            {
+                                                serde_json::from_str::<Value>(&raw)
+                                                    .ok()
+                                                    .and_then(|v| {
+                                                        serde_json::to_string_pretty(&v).ok()
+                                                    })
+                                                    .unwrap_or(raw)
+                                            } else {
+                                                raw
+                                            };
+                                            ed.update(cx, |e, cx| {
+                                                e.set_value(next, window, cx)
+                                            });
+                                            sync_json_editor(&ed, false, cx);
+                                        }
+                                        cx.notify();
+                                    })),
                                 )
                             })
                             .when(!is_string, |d| {
                                 d.child(
-                                    div()
-                                        .id("rd-toggle-edit-mode")
-                                        .px(px(8.0))
-                                        .py(px(3.0))
-                                        .rounded(px(5.0))
-                                        .bg(if rb.edit_mode {
-                                            t.accent_soft
-                                        } else {
-                                            t.surface_2
-                                        })
-                                        .text_size(t.fs_xs())
-                                        .text_color(if rb.edit_mode {
-                                            t.accent
-                                        } else {
-                                            t.text_2
-                                        })
-                                        .cursor_pointer()
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.redis_browser.edit_mode =
-                                                !this.redis_browser.edit_mode;
-                                            cx.notify();
-                                        }))
-                                        .child(if rb.edit_mode {
+                                    redis_detail_btn(
+                                        "rd-toggle-edit-mode",
+                                        if rb.edit_mode {
                                             "切换表格视图"
                                         } else {
                                             "编辑 JSON"
-                                        }),
+                                        },
+                                        compact_h,
+                                        px(5.0),
+                                        t.fs_sm(),
+                                        if rb.edit_mode {
+                                            RedisBtnTone::Accent
+                                        } else {
+                                            RedisBtnTone::Neutral
+                                        },
+                                        true,
+                                        t,
+                                    )
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.redis_browser.edit_mode =
+                                            !this.redis_browser.edit_mode;
+                                        cx.notify();
+                                    })),
                                 )
                             })
                             .when(!is_ro && (is_string || rb.edit_mode), |d| {
                                 d.child(
-                                    div()
-                                        .id("rd-detail-save")
-                                        .px(px(10.0))
-                                        .py(px(4.0))
-                                        .rounded(px(5.0))
-                                        .bg(t.accent)
-                                        .text_color(gpui::white())
-                                        .text_size(t.fs_xs())
-                                        .font_weight(gpui::FontWeight::MEDIUM)
-                                        .when(!can_save, |b| b.opacity(0.45).cursor_default())
-                                        .when(can_save, |b| b.cursor_pointer())
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            if can_save {
-                                                this.save_redis_browser_detail(cx);
-                                            }
-                                        }))
-                                        .child(if rb.saving_detail {
+                                    redis_detail_btn(
+                                        "rd-detail-save",
+                                        if rb.saving_detail {
                                             "保存中…"
                                         } else {
                                             "保存修改"
-                                        }),
+                                        },
+                                        compact_h,
+                                        px(5.0),
+                                        t.fs_sm(),
+                                        RedisBtnTone::Primary,
+                                        can_save,
+                                        t,
+                                    )
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        if can_save {
+                                            this.save_redis_browser_detail(cx);
+                                        }
+                                    })),
                                 )
                             }),
                     ),
@@ -2011,6 +1993,101 @@ impl VeloDbApp {
             .child(body)
             .into_any_element()
     }
+}
+
+#[derive(Clone, Copy)]
+enum RedisBtnTone {
+    Neutral,
+    Accent,
+    Purple,
+    Primary,
+    Danger,
+}
+
+/// Shared pill button builder for the Redis detail pane so action buttons keep
+/// uniform height, border, padding, and alignment across rows.
+#[allow(clippy::too_many_arguments)]
+fn redis_detail_btn(
+    id: &'static str,
+    label: &'static str,
+    height: gpui::Pixels,
+    radius: gpui::Pixels,
+    font_size: gpui::Pixels,
+    tone: RedisBtnTone,
+    enabled: bool,
+    t: &VeloTheme,
+) -> gpui::Stateful<gpui::Div> {
+    let (bg, border, text, hover_bg, hover_border, hover_text) = match tone {
+        RedisBtnTone::Neutral => (
+            t.surface_2,
+            t.border,
+            t.text_2,
+            t.surface_3,
+            t.border_strong,
+            t.text_1,
+        ),
+        RedisBtnTone::Accent => (
+            t.accent_soft,
+            with_alpha(t.accent, 0.35),
+            t.accent,
+            with_alpha(t.accent, 0.18),
+            with_alpha(t.accent, 0.45),
+            t.accent,
+        ),
+        RedisBtnTone::Purple => (
+            t.purple_soft,
+            with_alpha(t.purple, 0.35),
+            t.purple,
+            with_alpha(t.purple, 0.18),
+            with_alpha(t.purple, 0.45),
+            t.purple,
+        ),
+        RedisBtnTone::Primary => (
+            t.accent,
+            t.accent,
+            gpui::white(),
+            with_alpha(t.accent, 0.88),
+            t.accent,
+            gpui::white(),
+        ),
+        RedisBtnTone::Danger => (
+            t.red_soft,
+            with_alpha(t.red, 0.3),
+            t.red,
+            with_alpha(t.red, 0.16),
+            with_alpha(t.red, 0.45),
+            t.red,
+        ),
+    };
+
+    let mut d = div()
+        .id(id)
+        .flex_shrink_0()
+        .h(height)
+        .px(px(10.0))
+        .rounded(radius)
+        .bg(bg)
+        .border_1()
+        .border_color(border)
+        .text_size(font_size)
+        .text_color(text)
+        .flex()
+        .items_center()
+        .justify_center();
+
+    if matches!(tone, RedisBtnTone::Primary) {
+        d = d.font_weight(gpui::FontWeight::MEDIUM);
+    }
+
+    d.when(!enabled, |b| b.opacity(0.45).cursor_default())
+        .when(enabled, |b| {
+            b.cursor_pointer().hover(move |s| {
+                s.bg(hover_bg)
+                    .border_color(hover_border)
+                    .text_color(hover_text)
+            })
+        })
+        .child(label)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

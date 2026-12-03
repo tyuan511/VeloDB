@@ -2324,6 +2324,15 @@ impl VeloDbApp {
                                 app.connect_with_config(cfg_connect.clone(), cx);
                             });
                         }))
+                        .item(PopupMenuItem::new("在新窗口连接").on_click({
+                            let app_nw = app.clone();
+                            let cfg_nw = cfg.clone();
+                            move |_, _, cx| {
+                                let _ = app_nw.update(cx, |app, cx| {
+                                    app.open_new_window(Some(cfg_nw.clone()), cx);
+                                });
+                            }
+                        }))
                         .item(
                             PopupMenuItem::new(if is_pinned {
                                 "取消星标置顶"
@@ -2414,6 +2423,15 @@ impl VeloDbApp {
                             let _ = app_connect.update(cx, |app, cx| {
                                 app.connect_with_config(cfg_connect.clone(), cx);
                             });
+                        }))
+                        .item(PopupMenuItem::new("在新窗口连接").on_click({
+                            let app_nw = app.clone();
+                            let cfg_nw = cfg.clone();
+                            move |_, _, cx| {
+                                let _ = app_nw.update(cx, |app, cx| {
+                                    app.open_new_window(Some(cfg_nw.clone()), cx);
+                                });
+                            }
                         }))
                         .item(PopupMenuItem::new("保存连接…").on_click(move |_, window, cx| {
                             let _ = app_save.update(cx, |app, cx| {
@@ -3018,6 +3036,23 @@ impl VeloDbApp {
                                 app.connect_with_config(cfg, cx);
                             }
                         });
+                    }))
+                    .item(PopupMenuItem::new("在新窗口连接").on_click({
+                        let app_nw = app.clone();
+                        let id_nw = conn_id.clone();
+                        move |_, _, cx| {
+                            let _ = app_nw.update(cx, |app, cx| {
+                                if let Some(cfg) = app
+                                    .data
+                                    .connections
+                                    .iter()
+                                    .find(|c| c.id == id_nw)
+                                    .cloned()
+                                {
+                                    app.open_new_window(Some(cfg), cx);
+                                }
+                            });
+                        }
                     }))
                     .item(
                         PopupMenuItem::new(if is_pinned {

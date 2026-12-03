@@ -28,6 +28,7 @@ actions!(
         Monitor,
         ToggleSidebar,
         ToggleInspector,
+        NewWindow,
         ShowMainWindow,
         Minimize,
         FullScreen,
@@ -36,19 +37,25 @@ actions!(
     ]
 );
 
-pub fn init(cx: &mut App, show_main_window: impl Fn(&mut App) + 'static) {
+pub fn init(
+    cx: &mut App,
+    show_main_window: impl Fn(&mut App) + 'static,
+    new_window: impl Fn(&mut App) + 'static,
+) {
     cx.on_action(|_: &Hide, cx| cx.hide())
         .on_action(|_: &HideOthers, cx| cx.hide_other_apps())
         .on_action(|_: &ShowAll, cx| cx.unhide_other_apps())
         .on_action(|_: &Quit, cx| cx.quit())
-        .on_action(move |_: &ShowMainWindow, cx| show_main_window(cx));
+        .on_action(move |_: &ShowMainWindow, cx| show_main_window(cx))
+        .on_action(move |_: &NewWindow, cx| new_window(cx));
 
     cx.bind_keys([
         KeyBinding::new("cmd-,", Preferences, None),
         KeyBinding::new("cmd-h", Hide, None),
         KeyBinding::new("cmd-alt-h", HideOthers, None),
         KeyBinding::new("cmd-q", Quit, None),
-        KeyBinding::new("cmd-n", NewConnection, None),
+        KeyBinding::new("cmd-n", NewWindow, None),
+        KeyBinding::new("cmd-shift-n", NewConnection, None),
         KeyBinding::new("cmd-t", NewQuery, None),
         KeyBinding::new("cmd-enter", RunQuery, None),
         KeyBinding::new("cmd-k", CommandPalette, None),
@@ -104,6 +111,7 @@ pub fn init(cx: &mut App, show_main_window: impl Fn(&mut App) + 'static) {
             MenuItem::action("显示或隐藏检视器", ToggleInspector),
         ]),
         Menu::new("窗口").items([
+            MenuItem::action("新建窗口", NewWindow),
             MenuItem::action("显示主窗口", ShowMainWindow),
             MenuItem::action("最小化", Minimize),
             MenuItem::action("切换全屏", FullScreen),

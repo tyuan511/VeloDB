@@ -273,10 +273,17 @@ impl VeloDbApp {
             }),
         ));
         cmd_items.push((
-            "新建数据库连接...".into(),
+            "新建数据库连接…".into(),
             "连接",
             Box::new(|app, window, cx| {
                 app.open_new_connection_modal(window, cx);
+            }),
+        ));
+        cmd_items.push((
+            "新建独立工作窗口 (⌘N)".into(),
+            "窗口",
+            Box::new(|app, _, cx| {
+                app.open_new_window(None, cx);
             }),
         ));
         cmd_items.push((
@@ -789,9 +796,11 @@ impl VeloDbApp {
                 let c_color = parse_hex(&c.color).unwrap_or(t.accent);
                 let is_active = c.id == active_id;
                 let connect_id = c.id.clone();
+                let new_win_id = c.id.clone();
                 let dsn_id = c.id.clone();
                 let edit_id = c.id.clone();
                 let del_id = c.id.clone();
+                let nw_tip_theme = *t;
                 let dsn_tip_theme = *t;
                 let edit_tip_theme = *t;
                 let del_tip_theme = *t;
@@ -880,6 +889,42 @@ impl VeloDbApp {
                             .flex()
                             .items_center()
                             .gap(px(4.0))
+                            .child(
+                                div()
+                                    .id(("cm-new-win", i))
+                                    .w(px(26.0))
+                                    .h(px(26.0))
+                                    .rounded(px(6.0))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(t.surface_2))
+                                    .tooltip_show_delay(SIDEBAR_TOOLTIP_DELAY)
+                                    .tooltip(move |window, cx| {
+                                        build_sidebar_tooltip(
+                                            "在新窗口中连接".to_string(),
+                                            nw_tip_theme,
+                                            window,
+                                            cx,
+                                        )
+                                    })
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        if let Some(cfg) = this
+                                            .data
+                                            .connections
+                                            .iter()
+                                            .find(|c| c.id == new_win_id)
+                                            .cloned()
+                                        {
+                                            this.data.active_modal = ActiveModal::None;
+                                            this.open_new_window(Some(cfg), cx);
+                                            cx.notify();
+                                        }
+                                    }))
+                                    .child(hgi("new-window", 13.0, t.text_2)),
+                            )
                             .child(
                                 div()
                                     .id(("cm-copy-dsn", i))

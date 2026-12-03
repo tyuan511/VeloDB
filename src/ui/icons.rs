@@ -92,6 +92,7 @@ pub fn hgi_bytes(name: &str) -> &'static [u8] {
         "inbox" => hgi_svg!(r#"<path d="M4 13l1.6-6.8A2 2 0 0 1 7.5 4.7h9a2 2 0 0 1 1.9 1.5L20 13v5a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2v-5z"/><path d="M4 13h4.5l1.5 2.5h4L15.5 13H20"/>"#),
         "clock" => hgi_svg!(r#"<circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/>"#),
         "bookmark" => hgi_svg!(r#"<path d="M6 4.5A2.5 2.5 0 0 1 8.5 2h7A2.5 2.5 0 0 1 18 4.5V21l-6-3.8L6 21V4.5z"/>"#),
+        "new-window" => hgi_svg!(r#"<rect x="3" y="4" width="18" height="16" rx="2.5"/><path d="M3 9h18M12 12v5M9.5 14.5h5"/>"#),
         _ => hgi_svg!(r#"<rect x="3" y="4" width="18" height="16" rx="2.5"/><path d="M3 10h18M9 10v10"/>"#),
     }
 }

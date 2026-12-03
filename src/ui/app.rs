@@ -132,6 +132,50 @@ enum TableContent {
     Page(TablePage),
 }
 
+pub fn open_workspace_window(
+    cx: &mut App,
+    rt: TokioHandle,
+    initial_conn: Option<ConnectionConfig>,
+) -> anyhow::Result<()> {
+    let existing = cx.windows().len();
+    let offset = px((existing % 6) as f32 * 28.0);
+    let mut bounds = gpui::Bounds::centered(None, gpui::size(px(1440.0), px(900.0)), cx);
+    bounds.origin.x += offset;
+    bounds.origin.y += offset;
+    let title = initial_conn
+        .as_ref()
+        .map(|c| format!("VeloDB — {}", c.name))
+        .unwrap_or_else(|| "VeloDB".to_string());
+    let options = gpui::WindowOptions {
+        window_bounds: Some(gpui::WindowBounds::Windowed(bounds)),
+        window_min_size: Some(gpui::size(px(900.0), px(620.0))),
+        titlebar: Some(gpui::TitlebarOptions {
+            title: Some(title.into()),
+            appears_transparent: true,
+            traffic_light_position: Some(gpui::point(px(12.0), px(14.0))),
+        }),
+        app_owns_titlebar_drag: true,
+        window_background: gpui::WindowBackgroundAppearance::Blurred,
+        focus: true,
+        show: true,
+        ..Default::default()
+    };
+
+    cx.open_window(options, move |window, cx| {
+        let app_view = cx.new(|cx| {
+            let mut app = VeloDbApp::new(rt, window, cx);
+            if let Some(cfg) = initial_conn {
+                app.connect_with_config(cfg, cx);
+            }
+            app
+        });
+        cx.new(|cx| gpui_component::Root::new(app_view, window, cx))
+    })?;
+
+    cx.activate(true);
+    Ok(())
+}
+
 pub struct VeloDbApp {
     pub(super) connection_import: super::connection_import::ImportDialog,
     pub(super) create_table_state: Option<super::state::CreateTableModalState>,
@@ -1663,6 +1707,19 @@ impl VeloDbApp {
         .detach();
     }
 
+    pub fn open_new_window(
+        &mut self,
+        initial_conn: Option<ConnectionConfig>,
+        cx: &mut Context<Self>,
+    ) {
+        let rt = self.rt.clone();
+        cx.defer(move |cx| {
+            if let Err(err) = open_workspace_window(cx, rt, initial_conn) {
+                eprintln!("Failed to open new VeloDB window: {err}");
+            }
+        });
+    }
+
     pub fn connect_with_config(&mut self, cfg: ConnectionConfig, cx: &mut Context<Self>) {
         self.open_database(cfg, false, cx);
     }
@@ -1690,6 +1747,7 @@ impl VeloDbApp {
         } else {
             None
         };
+        let cfg_name_for_title = cfg.name.clone();
         let work = async move {
             let adapter = if let Some(existing) = existing_adapter {
                 existing.switch_database(&cfg.database).await?
@@ -1822,6 +1880,14 @@ impl VeloDbApp {
                 {
                     app.refresh_monitor(cx);
                 }
+                let win_title = if app.data.current_db.is_empty() {
+                    format!("VeloDB — {}", cfg_name_for_title)
+                } else {
+                    format!("VeloDB — {} ({})", cfg_name_for_title, app.data.current_db)
+                };
+                let _ = app
+                    .window_cx
+                    .update(|window, _| window.set_window_title(&win_title));
                 app.show_toast(message, cx);
             },
             cx,
@@ -1926,6 +1992,9 @@ impl VeloDbApp {
         if let Ok(mut cat) = self.sql_lsp_catalog.write() {
             *cat = SqlLspCatalog::default();
         }
+        let _ = self
+            .window_cx
+            .update(|window, _| window.set_window_title("VeloDB"));
         self.show_toast("已断开连接", cx);
     }
 
@@ -4578,6 +4647,39 @@ impl VeloDbApp {
                                                     }))
                                                     .child(hgi("columns", 15.0, t.text_2)),
                                             )
+                                        })
+                                        .child({
+                                            let nw_tip_theme = *t;
+                                            div()
+                                                .id("new-window-titlebar-btn")
+                                                .h(px(28.0))
+                                                .w(px(28.0))
+                                                .rounded(px(6.0))
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .cursor_pointer()
+                                                .hover(|s| s.bg(t.surface_2))
+                                                .tooltip_show_delay(SIDEBAR_TOOLTIP_DELAY)
+                                                .tooltip(move |window, cx| {
+                                                    build_sidebar_tooltip(
+                                                        "新建独立窗口 (⌘N)".to_string(),
+                                                        nw_tip_theme,
+                                                        window,
+                                                        cx,
+                                                    )
+                                                })
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    |_, window, _| {
+                                                        window.prevent_default();
+                                                    },
+                                                )
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    cx.stop_propagation();
+                                                    this.open_new_window(None, cx);
+                                                }))
+                                                .child(hgi("new-window", 15.0, t.text_2))
                                         }),
                                 )
                             }),

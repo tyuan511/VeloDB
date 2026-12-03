@@ -283,10 +283,25 @@ pub struct SchemaDiffItem {
     pub detail: String,
 }
 
-pub struct SchemaDiffState {
+#[derive(Clone)]
+pub struct SchemaDiffSide {
+    pub conn_id: String,
+    pub conn_name: String,
+    pub driver: crate::adapter::DbDriver,
+    pub database: String,
+    pub databases: Vec<String>,
     pub tables: Vec<(String, String)>,
-    pub source: (String, String),
-    pub target: (String, String),
+    pub selected_table: Option<(String, String)>,
+    pub adapter: Option<std::sync::Arc<dyn crate::adapter::DatabaseAdapter>>,
+    pub loading_meta: bool,
+    pub meta_error: Option<String>,
+    pub meta_req_id: u64,
+}
+
+pub struct SchemaDiffState {
+    pub connections: Vec<crate::adapter::ConnectionConfig>,
+    pub source: SchemaDiffSide,
+    pub target: SchemaDiffSide,
     pub search_input: gpui::Entity<gpui_component::input::InputState>,
     pub picker_highlight: usize,
     pub items: Vec<SchemaDiffItem>,

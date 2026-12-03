@@ -1,9 +1,14 @@
-use crate::adapter::{ColumnDef, DbDriver, IndexDef, TableStructure};
+use crate::adapter::{
+    create_adapter_async, ColumnDef, ConnectionConfig, DatabaseAdapter, DbDriver, IndexDef,
+    SchemaObjectType, TableStructure,
+};
 use crate::ui::app::VeloDbApp;
 use crate::ui::icons::hgi;
 use crate::ui::modals::dialog_button;
 use crate::ui::sidebar::{build_sidebar_tooltip, matches_search_query, SIDEBAR_TOOLTIP_DELAY};
-use crate::ui::state::{ActiveModal, SchemaDiffItem, SchemaDiffKind, SchemaDiffState};
+use crate::ui::state::{
+    ActiveModal, SchemaDiffItem, SchemaDiffKind, SchemaDiffSide, SchemaDiffState,
+};
 use crate::ui::theme::VeloTheme;
 use gpui::{
     deferred, div, prelude::*, px, AnyElement, Context, Focusable, InteractiveElement,
@@ -12,9 +17,21 @@ use gpui::{
 use gpui_component::input::{Input, InputEvent, InputState};
 use gpui_component::scroll::ScrollableElement;
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
-const SCHEMA_DIFF_SOURCE_DROPDOWN: &str = "sd-source";
-const SCHEMA_DIFF_TARGET_DROPDOWN: &str = "sd-target";
+const SD_SRC_CONN: &str = "sd-src-conn";
+const SD_DST_CONN: &str = "sd-dst-conn";
+const SD_SRC_DB: &str = "sd-src-db";
+const SD_DST_DB: &str = "sd-dst-db";
+const SD_SRC_TABLE: &str = "sd-source";
+const SD_DST_TABLE: &str = "sd-target";
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SchemaDiffPickerKind {
+    Connection { is_source: bool },
+    Database { is_source: bool },
+    Table { is_source: bool },
+}
 
 fn has_multiple_schemas(tables: &[(String, String)]) -> bool {
     let Some(first) = tables.first() else {
@@ -37,6 +54,93 @@ fn filter_tables(tables: &[(String, String)], query: &str) -> Vec<(String, Strin
         .filter(|(schema, table)| matches_search_query(schema, table, query))
         .cloned()
         .collect()
+}
+
+fn pick_matching_table(
+    tables: &[(String, String)],
+    other: Option<&(String, String)>,
+    same_scope: bool,
+) -> Option<(String, String)> {
+    if tables.is_empty() {
+        return None;
+    }
+    if same_scope {
+        if let Some(other_tbl) = other {
+            if let Some(diff) = tables.iter().find(|t| *t != other_tbl) {
+                return Some(diff.clone());
+            }
+        }
+        return tables.first().cloned();
+    }
+    if let Some(other_tbl) = other {
+        if let Some(exact) = tables.iter().find(|t| *t == other_tbl) {
+            return Some(exact.clone());
+        }
+        if let Some(by_name) = tables
+            .iter()
+            .find(|(_, name)| name.eq_ignore_ascii_case(&other_tbl.1))
+        {
+            return Some(by_name.clone());
+        }
+    }
+    tables.first().cloned()
+}
+
+fn extract_tables(groups: &BTreeMap<String, Vec<crate::adapter::SchemaObject>>) -> Vec<(String, String)> {
+    groups
+        .values()
+        .flat_map(|v| v.iter())
+        .filter(|o| o.object_type == SchemaObjectType::Table)
+        .map(|o| (o.schema.clone(), o.name.clone()))
+        .collect()
+}
+
+async fn load_adapter_db_tables(
+    adapter: Arc<dyn DatabaseAdapter>,
+    target_db: Option<String>,
+) -> crate::adapter::AdapterResult<(Arc<dyn DatabaseAdapter>, String, Vec<String>, Vec<(String, String)>)> {
+    let mut adapter = if let Some(db) = target_db.filter(|d| !d.trim().is_empty()) {
+        adapter.switch_database(&db).await?
+    } else {
+        adapter
+    };
+
+    let mut cur_db = adapter.config().database.clone();
+    let mut databases = if !adapter.driver().is_mysql_family() || cur_db.trim().is_empty() {
+        adapter.list_databases().await.unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+
+    if cur_db.trim().is_empty() {
+        if let Some(first_db) = databases.first().cloned() {
+            adapter = adapter.switch_database(&first_db).await?;
+            cur_db = first_db;
+        }
+    }
+
+    let objects = if !cur_db.trim().is_empty() || adapter.driver() == DbDriver::Sqlite {
+        let schema = if adapter.driver().is_mysql_family() {
+            cur_db.as_str()
+        } else {
+            ""
+        };
+        adapter.list_schema_objects(schema).await?
+    } else {
+        crate::adapter::SchemaObjects {
+            schemas: Vec::new(),
+            groups: BTreeMap::new(),
+        }
+    };
+
+    if adapter.driver().is_mysql_family() && !objects.schemas.is_empty() {
+        databases = objects.schemas.clone();
+    } else if databases.is_empty() && !cur_db.trim().is_empty() {
+        databases.push(cur_db.clone());
+    }
+
+    let tables = extract_tables(&objects.groups);
+    Ok((adapter, cur_db, databases, tables))
 }
 
 pub(super) fn compute_schema_diff(
@@ -251,25 +355,48 @@ impl VeloDbApp {
         window: &mut gpui::Window,
         cx: &mut Context<Self>,
     ) {
-        let tables: Vec<(String, String)> = self
+        let Some(active_adapter) = self.data.adapter.clone() else {
+            self.show_toast("请先连接数据库", cx);
+            return;
+        };
+        let tables = extract_tables(&self.data.schema_objects);
+
+        let mut connections: Vec<ConnectionConfig> = Vec::new();
+        let active_cfg = self
             .data
-            .schema_objects
-            .values()
-            .flat_map(|v| v.iter())
-            .filter(|o| o.object_type == crate::adapter::SchemaObjectType::Table)
-            .map(|o| (o.schema.clone(), o.name.clone()))
-            .collect();
-        if tables.len() < 2 {
-            self.show_toast("当前库中至少需要 2 张表才能进行结构对比", cx);
+            .active_conn
+            .clone()
+            .unwrap_or_else(|| active_adapter.config().clone());
+        connections.push(active_cfg.clone());
+        for c in &self.data.connections {
+            if !c.driver.uses_json() && !connections.iter().any(|x| x.id == c.id) {
+                connections.push(c.clone());
+            }
+        }
+
+        if tables.len() < 2 && self.data.databases.len() < 2 && connections.len() < 2 {
+            self.show_toast("当前库中至少需要 2 张表（或存在其他库/连接）才能进行结构对比", cx);
             return;
         }
-        let source = initial_source.unwrap_or_else(|| tables[0].clone());
-        let target = tables
-            .iter()
-            .find(|t| *t != &source)
-            .cloned()
-            .unwrap_or_else(|| tables[0].clone());
-        let search_input = cx.new(|cx| InputState::new(window, cx).placeholder("搜索表名…"));
+
+        let source_table = initial_source.or_else(|| tables.first().cloned());
+        let target_table = pick_matching_table(&tables, source_table.as_ref(), true);
+
+        let make_side = |selected_table: Option<(String, String)>| SchemaDiffSide {
+            conn_id: active_cfg.id.clone(),
+            conn_name: active_cfg.name.clone(),
+            driver: active_cfg.driver,
+            database: self.data.current_db.clone(),
+            databases: self.data.databases.clone(),
+            tables: tables.clone(),
+            selected_table,
+            adapter: Some(active_adapter.clone()),
+            loading_meta: false,
+            meta_error: None,
+            meta_req_id: 0,
+        };
+
+        let search_input = cx.new(|cx| InputState::new(window, cx).placeholder("搜索…"));
         cx.subscribe_in(&search_input, window, |this, _, ev: &InputEvent, _, cx| {
             match ev {
                 InputEvent::Change => {
@@ -279,17 +406,18 @@ impl VeloDbApp {
                     cx.notify();
                 }
                 InputEvent::PressEnter { .. } => {
-                    this.confirm_highlighted_schema_diff_table(cx);
+                    this.confirm_highlighted_schema_diff_item(cx);
                 }
                 _ => {}
             }
         })
         .detach();
+
         self.data.open_dropdown = None;
         self.schema_diff_state = Some(SchemaDiffState {
-            tables,
-            source,
-            target,
+            connections,
+            source: make_side(source_table),
+            target: make_side(target_table),
             search_input,
             picker_highlight: 0,
             items: Vec::new(),
@@ -304,15 +432,292 @@ impl VeloDbApp {
         cx.notify();
     }
 
-    fn schema_diff_active_picker(&self) -> Option<bool> {
+    fn schema_diff_active_picker(&self) -> Option<SchemaDiffPickerKind> {
         if self.data.active_modal != ActiveModal::SchemaDiff {
             return None;
         }
         match self.data.open_dropdown {
-            Some(SCHEMA_DIFF_SOURCE_DROPDOWN) => Some(true),
-            Some(SCHEMA_DIFF_TARGET_DROPDOWN) => Some(false),
+            Some(SD_SRC_CONN) => Some(SchemaDiffPickerKind::Connection { is_source: true }),
+            Some(SD_DST_CONN) => Some(SchemaDiffPickerKind::Connection { is_source: false }),
+            Some(SD_SRC_DB) => Some(SchemaDiffPickerKind::Database { is_source: true }),
+            Some(SD_DST_DB) => Some(SchemaDiffPickerKind::Database { is_source: false }),
+            Some(SD_SRC_TABLE) => Some(SchemaDiffPickerKind::Table { is_source: true }),
+            Some(SD_DST_TABLE) => Some(SchemaDiffPickerKind::Table { is_source: false }),
             _ => None,
         }
+    }
+
+    fn schema_diff_picker_len(&self, kind: SchemaDiffPickerKind, cx: &gpui::App) -> usize {
+        let Some(st) = self.schema_diff_state.as_ref() else {
+            return 0;
+        };
+        let query = st.search_input.read(cx).value();
+        match kind {
+            SchemaDiffPickerKind::Connection { .. } => st
+                .connections
+                .iter()
+                .filter(|c| {
+                    matches_search_query("", &c.name, &query)
+                        || matches_search_query("", c.driver.display_name(), &query)
+                        || matches_search_query("", &c.database, &query)
+                })
+                .count(),
+            SchemaDiffPickerKind::Database { is_source } => {
+                let side = if is_source { &st.source } else { &st.target };
+                side.databases
+                    .iter()
+                    .filter(|db| matches_search_query("", db, &query))
+                    .count()
+            }
+            SchemaDiffPickerKind::Table { is_source } => {
+                let side = if is_source { &st.source } else { &st.target };
+                filter_tables(&side.tables, &query).len()
+            }
+        }
+    }
+
+    fn select_schema_diff_connection(
+        &mut self,
+        is_source: bool,
+        conn: ConnectionConfig,
+        cx: &mut Context<Self>,
+    ) {
+        self.data.open_dropdown = None;
+        let is_active_conn = self
+            .data
+            .active_conn
+            .as_ref()
+            .is_some_and(|ac| ac.id == conn.id);
+        if is_active_conn {
+            if let Some(active_adapter) = self.data.adapter.clone() {
+                let tables = extract_tables(&self.data.schema_objects);
+                let active_db = self.data.current_db.clone();
+                let active_dbs = self.data.databases.clone();
+                if let Some(st) = self.schema_diff_state.as_mut() {
+                    let (other_conn, other_db, other_tbl) = if is_source {
+                        (
+                            st.target.conn_id.clone(),
+                            st.target.database.clone(),
+                            st.target.selected_table.clone(),
+                        )
+                    } else {
+                        (
+                            st.source.conn_id.clone(),
+                            st.source.database.clone(),
+                            st.source.selected_table.clone(),
+                        )
+                    };
+                    let same_scope = other_conn == conn.id && other_db == active_db;
+                    let selected_table =
+                        pick_matching_table(&tables, other_tbl.as_ref(), same_scope);
+                    let side = if is_source {
+                        &mut st.source
+                    } else {
+                        &mut st.target
+                    };
+                    side.meta_req_id = side.meta_req_id.wrapping_add(1);
+                    side.conn_id = conn.id;
+                    side.conn_name = conn.name;
+                    side.driver = conn.driver;
+                    side.database = active_db;
+                    side.databases = active_dbs;
+                    side.tables = tables;
+                    side.selected_table = selected_table;
+                    side.adapter = Some(active_adapter);
+                    side.loading_meta = false;
+                    side.meta_error = None;
+                }
+                self.run_schema_diff(cx);
+                return;
+            }
+        }
+
+        let meta_req_id = {
+            let Some(st) = self.schema_diff_state.as_mut() else {
+                return;
+            };
+            st.items.clear();
+            st.migration_sql.clear();
+            st.compared = false;
+            st.error = None;
+            let side = if is_source {
+                &mut st.source
+            } else {
+                &mut st.target
+            };
+            side.meta_req_id = side.meta_req_id.wrapping_add(1);
+            side.conn_id = conn.id.clone();
+            side.conn_name = conn.name.clone();
+            side.driver = conn.driver;
+            side.database = conn.database.clone();
+            side.databases.clear();
+            side.tables.clear();
+            side.selected_table = None;
+            side.adapter = None;
+            side.loading_meta = true;
+            side.meta_error = None;
+            side.meta_req_id
+        };
+        let session = self.session_generation;
+        let rt = self.rt.clone();
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let res = rt
+                .spawn(async move {
+                    let adapter = create_adapter_async(conn).await?;
+                    load_adapter_db_tables(adapter, None).await
+                })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                if app.session_generation != session {
+                    return;
+                }
+                let mut should_diff = false;
+                if let Some(st) = app.schema_diff_state.as_mut() {
+                    let (other_conn, other_db, other_tbl) = if is_source {
+                        (
+                            st.target.conn_id.clone(),
+                            st.target.database.clone(),
+                            st.target.selected_table.clone(),
+                        )
+                    } else {
+                        (
+                            st.source.conn_id.clone(),
+                            st.source.database.clone(),
+                            st.source.selected_table.clone(),
+                        )
+                    };
+                    let side = if is_source {
+                        &mut st.source
+                    } else {
+                        &mut st.target
+                    };
+                    if side.meta_req_id != meta_req_id {
+                        return;
+                    }
+                    side.loading_meta = false;
+                    match res {
+                        Ok(Ok((adapter, cur_db, databases, tables))) => {
+                            let same_scope =
+                                other_conn == side.conn_id && other_db == cur_db;
+                            side.database = cur_db;
+                            side.databases = databases;
+                            side.selected_table =
+                                pick_matching_table(&tables, other_tbl.as_ref(), same_scope);
+                            side.tables = tables;
+                            side.adapter = Some(adapter);
+                            side.meta_error = None;
+                            should_diff = true;
+                        }
+                        Ok(Err(e)) => side.meta_error = Some(format!("连接失败：{e}")),
+                        Err(e) => side.meta_error = Some(format!("连接失败：{e}")),
+                    }
+                }
+                if should_diff {
+                    app.run_schema_diff(cx);
+                } else {
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn select_schema_diff_database(
+        &mut self,
+        is_source: bool,
+        db: String,
+        cx: &mut Context<Self>,
+    ) {
+        self.data.open_dropdown = None;
+        let (base_adapter, meta_req_id) = {
+            let Some(st) = self.schema_diff_state.as_mut() else {
+                return;
+            };
+            st.items.clear();
+            st.migration_sql.clear();
+            st.compared = false;
+            st.error = None;
+            let side = if is_source {
+                &mut st.source
+            } else {
+                &mut st.target
+            };
+            let Some(adapter) = side.adapter.clone() else {
+                return;
+            };
+            side.meta_req_id = side.meta_req_id.wrapping_add(1);
+            side.database = db.clone();
+            side.tables.clear();
+            side.selected_table = None;
+            side.loading_meta = true;
+            side.meta_error = None;
+            (adapter, side.meta_req_id)
+        };
+        let session = self.session_generation;
+        let rt = self.rt.clone();
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let res = rt
+                .spawn(async move { load_adapter_db_tables(base_adapter, Some(db)).await })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                if app.session_generation != session {
+                    return;
+                }
+                let mut should_diff = false;
+                if let Some(st) = app.schema_diff_state.as_mut() {
+                    let (other_conn, other_db, other_tbl) = if is_source {
+                        (
+                            st.target.conn_id.clone(),
+                            st.target.database.clone(),
+                            st.target.selected_table.clone(),
+                        )
+                    } else {
+                        (
+                            st.source.conn_id.clone(),
+                            st.source.database.clone(),
+                            st.source.selected_table.clone(),
+                        )
+                    };
+                    let side = if is_source {
+                        &mut st.source
+                    } else {
+                        &mut st.target
+                    };
+                    if side.meta_req_id != meta_req_id {
+                        return;
+                    }
+                    side.loading_meta = false;
+                    match res {
+                        Ok(Ok((adapter, cur_db, databases, tables))) => {
+                            let same_scope =
+                                other_conn == side.conn_id && other_db == cur_db;
+                            side.database = cur_db;
+                            if !databases.is_empty() {
+                                side.databases = databases;
+                            }
+                            side.selected_table =
+                                pick_matching_table(&tables, other_tbl.as_ref(), same_scope);
+                            side.tables = tables;
+                            side.adapter = Some(adapter);
+                            side.meta_error = None;
+                            should_diff = true;
+                        }
+                        Ok(Err(e)) => side.meta_error = Some(format!("切换库失败：{e}")),
+                        Err(e) => side.meta_error = Some(format!("切换库失败：{e}")),
+                    }
+                }
+                if should_diff {
+                    app.run_schema_diff(cx);
+                } else {
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     fn select_schema_diff_table(
@@ -324,30 +729,59 @@ impl VeloDbApp {
         self.data.open_dropdown = None;
         if let Some(st) = self.schema_diff_state.as_mut() {
             if is_source {
-                st.source = table;
+                st.source.selected_table = Some(table);
             } else {
-                st.target = table;
+                st.target.selected_table = Some(table);
             }
         }
         self.run_schema_diff(cx);
     }
 
-    fn confirm_highlighted_schema_diff_table(&mut self, cx: &mut Context<Self>) {
-        let Some(is_source) = self.schema_diff_active_picker() else {
+    fn confirm_highlighted_schema_diff_item(&mut self, cx: &mut Context<Self>) {
+        let Some(kind) = self.schema_diff_active_picker() else {
             return;
         };
-        let selected = self.schema_diff_state.as_ref().and_then(|st| {
-            let query = st.search_input.read(cx).value();
-            let filtered = filter_tables(&st.tables, &query);
-            if filtered.is_empty() {
-                None
-            } else {
-                let idx = st.picker_highlight.min(filtered.len() - 1);
-                Some(filtered[idx].clone())
+        let Some(st) = self.schema_diff_state.as_ref() else {
+            return;
+        };
+        let query = st.search_input.read(cx).value();
+        let highlight = st.picker_highlight;
+
+        match kind {
+            SchemaDiffPickerKind::Connection { is_source } => {
+                let filtered: Vec<ConnectionConfig> = st
+                    .connections
+                    .iter()
+                    .filter(|c| {
+                        matches_search_query("", &c.name, &query)
+                            || matches_search_query("", c.driver.display_name(), &query)
+                            || matches_search_query("", &c.database, &query)
+                    })
+                    .cloned()
+                    .collect();
+                if let Some(conn) = filtered.get(highlight.min(filtered.len().saturating_sub(1))) {
+                    self.select_schema_diff_connection(is_source, conn.clone(), cx);
+                }
             }
-        });
-        if let Some(table) = selected {
-            self.select_schema_diff_table(is_source, table, cx);
+            SchemaDiffPickerKind::Database { is_source } => {
+                let side = if is_source { &st.source } else { &st.target };
+                let filtered: Vec<String> = side
+                    .databases
+                    .iter()
+                    .filter(|db| matches_search_query("", db, &query))
+                    .cloned()
+                    .collect();
+                if let Some(db) = filtered.get(highlight.min(filtered.len().saturating_sub(1))) {
+                    self.select_schema_diff_database(is_source, db.clone(), cx);
+                }
+            }
+            SchemaDiffPickerKind::Table { is_source } => {
+                let side = if is_source { &st.source } else { &st.target };
+                let filtered = filter_tables(&side.tables, &query);
+                if let Some(tbl) = filtered.get(highlight.min(filtered.len().saturating_sub(1))) {
+                    self.select_schema_diff_table(is_source, tbl.clone(), cx);
+                }
+            }
         }
     }
 
@@ -356,40 +790,32 @@ impl VeloDbApp {
         key: &str,
         cx: &mut Context<Self>,
     ) -> bool {
-        if self.schema_diff_active_picker().is_none() {
+        let Some(kind) = self.schema_diff_active_picker() else {
             return false;
-        }
+        };
         match key {
             "down" => {
-                if let Some(st) = self.schema_diff_state.as_ref() {
-                    let query = st.search_input.read(cx).value();
-                    let len = filter_tables(&st.tables, &query).len();
-                    if len > 0 {
-                        let next = (st.picker_highlight + 1) % len;
-                        if let Some(st_mut) = self.schema_diff_state.as_mut() {
-                            st_mut.picker_highlight = next;
-                        }
-                        cx.notify();
+                let len = self.schema_diff_picker_len(kind, cx);
+                if len > 0 {
+                    if let Some(st) = self.schema_diff_state.as_mut() {
+                        st.picker_highlight = (st.picker_highlight + 1) % len;
                     }
+                    cx.notify();
                 }
                 true
             }
             "up" => {
-                if let Some(st) = self.schema_diff_state.as_ref() {
-                    let query = st.search_input.read(cx).value();
-                    let len = filter_tables(&st.tables, &query).len();
-                    if len > 0 {
-                        let next = (st.picker_highlight + len - 1) % len;
-                        if let Some(st_mut) = self.schema_diff_state.as_mut() {
-                            st_mut.picker_highlight = next;
-                        }
-                        cx.notify();
+                let len = self.schema_diff_picker_len(kind, cx);
+                if len > 0 {
+                    if let Some(st) = self.schema_diff_state.as_mut() {
+                        st.picker_highlight = (st.picker_highlight + len - 1) % len;
                     }
+                    cx.notify();
                 }
                 true
             }
             "enter" => {
-                self.confirm_highlighted_schema_diff_table(cx);
+                self.confirm_highlighted_schema_diff_item(cx);
                 true
             }
             "escape" => {
@@ -402,19 +828,28 @@ impl VeloDbApp {
     }
 
     fn run_schema_diff(&mut self, cx: &mut Context<Self>) {
-        let Some(adapter) = self.data.adapter.clone() else {
-            return;
-        };
-        let (src, dst, req_id) = {
+        let (src_adapter, dst_adapter, src_tbl, dst_tbl, target_driver, req_id) = {
             let Some(st) = self.schema_diff_state.as_mut() else {
                 return;
             };
             st.req_id = st.req_id.wrapping_add(1);
-            st.busy = true;
             st.error = None;
-            (st.source.clone(), st.target.clone(), st.req_id)
+            let (Some(sa), Some(da), Some(stbl), Some(dtbl)) = (
+                st.source.adapter.clone(),
+                st.target.adapter.clone(),
+                st.source.selected_table.clone(),
+                st.target.selected_table.clone(),
+            ) else {
+                st.busy = false;
+                st.compared = false;
+                st.items.clear();
+                st.migration_sql.clear();
+                cx.notify();
+                return;
+            };
+            st.busy = true;
+            (sa, da, stbl, dtbl, st.target.driver, st.req_id)
         };
-        let driver = self.active_driver();
         let session = self.session_generation;
         let rt = self.rt.clone();
         cx.notify();
@@ -422,8 +857,10 @@ impl VeloDbApp {
         cx.spawn(async move |this, cx| {
             let res = rt
                 .spawn(async move {
-                    let s = adapter.get_table_structure(&src.0, &src.1).await?;
-                    let t = adapter.get_table_structure(&dst.0, &dst.1).await?;
+                    let (s, t) = tokio::try_join!(
+                        src_adapter.get_table_structure(&src_tbl.0, &src_tbl.1),
+                        dst_adapter.get_table_structure(&dst_tbl.0, &dst_tbl.1)
+                    )?;
                     Ok::<_, crate::adapter::AdapterError>((s, t))
                 })
                 .await;
@@ -440,7 +877,7 @@ impl VeloDbApp {
                 st.busy = false;
                 match res {
                     Ok(Ok((s, t))) => {
-                        let (items, sql) = compute_schema_diff(&s, &t, driver);
+                        let (items, sql) = compute_schema_diff(&s, &t, target_driver);
                         st.items = items;
                         st.migration_sql = sql;
                         st.compared = true;
@@ -464,237 +901,366 @@ impl VeloDbApp {
         };
         let sql_copy = st.migration_sql.clone();
         let sql_open = st.migration_sql.clone();
-        let multi_schema = has_multiple_schemas(&st.tables);
         let search_query = st.search_input.read(cx).value();
-        let filtered_tables = if self.data.open_dropdown.is_some() {
-            filter_tables(&st.tables, &search_query)
-        } else {
-            Vec::new()
-        };
-        let highlighted_idx = if filtered_tables.is_empty() {
-            0
-        } else {
-            st.picker_highlight.min(filtered_tables.len() - 1)
-        };
         let swap_tip_theme = *t;
+        let cross_driver = st.source.driver != st.target.driver;
+        let same_scope =
+            st.source.conn_id == st.target.conn_id && st.source.database == st.target.database;
 
-        let picker_row = |label: &'static str,
-                          id: &'static str,
-                          current: &(String, String),
-                          other: &(String, String),
+        let searchable_select =
+            |id: &'static str,
+             trigger_text: String,
+             placeholder: &'static str,
+             compact: bool,
+             disabled: bool,
+             options: Vec<(
+                 String,
+                 Option<String>,
+                 bool,
+                 Box<dyn Fn(&mut VeloDbApp, &mut Context<VeloDbApp>)>,
+             )>| {
+                let is_open = self.data.open_dropdown == Some(id);
+                let highlighted_idx = if options.is_empty() {
+                    0
+                } else {
+                    st.picker_highlight.min(options.len() - 1)
+                };
+                let menu_id = gpui::SharedString::from(format!("{id}-menu"));
+                let scroll_id = gpui::SharedString::from(format!("{id}-scroll"));
+                let h = if compact { px(26.0) } else { t.control_h() };
+
+                div()
+                    .relative()
+                    .w_full()
+                    .child(
+                        div()
+                            .id(id)
+                            .w_full()
+                            .h(h)
+                            .px(px(if compact { 8.0 } else { 10.0 }))
+                            .rounded(px(6.0))
+                            .bg(t.surface_1)
+                            .border_1()
+                            .border_color(if is_open { t.accent } else { t.border })
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(6.0))
+                            .text_size(if compact { t.fs_xs() } else { t.fs_sm() })
+                            .font_weight(if compact {
+                                gpui::FontWeight::NORMAL
+                            } else {
+                                gpui::FontWeight::MEDIUM
+                            })
+                            .text_color(if disabled { t.text_3 } else { t.text_1 })
+                            .when(!disabled, |d| {
+                                d.cursor_pointer()
+                                    .hover(|s| s.border_color(t.border_strong))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _, window, cx| {
+                                            cx.stop_propagation();
+                                            if this.data.open_dropdown == Some(id) {
+                                                this.data.open_dropdown = None;
+                                            } else {
+                                                this.data.open_dropdown = Some(id);
+                                                if let Some(st) = this.schema_diff_state.as_mut() {
+                                                    st.picker_highlight = 0;
+                                                    let search_inp = st.search_input.clone();
+                                                    search_inp.update(cx, |s, cx| {
+                                                        s.set_value("", window, cx)
+                                                    });
+                                                    search_inp.focus_handle(cx).focus(window, cx);
+                                                }
+                                            }
+                                            cx.notify();
+                                        }),
+                                    )
+                            })
+                            .on_click(|_, _, cx| cx.stop_propagation())
+                            .child(div().flex_1().min_w_0().truncate().child(trigger_text))
+                            .child(hgi("arrow-down", 11.0, t.text_3)),
+                    )
+                    .when(is_open, |d| {
+                        d.child(
+                            deferred(
+                                div()
+                                    .id(menu_id)
+                                    .absolute()
+                                    .top(h + px(4.0))
+                                    .left_0()
+                                    .right_0()
+                                    .min_w(px(220.0))
+                                    .occlude()
+                                    .rounded(px(8.0))
+                                    .bg(t.panel_bg)
+                                    .border_1()
+                                    .border_color(t.border_strong)
+                                    .shadow_lg()
+                                    .flex()
+                                    .flex_col()
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                        cx.stop_propagation();
+                                    })
+                                    .on_click(|_, _, cx| cx.stop_propagation())
+                                    .child(
+                                        div()
+                                            .px(px(8.0))
+                                            .py(px(6.0))
+                                            .border_b_1()
+                                            .border_color(t.border)
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(6.0))
+                                            .child(hgi("search", 13.0, t.text_3))
+                                            .child(
+                                                div().flex_1().min_w_0().child(
+                                                    Input::new(&st.search_input)
+                                                        .appearance(false)
+                                                        .cleanable(true)
+                                                        .px_0()
+                                                        .py_0()
+                                                        .h(px(24.0))
+                                                        .text_size(t.fs_sm()),
+                                                ),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .id(scroll_id)
+                                            .max_h(px(230.0))
+                                            .overflow_y_scrollbar()
+                                            .p(px(4.0))
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(2.0))
+                                            .when(options.is_empty(), |d| {
+                                                d.child(
+                                                    div()
+                                                        .px(px(8.0))
+                                                        .py(px(14.0))
+                                                        .text_center()
+                                                        .text_size(t.fs_sm())
+                                                        .text_color(t.text_3)
+                                                        .child(placeholder),
+                                                )
+                                            })
+                                            .children(options.into_iter().enumerate().map(
+                                                |(idx, (label, badge, active, on_pick))| {
+                                                    let highlighted = idx == highlighted_idx;
+                                                    div()
+                                                        .id(gpui::SharedString::from(format!(
+                                                            "{id}-opt-{idx}"
+                                                        )))
+                                                        .px(px(8.0))
+                                                        .py(px(6.0))
+                                                        .rounded(px(5.0))
+                                                        .flex()
+                                                        .items_center()
+                                                        .justify_between()
+                                                        .gap(px(8.0))
+                                                        .text_size(t.fs_sm())
+                                                        .cursor_pointer()
+                                                        .bg(if active {
+                                                            t.accent_soft
+                                                        } else if highlighted {
+                                                            t.surface_2
+                                                        } else {
+                                                            gpui::transparent_black()
+                                                        })
+                                                        .text_color(if active {
+                                                            t.accent
+                                                        } else {
+                                                            t.text_1
+                                                        })
+                                                        .font_weight(if active {
+                                                            gpui::FontWeight::SEMIBOLD
+                                                        } else {
+                                                            gpui::FontWeight::NORMAL
+                                                        })
+                                                        .hover(|s| s.bg(t.surface_2))
+                                                        .on_mouse_down(
+                                                            MouseButton::Left,
+                                                            cx.listener(move |this, _, _, cx| {
+                                                                cx.stop_propagation();
+                                                                on_pick(this, cx);
+                                                            }),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .flex_1()
+                                                                .min_w_0()
+                                                                .truncate()
+                                                                .child(label),
+                                                        )
+                                                        .when_some(
+                                                            badge.filter(|_| !active),
+                                                            |d, tag| {
+                                                                d.child(
+                                                                    div()
+                                                                        .flex_shrink_0()
+                                                                        .px(px(5.0))
+                                                                        .py(px(1.0))
+                                                                        .rounded(px(4.0))
+                                                                        .bg(t.surface_2)
+                                                                        .text_color(t.text_3)
+                                                                        .text_size(t.fs_xs())
+                                                                        .child(tag),
+                                                                )
+                                                            },
+                                                        )
+                                                        .when(active, |d| {
+                                                            d.child(
+                                                                div()
+                                                                    .flex_shrink_0()
+                                                                    .text_size(t.fs_xs())
+                                                                    .child("✓"),
+                                                            )
+                                                        })
+                                                },
+                                            )),
+                                    ),
+                            )
+                            .with_priority(20),
+                        )
+                    })
+            };
+
+        let side_panel = |title: &'static str,
+                          side: &SchemaDiffSide,
+                          other: &SchemaDiffSide,
                           is_source: bool| {
-            let is_open = self.data.open_dropdown == Some(id);
-            let current_label = format_table_label(current, multi_schema);
+            let conn_id_dd = if is_source { SD_SRC_CONN } else { SD_DST_CONN };
+            let db_id_dd = if is_source { SD_SRC_DB } else { SD_DST_DB };
+            let tbl_id_dd = if is_source { SD_SRC_TABLE } else { SD_DST_TABLE };
+
+            let conn_opts: Vec<_> = if self.data.open_dropdown == Some(conn_id_dd) {
+                st.connections
+                    .iter()
+                    .filter(|c| {
+                        matches_search_query("", &c.name, &search_query)
+                            || matches_search_query("", c.driver.display_name(), &search_query)
+                            || matches_search_query("", &c.database, &search_query)
+                    })
+                    .map(|c| {
+                        let active = c.id == side.conn_id;
+                        let badge = Some(c.driver.display_name().to_string());
+                        let cfg = c.clone();
+                        let cb: Box<dyn Fn(&mut VeloDbApp, &mut Context<VeloDbApp>)> =
+                            Box::new(move |app, cx| {
+                                app.select_schema_diff_connection(is_source, cfg.clone(), cx);
+                            });
+                        (c.name.clone(), badge, active, cb)
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
+
+            let db_opts: Vec<_> = if self.data.open_dropdown == Some(db_id_dd) {
+                side.databases
+                    .iter()
+                    .filter(|db| matches_search_query("", db, &search_query))
+                    .map(|db| {
+                        let active = db == &side.database;
+                        let db_target = db.clone();
+                        let cb: Box<dyn Fn(&mut VeloDbApp, &mut Context<VeloDbApp>)> =
+                            Box::new(move |app, cx| {
+                                app.select_schema_diff_database(is_source, db_target.clone(), cx);
+                            });
+                        (db.clone(), None, active, cb)
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
+
+            let multi_schema = has_multiple_schemas(&side.tables);
             let other_tag = if is_source { "目标" } else { "基准" };
-            let other_table = other.clone();
-            let current_table = current.clone();
-            let menu_id = gpui::SharedString::from(format!("{id}-menu"));
-            let scroll_id = gpui::SharedString::from(format!("{id}-scroll"));
+            let tbl_opts: Vec<_> = if self.data.open_dropdown == Some(tbl_id_dd) {
+                filter_tables(&side.tables, &search_query)
+                    .into_iter()
+                    .map(|tbl| {
+                        let active = side.selected_table.as_ref() == Some(&tbl);
+                        let is_other =
+                            same_scope && other.selected_table.as_ref() == Some(&tbl);
+                        let label = format_table_label(&tbl, multi_schema);
+                        let cb: Box<dyn Fn(&mut VeloDbApp, &mut Context<VeloDbApp>)> =
+                            Box::new(move |app, cx| {
+                                app.select_schema_diff_table(is_source, tbl.clone(), cx);
+                            });
+                        (
+                            label,
+                            is_other.then(|| other_tag.to_string()),
+                            active,
+                            cb,
+                        )
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
+
+            let table_trigger = if side.loading_meta {
+                "正在加载表列表…".to_string()
+            } else if let Some(ref tbl) = side.selected_table {
+                format_table_label(tbl, multi_schema)
+            } else {
+                "暂无可选数据表".to_string()
+            };
+            let db_trigger = if side.database.is_empty() {
+                "默认库".to_string()
+            } else {
+                side.database.clone()
+            };
+            let db_disabled = side.loading_meta || side.databases.len() <= 1;
 
             div()
                 .flex_1()
                 .min_w_0()
                 .flex()
                 .flex_col()
-                .gap(px(4.0))
-                .child(div().text_size(t.fs_xs()).text_color(t.text_3).child(label))
+                .gap(px(6.0))
+                .child(div().text_size(t.fs_xs()).text_color(t.text_3).child(title))
                 .child(
                     div()
-                        .relative()
-                        .w_full()
-                        .child(
-                            div()
-                                .id(id)
-                                .w_full()
-                                .h(t.control_h())
-                                .px(px(10.0))
-                                .rounded(px(6.0))
-                                .bg(t.surface_1)
-                                .border_1()
-                                .border_color(if is_open { t.accent } else { t.border })
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .gap(px(8.0))
-                                .text_size(t.fs_sm())
-                                .font_weight(gpui::FontWeight::MEDIUM)
-                                .text_color(t.text_1)
-                                .cursor_pointer()
-                                .hover(|s| s.border_color(t.border_strong))
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(move |this, _, window, cx| {
-                                        cx.stop_propagation();
-                                        if this.data.open_dropdown == Some(id) {
-                                            this.data.open_dropdown = None;
-                                        } else {
-                                            this.data.open_dropdown = Some(id);
-                                            if let Some(st) = this.schema_diff_state.as_mut() {
-                                                st.picker_highlight = 0;
-                                                let search_inp = st.search_input.clone();
-                                                search_inp
-                                                    .update(cx, |s, cx| s.set_value("", window, cx));
-                                                search_inp.focus_handle(cx).focus(window, cx);
-                                            }
-                                        }
-                                        cx.notify();
-                                    }),
-                                )
-                                .on_click(|_, _, cx| cx.stop_propagation())
-                                .child(div().flex_1().min_w_0().truncate().child(current_label))
-                                .child(hgi("arrow-down", 12.0, t.text_3)),
-                        )
-                        .when(is_open, |d| {
-                            d.child(
-                                deferred(
-                                    div()
-                                        .id(menu_id)
-                                        .absolute()
-                                        .top(t.control_h() + px(4.0))
-                                        .left_0()
-                                        .right_0()
-                                        .occlude()
-                                        .rounded(px(8.0))
-                                        .bg(t.panel_bg)
-                                        .border_1()
-                                        .border_color(t.border_strong)
-                                        .shadow_lg()
-                                        .flex()
-                                        .flex_col()
-                                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                            cx.stop_propagation();
-                                        })
-                                        .on_click(|_, _, cx| cx.stop_propagation())
-                                        .child(
-                                            div()
-                                                .px(px(8.0))
-                                                .py(px(6.0))
-                                                .border_b_1()
-                                                .border_color(t.border)
-                                                .flex()
-                                                .items_center()
-                                                .gap(px(6.0))
-                                                .child(hgi("search", 13.0, t.text_3))
-                                                .child(
-                                                    div().flex_1().min_w_0().child(
-                                                        Input::new(&st.search_input)
-                                                            .appearance(false)
-                                                            .cleanable(true)
-                                                            .px_0()
-                                                            .py_0()
-                                                            .h(px(24.0))
-                                                            .text_size(t.fs_sm()),
-                                                    ),
-                                                ),
-                                        )
-                                        .child(
-                                            div()
-                                                .id(scroll_id)
-                                                .max_h(px(240.0))
-                                                .overflow_y_scrollbar()
-                                                .p(px(4.0))
-                                                .flex()
-                                                .flex_col()
-                                                .gap(px(2.0))
-                                                .when(filtered_tables.is_empty(), |d| {
-                                                    d.child(
-                                                        div()
-                                                            .px(px(8.0))
-                                                            .py(px(14.0))
-                                                            .text_center()
-                                                            .text_size(t.fs_sm())
-                                                            .text_color(t.text_3)
-                                                            .child("没有匹配的数据表"),
-                                                    )
-                                                })
-                                                .children(
-                                                    filtered_tables.iter().enumerate().map(
-                                                        |(idx, tbl)| {
-                                                            let active = tbl == &current_table;
-                                                            let is_other = tbl == &other_table;
-                                                            let highlighted = idx == highlighted_idx;
-                                                            let opt_label =
-                                                                format_table_label(tbl, multi_schema);
-                                                            let opt_table = tbl.clone();
-                                                            div()
-                                                                .id(gpui::SharedString::from(
-                                                                    format!("{id}-opt-{idx}"),
-                                                                ))
-                                                                .px(px(8.0))
-                                                                .py(px(6.0))
-                                                                .rounded(px(5.0))
-                                                                .flex()
-                                                                .items_center()
-                                                                .justify_between()
-                                                                .gap(px(8.0))
-                                                                .text_size(t.fs_sm())
-                                                                .cursor_pointer()
-                                                                .bg(if active {
-                                                                    t.accent_soft
-                                                                } else if highlighted {
-                                                                    t.surface_2
-                                                                } else {
-                                                                    gpui::transparent_black()
-                                                                })
-                                                                .text_color(if active {
-                                                                    t.accent
-                                                                } else {
-                                                                    t.text_1
-                                                                })
-                                                                .font_weight(if active {
-                                                                    gpui::FontWeight::SEMIBOLD
-                                                                } else {
-                                                                    gpui::FontWeight::NORMAL
-                                                                })
-                                                                .hover(|s| s.bg(t.surface_2))
-                                                                .on_mouse_down(
-                                                                    MouseButton::Left,
-                                                                    cx.listener(
-                                                                        move |this, _, _, cx| {
-                                                                            cx.stop_propagation();
-                                                                            this.select_schema_diff_table(
-                                                                                is_source,
-                                                                                opt_table.clone(),
-                                                                                cx,
-                                                                            );
-                                                                        },
-                                                                    ),
-                                                                )
-                                                                .child(
-                                                                    div()
-                                                                        .flex_1()
-                                                                        .min_w_0()
-                                                                        .truncate()
-                                                                        .child(opt_label),
-                                                                )
-                                                                .when(is_other && !active, |d| {
-                                                                    d.child(
-                                                                        div()
-                                                                            .px(px(5.0))
-                                                                            .py(px(1.0))
-                                                                            .rounded(px(4.0))
-                                                                            .bg(t.surface_2)
-                                                                            .text_color(t.text_3)
-                                                                            .text_size(t.fs_xs())
-                                                                            .child(other_tag),
-                                                                    )
-                                                                })
-                                                                .when(active, |d| {
-                                                                    d.child(
-                                                                        div()
-                                                                            .text_size(t.fs_xs())
-                                                                            .child("✓"),
-                                                                    )
-                                                                })
-                                                        },
-                                                    ),
-                                                ),
-                                        ),
-                                )
-                                .with_priority(20),
-                            )
-                        }),
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(div().flex_1().min_w_0().child(searchable_select(
+                            conn_id_dd,
+                            side.conn_name.clone(),
+                            "没有匹配的连接",
+                            true,
+                            st.connections.len() <= 1,
+                            conn_opts,
+                        )))
+                        .child(div().flex_1().min_w_0().child(searchable_select(
+                            db_id_dd,
+                            db_trigger,
+                            "没有匹配的数据库",
+                            true,
+                            db_disabled,
+                            db_opts,
+                        ))),
                 )
+                .child(searchable_select(
+                    tbl_id_dd,
+                    table_trigger,
+                    "没有匹配的数据表",
+                    false,
+                    side.loading_meta || side.tables.is_empty(),
+                    tbl_opts,
+                ))
+                .when_some(side.meta_error.as_ref(), |d, err| {
+                    d.child(
+                        div()
+                            .text_size(t.fs_xs())
+                            .text_color(t.red)
+                            .truncate()
+                            .child(err.clone()),
+                    )
+                })
         };
 
         let body = div()
@@ -707,13 +1273,7 @@ impl VeloDbApp {
                     .flex()
                     .items_end()
                     .gap(px(8.0))
-                    .child(picker_row(
-                        "基准表 (Source)",
-                        SCHEMA_DIFF_SOURCE_DROPDOWN,
-                        &st.source,
-                        &st.target,
-                        true,
-                    ))
+                    .child(side_panel("基准表 (Source)", &st.source, &st.target, true))
                     .child(
                         div()
                             .id("sd-swap")
@@ -744,14 +1304,24 @@ impl VeloDbApp {
                             }))
                             .child("→"),
                     )
-                    .child(picker_row(
-                        "目标表 (Target)",
-                        SCHEMA_DIFF_TARGET_DROPDOWN,
-                        &st.target,
-                        &st.source,
-                        false,
-                    )),
+                    .child(side_panel("目标表 (Target)", &st.target, &st.source, false)),
             )
+            .when(cross_driver, |d| {
+                d.child(
+                    div()
+                        .px(px(10.0))
+                        .py(px(6.0))
+                        .rounded(px(6.0))
+                        .bg(t.amber_soft)
+                        .text_color(t.amber)
+                        .text_size(t.fs_xs())
+                        .child(format!(
+                            "跨数据库类型对比（{} → {}），迁移 SQL 按目标方言生成，请核对数据类型兼容性。",
+                            st.source.driver.display_name(),
+                            st.target.driver.display_name()
+                        )),
+                )
+            })
             .when_some(st.error.as_ref(), |d, err| {
                 d.child(
                     div()
@@ -921,7 +1491,7 @@ impl VeloDbApp {
 
         self.modal_shell(
             "schema-diff-modal",
-            680.0,
+            760.0,
             "表结构差异对比 (Schema Diff)".into(),
             body,
             Some(footer),
@@ -1021,6 +1591,22 @@ mod tests {
         assert_eq!(
             filter_tables(&multi_schema, "ana users"),
             vec![("analytics".into(), "users".into())]
+        );
+
+        // Cross-database auto-matching prefers same table name (case-insensitive)
+        let dev_tbl = ("dev_db".into(), "users".into());
+        let prod_tables = vec![
+            ("prod_db".into(), "accounts".into()),
+            ("prod_db".into(), "Users".into()),
+        ];
+        assert_eq!(
+            pick_matching_table(&prod_tables, Some(&dev_tbl), false),
+            Some(("prod_db".into(), "Users".into()))
+        );
+        // Same-database avoids picking identical table when another exists
+        assert_eq!(
+            pick_matching_table(&single_schema, Some(&single_schema[0]), true),
+            Some(("mtp".into(), "agent".into()))
         );
     }
 }

@@ -228,7 +228,9 @@ impl VeloDbApp {
                     cx.notify();
                 }))
                 .when(!sql.is_loading, |el| {
-                    el.on_action(cx.listener(|this, _: &RunQuery, _, cx| this.run_active_sql(cx)))
+                    el.on_action(cx.listener(|this, _: &RunQuery, window, cx| {
+                        this.run_active_sql(window, cx)
+                    }))
                         .on_action(
                             cx.listener(|this, _: &ExplainQuery, _, cx| {
                                 this.explain_active_sql(cx)

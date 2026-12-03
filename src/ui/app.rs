@@ -186,6 +186,8 @@ pub struct VeloDbApp {
     pub(super) global_search_state: Option<super::state::GlobalSearchState>,
     pub(super) db_dump_state: Option<super::state::DbDumpState>,
     pub(super) er_diagram_state: Option<super::state::ErDiagramState>,
+    pub(super) sql_param_state: Option<super::state::SqlParamModalState>,
+    pub(super) last_sql_param_values: std::collections::HashMap<String, String>,
     pub(super) redis_browser: super::state::RedisBrowserState,
     pub(super) export_task: Option<tokio::task::AbortHandle>,
     pub(super) recent_drivers: crate::config::recent_drivers::RecentDrivers,
@@ -213,6 +215,8 @@ pub struct VeloDbApp {
     pub(super) inspector_tree: super::inspector::InspectorTree,
     pub cmd_search_input: Entity<InputState>,
     pub snippet_name_input: Entity<InputState>,
+    pub snippet_search_input: Entity<InputState>,
+    pub sql_result_search_input: Entity<InputState>,
     pub inline_cell_input: Entity<InputState>,
     pub rename_table_input: Entity<InputState>,
     pub create_db_input: Entity<InputState>,
@@ -304,6 +308,30 @@ impl VeloDbApp {
         let snippet_name_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder("输入片段名称（例如：月活用户统计）")
         });
+        let snippet_search_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("搜索代码片段名称或 SQL…")
+        });
+        cx.subscribe(&snippet_search_input, |_, _, ev: &InputEvent, cx| {
+            if matches!(ev, InputEvent::Change) {
+                cx.notify();
+            }
+        })
+        .detach();
+        let sql_result_search_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("筛选结果…")
+        });
+        cx.subscribe(&sql_result_search_input, |this, input, ev: &InputEvent, cx| {
+            if matches!(ev, InputEvent::Change) {
+                let q = input.read(cx).value().to_string();
+                if let Some(ss) = this.active_tab_mut().and_then(|t| t.sql_state.as_mut()) {
+                    ss.result_search_query = q;
+                    ss.vertical_scroll
+                        .scroll_to_item(0, gpui::ScrollStrategy::Top);
+                }
+                cx.notify();
+            }
+        })
+        .detach();
         let inline_cell_input = cx.new(|cx| InputState::new(window, cx));
         cx.subscribe_in(&inline_cell_input, window, |this, _, ev: &InputEvent, window, cx| {
             if matches!(ev, InputEvent::PressEnter { .. }) {
@@ -768,6 +796,8 @@ impl VeloDbApp {
             global_search_state: None,
             db_dump_state: None,
             er_diagram_state: None,
+            sql_param_state: None,
+            last_sql_param_values: std::collections::HashMap::new(),
             redis_browser: super::state::RedisBrowserState {
                 tree_mode: true,
                 string_pretty_json: true,
@@ -797,6 +827,8 @@ impl VeloDbApp {
             inspector_tree: Default::default(),
             cmd_search_input,
             snippet_name_input,
+            snippet_search_input,
+            sql_result_search_input,
             inline_cell_input,
             rename_table_input,
             create_db_input,
@@ -998,6 +1030,13 @@ impl VeloDbApp {
             })
             || self.cmd_search_input.focus_handle(cx).is_focused(window)
             || self.snippet_name_input.focus_handle(cx).is_focused(window)
+            || self.snippet_search_input.focus_handle(cx).is_focused(window)
+            || self.sql_result_search_input.focus_handle(cx).is_focused(window)
+            || self.sql_param_state.as_ref().is_some_and(|st| {
+                st.fields
+                    .iter()
+                    .any(|f| f.input.focus_handle(cx).is_focused(window))
+            })
             || self.inline_cell_input.focus_handle(cx).is_focused(window)
             || self.rename_table_input.focus_handle(cx).is_focused(window)
             || self.create_db_input.focus_handle(cx).is_focused(window)
@@ -1103,7 +1142,11 @@ impl VeloDbApp {
     }
 
     pub fn sync_inputs_for_active_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(editor) = self.active_sql_editor() {
+        if let Some(ss) = self.active_tab().and_then(|tab| tab.sql_state.as_ref()) {
+            let editor = ss.editor.clone();
+            let result_search = ss.result_search_query.clone();
+            self.sql_result_search_input
+                .update(cx, |s, cx| s.set_value(result_search, window, cx));
             editor.focus_handle(cx).focus(window, cx);
         } else if let Some(ts) = self.active_tab().and_then(|tab| tab.table_state.as_ref()) {
             let filter = ts.where_clause.clone();
@@ -1305,7 +1348,7 @@ impl VeloDbApp {
             _ => format!("SELECT *\nFROM {qualified}\nLIMIT {limit};"),
         };
         self.add_sql_tab_with_sql(sql, window, cx);
-        self.run_active_sql(cx);
+        self.run_active_sql(window, cx);
     }
 
     pub fn open_table_count_sql(
@@ -1318,7 +1361,7 @@ impl VeloDbApp {
         let qualified = self.qualified_table_sql(schema, table);
         let sql = format!("SELECT COUNT(*) AS total_rows\nFROM {qualified};");
         self.add_sql_tab_with_sql(sql, window, cx);
-        self.run_active_sql(cx);
+        self.run_active_sql(window, cx);
     }
 
     pub fn copy_table_ddl(&mut self, schema: &str, table: &str, cx: &mut Context<Self>) {
@@ -2671,6 +2714,9 @@ impl VeloDbApp {
                 selected_col_idx: None,
                 col_summary_cache: None,
                 col_widths: std::collections::HashMap::new(),
+                sort_col_idx: None,
+                sort_asc: true,
+                result_search_query: String::new(),
                 vertical_scroll: gpui::UniformListScrollHandle::new(),
                 horizontal_scroll: gpui::ScrollHandle::new(),
             }),
@@ -2769,9 +2815,29 @@ impl VeloDbApp {
     }
 
     pub fn explain_active_sql(&mut self, cx: &mut Context<Self>) {
-        if let Some(editor) = self.active_sql_editor() {
-            self.request_explain(editor.read(cx).text().to_string().into(), cx);
-        }
+        let run_behavior = self.data.settings.run_behavior.clone();
+        let uses_json = self.active_driver().uses_json();
+        let backslash_escapes = self.active_driver().is_mysql_family();
+        let Some(editor) = self.active_sql_editor() else {
+            return;
+        };
+        let (full_text, selection, cursor) = {
+            let ed = editor.read(cx);
+            (ed.text().to_string(), ed.selected_range(), ed.cursor())
+        };
+        let stmts = crate::ui::sql_workbench::select_sql_to_run(
+            &full_text,
+            selection,
+            cursor,
+            &run_behavior,
+            uses_json,
+            backslash_escapes,
+        );
+        let Some(target) = stmts.into_iter().next() else {
+            self.show_toast("没有可分析的 SQL 语句", cx);
+            return;
+        };
+        self.request_explain(target.trim().trim_end_matches(';').trim().into(), cx);
     }
 
     fn request_explain(&mut self, sql: Arc<str>, cx: &mut Context<Self>) {
@@ -2978,14 +3044,13 @@ impl VeloDbApp {
         cx.notify();
     }
 
-    pub fn run_active_sql(&mut self, cx: &mut Context<Self>) {
+    pub fn run_active_sql(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.data.adapter.is_none() {
             self.show_toast("请先连接数据库", cx);
             return;
         }
         let tab_id = self.data.active_tab_id.clone();
         self.persist_sql_drafts(cx);
-        let read_only = self.data.active_conn.as_ref().map(|c| c.read_only).unwrap_or(false);
         let run_behavior = self.data.settings.run_behavior.clone();
         let uses_json = self.active_driver().uses_json();
         let backslash_escapes = self.active_driver().is_mysql_family();
@@ -3016,6 +3081,93 @@ impl VeloDbApp {
             stmts
         };
 
+        if !uses_json {
+            let params = crate::ui::sql_workbench::extract_sql_parameters(
+                &statements,
+                backslash_escapes,
+            );
+            if !params.is_empty() {
+                let mut fields = Vec::with_capacity(params.len());
+                for (token, name) in params {
+                    let prev = self
+                        .last_sql_param_values
+                        .get(&token)
+                        .or_else(|| self.last_sql_param_values.get(&name))
+                        .cloned()
+                        .unwrap_or_default();
+                    let input = cx.new(|cx| {
+                        InputState::new(window, cx)
+                            .placeholder(format!("输入 {token} 的值（如 42、text 或 NULL）"))
+                            .default_value(prev)
+                    });
+                    cx.subscribe_in(&input, window, |this, _, ev: &InputEvent, _, cx| {
+                        match ev {
+                            InputEvent::Change => cx.notify(),
+                            InputEvent::PressEnter { .. } => {
+                                this.confirm_sql_parameters(cx);
+                            }
+                            _ => {}
+                        }
+                    })
+                    .detach();
+                    fields.push(crate::ui::state::SqlParamField {
+                        token,
+                        name,
+                        input,
+                        as_raw: false,
+                    });
+                }
+                if let Some(first) = fields.first() {
+                    first.input.focus_handle(cx).focus(window, cx);
+                }
+                self.sql_param_state = Some(crate::ui::state::SqlParamModalState {
+                    tab_id,
+                    statements,
+                    fields,
+                });
+                self.data.active_modal = ActiveModal::SqlParameters;
+                cx.notify();
+                return;
+            }
+        }
+
+        self.run_or_confirm_sql_statements(tab_id, statements, uses_json, cx);
+    }
+
+    pub fn confirm_sql_parameters(&mut self, cx: &mut Context<Self>) {
+        let Some(state) = self.sql_param_state.take() else {
+            self.data.active_modal = ActiveModal::None;
+            cx.notify();
+            return;
+        };
+        let driver = self.active_driver();
+        let uses_json = driver.uses_json();
+        let backslash_escapes = driver.is_mysql_family();
+        let mut bindings = Vec::with_capacity(state.fields.len());
+        for f in &state.fields {
+            let val = f.input.read(cx).value().to_string();
+            self.last_sql_param_values.insert(f.token.clone(), val.clone());
+            self.last_sql_param_values.insert(f.name.clone(), val.clone());
+            bindings.push((f.token.clone(), val, f.as_raw));
+        }
+        let substituted = crate::ui::sql_workbench::substitute_sql_parameters(
+            &state.statements,
+            &bindings,
+            driver,
+            backslash_escapes,
+        );
+        self.data.active_modal = ActiveModal::None;
+        self.run_or_confirm_sql_statements(state.tab_id, substituted, uses_json, cx);
+    }
+
+    fn run_or_confirm_sql_statements(
+        &mut self,
+        tab_id: String,
+        statements: Vec<String>,
+        uses_json: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let read_only = self.data.active_conn.as_ref().map(|c| c.read_only).unwrap_or(false);
         if !read_only && self.data.settings.safe_mode {
             let reasons = crate::ui::sql_workbench::detect_dangerous_sql(&statements, uses_json);
             if !reasons.is_empty() {
@@ -3199,9 +3351,15 @@ impl VeloDbApp {
 
                         if let Some(t) = app.data.tabs.iter_mut().find(|t| t.id == tab_id) {
                             if let Some(ss) = t.sql_state.as_mut() {
-                                ss.messages.extend(msgs);
+                                let ts_now = chrono::Local::now().format("%H:%M:%S").to_string();
+                                for m in msgs {
+                                    ss.messages.push(format!("[{ts_now}] ✓ {m}"));
+                                }
                                 ss.results = results;
                                 ss.active_result_idx = 0;
+                                ss.sort_col_idx = None;
+                                ss.sort_asc = true;
+                                ss.result_search_query.clear();
                                 let (sel_row, sel_col) = ss
                                     .active_result()
                                     .map(|first| {
@@ -3229,7 +3387,8 @@ impl VeloDbApp {
                     Ok(Err(e)) => {
                         if let Some(t) = app.data.tabs.iter_mut().find(|t| t.id == tab_id) {
                             if let Some(ss) = t.sql_state.as_mut() {
-                                ss.messages.push(format!("ERROR: {e}"));
+                                let ts_now = chrono::Local::now().format("%H:%M:%S").to_string();
+                                ss.messages.push(format!("[{ts_now}] ERROR: {e}"));
                                 ss.result_tab = SqlResultTab::Messages;
                             }
                         }

@@ -464,6 +464,20 @@ pub struct PendingDangerousSql {
     pub database: String,
 }
 
+#[derive(Clone, Debug)]
+pub struct SqlParamField {
+    pub token: String,
+    pub name: String,
+    pub input: gpui::Entity<gpui_component::input::InputState>,
+    pub as_raw: bool,
+}
+
+pub struct SqlParamModalState {
+    pub tab_id: String,
+    pub statements: Vec<String>,
+    pub fields: Vec<SqlParamField>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ActiveModal {
     None,
@@ -485,6 +499,7 @@ pub enum ActiveModal {
         table: String,
     },
     ConfirmDangerousSql,
+    SqlParameters,
     CreateTable,
     AlterStructure,
     RedisKeyEditor,
@@ -662,6 +677,9 @@ pub struct SqlTabState {
     pub selected_col_idx: Option<usize>,
     pub col_summary_cache: Option<(usize, usize, Option<String>)>,
     pub col_widths: HashMap<usize, f32>,
+    pub sort_col_idx: Option<usize>,
+    pub sort_asc: bool,
+    pub result_search_query: String,
     pub vertical_scroll: gpui::UniformListScrollHandle,
     pub horizontal_scroll: gpui::ScrollHandle,
 }

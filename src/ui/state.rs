@@ -261,11 +261,17 @@ pub struct GlobalSearchHit {
 
 pub struct GlobalSearchState {
     pub query_input: gpui::Entity<gpui_component::input::InputState>,
+    pub table_filter_input: gpui::Entity<gpui_component::input::InputState>,
+    pub exact_match: bool,
     pub hits: Vec<GlobalSearchHit>,
     pub searched_tables: usize,
+    pub total_tables: usize,
+    pub cancelled: bool,
     pub busy: bool,
     pub error: Option<String>,
     pub req_id: u64,
+    pub cancel_flag: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    pub task_abort: Option<tokio::task::AbortHandle>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

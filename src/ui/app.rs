@@ -916,7 +916,10 @@ impl VeloDbApp {
             || self
                 .global_search_state
                 .as_ref()
-                .is_some_and(|st| st.query_input.focus_handle(cx).is_focused(window))
+                .is_some_and(|st| {
+                    st.query_input.focus_handle(cx).is_focused(window)
+                        || st.table_filter_input.focus_handle(cx).is_focused(window)
+                })
             || self
                 .schema_diff_state
                 .as_ref()
@@ -992,7 +995,10 @@ impl VeloDbApp {
             || self
                 .global_search_state
                 .as_ref()
-                .is_some_and(|st| st.query_input.focus_handle(cx).is_focused(window))
+                .is_some_and(|st| {
+                    st.query_input.focus_handle(cx).is_focused(window)
+                        || st.table_filter_input.focus_handle(cx).is_focused(window)
+                })
             || self
                 .schema_diff_state
                 .as_ref()

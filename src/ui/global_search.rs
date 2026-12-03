@@ -2,6 +2,7 @@ use crate::adapter::{ColumnDef, DbDriver, SchemaObjectType};
 use crate::ui::app::VeloDbApp;
 use crate::ui::icons::hgi;
 use crate::ui::modals::dialog_button;
+use crate::ui::sidebar::matches_search_query;
 use crate::ui::state::{ActiveModal, GlobalSearchHit, GlobalSearchState};
 use crate::ui::theme::VeloTheme;
 use gpui::{
@@ -10,6 +11,12 @@ use gpui::{
 };
 use gpui_component::input::{Input, InputEvent, InputState};
 use gpui_component::scroll::ScrollableElement;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+
+const GLOBAL_SEARCH_CONCURRENCY: usize = 6;
+const GLOBAL_SEARCH_MAX_HITS: usize = 200;
+const GLOBAL_SEARCH_PER_TABLE_LIMIT: usize = 5;
 
 pub(super) fn build_table_search_sql(
     driver: DbDriver,
@@ -18,27 +25,44 @@ pub(super) fn build_table_search_sql(
     columns: &[ColumnDef],
     keyword: &str,
     limit: usize,
+    exact: bool,
 ) -> Option<String> {
     let kw = keyword.trim();
     if kw.is_empty() || columns.is_empty() {
         return None;
     }
+    let q_tbl = if schema.is_empty() || driver == DbDriver::Sqlite {
+        driver.quote_ident(table)
+    } else {
+        format!(
+            "{}.{}",
+            driver.quote_ident(schema),
+            driver.quote_ident(table)
+        )
+    };
+
+    let sql_lit = driver.sql_literal(&Some(kw.to_string()));
     let escaped = kw
         .replace('\\', "\\\\")
         .replace('\'', "''")
         .replace('%', "\\%")
         .replace('_', "\\_");
     let pattern = format!("'%{escaped}%'");
-    let q_tbl = if schema.is_empty() || driver == DbDriver::Sqlite {
-        driver.quote_ident(table)
-    } else {
-        format!("{}.{}", driver.quote_ident(schema), driver.quote_ident(table))
-    };
 
     let mut predicates = Vec::new();
     for col in columns.iter().take(24) {
         let q_col = driver.quote_ident(&col.name);
-        let pred = if driver.is_postgres() {
+        let pred = if exact {
+            if driver.is_postgres() {
+                format!("CAST({q_col} AS TEXT) = {sql_lit}")
+            } else if driver == DbDriver::Clickhouse {
+                format!("toString({q_col}) = {sql_lit}")
+            } else if driver.is_mysql_family() {
+                format!("CAST({q_col} AS CHAR) = {sql_lit}")
+            } else {
+                format!("CAST({q_col} AS TEXT) = {sql_lit}")
+            }
+        } else if driver.is_postgres() {
             format!("CAST({q_col} AS TEXT) ILIKE {pattern} ESCAPE '\\'")
         } else if driver == DbDriver::Clickhouse {
             let safe_kw = kw.replace('\\', "\\\\").replace('\'', "''");
@@ -59,13 +83,26 @@ pub(super) fn build_table_search_sql(
     ))
 }
 
+fn cell_matches_keyword(val: &str, kw: &str, kw_lower: &str, exact: bool) -> bool {
+    if exact {
+        val == kw
+    } else {
+        val.to_ascii_lowercase().contains(kw_lower)
+    }
+}
+
 impl VeloDbApp {
     pub fn open_global_search_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.active_driver().uses_json() {
             self.show_toast("当前文档/键值数据库请直接使用左侧搜索框", cx);
             return;
         }
-        let input = cx.new(|cx| InputState::new(window, cx).placeholder("输入要跨表查找的值（如订单号、邮箱、ID）…"));
+        let input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("输入要跨表查找的值（如订单号、邮箱、ID）…")
+        });
+        let table_filter_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("表名范围过滤（留空扫描当前库全部表）…")
+        });
         cx.subscribe_in(&input, window, |this, _, ev: &InputEvent, _, cx| {
             if matches!(ev, InputEvent::PressEnter { .. })
                 && matches!(this.data.active_modal, ActiveModal::GlobalSearch)
@@ -74,24 +111,69 @@ impl VeloDbApp {
             }
         })
         .detach();
+        cx.subscribe_in(
+            &table_filter_input,
+            window,
+            |this, _, ev: &InputEvent, _, cx| {
+                if matches!(ev, InputEvent::PressEnter { .. })
+                    && matches!(this.data.active_modal, ActiveModal::GlobalSearch)
+                {
+                    this.run_global_search(cx);
+                }
+            },
+        )
+        .detach();
         self.global_search_state = Some(GlobalSearchState {
             query_input: input.clone(),
+            table_filter_input,
+            exact_match: false,
             hits: Vec::new(),
             searched_tables: 0,
+            total_tables: 0,
+            cancelled: false,
             busy: false,
             error: None,
             req_id: 0,
+            cancel_flag: None,
+            task_abort: None,
         });
         self.data.active_modal = ActiveModal::GlobalSearch;
         input.focus_handle(cx).focus(window, cx);
         cx.notify();
     }
 
+    pub(super) fn cancel_global_search(&mut self, cx: &mut Context<Self>) {
+        let mut had_running = false;
+        if let Some(st) = self.global_search_state.as_mut() {
+            if let Some(flag) = st.cancel_flag.take() {
+                flag.store(true, Ordering::SeqCst);
+            }
+            if let Some(abort) = st.task_abort.take() {
+                abort.abort();
+                had_running = true;
+            }
+            if st.busy {
+                st.busy = false;
+                st.cancelled = true;
+                had_running = true;
+            }
+        }
+        if had_running {
+            if let Some(adapter) = self.data.adapter.clone() {
+                let rt = self.rt.clone();
+                rt.spawn(async move {
+                    let _ = adapter.cancel_active_queries().await;
+                });
+            }
+            cx.notify();
+        }
+    }
+
     fn run_global_search(&mut self, cx: &mut Context<Self>) {
         let Some(adapter) = self.data.adapter.clone() else {
             return;
         };
-        let (keyword, req_id) = {
+        let (keyword, table_filter, exact_match, req_id, tables) = {
             let Some(st) = self.global_search_state.as_mut() else {
                 return;
             };
@@ -104,101 +186,195 @@ impl VeloDbApp {
                 cx.notify();
                 return;
             }
+            let tbl_filter = st.table_filter_input.read(cx).value().trim().to_string();
+            let tables: Vec<(String, String)> = self
+                .data
+                .schema_objects
+                .values()
+                .flat_map(|v| v.iter())
+                .filter(|o| o.object_type == SchemaObjectType::Table)
+                .filter(|o| matches_search_query(&o.schema, &o.name, &tbl_filter))
+                .map(|o| (o.schema.clone(), o.name.clone()))
+                .collect();
+            if tables.is_empty() {
+                st.error = Some("当前筛选条件下没有可扫描的数据表".into());
+                cx.notify();
+                return;
+            }
             st.req_id = st.req_id.wrapping_add(1);
             st.busy = true;
+            st.cancelled = false;
             st.error = None;
             st.hits.clear();
             st.searched_tables = 0;
-            (kw, st.req_id)
+            st.total_tables = tables.len();
+            (kw, tbl_filter, st.exact_match, st.req_id, tables)
         };
-        let tables: Vec<(String, String)> = self
-            .data
-            .schema_objects
-            .values()
-            .flat_map(|v| v.iter())
-            .filter(|o| o.object_type == SchemaObjectType::Table)
-            .take(30)
-            .map(|o| (o.schema.clone(), o.name.clone()))
-            .collect();
+        let _ = table_filter;
+
+        let cancel_flag = Arc::new(AtomicBool::new(false));
         let driver = self.active_driver();
         let session = self.session_generation;
         let rt = self.rt.clone();
-        cx.notify();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Vec<GlobalSearchHit>>();
 
-        cx.spawn(async move |this, cx| {
-            let res: (usize, Vec<GlobalSearchHit>) = rt
-                .spawn(async move {
-                    let kw_lower = keyword.to_ascii_lowercase();
-                    let mut hits = Vec::new();
-                    let mut scanned = 0usize;
-                    for (sch, tbl) in tables {
-                        let Ok(st) = adapter.get_table_structure(&sch, &tbl).await else {
-                            continue;
-                        };
-                        scanned += 1;
-                        let Some(sql) =
-                            build_table_search_sql(driver, &sch, &tbl, &st.columns, &keyword, 5)
-                        else {
-                            continue;
-                        };
-                        let Ok(qres) = adapter.execute_sql(&sql, true).await else {
-                            continue;
-                        };
-                        for row in qres.rows {
-                            let mut matched_col = String::new();
-                            let mut matched_val = String::new();
-                            for (ci, cell) in row.iter().enumerate() {
-                                if let Some(s) = cell {
-                                    if s.to_ascii_lowercase().contains(&kw_lower) {
-                                        matched_col = qres
-                                            .columns
-                                            .get(ci)
-                                            .cloned()
-                                            .unwrap_or_else(|| format!("col_{ci}"));
-                                        matched_val = s.clone();
-                                        break;
+        let bg_cancel = Arc::clone(&cancel_flag);
+        let bg_rt = rt.clone();
+        let handle = rt.spawn(async move {
+            let sem = Arc::new(tokio::sync::Semaphore::new(GLOBAL_SEARCH_CONCURRENCY));
+            let kw_arc = Arc::new(keyword);
+            let kw_lower_arc = Arc::new(kw_arc.to_ascii_lowercase());
+            let mut join_set = tokio::task::JoinSet::new();
+
+            for (sch, tbl) in tables {
+                if bg_cancel.load(Ordering::Relaxed) {
+                    break;
+                }
+                let Ok(permit) = Arc::clone(&sem).acquire_owned().await else {
+                    break;
+                };
+                if bg_cancel.load(Ordering::Relaxed) {
+                    drop(permit);
+                    break;
+                }
+                let adapter = Arc::clone(&adapter);
+                let kw = Arc::clone(&kw_arc);
+                let kw_lower = Arc::clone(&kw_lower_arc);
+                let cancel = Arc::clone(&bg_cancel);
+                let tx = tx.clone();
+
+                join_set.spawn_on(
+                    async move {
+                        let _permit = permit;
+                        if cancel.load(Ordering::Relaxed) {
+                            return;
+                        }
+                        let mut table_hits = Vec::new();
+                        if let Ok(st) = adapter.get_table_structure(&sch, &tbl).await {
+                            if !cancel.load(Ordering::Relaxed) {
+                                if let Some(sql) = build_table_search_sql(
+                                    driver,
+                                    &sch,
+                                    &tbl,
+                                    &st.columns,
+                                    &kw,
+                                    GLOBAL_SEARCH_PER_TABLE_LIMIT,
+                                    exact_match,
+                                ) {
+                                    if let Ok(qres) = adapter.execute_sql(&sql, true).await {
+                                        for row in qres.rows {
+                                            let mut matched_col = String::new();
+                                            let mut matched_val = String::new();
+                                            for (ci, cell) in row.iter().enumerate() {
+                                                if let Some(s) = cell {
+                                                    if cell_matches_keyword(
+                                                        s,
+                                                        &kw,
+                                                        &kw_lower,
+                                                        exact_match,
+                                                    ) {
+                                                        matched_col = qres
+                                                            .columns
+                                                            .get(ci)
+                                                            .cloned()
+                                                            .unwrap_or_else(|| {
+                                                                format!("col_{ci}")
+                                                            });
+                                                        matched_val = s.clone();
+                                                        break;
+                                                    }
+                                                }
+                                            }
+                                            if matched_col.is_empty() {
+                                                continue;
+                                            }
+                                            let matched_type = st
+                                                .columns
+                                                .iter()
+                                                .find(|c| c.name == matched_col)
+                                                .map(|c| c.data_type.as_str())
+                                                .unwrap_or("");
+                                            let literal = if driver == DbDriver::Clickhouse
+                                                && (matched_type.contains("Int")
+                                                    || matched_type.contains("Float")
+                                                    || matched_type.contains("Decimal"))
+                                                && matched_val
+                                                    .trim()
+                                                    .parse::<f64>()
+                                                    .is_ok_and(f64::is_finite)
+                                            {
+                                                matched_val.trim().to_string()
+                                            } else {
+                                                driver.sql_literal(&Some(matched_val.clone()))
+                                            };
+                                            let where_clause = format!(
+                                                "{} = {literal}",
+                                                driver.quote_ident(&matched_col),
+                                            );
+                                            table_hits.push(GlobalSearchHit {
+                                                schema: sch.clone(),
+                                                table: tbl.clone(),
+                                                column: matched_col,
+                                                value: matched_val,
+                                                where_clause,
+                                            });
+                                        }
                                     }
                                 }
                             }
-                            if matched_col.is_empty() {
-                                continue;
-                            }
-                            let matched_type = st
-                                .columns
-                                .iter()
-                                .find(|c| c.name == matched_col)
-                                .map(|c| c.data_type.as_str())
-                                .unwrap_or("");
-                            let literal = if driver == DbDriver::Clickhouse
-                                && (matched_type.contains("Int")
-                                    || matched_type.contains("Float")
-                                    || matched_type.contains("Decimal"))
-                                && matched_val.trim().parse::<f64>().is_ok_and(f64::is_finite)
-                            {
-                                matched_val.trim().to_string()
-                            } else {
-                                driver.sql_literal(&Some(matched_val.clone()))
-                            };
-                            let where_clause = format!(
-                                "{} = {literal}",
-                                driver.quote_ident(&matched_col),
-                            );
-                            hits.push(GlobalSearchHit {
-                                schema: sch.clone(),
-                                table: tbl.clone(),
-                                column: matched_col,
-                                value: matched_val,
-                                where_clause,
-                            });
-                            if hits.len() >= 100 {
-                                return (scanned, hits);
-                            }
                         }
+                        let _ = tx.send(table_hits);
+                    },
+                    &bg_rt,
+                );
+            }
+
+            while join_set.join_next().await.is_some() {
+                if bg_cancel.load(Ordering::Relaxed) {
+                    join_set.abort_all();
+                    break;
+                }
+            }
+        });
+
+        if let Some(st) = self.global_search_state.as_mut() {
+            st.cancel_flag = Some(Arc::clone(&cancel_flag));
+            st.task_abort = Some(handle.abort_handle());
+        }
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            while let Some(batch) = rx.recv().await {
+                let mut should_stop = false;
+                let updated = this.update(cx, |app, cx| {
+                    if app.session_generation != session {
+                        should_stop = true;
+                        return;
                     }
-                    (scanned, hits)
-                })
-                .await
-                .unwrap_or((0, Vec::new()));
+                    let Some(st) = app.global_search_state.as_mut() else {
+                        should_stop = true;
+                        return;
+                    };
+                    if st.req_id != req_id {
+                        should_stop = true;
+                        return;
+                    }
+                    st.searched_tables += 1;
+                    for hit in batch {
+                        if st.hits.len() >= GLOBAL_SEARCH_MAX_HITS {
+                            cancel_flag.store(true, Ordering::SeqCst);
+                            should_stop = true;
+                            break;
+                        }
+                        st.hits.push(hit);
+                    }
+                    cx.notify();
+                });
+                if updated.is_err() || should_stop {
+                    cancel_flag.store(true, Ordering::SeqCst);
+                    break;
+                }
+            }
 
             let _ = this.update(cx, |app, cx| {
                 if app.session_generation != session {
@@ -209,8 +385,8 @@ impl VeloDbApp {
                         return;
                     }
                     st.busy = false;
-                    st.searched_tables = res.0;
-                    st.hits = res.1;
+                    st.cancel_flag = None;
+                    st.task_abort = None;
                 }
                 cx.notify();
             });
@@ -227,6 +403,20 @@ impl VeloDbApp {
             return div().into_any_element();
         };
         let busy = st.busy;
+        let exact = st.exact_match;
+        let total_db_tables = self
+            .data
+            .schema_objects
+            .values()
+            .flat_map(|v| v.iter())
+            .filter(|o| o.object_type == SchemaObjectType::Table)
+            .count();
+        let progress_ratio = if st.total_tables > 0 {
+            (st.searched_tables as f32 / st.total_tables as f32).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+
         let body = div()
             .p(px(16.0))
             .flex()
@@ -254,6 +444,7 @@ impl VeloDbApp {
                                 div().flex_1().min_w_0().h_full().flex().items_center().child(
                                     Input::new(&st.query_input)
                                         .appearance(false)
+                                        .cleanable(true)
                                         .px_0()
                                         .py_0()
                                         .h_full()
@@ -261,19 +452,93 @@ impl VeloDbApp {
                                 ),
                             ),
                     )
-                    .child(
-                        dialog_button(
-                            "gs-run-btn",
-                            if busy { "搜索中…" } else { "全库搜索" },
-                            true,
-                            t,
+                    .when(!busy, |d| {
+                        d.child(
+                            dialog_button("gs-run-btn", "全库搜索", true, t).on_click(
+                                cx.listener(|this, _, _, cx| {
+                                    this.run_global_search(cx);
+                                }),
+                            ),
                         )
-                        .when(busy, |b| b.opacity(0.45).cursor_default())
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            if !busy {
-                                this.run_global_search(cx);
-                            }
-                        })),
+                    })
+                    .when(busy, |d| {
+                        d.child(
+                            div()
+                                .id("gs-stop-btn")
+                                .min_w(px(76.0))
+                                .h(px(t.font_size + 23.0))
+                                .px(px(16.0))
+                                .rounded(px(8.0))
+                                .bg(t.red)
+                                .text_color(gpui::white())
+                                .text_size(t.fs_lg())
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .cursor_pointer()
+                                .hover(|s| s.opacity(0.88))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.cancel_global_search(cx);
+                                }))
+                                .child("停止"),
+                        )
+                    }),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .flex_1()
+                            .h(px(28.0))
+                            .px(px(8.0))
+                            .rounded(px(6.0))
+                            .bg(t.surface_1)
+                            .border_1()
+                            .border_color(t.border)
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(hgi("table", 12.0, t.text_3))
+                            .child(
+                                div().flex_1().min_w_0().h_full().flex().items_center().child(
+                                    Input::new(&st.table_filter_input)
+                                        .appearance(false)
+                                        .cleanable(true)
+                                        .px_0()
+                                        .py_0()
+                                        .h_full()
+                                        .text_size(t.fs_sm()),
+                                ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("gs-exact-toggle")
+                            .h(px(28.0))
+                            .px(px(10.0))
+                            .rounded(px(6.0))
+                            .border_1()
+                            .border_color(if exact { t.accent } else { t.border })
+                            .bg(if exact { t.accent_soft } else { t.surface_1 })
+                            .text_color(if exact { t.accent } else { t.text_2 })
+                            .text_size(t.fs_xs())
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .flex()
+                            .items_center()
+                            .gap(px(5.0))
+                            .cursor_pointer()
+                            .hover(|s| s.border_color(t.border_strong))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if let Some(st) = this.global_search_state.as_mut() {
+                                    st.exact_match = !st.exact_match;
+                                }
+                                cx.notify();
+                            }))
+                            .child(if exact { "☑ 精确匹配" } else { "☐ 精确匹配" }),
                     ),
             )
             .when_some(st.error.as_ref(), |d, err| {
@@ -290,18 +555,55 @@ impl VeloDbApp {
             })
             .child(
                 div()
-                    .text_size(t.fs_xs())
-                    .text_color(t.text_3)
-                    .child(if st.busy {
-                        "正在并发扫描数据表…".to_string()
-                    } else if st.searched_tables > 0 {
-                        format!(
-                            "已扫描 {} 张表，命中 {} 条记录（点击结果直接跳转定位）",
-                            st.searched_tables,
-                            st.hits.len()
+                    .flex()
+                    .flex_col()
+                    .gap(px(5.0))
+                    .child(
+                        div()
+                            .text_size(t.fs_xs())
+                            .text_color(t.text_3)
+                            .child(if st.busy {
+                                format!(
+                                    "正在并发扫描：{} / {} 张表 · 已命中 {} 条",
+                                    st.searched_tables,
+                                    st.total_tables,
+                                    st.hits.len()
+                                )
+                            } else if st.cancelled {
+                                format!(
+                                    "已停止（已扫描 {} / {} 张表，命中 {} 条记录）",
+                                    st.searched_tables,
+                                    st.total_tables,
+                                    st.hits.len()
+                                )
+                            } else if st.searched_tables > 0 {
+                                format!(
+                                    "已扫描 {} / {} 张表，命中 {} 条记录（点击结果直接跳转定位）",
+                                    st.searched_tables,
+                                    st.total_tables,
+                                    st.hits.len()
+                                )
+                            } else {
+                                format!(
+                                    "当前库共 {total_db_tables} 张表，支持 {GLOBAL_SEARCH_CONCURRENCY} 并发流式扫描（每表返回前 {GLOBAL_SEARCH_PER_TABLE_LIMIT} 条，总计上限 {GLOBAL_SEARCH_MAX_HITS} 条）"
+                                )
+                            }),
+                    )
+                    .when(st.busy || (st.total_tables > 0 && st.searched_tables > 0), |d| {
+                        d.child(
+                            div()
+                                .w_full()
+                                .h(px(3.0))
+                                .rounded(px(2.0))
+                                .bg(t.surface_2)
+                                .overflow_hidden()
+                                .child(
+                                    div()
+                                        .h_full()
+                                        .w(gpui::relative(progress_ratio))
+                                        .bg(if st.cancelled { t.amber } else { t.accent }),
+                                ),
                         )
-                    } else {
-                        "最多扫描当前库前 30 张表，每张表返回前 5 条命中".to_string()
                     }),
             )
             .child(
@@ -340,7 +642,9 @@ impl VeloDbApp {
                             .cursor_pointer()
                             .hover(|s| s.border_color(t.accent))
                             .on_click(cx.listener(move |this, _, window, cx| {
+                                this.cancel_global_search(cx);
                                 this.data.active_modal = ActiveModal::None;
+                                this.global_search_state = None;
                                 this.open_table_tab(&sch, &tbl, Some(wh.clone()), window, cx);
                             }))
                             .flex()
@@ -356,6 +660,7 @@ impl VeloDbApp {
                                     .gap(px(6.0))
                                     .child(
                                         div()
+                                            .flex_shrink_0()
                                             .px(px(6.0))
                                             .py(px(1.0))
                                             .rounded(px(4.0))
@@ -375,13 +680,20 @@ impl VeloDbApp {
                                             .child(hit.value.clone()),
                                     ),
                             )
-                            .child(div().text_size(t.fs_xs()).text_color(t.text_3).child("跳转 ↗"))
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .text_size(t.fs_xs())
+                                    .text_color(t.text_3)
+                                    .child("跳转 ↗"),
+                            )
                     })),
             )
             .into_any_element();
 
         let footer = dialog_button("gs-close-btn", "关闭", false, t)
             .on_click(cx.listener(|this, _, _, cx| {
+                this.cancel_global_search(cx);
                 this.data.active_modal = ActiveModal::None;
                 this.global_search_state = None;
                 cx.notify();
@@ -390,7 +702,7 @@ impl VeloDbApp {
 
         self.modal_shell(
             "global-search-modal",
-            660.0,
+            680.0,
             "全局跨表数据搜索 (Find in Database)".into(),
             body,
             Some(footer),
@@ -417,11 +729,43 @@ mod tests {
             comment: None,
             enum_values: Vec::new(),
         }];
-        let pg = build_table_search_sql(DbDriver::Postgres, "public", "orders", &cols, "ORD-1", 5)
-            .unwrap();
+        let pg = build_table_search_sql(
+            DbDriver::Postgres,
+            "public",
+            "orders",
+            &cols,
+            "ORD-1",
+            5,
+            false,
+        )
+        .unwrap();
         assert!(pg.contains("CAST(\"order_no\" AS TEXT) ILIKE '%ORD-1%'"));
-        let my = build_table_search_sql(DbDriver::Mysql, "shop", "orders", &cols, "ORD-1", 5)
-            .unwrap();
+        let my = build_table_search_sql(
+            DbDriver::Mysql,
+            "shop",
+            "orders",
+            &cols,
+            "ORD-1",
+            5,
+            false,
+        )
+        .unwrap();
         assert!(my.contains("CAST(`order_no` AS CHAR) LIKE '%ORD-1%'"));
+
+        // Exact match mode
+        let pg_exact = build_table_search_sql(
+            DbDriver::Postgres,
+            "public",
+            "orders",
+            &cols,
+            "ORD-1",
+            5,
+            true,
+        )
+        .unwrap();
+        assert!(pg_exact.contains("CAST(\"order_no\" AS TEXT) = 'ORD-1'"));
+        assert!(cell_matches_keyword("ORD-1", "ORD-1", "ord-1", true));
+        assert!(!cell_matches_keyword("ORD-10", "ORD-1", "ord-1", true));
+        assert!(cell_matches_keyword("ORD-10", "ORD-1", "ord-1", false));
     }
 }

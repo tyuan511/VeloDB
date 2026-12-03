@@ -143,6 +143,10 @@ impl VeloDbApp {
         if self.data.active_modal == ActiveModal::ConfirmDangerousSql {
             self.data.pending_dangerous_sql = None;
         }
+        if self.data.active_modal == ActiveModal::GlobalSearch {
+            self.cancel_global_search(cx);
+            self.global_search_state = None;
+        }
         self.data.open_dropdown = None;
         self.connection_import = ImportDialog::default();
         self.data.active_modal = if return_to_manager {

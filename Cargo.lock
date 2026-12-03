@@ -9392,6 +9392,7 @@ dependencies = [
  "postgres-native-tls",
  "redis",
  "reqwest",
+ "ring",
  "ropey",
  "roxmltree 0.21.2",
  "rusqlite",

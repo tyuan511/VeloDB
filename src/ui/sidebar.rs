@@ -1949,10 +1949,11 @@ impl VeloDbApp {
                         "对比表结构 (Schema Diff)…",
                         false,
                         false,
-                        Box::new(cx.listener(move |this, _, _, cx| {
+                        Box::new(cx.listener(move |this, _, window, cx| {
                             this.data.sidebar_ctx_menu.open = false;
                             this.open_schema_diff_modal(
                                 Some((s_diff.clone(), n_diff.clone())),
+                                window,
                                 cx,
                             );
                         })),

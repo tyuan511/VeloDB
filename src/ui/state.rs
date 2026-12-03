@@ -287,6 +287,8 @@ pub struct SchemaDiffState {
     pub tables: Vec<(String, String)>,
     pub source: (String, String),
     pub target: (String, String),
+    pub search_input: gpui::Entity<gpui_component::input::InputState>,
+    pub picker_highlight: usize,
     pub items: Vec<SchemaDiffItem>,
     pub migration_sql: String,
     pub busy: bool,

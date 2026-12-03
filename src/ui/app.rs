@@ -812,6 +812,10 @@ impl VeloDbApp {
                 .as_ref()
                 .is_some_and(|st| st.query_input.focus_handle(cx).is_focused(window))
             || self
+                .schema_diff_state
+                .as_ref()
+                .is_some_and(|st| st.search_input.focus_handle(cx).is_focused(window))
+            || self
                 .redis_browser
                 .ttl_input
                 .as_ref()
@@ -880,6 +884,10 @@ impl VeloDbApp {
                 .global_search_state
                 .as_ref()
                 .is_some_and(|st| st.query_input.focus_handle(cx).is_focused(window))
+            || self
+                .schema_diff_state
+                .as_ref()
+                .is_some_and(|st| st.search_input.focus_handle(cx).is_focused(window))
             || self
                 .redis_browser
                 .ttl_input
@@ -4088,6 +4096,10 @@ impl VeloDbApp {
             }
         }
 
+        if self.handle_schema_diff_picker_key(ks.key.as_str(), cx) {
+            return;
+        }
+
         if ks.modifiers.platform && ks.key == "f" && !ks.modifiers.control {
             let in_code_editor = self
                 .active_sql_editor()
@@ -4121,12 +4133,14 @@ impl VeloDbApp {
                 || self.data.tab_ctx_menu.open
                 || self.data.db_dropdown_open
                 || self.data.schema_dropdown_open
+                || self.data.open_dropdown.is_some()
             {
                 self.data.ctx_menu.open = false;
                 self.data.sidebar_ctx_menu.open = false;
                 self.data.tab_ctx_menu.open = false;
                 self.data.db_dropdown_open = false;
                 self.data.schema_dropdown_open = false;
+                self.data.open_dropdown = None;
                 cx.notify();
                 return;
             }
@@ -4416,9 +4430,11 @@ impl VeloDbApp {
                                                             window.prevent_default();
                                                         },
                                                     )
-                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                    .on_click(cx.listener(|this, _, window, cx| {
                                                         cx.stop_propagation();
-                                                        this.open_schema_diff_modal(None, cx);
+                                                        this.open_schema_diff_modal(
+                                                            None, window, cx,
+                                                        );
                                                     }))
                                                     .child(hgi("columns", 15.0, t.text_2)),
                                             )

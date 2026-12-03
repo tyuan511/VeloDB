@@ -137,6 +137,10 @@ impl VeloDbApp {
     pub(super) fn dismiss_active_modal(&mut self, cx: &mut Context<Self>) {
         let return_to_manager = self.data.active_modal == ActiveModal::ImportConnections
             && self.connection_import.from_manager;
+        if self.data.active_modal == ActiveModal::SchemaDiff {
+            self.schema_diff_state = None;
+        }
+        self.data.open_dropdown = None;
         self.connection_import = ImportDialog::default();
         self.data.active_modal = if return_to_manager {
             ActiveModal::ConnectionManager

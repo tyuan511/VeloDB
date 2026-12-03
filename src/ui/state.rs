@@ -693,6 +693,29 @@ impl SqlTabState {
 }
 
 #[derive(Clone, Debug)]
+pub enum ClosedTabSnapshot {
+    Table {
+        schema: String,
+        table: String,
+        where_clause: String,
+        subview: TableSubview,
+    },
+    Sql {
+        title: String,
+        sql: String,
+        file_path: Option<std::path::PathBuf>,
+    },
+    Monitor,
+    ErDiagram,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DmlTemplateKind {
+    Insert,
+    Update,
+}
+
+#[derive(Clone, Debug)]
 pub struct TabItem {
     pub id: String,
     pub title: String,

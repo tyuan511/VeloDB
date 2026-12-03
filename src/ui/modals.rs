@@ -192,13 +192,34 @@ impl VeloDbApp {
         Box<dyn Fn(&mut Self, &mut gpui::Window, &mut Context<Self>)>,
     )> {
         let q = self.data.cmd_query.trim().to_string();
+        let q_lower = q.to_lowercase();
         let mut items: Vec<(
             String,
             &'static str,
             Box<dyn Fn(&mut Self, &mut gpui::Window, &mut Context<Self>)>,
         )> = Vec::new();
 
-        // Collect openable objects (tables, views, materialized views), pinning favorites first.
+        // 1. Currently open tabs
+        for tab in &self.data.tabs {
+            if tab.id == self.data.active_tab_id {
+                continue;
+            }
+            let label = format!("切换标签页：{}", tab.title);
+            if !q_lower.is_empty()
+                && !label.to_lowercase().contains(&q_lower)
+                && !matches_search_query("", &tab.title, &q)
+            {
+                continue;
+            }
+            let tid = tab.id.clone();
+            items.push((
+                label,
+                "标签",
+                Box::new(move |app, window, cx| app.activate_tab(tid.clone(), window, cx)),
+            ));
+        }
+
+        // 2. Collect openable objects (tables, views, materialized views), pinning favorites first.
         let mut fav_objects = Vec::new();
         let mut other_objects = Vec::new();
         for objects in self.data.schema_objects.values() {
@@ -244,23 +265,173 @@ impl VeloDbApp {
         items.extend(fav_objects);
         items.extend(other_objects);
 
+        // 3. Databases & Schemas switchers (when connected)
+        if self.data.is_connected && self.data.databases.len() > 1 {
+            for db in &self.data.databases {
+                if db == &self.data.current_db {
+                    continue;
+                }
+                let label = format!("切换数据库：{db}");
+                if q_lower.is_empty()
+                    || label.to_lowercase().contains(&q_lower)
+                    || matches_search_query("", db, &q)
+                {
+                    let db_c = db.clone();
+                    items.push((
+                        label,
+                        "切库",
+                        Box::new(move |app, _, cx| app.switch_database(db_c.clone(), cx)),
+                    ));
+                }
+            }
+        }
+        if self.data.is_connected && self.data.schemas.len() > 1 {
+            for sch in &self.data.schemas {
+                if sch == &self.data.current_schema {
+                    continue;
+                }
+                let label = format!("切换 Schema：{sch}");
+                if q_lower.is_empty()
+                    || label.to_lowercase().contains(&q_lower)
+                    || matches_search_query("", sch, &q)
+                {
+                    let sch_c = sch.clone();
+                    items.push((
+                        label,
+                        "Schema",
+                        Box::new(move |app, _, cx| app.refresh_schema(sch_c.clone(), cx)),
+                    ));
+                }
+            }
+        }
+
+        // 4. Saved connections switcher
+        let active_conn_id = self.data.active_conn.as_ref().map(|c| c.id.as_str());
+        for conn in &self.data.connections {
+            if active_conn_id == Some(conn.id.as_str()) {
+                continue;
+            }
+            let label = format!(
+                "切换连接：{} ({} · {}:{})",
+                conn.name,
+                conn.driver.display_name(),
+                conn.host,
+                conn.port
+            );
+            if q_lower.is_empty()
+                || label.to_lowercase().contains(&q_lower)
+                || matches_search_query(&conn.host, &conn.name, &q)
+            {
+                let conn_c = conn.clone();
+                items.push((
+                    label,
+                    "连接",
+                    Box::new(move |app, _, cx| app.connect_with_config(conn_c.clone(), cx)),
+                ));
+            }
+        }
+
         let mut cmd_items: Vec<(
             String,
             &'static str,
             Box<dyn Fn(&mut Self, &mut gpui::Window, &mut Context<Self>)>,
         )> = Vec::new();
-        if self.active_driver().supports_monitor() {
+        if self.data.is_connected {
             cmd_items.push((
-                "打开实时监控".into(),
-                "监控",
-                Box::new(|app, _, cx| app.open_monitor_tab(cx)),
+                "新建 SQL 查询标签页 (⌘T)".into(),
+                "查询",
+                Box::new(|app, window, cx| app.add_sql_tab(window, cx)),
             ));
+            if !self.active_driver().uses_json() {
+                cmd_items.push((
+                    "全局跨表数据搜索 (⌘⇧F)".into(),
+                    "搜索",
+                    Box::new(|app, window, cx| app.open_global_search_modal(window, cx)),
+                ));
+                cmd_items.push((
+                    "表结构差异对比 (Schema Diff)…".into(),
+                    "对比",
+                    Box::new(|app, window, cx| app.open_schema_diff_modal(None, window, cx)),
+                ));
+            }
+            if self.active_driver().supports_monitor() {
+                cmd_items.push((
+                    "打开实时监控".into(),
+                    "监控",
+                    Box::new(|app, _, cx| app.open_monitor_tab(cx)),
+                ));
+            }
+            if !self.active_driver().uses_json() {
+                cmd_items.push((
+                    "打开表关系 ER 图 (Schema Visualizer)".into(),
+                    "关系图",
+                    Box::new(|app, window, cx| {
+                        app.open_er_diagram_tab(window, cx);
+                    }),
+                ));
+                cmd_items.push((
+                    "整库 / 多表 SQL 备份导出 (.sql)…".into(),
+                    "备份",
+                    Box::new(|app, window, cx| {
+                        app.open_db_dump_modal(super::state::DbDumpMode::Export, window, cx);
+                    }),
+                ));
+                cmd_items.push((
+                    "导入执行 .sql 脚本文件…".into(),
+                    "导入",
+                    Box::new(|app, window, cx| {
+                        app.open_db_dump_modal(super::state::DbDumpMode::ImportScript, window, cx);
+                    }),
+                ));
+            }
+            if self.active_driver().supports_ddl()
+                && !self.data.active_conn.as_ref().is_some_and(|c| c.read_only)
+            {
+                cmd_items.push((
+                    "新建数据表…".into(),
+                    "建表",
+                    Box::new(|app, window, cx| app.open_create_table_modal(window, cx)),
+                ));
+                if self.active_driver().can_switch_database() {
+                    cmd_items.push((
+                        "新建数据库…".into(),
+                        "建库",
+                        Box::new(|app, window, cx| app.open_create_database_modal(window, cx)),
+                    ));
+                }
+            }
+            cmd_items.push((
+                "切换侧栏显示 (⌘B)".into(),
+                "布局",
+                Box::new(|app, _, cx| app.toggle_sidebar(cx)),
+            ));
+            cmd_items.push((
+                "切换右侧检视器 (⌘J)".into(),
+                "布局",
+                Box::new(|app, window, cx| app.toggle_inspector(window, cx)),
+            ));
+            if !self.recently_closed_tabs.is_empty() {
+                cmd_items.push((
+                    "重新打开最近关闭的标签页 (⌘⇧T)".into(),
+                    "标签",
+                    Box::new(|app, window, cx| app.reopen_last_closed_tab(window, cx)),
+                ));
+            }
+            if let Some(kind) = self.active_tab().map(|t| t.kind) {
+                if matches!(kind, super::state::TabKind::Table | super::state::TabKind::Sql) {
+                    let target = if kind == super::state::TabKind::Table {
+                        super::state::ExportTarget::Table
+                    } else {
+                        super::state::ExportTarget::SqlResult
+                    };
+                    cmd_items.push((
+                        "导出当前表 / 查询结果…".into(),
+                        "导出",
+                        Box::new(move |app, _, cx| app.open_export_modal(target, cx)),
+                    ));
+                }
+            }
         }
-        cmd_items.push((
-            "新建 SQL 查询标签页".into(),
-            "查询",
-            Box::new(|app, window, cx| app.add_sql_tab(window, cx)),
-        ));
         cmd_items.push((
             "查看本地 MCP 服务配置".into(),
             "MCP",
@@ -286,7 +457,7 @@ impl VeloDbApp {
             }),
         ));
         cmd_items.push((
-            "新建数据库连接…".into(),
+            "新建数据库连接 (⌘⇧N)…".into(),
             "连接",
             Box::new(|app, window, cx| {
                 app.open_new_connection_modal(window, cx);
@@ -314,29 +485,6 @@ impl VeloDbApp {
                 app.show_toast(format!("主题已切换：{}", app.data.settings.theme), cx);
             }),
         ));
-        if self.data.is_connected && !self.active_driver().uses_json() {
-            cmd_items.push((
-                "打开表关系 ER 图 (Schema Visualizer)".into(),
-                "关系图",
-                Box::new(|app, window, cx| {
-                    app.open_er_diagram_tab(window, cx);
-                }),
-            ));
-            cmd_items.push((
-                "整库 / 多表 SQL 备份导出 (.sql)…".into(),
-                "备份",
-                Box::new(|app, window, cx| {
-                    app.open_db_dump_modal(super::state::DbDumpMode::Export, window, cx);
-                }),
-            ));
-            cmd_items.push((
-                "导入执行 .sql 脚本文件…".into(),
-                "导入",
-                Box::new(|app, window, cx| {
-                    app.open_db_dump_modal(super::state::DbDumpMode::ImportScript, window, cx);
-                }),
-            ));
-        }
         if self.data.is_connected {
             cmd_items.push((
                 "断开连接并返回首页".into(),
@@ -345,7 +493,6 @@ impl VeloDbApp {
             ));
         }
 
-        let q_lower = q.to_lowercase();
         items.extend(
             cmd_items
                 .into_iter()

@@ -1963,14 +1963,14 @@ impl VeloDbApp {
         let read_only = self.data.active_conn.as_ref().is_some_and(|c| c.read_only);
 
         let est_height = if is_table {
-            430.0
+            540.0
         } else if can_open {
-            330.0
+            360.0
         } else {
             175.0
         };
         let vp = window.viewport_size();
-        let max_x = (f32::from(vp.width) - 236.0).max(8.0);
+        let max_x = (f32::from(vp.width) - 240.0).max(8.0);
         let max_y = (f32::from(vp.height) - est_height).max(8.0);
 
         let menu_item = |id: &'static str,
@@ -2011,6 +2011,8 @@ impl VeloDbApp {
 
         let s_open = schema.clone();
         let n_open = name.clone();
+        let s_open_new = schema.clone();
+        let n_open_new = name.clone();
         let s_struct = schema.clone();
         let n_struct = name.clone();
         let s_ddl = schema.clone();
@@ -2019,6 +2021,12 @@ impl VeloDbApp {
         let n_fav = name.clone();
         let s_sel = schema.clone();
         let n_sel = name.clone();
+        let s_ins = schema.clone();
+        let n_ins = name.clone();
+        let s_upd = schema.clone();
+        let n_upd = name.clone();
+        let s_clone = schema.clone();
+        let n_clone = name.clone();
         let s_cnt = schema.clone();
         let n_cnt = name.clone();
         let n_copy = name.clone();
@@ -2026,6 +2034,10 @@ impl VeloDbApp {
         let n_copy_ddl = name.clone();
         let s_exp = schema.clone();
         let n_exp = name.clone();
+        let s_imp = schema.clone();
+        let n_imp = name.clone();
+        let s_dump = schema.clone();
+        let n_dump = name.clone();
         let s_ren = schema.clone();
         let n_ren = name.clone();
         let s_trunc = schema.clone();
@@ -2043,7 +2055,9 @@ impl VeloDbApp {
             .absolute()
             .left(px(cm.x.clamp(8.0, max_x)))
             .top(px(cm.y.clamp(8.0, max_y)))
-            .w(px(220.0))
+            .w(px(228.0))
+            .max_h(px((f32::from(vp.height) - 24.0).max(200.0)))
+            .overflow_y_scrollbar()
             .p(px(5.0))
             .rounded(px(9.0))
             .bg(t.panel_bg)
@@ -2071,6 +2085,18 @@ impl VeloDbApp {
                             window,
                             cx,
                         );
+                    })),
+                ))
+                .child(menu_item(
+                    "sb-ctx-open-new-tab",
+                    "plus",
+                    t.text_2,
+                    "在新标签页打开",
+                    false,
+                    false,
+                    Box::new(cx.listener(move |this, _, window, cx| {
+                        this.data.sidebar_ctx_menu.open = false;
+                        this.open_table_in_new_tab(&s_open_new, &n_open_new, window, cx);
                     })),
                 ))
                 .child(menu_item(
@@ -2163,6 +2189,56 @@ impl VeloDbApp {
                             this.open_table_count_sql(&s_cnt, &n_cnt, window, cx);
                         })),
                     )))
+                    .when(is_table && !self.active_driver().uses_json(), |d| {
+                        d.child(menu_item(
+                            "sb-ctx-insert-tpl",
+                            "code",
+                            t.text_2,
+                            "生成 INSERT 模板",
+                            false,
+                            false,
+                            Box::new(cx.listener(move |this, _, window, cx| {
+                                this.data.sidebar_ctx_menu.open = false;
+                                this.open_table_dml_template(
+                                    &s_ins,
+                                    &n_ins,
+                                    super::state::DmlTemplateKind::Insert,
+                                    window,
+                                    cx,
+                                );
+                            })),
+                        ))
+                        .child(menu_item(
+                            "sb-ctx-update-tpl",
+                            "code",
+                            t.text_2,
+                            "生成 UPDATE 模板",
+                            false,
+                            false,
+                            Box::new(cx.listener(move |this, _, window, cx| {
+                                this.data.sidebar_ctx_menu.open = false;
+                                this.open_table_dml_template(
+                                    &s_upd,
+                                    &n_upd,
+                                    super::state::DmlTemplateKind::Update,
+                                    window,
+                                    cx,
+                                );
+                            })),
+                        ))
+                        .child(menu_item(
+                            "sb-ctx-clone-sql",
+                            "copy",
+                            t.text_2,
+                            "生成克隆表 SQL…",
+                            false,
+                            false,
+                            Box::new(cx.listener(move |this, _, window, cx| {
+                                this.data.sidebar_ctx_menu.open = false;
+                                this.open_table_clone_sql(&s_clone, &n_clone, window, cx);
+                            })),
+                        ))
+                    })
             })
             .child(div().h(px(1.0)).bg(t.border).my(px(4.0)))
             .child(menu_item(
@@ -2216,6 +2292,32 @@ impl VeloDbApp {
                         this.open_table_export(&s_exp, &n_exp, window, cx);
                     })),
                 ))
+                .when(is_table && !self.active_driver().uses_json(), |d| {
+                    d.child(menu_item(
+                        "sb-ctx-import",
+                        "upload",
+                        t.text_2,
+                        "导入数据到此表...",
+                        false,
+                        read_only,
+                        Box::new(cx.listener(move |this, _, window, cx| {
+                            this.data.sidebar_ctx_menu.open = false;
+                            this.open_table_import(&s_imp, &n_imp, window, cx);
+                        })),
+                    ))
+                    .child(menu_item(
+                        "sb-ctx-dump-table",
+                        "database",
+                        t.text_2,
+                        "备份此表 (.sql)...",
+                        false,
+                        false,
+                        Box::new(cx.listener(move |this, _, window, cx| {
+                            this.data.sidebar_ctx_menu.open = false;
+                            this.open_db_dump_modal_for_table(&s_dump, &n_dump, window, cx);
+                        })),
+                    ))
+                })
             })
             .when(is_table && self.active_driver().supports_grid_edit(), |d| {
                 d.child(div().h(px(1.0)).bg(t.border).my(px(4.0)))

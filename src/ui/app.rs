@@ -188,6 +188,7 @@ pub struct VeloDbApp {
     pub(super) er_diagram_state: Option<super::state::ErDiagramState>,
     pub(super) sql_param_state: Option<super::state::SqlParamModalState>,
     pub(super) last_sql_param_values: std::collections::HashMap<String, String>,
+    pub(super) recently_closed_tabs: Vec<super::state::ClosedTabSnapshot>,
     pub(super) redis_browser: super::state::RedisBrowserState,
     pub(super) export_task: Option<tokio::task::AbortHandle>,
     pub(super) recent_drivers: crate::config::recent_drivers::RecentDrivers,
@@ -798,6 +799,7 @@ impl VeloDbApp {
             er_diagram_state: None,
             sql_param_state: None,
             last_sql_param_values: std::collections::HashMap::new(),
+            recently_closed_tabs: Vec::new(),
             redis_browser: super::state::RedisBrowserState {
                 tree_mode: true,
                 string_pretty_json: true,
@@ -1193,6 +1195,7 @@ impl VeloDbApp {
             self.save_active_tab_inputs(cx);
         }
         let removed = self.data.tabs.remove(pos);
+        self.record_closed_tab(&removed, cx);
         if removed.kind == TabKind::ErDiagram {
             self.er_diagram_state = None;
         }
@@ -1252,6 +1255,96 @@ impl VeloDbApp {
         }
         self.persist_sql_drafts(cx);
         cx.notify();
+    }
+
+    fn record_closed_tab(&mut self, tab: &TabItem, cx: &Context<Self>) {
+        let snap = match tab.kind {
+            TabKind::Table => tab.table_state.as_ref().map(|ts| {
+                super::state::ClosedTabSnapshot::Table {
+                    schema: ts.schema.clone(),
+                    table: ts.table.clone(),
+                    where_clause: ts.where_clause.clone(),
+                    subview: ts.subview,
+                }
+            }),
+            TabKind::Sql => tab.sql_state.as_ref().map(|ss| {
+                super::state::ClosedTabSnapshot::Sql {
+                    title: tab.title.clone(),
+                    sql: ss.editor.read(cx).text().to_string(),
+                    file_path: ss.file_path.clone(),
+                }
+            }),
+            TabKind::Monitor => Some(super::state::ClosedTabSnapshot::Monitor),
+            TabKind::ErDiagram => Some(super::state::ClosedTabSnapshot::ErDiagram),
+        };
+        if let Some(s) = snap {
+            self.recently_closed_tabs.push(s);
+            if self.recently_closed_tabs.len() > 15 {
+                let overflow = self.recently_closed_tabs.len() - 15;
+                self.recently_closed_tabs.drain(0..overflow);
+            }
+        }
+    }
+
+    pub fn reopen_last_closed_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(snap) = self.recently_closed_tabs.pop() else {
+            self.show_toast("没有最近关闭的标签页", cx);
+            return;
+        };
+        match snap {
+            super::state::ClosedTabSnapshot::Table {
+                schema,
+                table,
+                where_clause,
+                subview,
+            } => {
+                let wf = (!where_clause.trim().is_empty()).then_some(where_clause);
+                self.open_table_tab_with_subview(&schema, &table, wf, subview, window, cx);
+            }
+            super::state::ClosedTabSnapshot::Sql {
+                title,
+                sql,
+                file_path,
+            } => {
+                self.add_sql_tab_inner(Some(title), sql, file_path, window, cx);
+            }
+            super::state::ClosedTabSnapshot::Monitor => {
+                self.open_monitor_tab(cx);
+            }
+            super::state::ClosedTabSnapshot::ErDiagram => {
+                self.open_er_diagram_tab(window, cx);
+            }
+        }
+        self.show_toast("已重新打开关闭的标签页", cx);
+    }
+
+    pub fn switch_tab_by_index(&mut self, idx: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if self.data.tabs.is_empty() {
+            return;
+        }
+        let target = idx.min(self.data.tabs.len() - 1);
+        let id = self.data.tabs[target].id.clone();
+        self.activate_tab(id, window, cx);
+    }
+
+    pub fn cycle_tab(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let len = self.data.tabs.len();
+        if len <= 1 {
+            return;
+        }
+        let cur = self
+            .data
+            .tabs
+            .iter()
+            .position(|t| t.id == self.data.active_tab_id)
+            .unwrap_or(0);
+        let next = if forward {
+            (cur + 1) % len
+        } else {
+            (cur + len - 1) % len
+        };
+        let id = self.data.tabs[next].id.clone();
+        self.activate_tab(id, window, cx);
     }
 
     pub fn close_all_tabs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1417,6 +1510,83 @@ impl VeloDbApp {
     ) {
         self.open_table_tab_with_subview(schema, table, None, TableSubview::Data, window, cx);
         self.open_export_modal(crate::ui::state::ExportTarget::Table, cx);
+    }
+
+    pub fn open_table_import(
+        &mut self,
+        schema: &str,
+        table: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_table_tab_with_subview(schema, table, None, TableSubview::Data, window, cx);
+        self.open_import_modal(cx);
+    }
+
+    pub fn open_table_clone_sql(
+        &mut self,
+        schema: &str,
+        table: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let sql = build_clone_table_sql(self.active_driver(), schema, table);
+        self.add_sql_tab_with_sql(sql, window, cx);
+        self.show_toast("已生成克隆表 SQL，请修改目标表名后运行", cx);
+    }
+
+    pub fn open_table_dml_template(
+        &mut self,
+        schema: &str,
+        table: &str,
+        kind: super::state::DmlTemplateKind,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let driver = self.active_driver();
+        if let Some(cols) = self
+            .data
+            .tabs
+            .iter()
+            .filter_map(|t| t.table_state.as_ref())
+            .find(|ts| ts.schema == schema && ts.table == table && !ts.columns.is_empty())
+            .map(|ts| ts.columns.to_vec())
+        {
+            let sql = build_dml_template_sql(driver, schema, table, &cols, kind);
+            self.add_sql_tab_with_sql(sql, window, cx);
+            return;
+        }
+        let Some(adapter) = self.data.adapter.clone() else {
+            return;
+        };
+        let sch = schema.to_string();
+        let tbl = table.to_string();
+        let session = self.session_generation;
+        let rt = self.rt.clone();
+        let this = cx.weak_entity();
+        self.window_cx
+            .spawn(async move |cx| {
+                let res = rt
+                    .spawn({
+                        let sch = sch.clone();
+                        let tbl = tbl.clone();
+                        async move { adapter.get_table_structure(&sch, &tbl).await }
+                    })
+                    .await;
+                let _ = this.update_in(cx, |app, window, cx| {
+                    if app.session_generation != session {
+                        return;
+                    }
+                    let cols = res
+                        .ok()
+                        .and_then(Result::ok)
+                        .map(|s| s.columns.to_vec())
+                        .unwrap_or_default();
+                    let sql = build_dml_template_sql(driver, &sch, &tbl, &cols, kind);
+                    app.add_sql_tab_with_sql(sql, window, cx);
+                });
+            })
+            .detach();
     }
 
     pub fn open_create_database_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -2285,6 +2455,25 @@ impl VeloDbApp {
         );
     }
 
+    pub fn open_table_in_new_tab(
+        &mut self,
+        schema: &str,
+        table: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_table_tab_with_target_inner(
+            schema,
+            table,
+            None,
+            TableSubview::Data,
+            StructTab::Columns,
+            true,
+            window,
+            cx,
+        );
+    }
+
     fn open_table_tab_with_target(
         &mut self,
         schema: &str,
@@ -2295,36 +2484,61 @@ impl VeloDbApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.open_table_tab_with_target_inner(
+            schema,
+            table,
+            where_filter,
+            subview,
+            struct_tab,
+            false,
+            window,
+            cx,
+        );
+    }
+
+    fn open_table_tab_with_target_inner(
+        &mut self,
+        schema: &str,
+        table: &str,
+        where_filter: Option<String>,
+        subview: TableSubview,
+        struct_tab: StructTab,
+        force_new: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.save_active_tab_inputs(cx);
-        if let Some(existing_id) = self
-            .data
-            .tabs
-            .iter()
-            .find(|t| {
-                t.kind == TabKind::Table
-                    && t.table_state
-                        .as_ref()
-                        .map(|ts| ts.schema == schema && ts.table == table)
-                        .unwrap_or(false)
-            })
-            .map(|t| t.id.clone())
-        {
-            self.data.active_tab_id = existing_id;
-            if let Some(ts) = self.active_tab_mut().and_then(|t| t.table_state.as_mut()) {
-                if subview == TableSubview::Structure {
-                    ts.struct_tab = struct_tab;
+        if !force_new {
+            if let Some(existing_id) = self
+                .data
+                .tabs
+                .iter()
+                .find(|t| {
+                    t.kind == TabKind::Table
+                        && t.table_state
+                            .as_ref()
+                            .map(|ts| ts.schema == schema && ts.table == table)
+                            .unwrap_or(false)
+                })
+                .map(|t| t.id.clone())
+            {
+                self.data.active_tab_id = existing_id;
+                if let Some(ts) = self.active_tab_mut().and_then(|t| t.table_state.as_mut()) {
+                    if subview == TableSubview::Structure {
+                        ts.struct_tab = struct_tab;
+                    }
+                    if let Some(w) = where_filter {
+                        ts.applied_where_clause.clone_from(&w);
+                        ts.where_clause = w;
+                        ts.page = 0;
+                        ts.vertical_scroll.scroll_to_item(0, gpui::ScrollStrategy::Top);
+                        ts.invalidate_page();
+                    }
                 }
-                if let Some(w) = where_filter {
-                    ts.applied_where_clause.clone_from(&w);
-                    ts.where_clause = w;
-                    ts.page = 0;
-                    ts.vertical_scroll.scroll_to_item(0, gpui::ScrollStrategy::Top);
-                    ts.invalidate_page();
-                }
+                self.sync_inputs_for_active_tab(window, cx);
+                self.select_table_subview(subview, window, cx);
+                return;
             }
-            self.sync_inputs_for_active_tab(window, cx);
-            self.select_table_subview(subview, window, cx);
-            return;
         }
 
         let tab_id = format!("tab-{schema}-{table}-{}", uuid::Uuid::new_v4().simple());
@@ -4814,6 +5028,33 @@ impl VeloDbApp {
             return;
         }
 
+        if self.data.is_connected
+            && self.data.active_modal == ActiveModal::None
+            && ks.modifiers.platform
+            && !ks.modifiers.control
+            && !ks.modifiers.alt
+        {
+            if ks.modifiers.shift && ks.key == "[" {
+                self.cycle_tab(false, window, cx);
+                return;
+            }
+            if ks.modifiers.shift && ks.key == "]" {
+                self.cycle_tab(true, window, cx);
+                return;
+            }
+            if !ks.modifiers.shift {
+                if let Some(d) = ks.key.as_str().parse::<usize>().ok().filter(|&n| (1..=9).contains(&n)) {
+                    let target = if d == 9 {
+                        self.data.tabs.len().saturating_sub(1)
+                    } else {
+                        d - 1
+                    };
+                    self.switch_tab_by_index(target, window, cx);
+                    return;
+                }
+            }
+        }
+
         if ks.modifiers.platform && ks.key == "f" && !ks.modifiers.control {
             let in_code_editor = self
                 .active_sql_editor()
@@ -6084,6 +6325,98 @@ pub(crate) fn build_rename_table_sql(
     }
 }
 
+pub(crate) fn build_dml_template_sql(
+    driver: DbDriver,
+    schema: &str,
+    table: &str,
+    columns: &[crate::adapter::ColumnDef],
+    kind: super::state::DmlTemplateKind,
+) -> String {
+    let qualified = build_qualified_table_sql(driver, schema, table);
+    match kind {
+        super::state::DmlTemplateKind::Insert => {
+            if columns.is_empty() {
+                return format!("INSERT INTO {qualified} (col1, col2)\nVALUES (:col1, :col2);");
+            }
+            let col_names: Vec<String> = columns
+                .iter()
+                .map(|c| driver.quote_ident(&c.name))
+                .collect();
+            let placeholders: Vec<String> = columns
+                .iter()
+                .map(|c| {
+                    format!(
+                        ":{}",
+                        c.name
+                            .replace(|ch: char| !ch.is_ascii_alphanumeric() && ch != '_', "_")
+                    )
+                })
+                .collect();
+            format!(
+                "INSERT INTO {qualified} ({})\nVALUES ({});",
+                col_names.join(", "),
+                placeholders.join(", ")
+            )
+        }
+        super::state::DmlTemplateKind::Update => {
+            if columns.is_empty() {
+                return format!("UPDATE {qualified}\nSET col1 = :col1\nWHERE id = :id;");
+            }
+            let pk_cols: Vec<&crate::adapter::ColumnDef> =
+                columns.iter().filter(|c| c.is_pk).collect();
+            let set_cols: Vec<&crate::adapter::ColumnDef> = if !pk_cols.is_empty() {
+                let non_pk: Vec<_> = columns.iter().filter(|c| !c.is_pk).collect();
+                if non_pk.is_empty() {
+                    columns.iter().collect()
+                } else {
+                    non_pk
+                }
+            } else {
+                columns.iter().collect()
+            };
+            let param_of = |name: &str| {
+                format!(
+                    ":{}",
+                    name.replace(|ch: char| !ch.is_ascii_alphanumeric() && ch != '_', "_")
+                )
+            };
+            let set_clause = set_cols
+                .iter()
+                .map(|c| format!("  {} = {}", driver.quote_ident(&c.name), param_of(&c.name)))
+                .collect::<Vec<_>>()
+                .join(",\n");
+            let where_cols: Vec<&crate::adapter::ColumnDef> = if !pk_cols.is_empty() {
+                pk_cols
+            } else {
+                columns.iter().take(1).collect()
+            };
+            let where_clause = where_cols
+                .iter()
+                .map(|c| format!("{} = {}", driver.quote_ident(&c.name), param_of(&c.name)))
+                .collect::<Vec<_>>()
+                .join(" AND ");
+            format!("UPDATE {qualified}\nSET\n{set_clause}\nWHERE {where_clause};")
+        }
+    }
+}
+
+pub(crate) fn build_clone_table_sql(driver: DbDriver, schema: &str, table: &str) -> String {
+    let copy_name = format!("{table}_copy");
+    let src = build_qualified_table_sql(driver, schema, table);
+    let dst = build_qualified_table_sql(driver, schema, &copy_name);
+    match driver {
+        DbDriver::Mysql | DbDriver::Mariadb => format!(
+            "-- 方式一：仅复制表结构（含索引/自增）\nCREATE TABLE {dst} LIKE {src};\n-- 方式二：复制结构与全部数据\n-- INSERT INTO {dst} SELECT * FROM {src};"
+        ),
+        DbDriver::Sqlserver => format!(
+            "-- 复制表结构与全部数据（仅复制结构请追加 WHERE 1 = 0）\nSELECT * INTO {dst}\nFROM {src};"
+        ),
+        _ => format!(
+            "-- 复制表结构与全部数据（仅复制结构请使用 WITH NO DATA 或 WHERE 1 = 0）\nCREATE TABLE {dst} AS\nSELECT * FROM {src};"
+        ),
+    }
+}
+
 pub(crate) fn build_danger_table_sql(
     driver: DbDriver,
     action: TableDangerAction,
@@ -6133,5 +6466,54 @@ mod tests {
             build_danger_table_sql(DbDriver::Mysql, TableDangerAction::Drop, "app_db", "logs"),
             "DROP TABLE `app_db`.`logs`;"
         );
+
+        let cols = vec![
+            crate::adapter::ColumnDef {
+                name: "id".into(),
+                data_type: "bigint".into(),
+                is_pk: true,
+                fk_table: None,
+                fk_column: None,
+                nullable: false,
+                default_expr: None,
+                comment: None,
+                enum_values: Vec::new(),
+            },
+            crate::adapter::ColumnDef {
+                name: "email".into(),
+                data_type: "text".into(),
+                is_pk: false,
+                fk_table: None,
+                fk_column: None,
+                nullable: true,
+                default_expr: None,
+                comment: None,
+                enum_values: Vec::new(),
+            },
+        ];
+        assert_eq!(
+            build_dml_template_sql(
+                DbDriver::Postgres,
+                "public",
+                "users",
+                &cols,
+                crate::ui::state::DmlTemplateKind::Insert
+            ),
+            "INSERT INTO \"public\".\"users\" (\"id\", \"email\")\nVALUES (:id, :email);"
+        );
+        assert_eq!(
+            build_dml_template_sql(
+                DbDriver::Postgres,
+                "public",
+                "users",
+                &cols,
+                crate::ui::state::DmlTemplateKind::Update
+            ),
+            "UPDATE \"public\".\"users\"\nSET\n  \"email\" = :email\nWHERE \"id\" = :id;"
+        );
+        assert!(build_clone_table_sql(DbDriver::Mysql, "app", "orders")
+            .contains("CREATE TABLE `app`.`orders_copy` LIKE `app`.`orders`;"));
+        assert!(build_clone_table_sql(DbDriver::Sqlserver, "dbo", "orders")
+            .contains("SELECT * INTO [dbo].[orders_copy]"));
     }
 }

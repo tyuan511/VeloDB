@@ -126,7 +126,7 @@ export function HeroSection({ release }: { release: LatestReleaseData }) {
 
         {/* Interactive Product Window Showcase */}
         <div className="mt-12 sm:mt-14">
-          <div className="mx-auto mb-4 flex max-w-2xl flex-wrap items-center justify-center gap-2">
+          <div className="mx-auto mb-4 grid max-w-4xl grid-cols-2 gap-2 sm:grid-cols-3">
             {SHOWCASE_TABS.map((tab) => {
               const isActive = tab.id === activeTab.id;
               return (
@@ -152,7 +152,7 @@ export function HeroSection({ release }: { release: LatestReleaseData }) {
               src={activeTab.image}
               alt={activeTab.alt}
               width={3072}
-              height={1728}
+              height={1730}
               priority
               className="block h-auto w-full"
             />

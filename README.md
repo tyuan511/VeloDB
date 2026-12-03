@@ -13,9 +13,9 @@
 
 VeloDB 用 Rust 和 GPUI 构建。你可以沿外键找到关联记录，在右侧逐层展开 JSON，或在修改数据后核对即将提交的事务 SQL。支持 MCP 的编辑器和 AI 助手也可以复用已保存的数据库连接。
 
-![VeloDB 数据浏览器，左侧为数据库对象，中间为商品表，右侧为选中单元格的 JSON 内容](docs/screenshots/data-browser.png)
+![VeloDB 数据浏览器，左侧为 PostgreSQL 数据库对象，中间为 orders 订单表，右侧为选中单元格的 JSONB 内容](docs/screenshots/data-browser.png)
 
-*图中为 VeloDB 原生窗口，使用虚构的「山岚文具」商品目录。*
+*图中为 VeloDB 原生窗口，连接本地测试 PostgreSQL（`velodb_demo`）的 `orders` 订单表，展示外键跳转链接、状态标签与右侧 JSONB 检视器。*
 
 ## 快速上手
 
@@ -163,14 +163,28 @@ VeloDB 默认在启动时检查更新。macOS 上点击标题栏的 **发现新�
 > [!TIP]
 > 按 **⌘K** 打开命令面板，输入表名即可跳转，也可以从这里新建查询或打开数据库监控。
 
+## 典型数据库视图（PostgreSQL · MongoDB · Redis）
+
+VeloDB 会根据引擎特性提供贴合的浏览与编辑视图：关系型数据库支持外键跳转、实时性能监控与执行计划分析；MongoDB 支持自动推断多列表格与文档卡片视图；Redis 提供按冒号分层的命名空间键树与结构化键值、TTL 编辑器。
+
+| PostgreSQL 实时监控 | MongoDB 文档卡片视图 |
+| --- | --- |
+| [![PostgreSQL 实时监控显示活跃连接、缓存命中率、会话与表存储排行](docs/screenshots/pg-monitor.png)](docs/screenshots/pg-monitor.png) | [![MongoDB 文档卡片视图展示 orders 集合的嵌套数组与对象字段](docs/screenshots/mongodb-documents.png)](docs/screenshots/mongodb-documents.png) |
+| 实时采样 `pg_stat_activity` 与 `pg_stat_database`，查看连接数、缓存命中率与存储占用排行。 | 切换到「文档」视图直接阅读 `items` 数组与 `shipping` 嵌套对象，支持单文档编辑与复制 JSON。 |
+
+| MongoDB 自动推断表格视图 | Redis 命名空间键树与 Hash 编辑 |
+| --- | --- |
+| [![MongoDB 表格视图展示 users 集合的多列类型推断与数组字段](docs/screenshots/mongodb-table.png)](docs/screenshots/mongodb-table.png) | [![Redis 键空间浏览器展示按冒号分层的命名空间树与 Hash 字段表格](docs/screenshots/redis-browser.png)](docs/screenshots/redis-browser.png) |
+| 自动推断集合字段类型（Number / String / Array），支持 `FILTER` 条件筛选与状态标签着色。 | 左侧按冒号自动折叠键空间（`product` / `session` / `user:profile`），右侧可直接编辑 Hash 字段与 TTL。 |
+
 ## SQL 工作台
 
 编辑器会根据当前数据库补全对象名，打开过的表还可补全列名。查询执行后，结果、耗时和历史记录都在编辑器下方。常用 SQL 可以保存为片段。分析查询时，点击 **EXPLAIN** 查看数据库采用的执行计划。
 
 | 查询结果 | 执行计划 |
 | --- | --- |
-| [![SQL 编辑器和按系列汇总的六行查询结果](docs/screenshots/sql-workbench.png)](docs/screenshots/sql-workbench.png) | [![PostgreSQL 执行计划显示扫描、聚合和排序三个算子](docs/screenshots/query-plan.png)](docs/screenshots/query-plan.png) |
-| 示例查询从商品表统计每个系列的库存件数和金额。 | 同一条查询先扫描 24 行商品，聚合成 6 个系列，再按金额排序。 |
+| [![SQL 编辑器和按商品分类汇总的六行查询结果](docs/screenshots/sql-workbench.png)](docs/screenshots/sql-workbench.png) | [![PostgreSQL 执行计划显示 Sort、Aggregate、Gather Merge、Hash Join 与 Seq Scan 算子](docs/screenshots/query-plan.png)](docs/screenshots/query-plan.png) |
+| 关联 `order_items` 与 `products` 表，按商品分类统计订单明细数、销售件数与销售额（6 行结果）。 | 同一条查询展示并行执行树、各算子耗时占比、缓存命中与全表扫描提示。 |
 
 ## 接入 MCP
 

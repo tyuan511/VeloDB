@@ -42,7 +42,6 @@ use tokio::runtime::Handle as TokioHandle;
 
 // Animate in a separate view so each frame only invalidates the progress bar.
 pub(super) struct ConnectionProgressBar {
-    pub(super) label: gpui::SharedString,
     height: f32,
 }
 
@@ -1736,7 +1735,6 @@ impl VeloDbApp {
         let id = task.id();
         let bar_height = if kind.is_sidebar_inline() { 2.5 } else { 4.0 };
         let bar = cx.new(|_| ConnectionProgressBar {
-            label: format!("正在{label}…").into(),
             height: bar_height,
         });
         let spinner = cx.new(|_| LoadingSpinner { size: px(12.0) });

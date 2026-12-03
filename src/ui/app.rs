@@ -4543,6 +4543,21 @@ impl VeloDbApp {
                 cx.notify();
                 return;
             }
+            if !self.is_any_text_input_focused(window, cx)
+                && self.handle_er_key_down("escape", cx)
+            {
+                return;
+            }
+        }
+
+        // ER Diagram zoom / fit shortcuts (+/-/0/1, with or without Cmd/Ctrl)
+        if self.data.is_connected
+            && self.data.active_modal == ActiveModal::None
+            && !ks.modifiers.alt
+            && !self.is_any_text_input_focused(window, cx)
+            && self.handle_er_key_down(ks.key.as_str(), cx)
+        {
+            return;
         }
 
         // Data / SQL result grid keyboard navigation when no input or modal is focused

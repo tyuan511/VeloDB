@@ -416,6 +416,7 @@ pub struct ErDiagramState {
     pub pan_x: f32,
     pub pan_y: f32,
     pub zoom: f32,
+    pub viewport_bounds: std::rc::Rc<std::cell::Cell<(f32, f32, f32, f32)>>,
     pub drag: Option<ErDragState>,
     pub loading: bool,
     pub loaded_count: usize,

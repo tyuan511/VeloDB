@@ -353,6 +353,16 @@ pub struct RedisBrowserState {
     pub value_editor: Option<gpui::Entity<gpui_component::input::EditorState>>,
 }
 
+#[derive(Clone, Debug)]
+pub struct PendingDangerousSql {
+    pub tab_id: String,
+    pub statements: Vec<String>,
+    pub reasons: Vec<String>,
+    pub is_prod: bool,
+    pub conn_name: String,
+    pub database: String,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ActiveModal {
     None,
@@ -373,6 +383,7 @@ pub enum ActiveModal {
         schema: String,
         table: String,
     },
+    ConfirmDangerousSql,
     CreateTable,
     AlterStructure,
     RedisKeyEditor,
@@ -688,6 +699,7 @@ pub struct AppData {
     pub history: Vec<QueryHistoryEntry>,
 
     pub active_modal: ActiveModal,
+    pub pending_dangerous_sql: Option<PendingDangerousSql>,
     pub open_dropdown: Option<&'static str>,
     pub cmd_query: String,
     pub cmd_selected_idx: usize,

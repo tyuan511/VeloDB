@@ -140,6 +140,9 @@ impl VeloDbApp {
         if self.data.active_modal == ActiveModal::SchemaDiff {
             self.schema_diff_state = None;
         }
+        if self.data.active_modal == ActiveModal::ConfirmDangerousSql {
+            self.data.pending_dangerous_sql = None;
+        }
         self.data.open_dropdown = None;
         self.connection_import = ImportDialog::default();
         self.data.active_modal = if return_to_manager {

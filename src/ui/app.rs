@@ -648,6 +648,7 @@ impl VeloDbApp {
             snippets,
             history,
             active_modal: ActiveModal::None,
+            pending_dangerous_sql: None,
             open_dropdown: None,
             cmd_query: String::new(),
             cmd_selected_idx: 0,
@@ -2699,21 +2700,18 @@ impl VeloDbApp {
     }
 
     pub fn run_active_sql(&mut self, cx: &mut Context<Self>) {
-        let Some(adapter) = self.data.adapter.clone() else {
+        if self.data.adapter.is_none() {
             self.show_toast("请先连接数据库", cx);
             return;
-        };
+        }
         let tab_id = self.data.active_tab_id.clone();
         let read_only = self.data.active_conn.as_ref().map(|c| c.read_only).unwrap_or(false);
-        let timeout_secs = self.data.settings.query_timeout_secs;
         let run_behavior = self.data.settings.run_behavior.clone();
         let uses_json = self.active_driver().uses_json();
         let backslash_escapes = self.active_driver().is_mysql_family();
-        let session = self.session_generation;
-        let rt = self.rt.clone();
 
-        let (statements, history_sql, run_gen) = {
-            let Some(ss) = self.active_tab_mut().and_then(|tab| tab.sql_state.as_mut()) else {
+        let statements = {
+            let Some(ss) = self.active_tab().and_then(|tab| tab.sql_state.as_ref()) else {
                 return;
             };
             if ss.is_loading {
@@ -2735,11 +2733,83 @@ impl VeloDbApp {
                 self.show_toast("没有可执行的 SQL 语句", cx);
                 return;
             }
-            let history_sql = stmts.join(";\n");
+            stmts
+        };
+
+        if !read_only && self.data.settings.safe_mode {
+            let reasons = crate::ui::sql_workbench::detect_dangerous_sql(&statements, uses_json);
+            if !reasons.is_empty() {
+                let is_prod = self
+                    .data
+                    .active_conn
+                    .as_ref()
+                    .is_some_and(|c| c.env == "prod");
+                let conn_name = self
+                    .data
+                    .active_conn
+                    .as_ref()
+                    .map(|c| c.name.clone())
+                    .unwrap_or_else(|| "当前连接".to_string());
+                self.data.pending_dangerous_sql = Some(crate::ui::state::PendingDangerousSql {
+                    tab_id,
+                    statements,
+                    reasons,
+                    is_prod,
+                    conn_name,
+                    database: self.data.current_db.clone(),
+                });
+                self.data.active_modal = ActiveModal::ConfirmDangerousSql;
+                cx.notify();
+                return;
+            }
+        }
+
+        self.execute_sql_statements(tab_id, statements, cx);
+    }
+
+    pub fn confirm_dangerous_sql(&mut self, cx: &mut Context<Self>) {
+        let Some(pending) = self.data.pending_dangerous_sql.take() else {
+            self.data.active_modal = ActiveModal::None;
+            cx.notify();
+            return;
+        };
+        self.data.active_modal = ActiveModal::None;
+        self.execute_sql_statements(pending.tab_id, pending.statements, cx);
+    }
+
+    fn execute_sql_statements(
+        &mut self,
+        tab_id: String,
+        statements: Vec<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(adapter) = self.data.adapter.clone() else {
+            self.show_toast("请先连接数据库", cx);
+            return;
+        };
+        let read_only = self.data.active_conn.as_ref().map(|c| c.read_only).unwrap_or(false);
+        let timeout_secs = self.data.settings.query_timeout_secs;
+        let session = self.session_generation;
+        let rt = self.rt.clone();
+
+        let (history_sql, run_gen) = {
+            let Some(ss) = self
+                .data
+                .tabs
+                .iter_mut()
+                .find(|t| t.id == tab_id)
+                .and_then(|tab| tab.sql_state.as_mut())
+            else {
+                return;
+            };
+            if ss.is_loading {
+                return;
+            }
+            let history_sql = statements.join(";\n");
             ss.query_generation = ss.query_generation.wrapping_add(1);
             let run_gen = ss.query_generation;
             ss.is_loading = true;
-            (stmts, history_sql, run_gen)
+            (history_sql, run_gen)
         };
 
         let task = rt.spawn(async move {
@@ -2791,7 +2861,13 @@ impl VeloDbApp {
             ))
         });
 
-        if let Some(ss) = self.active_tab_mut().and_then(|tab| tab.sql_state.as_mut()) {
+        if let Some(ss) = self
+            .data
+            .tabs
+            .iter_mut()
+            .find(|t| t.id == tab_id)
+            .and_then(|tab| tab.sql_state.as_mut())
+        {
             ss.pending_query = Some(std::rc::Rc::new(crate::ui::state::SqlExecution {
                 task: task.abort_handle(),
                 generation: run_gen,

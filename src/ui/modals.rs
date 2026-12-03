@@ -69,6 +69,7 @@ impl VeloDbApp {
                 schema,
                 table,
             } => self.modal_confirm_table_action(*action, schema, table, t, cx),
+            ActiveModal::ConfirmDangerousSql => self.modal_confirm_dangerous_sql(t, cx),
             ActiveModal::CreateTable => self.modal_create_table(t, cx),
             ActiveModal::AlterStructure => self.modal_alter_structure(t, cx),
             ActiveModal::RedisKeyEditor => self.modal_redis_key_editor(t, cx),
@@ -2439,6 +2440,140 @@ impl VeloDbApp {
             .into_any_element();
 
         self.modal_shell("cols-modal", 400.0, "列显示配置".into(), body, None, t, cx)
+    }
+
+    fn modal_confirm_dangerous_sql(&self, t: &VeloTheme, cx: &mut Context<Self>) -> AnyElement {
+        let Some(pending) = self.data.pending_dangerous_sql.as_ref() else {
+            return div().into_any_element();
+        };
+        let title = if pending.is_prod {
+            "生产环境高危 SQL 执行确认"
+        } else {
+            "高危 SQL 执行确认"
+        };
+        let sql_preview = pending.statements.join(";\n");
+
+        let body = div()
+            .p(px(16.0))
+            .flex()
+            .flex_col()
+            .gap(px(12.0))
+            .child(
+                div()
+                    .px(px(12.0))
+                    .py(px(10.0))
+                    .rounded(px(8.0))
+                    .bg(t.red_soft)
+                    .border_1()
+                    .border_color(with_alpha(t.red, 0.35))
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.0))
+                    .child(
+                        div()
+                            .text_size(t.fs_md())
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(t.red)
+                            .child(if pending.is_prod {
+                                format!(
+                                    "当前连接「{}」为生产环境（库：{}），检测到破坏性语句：",
+                                    pending.conn_name, pending.database
+                                )
+                            } else {
+                                format!(
+                                    "即将在「{}」（库：{}）执行可能造成数据丢失的语句：",
+                                    pending.conn_name, pending.database
+                                )
+                            }),
+                    )
+                    .children(pending.reasons.iter().map(|reason| {
+                        div()
+                            .text_size(t.fs_sm())
+                            .text_color(t.text_1)
+                            .child(format!("• {reason}"))
+                    })),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.0))
+                    .child(
+                        div()
+                            .text_size(t.fs_xs())
+                            .text_color(t.text_3)
+                            .child("待执行语句预览"),
+                    )
+                    .child(
+                        div()
+                            .id("danger-sql-preview")
+                            .max_h(px(180.0))
+                            .overflow_y_scrollbar()
+                            .p(px(10.0))
+                            .rounded(px(6.0))
+                            .bg(t.surface_1)
+                            .border_1()
+                            .border_color(t.border)
+                            .text_size(t.fs_xs())
+                            .text_color(t.text_1)
+                            .child(sql_preview),
+                    ),
+            )
+            .child(
+                div()
+                    .text_size(t.fs_xs())
+                    .text_color(t.text_3)
+                    .child("提示：该保护由「安全模式」控制，可在底部状态栏或偏好设置中切换。"),
+            )
+            .into_any_element();
+
+        let footer = div()
+            .w_full()
+            .flex()
+            .items_center()
+            .justify_end()
+            .gap(px(8.0))
+            .child(
+                dialog_button("danger-sql-cancel", "取消", false, t).on_click(cx.listener(
+                    |this, _, _, cx| {
+                        this.data.pending_dangerous_sql = None;
+                        this.data.active_modal = ActiveModal::None;
+                        cx.notify();
+                    },
+                )),
+            )
+            .child(
+                div()
+                    .id("danger-sql-confirm")
+                    .min_w(px(96.0))
+                    .h(px(t.font_size + 23.0))
+                    .px(px(16.0))
+                    .rounded(px(8.0))
+                    .bg(t.red)
+                    .text_color(gpui::white())
+                    .text_size(t.fs_lg())
+                    .font_weight(gpui::FontWeight::MEDIUM)
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .hover(|s| s.opacity(0.88))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.confirm_dangerous_sql(cx);
+                    }))
+                    .child("仍要执行"),
+            )
+            .into_any_element();
+
+        self.modal_shell(
+            "danger-sql-modal",
+            560.0,
+            title.into(),
+            body,
+            Some(footer),
+            t,
+            cx,
+        )
     }
 
     fn modal_preview_sql(&self, t: &VeloTheme, cx: &mut Context<Self>) -> AnyElement {

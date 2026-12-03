@@ -200,6 +200,174 @@ fn has_executable_sql(sql: &str) -> bool {
     false
 }
 
+/// Extracts top-level uppercase SQL tokens outside quotes, comments, and parenthesized sub-expressions.
+fn sql_top_level_keywords(sql: &str) -> Vec<String> {
+    let bytes = sql.as_bytes();
+    let mut tokens = Vec::new();
+    let mut i = 0usize;
+    let mut paren_depth = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b.is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        // Line comment --
+        if b == b'-' && bytes.get(i + 1) == Some(&b'-') {
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        // Block comment /* ... */
+        if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
+            i += 2;
+            let mut depth = 1usize;
+            while i < bytes.len() && depth > 0 {
+                if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
+                    depth += 1;
+                    i += 2;
+                } else if bytes[i] == b'*' && bytes.get(i + 1) == Some(&b'/') {
+                    depth -= 1;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        // Quoted string or identifier
+        if b == b'\'' || b == b'"' || b == b'`' {
+            let q = b;
+            i += 1;
+            while i < bytes.len() {
+                if bytes[i] == b'\\' && q == b'\'' && i + 1 < bytes.len() {
+                    i += 2;
+                    continue;
+                }
+                if bytes[i] == q {
+                    if bytes.get(i + 1) == Some(&q) {
+                        i += 2;
+                        continue;
+                    }
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'(' {
+            paren_depth += 1;
+            i += 1;
+            continue;
+        }
+        if b == b')' {
+            paren_depth = paren_depth.saturating_sub(1);
+            i += 1;
+            continue;
+        }
+        if b.is_ascii_alphabetic() || b == b'_' {
+            let start = i;
+            i += 1;
+            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            if paren_depth == 0 {
+                tokens.push(sql[start..i].to_ascii_uppercase());
+            }
+            continue;
+        }
+        i += 1;
+    }
+    tokens
+}
+
+/// Inspects statements before execution and returns human-readable warnings for
+/// destructive operations (DROP, TRUNCATE, DELETE/UPDATE without WHERE, ALTER ... DROP,
+/// or Redis FLUSHDB/FLUSHALL).
+pub fn detect_dangerous_sql(statements: &[String], uses_json: bool) -> Vec<String> {
+    let mut warnings = Vec::new();
+    let mut push_unique = |msg: String| {
+        if !warnings.contains(&msg) {
+            warnings.push(msg);
+        }
+    };
+
+    for stmt in statements {
+        let trimmed = stmt.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if uses_json {
+            if let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) {
+                if let Some(cmd) = val
+                    .get("command")
+                    .and_then(|c| c.as_array())
+                    .and_then(|arr| arr.first())
+                    .and_then(|v| v.as_str())
+                {
+                    let upper = cmd.to_ascii_uppercase();
+                    if matches!(upper.as_str(), "FLUSHDB" | "FLUSHALL") {
+                        push_unique(format!("包含高危 Redis 命令 {upper}（将清空大量数据）"));
+                    }
+                }
+                if val.get("drop").is_some()
+                    || val
+                        .get("action")
+                        .and_then(|a| a.as_str())
+                        .is_some_and(|a| a.eq_ignore_ascii_case("drop"))
+                {
+                    push_unique("包含删除集合/数据库操作".to_string());
+                }
+            } else {
+                let first = trimmed
+                    .split_whitespace()
+                    .next()
+                    .unwrap_or("")
+                    .to_ascii_uppercase();
+                if matches!(first.as_str(), "FLUSHDB" | "FLUSHALL") {
+                    push_unique(format!("包含高危 Redis 命令 {first}（将清空大量数据）"));
+                }
+            }
+            continue;
+        }
+
+        let kws = sql_top_level_keywords(trimmed);
+        let Some(first) = kws.first().map(|s| s.as_str()) else {
+            continue;
+        };
+        match first {
+            "DROP" => {
+                let target = kws.get(1).map(|s| s.as_str()).unwrap_or("对象");
+                push_unique(format!("包含 DROP {target} 语句（将永久删除对象及数据）"));
+            }
+            "TRUNCATE" => {
+                push_unique("包含 TRUNCATE 语句（将不可恢复地清空整表数据）".to_string());
+            }
+            "DELETE" => {
+                if !kws.iter().any(|k| k == "WHERE") {
+                    push_unique("DELETE 语句缺少 WHERE 条件（将删除整表所有数据）".to_string());
+                }
+            }
+            "UPDATE" => {
+                if !kws.iter().any(|k| k == "WHERE") {
+                    push_unique("UPDATE 语句缺少 WHERE 条件（将修改整表所有数据）".to_string());
+                }
+            }
+            "ALTER" => {
+                if kws.iter().skip(1).any(|k| k == "DROP") {
+                    push_unique("包含 ALTER ... DROP 语句（将删除表列、索引或约束）".to_string());
+                }
+            }
+            _ => {}
+        }
+    }
+
+    warnings
+}
+
 /// Splits SQL text on top-level semicolons while ignoring semicolons inside
 /// quotes, comments, or PostgreSQL dollar-quoted strings.
 pub fn split_sql_statements(text: &str) -> Vec<SqlStatementSpan> {
@@ -1669,8 +1837,8 @@ impl VeloDbApp {
 #[cfg(test)]
 mod tests {
     use super::{
-        format_markdown_table, select_sql_to_run, split_sql_statements, sql_preview,
-        statement_at_cursor, summarize_column,
+        detect_dangerous_sql, format_markdown_table, select_sql_to_run, split_sql_statements,
+        sql_preview, statement_at_cursor, summarize_column,
     };
 
     #[test]
@@ -1764,5 +1932,38 @@ SELECT 42
         assert_eq!(pg_esc_spans.len(), 2);
         assert_eq!(pg_esc_spans[0].sql, "SELECT E'a\\'b;c'");
         assert_eq!(pg_esc_spans[1].sql, "SELECT 2");
+    }
+
+    #[test]
+    fn detects_dangerous_sql_and_ignores_safe_queries() {
+        assert!(detect_dangerous_sql(&["SELECT * FROM users".into()], false).is_empty());
+        assert!(detect_dangerous_sql(&["DELETE FROM users WHERE id = 1".into()], false).is_empty());
+        assert!(detect_dangerous_sql(
+            &["UPDATE users SET active = false WHERE id = 1".into()],
+            false
+        )
+        .is_empty());
+
+        // Missing WHERE (including WHERE hidden in comments or strings)
+        assert!(!detect_dangerous_sql(&["DELETE FROM users".into()], false).is_empty());
+        assert!(
+            !detect_dangerous_sql(&["DELETE FROM users -- WHERE id = 1".into()], false).is_empty()
+        );
+        assert!(
+            !detect_dangerous_sql(&["UPDATE users SET note = 'WHERE id=1'".into()], false)
+                .is_empty()
+        );
+
+        // DROP / TRUNCATE / ALTER DROP
+        assert!(!detect_dangerous_sql(&["/* c */ DROP TABLE users".into()], false).is_empty());
+        assert!(!detect_dangerous_sql(&["TRUNCATE TABLE audit_logs".into()], false).is_empty());
+        assert!(
+            !detect_dangerous_sql(&["ALTER TABLE users DROP COLUMN phone".into()], false)
+                .is_empty()
+        );
+
+        // Redis FLUSHALL
+        assert!(!detect_dangerous_sql(&[r#"{"command":["FLUSHALL"]}"#.into()], true).is_empty());
+        assert!(detect_dangerous_sql(&[r#"{"command":["GET","k"]}"#.into()], true).is_empty());
     }
 }

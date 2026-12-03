@@ -1,6 +1,6 @@
 [package]
 name = "velodb"
-version = "0.4.1"
+version = "0.5.0"
 edition = "2021"
 default-run = "velodb"
 description = "VeloDB — macOS Vibrant Native Database Workbench built with Rust + GPUI"

@@ -336,29 +336,51 @@ pub fn detect_dangerous_sql(statements: &[String], uses_json: bool) -> Vec<Strin
             continue;
         }
         if uses_json {
-            if let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) {
-                if let Some(cmd) = val
-                    .get("command")
-                    .and_then(|c| c.as_array())
-                    .and_then(|arr| arr.first())
-                    .and_then(|v| v.as_str())
-                {
-                    let upper = cmd.to_ascii_uppercase();
-                    if matches!(upper.as_str(), "FLUSHDB" | "FLUSHALL") {
-                        push_unique(format!("包含高危 Redis 命令 {upper}（将清空大量数据）"));
+            if trimmed.starts_with('{') {
+                if let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) {
+                    let mut check_redis_cmd = |arr: &[serde_json::Value]| {
+                        if let Some(cmd) = arr.first().and_then(|v| v.as_str()) {
+                            let upper = cmd.to_ascii_uppercase();
+                            if matches!(upper.as_str(), "FLUSHDB" | "FLUSHALL" | "SHUTDOWN") {
+                                push_unique(format!(
+                                    "包含高危 Redis 命令 {upper}（将清空大量数据或停服）"
+                                ));
+                            }
+                        }
+                    };
+                    if let Some(arr) = val.get("command").and_then(|c| c.as_array()) {
+                        check_redis_cmd(arr);
+                    }
+                    if let Some(cmds) = val.get("commands").and_then(|c| c.as_array()) {
+                        for item in cmds {
+                            if let Some(arr) = item.as_array() {
+                                check_redis_cmd(arr);
+                            }
+                        }
+                    }
+                    if val.get("drop").is_some()
+                        || val
+                            .get("op")
+                            .and_then(|o| o.as_str())
+                            .is_some_and(|o| o.eq_ignore_ascii_case("drop_collection"))
+                        || val
+                            .get("action")
+                            .and_then(|a| a.as_str())
+                            .is_some_and(|a| a.eq_ignore_ascii_case("drop"))
+                    {
+                        push_unique("包含删除集合/数据库操作".to_string());
                     }
                 }
-                if val.get("drop").is_some()
-                    || val
-                        .get("op")
-                        .and_then(|o| o.as_str())
-                        .is_some_and(|o| o.eq_ignore_ascii_case("drop_collection"))
-                    || val
-                        .get("action")
-                        .and_then(|a| a.as_str())
-                        .is_some_and(|a| a.eq_ignore_ascii_case("drop"))
-                {
-                    push_unique("包含删除集合/数据库操作".to_string());
+            } else if let Ok(cmds) = crate::adapter::redis::parse_redis_cli_commands(trimmed) {
+                for argv in cmds {
+                    if let Some(first) = argv.first().and_then(|v| v.as_str()) {
+                        let upper = first.to_ascii_uppercase();
+                        if matches!(upper.as_str(), "FLUSHDB" | "FLUSHALL" | "SHUTDOWN") {
+                            push_unique(format!(
+                                "包含高危 Redis 命令 {upper}（将清空大量数据或停服）"
+                            ));
+                        }
+                    }
                 }
             } else {
                 for line in trimmed.lines() {
@@ -370,9 +392,12 @@ pub fn detect_dangerous_sql(statements: &[String], uses_json: bool) -> Vec<Strin
                         .split_whitespace()
                         .next()
                         .unwrap_or("")
+                        .trim_matches(|c| c == '"' || c == '\'')
                         .to_ascii_uppercase();
                     if matches!(first.as_str(), "FLUSHDB" | "FLUSHALL" | "SHUTDOWN") {
-                        push_unique(format!("包含高危 Redis 命令 {first}（将清空大量数据或停服）"));
+                        push_unique(format!(
+                            "包含高危 Redis 命令 {first}（将清空大量数据或停服）"
+                        ));
                     }
                 }
             }
@@ -631,6 +656,7 @@ fn scan_sql_parameter_spans(
 ) -> Vec<(usize, usize, String, String)> {
     let bytes = sql.as_bytes();
     let mut spans = Vec::new();
+    let mut bracket_depth = 0usize;
     let mut i = 0usize;
     while i < bytes.len() {
         let b = bytes[i];
@@ -659,12 +685,17 @@ fn scan_sql_parameter_spans(
             }
             continue;
         }
-        // Quoted literals/identifiers
+        // Quoted literals/identifiers (including PostgreSQL E'...' backslash escapes)
         if matches!(b, b'\'' | b'"' | b'`') {
             let quote = b;
+            let is_pg_escape_str = quote == b'\''
+                && i > 0
+                && matches!(bytes[i - 1], b'E' | b'e')
+                && (i == 1 || !(bytes[i - 2].is_ascii_alphanumeric() || bytes[i - 2] == b'_'));
+            let allow_backslash = quote == b'\'' && (backslash_escapes || is_pg_escape_str);
             i += 1;
             while i < bytes.len() {
-                if backslash_escapes && quote == b'\'' && bytes[i] == b'\\' {
+                if allow_backslash && bytes[i] == b'\\' {
                     i = (i + 2).min(bytes.len());
                     continue;
                 }
@@ -678,6 +709,18 @@ fn scan_sql_parameter_spans(
                 }
                 i += 1;
             }
+            continue;
+        }
+        // Track [...] depth so PostgreSQL array slices like arr[:n] or arr[1 : n]
+        // are not mistaken for named colon parameters.
+        if b == b'[' {
+            bracket_depth += 1;
+            i += 1;
+            continue;
+        }
+        if b == b']' {
+            bracket_depth = bracket_depth.saturating_sub(1);
+            i += 1;
             continue;
         }
         // PostgreSQL dollar-quoted string ($tag$...$tag$) vs positional $1
@@ -728,10 +771,14 @@ fn scan_sql_parameter_spans(
             i += 2;
             continue;
         }
-        // Named colon parameter :name (excluding PostgreSQL ::cast and time literals like 12:30)
+        // Named colon parameter :name (excluding PostgreSQL ::cast, array slices arr[:n], and time literals like 12:30)
         if b == b':' {
             if bytes.get(i + 1) == Some(&b':') {
                 i += 2;
+                continue;
+            }
+            if bracket_depth > 0 {
+                i += 1;
                 continue;
             }
             let prev_blocks = i > 0
@@ -869,7 +916,13 @@ impl VeloDbApp {
     pub(super) fn format_active_sql(&mut self, window: &mut gpui::Window, cx: &mut Context<Self>) {
         let Some(editor) = self.active_sql_editor() else { return };
         if self.active_driver().uses_json() {
-            match serde_json::from_str::<serde_json::Value>(&editor.read(cx).text().to_string()) {
+            let text = editor.read(cx).text().to_string();
+            let trimmed = text.trim();
+            if !trimmed.is_empty() && !trimmed.starts_with('{') && !trimmed.starts_with('[') {
+                self.show_toast("纯文本 Redis CLI 命令无需 JSON 格式化", cx);
+                return;
+            }
+            match serde_json::from_str::<serde_json::Value>(&text) {
                 Ok(v) => editor.update(cx, |s, cx| s.set_value(serde_json::to_string_pretty(&v).unwrap(), window, cx)),
                 Err(e) => self.show_toast(format!("JSON 格式错误：{e}"), cx),
             }
@@ -1166,6 +1219,7 @@ impl VeloDbApp {
                             }
                             this.data.sidebar_ctx_menu.open = false;
                             this.data.tab_ctx_menu.open = false;
+                            this.data.header_ctx_menu.open = false;
                             this.data.ctx_menu.open = true;
                             this.data.ctx_menu.is_sql = true;
                             this.data.ctx_menu.x = ev.position.x.into();
@@ -1764,9 +1818,10 @@ impl VeloDbApp {
                                         )
                                     })
                                     .children(ss.messages.iter().map(|line| {
-                                        let is_err = line.contains("错误")
+                                        let lower = line.to_ascii_lowercase();
+                                        let is_err = lower.contains("error")
+                                            || line.contains("错误")
                                             || line.contains("失败")
-                                            || line.contains("Error")
                                             || line.contains("超时");
                                         let is_ok = line.contains("✓")
                                             || line.contains("成功")
@@ -2119,8 +2174,8 @@ impl VeloDbApp {
                                     .gap(px(5.0))
                                     .cursor_pointer()
                                     .hover(|s| s.bg(t.surface_3))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.explain_active_sql(cx);
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.explain_active_sql(window, cx);
                                     }))
                                     .child(hgi("flash", 13.0, t.text_2))
                                     .child("EXPLAIN"),
@@ -2661,9 +2716,21 @@ SELECT 42
         )
         .is_empty());
 
-        // Redis FLUSHALL
+        // Redis FLUSHALL (JSON, plain CLI, and quoted CLI command)
         assert!(!detect_dangerous_sql(&[r#"{"command":["FLUSHALL"]}"#.into()], true).is_empty());
+        assert!(!detect_dangerous_sql(&["FLUSHDB".into()], true).is_empty());
+        assert!(!detect_dangerous_sql(&[r#""FLUSHALL""#.into()], true).is_empty());
         assert!(detect_dangerous_sql(&[r#"{"command":["GET","k"]}"#.into()], true).is_empty());
+    }
+
+    #[test]
+    fn ignores_pg_escape_strings_and_array_slices_in_parameter_scan() {
+        let sqls = vec![
+            r"SELECT E'it\'s :not_a_param', arr[:n], arr[1 : m], col FROM t WHERE id = :real_id"
+                .to_string(),
+        ];
+        let params = super::extract_sql_parameters(&sqls, false);
+        assert_eq!(params, vec![(":real_id".to_string(), "real_id".to_string())]);
     }
 
     #[test]

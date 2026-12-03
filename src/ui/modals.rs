@@ -80,6 +80,9 @@ impl VeloDbApp {
             ActiveModal::GlobalSearch => self.modal_global_search(t, cx),
             ActiveModal::CreateDatabase => self.modal_create_database(t, cx),
             ActiveModal::CreateMongoCollection => self.modal_create_mongo_collection(t, cx),
+            ActiveModal::ConfirmDropMongoCollection { collection } => {
+                self.modal_confirm_drop_mongo_collection(collection, t, cx)
+            }
             ActiveModal::DatabaseDump => self.modal_database_dump(t, cx),
         };
 
@@ -2943,6 +2946,103 @@ impl VeloDbApp {
         )
     }
 
+    fn modal_confirm_drop_mongo_collection(
+        &self,
+        collection: &str,
+        t: &VeloTheme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let is_prod = self
+            .data
+            .active_conn
+            .as_ref()
+            .is_some_and(|c| c.env == "prod");
+        let coll_owned = collection.to_string();
+        let body = div()
+            .p(px(16.0))
+            .flex()
+            .flex_col()
+            .gap(px(10.0))
+            .when(is_prod, |d| {
+                d.child(
+                    div()
+                        .px(px(10.0))
+                        .py(px(6.0))
+                        .rounded(px(6.0))
+                        .bg(t.red_soft)
+                        .border_1()
+                        .border_color(with_alpha(t.red, 0.35))
+                        .text_size(t.fs_sm())
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(t.red)
+                        .child("⚠ 当前为生产环境连接，删除集合操作不可恢复！"),
+                )
+            })
+            .child(
+                div()
+                    .text_size(t.fs_md())
+                    .text_color(t.text_1)
+                    .child(format!(
+                        "确定永久删除数据库「{}」中的 MongoDB 集合「{}」及其全部文档和索引吗？",
+                        self.data.current_db, collection
+                    )),
+            )
+            .child(
+                div()
+                    .p(px(10.0))
+                    .rounded(px(6.0))
+                    .bg(t.surface_1)
+                    .border_1()
+                    .border_color(t.border)
+                    .text_size(t.fs_sm())
+                    .text_color(t.red)
+                    .child(format!("db.getCollection(\"{collection}\").drop()")),
+            )
+            .into_any_element();
+
+        let footer = div()
+            .flex()
+            .justify_end()
+            .gap(px(8.0))
+            .child(
+                dialog_button("cancel-drop-mongo-coll", "取消", false, t).on_click(cx.listener(
+                    |this, _, _, cx| {
+                        this.data.active_modal = ActiveModal::None;
+                        cx.notify();
+                    },
+                )),
+            )
+            .child(
+                div()
+                    .id("confirm-drop-mongo-coll")
+                    .px(px(14.0))
+                    .py(px(6.0))
+                    .rounded(px(6.0))
+                    .bg(t.red)
+                    .text_color(gpui::white())
+                    .text_size(t.fs_md())
+                    .font_weight(gpui::FontWeight::MEDIUM)
+                    .cursor_pointer()
+                    .hover(|s| s.opacity(0.9))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.data.active_modal = ActiveModal::None;
+                        this.drop_mongo_collection(coll_owned.clone(), cx);
+                    }))
+                    .child("确认删除集合"),
+            )
+            .into_any_element();
+
+        self.modal_shell(
+            "confirm-drop-mongo-coll-modal",
+            460.0,
+            format!("删除集合 · {collection}"),
+            body,
+            Some(footer),
+            t,
+            cx,
+        )
+    }
+
     fn modal_sql_parameters(&self, t: &VeloTheme, cx: &mut Context<Self>) -> AnyElement {
         let Some(state) = self.sql_param_state.as_ref() else {
             return div().into_any_element();
@@ -3088,18 +3188,30 @@ impl VeloDbApp {
                 )),
             )
             .child(
-                dialog_button("sql-param-run", "执行查询 (⏎)", true, t).on_click(cx.listener(
-                    |this, _, _, cx| {
-                        this.confirm_sql_parameters(cx);
+                dialog_button(
+                    "sql-param-run",
+                    if state.is_explain {
+                        "生成执行计划 (⏎)"
+                    } else {
+                        "执行查询 (⏎)"
                     },
-                )),
+                    true,
+                    t,
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.confirm_sql_parameters(cx);
+                })),
             )
             .into_any_element();
 
         self.modal_shell(
             "sql-params-modal",
             580.0,
-            "填写 SQL 查询参数".into(),
+            if state.is_explain {
+                "填写 EXPLAIN 查询参数".into()
+            } else {
+                "填写 SQL 查询参数".into()
+            },
             body,
             Some(footer),
             t,

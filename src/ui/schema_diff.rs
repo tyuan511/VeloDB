@@ -313,6 +313,17 @@ pub(super) fn compute_schema_diff(
         .map(|i| (i.name.to_ascii_lowercase(), i))
         .collect();
 
+    let drop_index_sql = |idx_name: &str| -> String {
+        let q_idx = driver.quote_ident(idx_name);
+        if driver.is_mysql_family() || driver == DbDriver::Sqlserver {
+            format!("DROP INDEX {q_idx} ON {q_tbl};")
+        } else if driver.is_postgres() && !target.schema.is_empty() {
+            format!("DROP INDEX {}.{};", driver.quote_ident(&target.schema), q_idx)
+        } else {
+            format!("DROP INDEX {q_idx};")
+        }
+    };
+
     for idx in source.indexes.iter().filter(|i| !is_pk_index(&i.name)) {
         let key = idx.name.to_ascii_lowercase();
         let uniq = if idx.is_unique { "UNIQUE " } else { "" };
@@ -333,7 +344,11 @@ pub(super) fn compute_schema_diff(
             Some(dst) => {
                 let norm_cols = |s: &str| {
                     s.split(',')
-                        .map(|c| c.trim().trim_matches('"').trim_matches('`').to_ascii_lowercase())
+                        .map(|c| {
+                            c.trim()
+                                .trim_matches(|ch| matches!(ch, '"' | '`' | '[' | ']'))
+                                .to_ascii_lowercase()
+                        })
                         .collect::<Vec<_>>()
                         .join(",")
                 };
@@ -349,11 +364,7 @@ pub(super) fn compute_schema_diff(
                             dst.columns, idx.columns
                         ),
                     });
-                    if driver.is_mysql_family() {
-                        sql_lines.push(format!("DROP INDEX {q_idx} ON {q_tbl};"));
-                    } else {
-                        sql_lines.push(format!("DROP INDEX {q_idx};"));
-                    }
+                    sql_lines.push(drop_index_sql(&idx.name));
                     sql_lines.push(format!(
                         "CREATE {uniq}INDEX {q_idx} ON {q_tbl} ({});",
                         idx.columns
@@ -365,18 +376,13 @@ pub(super) fn compute_schema_diff(
     for idx in target.indexes.iter().filter(|i| !is_pk_index(&i.name)) {
         let key = idx.name.to_ascii_lowercase();
         if !src_idx.contains_key(&key) {
-            let q_idx = driver.quote_ident(&idx.name);
             items.push(SchemaDiffItem {
                 kind: SchemaDiffKind::Removed,
                 category: "索引",
                 name: idx.name.clone(),
                 detail: format!("目标表多余索引 ({})", idx.columns),
             });
-            if driver.is_mysql_family() {
-                sql_lines.push(format!("DROP INDEX {q_idx} ON {q_tbl};"));
-            } else {
-                sql_lines.push(format!("DROP INDEX {q_idx};"));
-            }
+            sql_lines.push(drop_index_sql(&idx.name));
         }
     }
 
@@ -1732,5 +1738,57 @@ mod tests {
             .any(|i| i.kind == SchemaDiffKind::Changed && i.name == "idx_users_email"));
         assert!(sql2.contains("DROP INDEX \"idx_users_email\";"));
         assert!(sql2.contains("CREATE INDEX \"idx_users_email\""));
+    }
+
+    #[test]
+    fn generates_dialect_accurate_drop_index_sql_for_mssql_mysql_and_postgres() {
+        let base_col = crate::adapter::ColumnDef {
+            name: "id".into(),
+            data_type: "int".into(),
+            is_pk: true,
+            fk_table: None,
+            fk_column: None,
+            nullable: false,
+            default_expr: None,
+            comment: None,
+            enum_values: Vec::new(),
+        };
+        let src = TableStructure {
+            schema: "dbo".into(),
+            table: "orders".into(),
+            columns: std::sync::Arc::from(vec![base_col.clone()]),
+            indexes: Vec::new(),
+            constraints: Vec::new(),
+            ddl: String::new(),
+        };
+        let dst = TableStructure {
+            schema: "dbo".into(),
+            table: "orders".into(),
+            columns: std::sync::Arc::from(vec![base_col]),
+            indexes: vec![crate::adapter::IndexDef {
+                name: "idx_orders_code".into(),
+                columns: "[code]".into(),
+                method: "NONCLUSTERED".into(),
+                is_unique: false,
+                size: String::new(),
+                scans: String::new(),
+            }],
+            constraints: Vec::new(),
+            ddl: String::new(),
+        };
+
+        let (_, mssql_sql) = compute_schema_diff(&src, &dst, DbDriver::Sqlserver);
+        assert!(
+            mssql_sql.contains("DROP INDEX [idx_orders_code] ON [dbo].[orders];"),
+            "unexpected mssql drop index sql: {mssql_sql}"
+        );
+
+        let mut pg_dst = dst.clone();
+        pg_dst.schema = "analytics".into();
+        let (_, pg_sql) = compute_schema_diff(&src, &pg_dst, DbDriver::Postgres);
+        assert!(
+            pg_sql.contains("DROP INDEX \"analytics\".\"idx_orders_code\";"),
+            "unexpected pg drop index sql: {pg_sql}"
+        );
     }
 }

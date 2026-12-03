@@ -593,6 +593,7 @@ mod tests {
             .detail
             .contains("SEARCH"));
         let change = StagedChange {
+            tab_id: String::new(),
             schema: "main".into(),
             table: "items".into(),
             row_idx: 0,

@@ -424,6 +424,7 @@ impl VeloDbApp {
                 cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
                     cx.stop_propagation();
                     this.data.ctx_menu.open = false;
+                    this.data.header_ctx_menu.open = false;
                     this.data.tab_ctx_menu.open = false;
                     this.data.sidebar_ctx_menu.open = true;
                     this.data.sidebar_ctx_menu.x = f32::from(ev.position.x);
@@ -1873,6 +1874,7 @@ impl VeloDbApp {
                         cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
                             cx.stop_propagation();
                             this.data.ctx_menu.open = false;
+                            this.data.header_ctx_menu.open = false;
                             this.data.sidebar_ctx_menu.open = false;
                             this.data.tab_ctx_menu.open = true;
                             this.data.tab_ctx_menu.x = f32::from(ev.position.x);
@@ -2348,7 +2350,11 @@ impl VeloDbApp {
                             read_only,
                             Box::new(cx.listener(move |this, _, _, cx| {
                                 this.data.sidebar_ctx_menu.open = false;
-                                this.drop_mongo_collection(n_drop_coll.clone(), cx);
+                                this.data.active_modal =
+                                    crate::ui::state::ActiveModal::ConfirmDropMongoCollection {
+                                        collection: n_drop_coll.clone(),
+                                    };
+                                cx.notify();
                             })),
                         ))
                 },

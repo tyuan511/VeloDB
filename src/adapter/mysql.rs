@@ -1055,16 +1055,10 @@ impl DatabaseAdapter for MySqlAdapter {
     }
 
     async fn cancel_session(&self, pid: i32, terminate: bool) -> AdapterResult<bool> {
-        let mut conn = self.get_conn().await?;
-        let stmt = if terminate {
-            format!("KILL {pid}")
-        } else {
-            format!("KILL QUERY {pid}")
-        };
-        conn.query_drop(&stmt)
-            .await
-            .map_err(|e| AdapterError::Query(e.to_string()))?;
-        Ok(true)
+        if self.config.read_only {
+            return Err(AdapterError::ReadOnlyViolation);
+        }
+        self.kill_session_unchecked(pid, terminate).await
     }
 
     async fn cancel_active_queries(&self) -> AdapterResult<usize> {
@@ -1075,11 +1069,26 @@ impl DatabaseAdapter for MySqlAdapter {
             .unwrap_or_default();
         let mut count = 0usize;
         for id in ids {
-            if self.cancel_session(id as i32, false).await.is_ok() {
+            if self.kill_session_unchecked(id as i32, false).await.is_ok() {
                 count += 1;
             }
         }
         Ok(count)
+    }
+}
+
+impl MySqlAdapter {
+    async fn kill_session_unchecked(&self, pid: i32, terminate: bool) -> AdapterResult<bool> {
+        let mut conn = self.get_conn().await?;
+        let stmt = if terminate {
+            format!("KILL {pid}")
+        } else {
+            format!("KILL QUERY {pid}")
+        };
+        conn.query_drop(&stmt)
+            .await
+            .map_err(|e| AdapterError::Query(e.to_string()))?;
+        Ok(true)
     }
 }
 
@@ -1120,6 +1129,7 @@ mod tests {
             let structure = adapter.get_table_structure(&schema, &name).await?;
             assert!(structure.columns[0].is_pk);
             let change = StagedChange {
+                tab_id: String::new(),
                 schema: schema.clone(), table: name.clone(), pk_col: "id".into(),
                 pk_val: None, extra_pk: Vec::new(), row_idx: 0, kind: StagedChangeKind::Insert {
                     values: BTreeMap::from([("id".into(), Some("1".into())), ("name".into(), Some("样例".into()))])
@@ -1139,6 +1149,7 @@ mod tests {
     #[test]
     fn test_mysql_staged_sql_and_enum_parsing() {
         let changes = vec![StagedChange {
+            tab_id: String::new(),
             schema: "shop".into(),
             table: "orders".into(),
             row_idx: 0,

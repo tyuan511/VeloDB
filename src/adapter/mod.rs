@@ -562,6 +562,8 @@ pub enum StagedChangeKind {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StagedChange {
+    #[serde(default)]
+    pub tab_id: String,
     pub schema: String,
     pub table: String,
     pub row_idx: usize,
@@ -589,6 +591,7 @@ impl StagedChange {
     pub fn extract_row_pks(
         columns: &[ColumnDef],
         row: &[Option<String>],
+        tab_id: &str,
         schema: &str,
         table: &str,
         row_idx: usize,
@@ -606,7 +609,11 @@ impl StagedChange {
         let resolve_val = |idx: usize| -> Option<String> {
             let col_name = &columns[idx].name;
             if let Some(orig) = prior_changes.iter().find_map(|ch| {
-                if ch.schema == schema && ch.table == table && ch.row_idx == row_idx {
+                if ch.tab_id == tab_id
+                    && ch.schema == schema
+                    && ch.table == table
+                    && ch.row_idx == row_idx
+                {
                     if let StagedChangeKind::Update { col, old_val, .. } = &ch.kind {
                         if col == col_name {
                             return Some(old_val.clone());
@@ -887,5 +894,63 @@ mod tests {
             mongo.to_dsn(),
             "mongodb+srv://u:p@cluster0.example.net/shop?retryWrites=true"
         );
+    }
+
+    #[test]
+    fn staged_change_extract_row_pks_isolates_edits_across_tabs() {
+        let cols = vec![
+            ColumnDef {
+                name: "id".into(),
+                data_type: "int".into(),
+                is_pk: true,
+                fk_table: None,
+                fk_column: None,
+                nullable: false,
+                default_expr: None,
+                comment: None,
+                enum_values: Vec::new(),
+            },
+            ColumnDef {
+                name: "name".into(),
+                data_type: "text".into(),
+                is_pk: false,
+                fk_table: None,
+                fk_column: None,
+                nullable: true,
+                default_expr: None,
+                comment: None,
+                enum_values: Vec::new(),
+            },
+        ];
+        // Tab A edited row 0's PK from 10 -> 11; Tab B (different page/filter) has row 0 with PK 99.
+        let staged = vec![StagedChange {
+            tab_id: "tab-a".into(),
+            schema: "public".into(),
+            table: "users".into(),
+            row_idx: 0,
+            pk_col: "id".into(),
+            pk_val: Some("10".into()),
+            extra_pk: Vec::new(),
+            kind: StagedChangeKind::Update {
+                col: "id".into(),
+                old_val: Some("10".into()),
+                new_val: Some("11".into()),
+            },
+        }];
+
+        let tab_a_row = vec![Some("11".into()), Some("Alice".into())];
+        let tab_b_row = vec![Some("99".into()), Some("Bob".into())];
+
+        let pk_a = StagedChange::extract_row_pks(
+            &cols, &tab_a_row, "tab-a", "public", "users", 0, &staged,
+        )
+        .unwrap();
+        assert_eq!(pk_a.1, Some("10".into()));
+
+        let pk_b = StagedChange::extract_row_pks(
+            &cols, &tab_b_row, "tab-b", "public", "users", 0, &staged,
+        )
+        .unwrap();
+        assert_eq!(pk_b.1, Some("99".into()));
     }
 }

@@ -1206,6 +1206,19 @@ impl VeloDbApp {
         cx.notify();
     }
 
+    fn sync_after_tab_close(&mut self) {
+        let live_ids: std::collections::HashSet<&str> =
+            self.data.tabs.iter().map(|t| t.id.as_str()).collect();
+        self.data
+            .staged_changes
+            .retain(|c| live_ids.contains(c.tab_id.as_str()));
+        if !self.data.tabs.iter().any(|t| t.kind == TabKind::Monitor) {
+            self.monitor_timer = None;
+            self.data.monitor_refresh_secs = None;
+            self.data.monitor_armed_terminate_pid = None;
+        }
+    }
+
     pub fn close_tab(&mut self, tab_id: &str, window: &mut Window, cx: &mut Context<Self>) {
         let Some(pos) = self.data.tabs.iter().position(|t| t.id == tab_id) else {
             return;
@@ -1219,6 +1232,7 @@ impl VeloDbApp {
         if removed.kind == TabKind::ErDiagram {
             self.er_diagram_state = None;
         }
+        self.sync_after_tab_close();
         if was_active {
             let next_id = if self.data.tabs.is_empty() {
                 String::new()
@@ -1239,6 +1253,7 @@ impl VeloDbApp {
         if !self.data.tabs.iter().any(|t| t.kind == TabKind::ErDiagram) {
             self.er_diagram_state = None;
         }
+        self.sync_after_tab_close();
         self.data.active_tab_id = self
             .data
             .tabs
@@ -1264,6 +1279,7 @@ impl VeloDbApp {
         if !self.data.tabs.iter().any(|t| t.kind == TabKind::ErDiagram) {
             self.er_diagram_state = None;
         }
+        self.sync_after_tab_close();
         if !self.data.tabs.iter().any(|t| t.id == self.data.active_tab_id) {
             self.data.active_tab_id = self
                 .data
@@ -1371,6 +1387,7 @@ impl VeloDbApp {
         self.data.tabs.clear();
         self.data.active_tab_id.clear();
         self.er_diagram_state = None;
+        self.sync_after_tab_close();
         self.persist_sql_drafts(cx);
         self.sync_inputs_for_active_tab(window, cx);
         cx.notify();
@@ -1921,7 +1938,7 @@ impl VeloDbApp {
                     if ts.subview != TableSubview::Data {
                         return;
                     }
-                    let row_count = ts.rows.len();
+                    let displayed_rows = super::data_grid::compute_displayed_table_rows(ts);
                     let visible_cols: Vec<usize> = ts
                         .columns
                         .iter()
@@ -1929,10 +1946,15 @@ impl VeloDbApp {
                         .filter(|(_, c)| !ts.hidden_cols.contains(&c.name))
                         .map(|(i, _)| i)
                         .collect();
-                    if row_count > 0 && !visible_cols.is_empty() {
-                        let new_r = (ts.selected_row as isize + dr)
-                            .clamp(0, (row_count - 1) as isize)
+                    if !displayed_rows.is_empty() && !visible_cols.is_empty() {
+                        let cur_vis_r = displayed_rows
+                            .iter()
+                            .position(|&ri| ri == ts.selected_row)
+                            .unwrap_or(0);
+                        let new_vis_r = (cur_vis_r as isize + dr)
+                            .clamp(0, (displayed_rows.len() - 1) as isize)
                             as usize;
+                        let new_r = displayed_rows[new_vis_r];
                         let cur_vis = visible_cols
                             .iter()
                             .position(|&ci| ci == ts.selected_col_idx)
@@ -1946,7 +1968,10 @@ impl VeloDbApp {
                                 .iter()
                                 .fold(ROW_NUMBER_WIDTH, |x, &i| x + column_width(ts, &ts.columns[i]));
                             reveal_grid_cell(
-                                &ts.vertical_scroll, &ts.horizontal_scroll, new_r, left,
+                                &ts.vertical_scroll,
+                                &ts.horizontal_scroll,
+                                new_vis_r,
+                                left,
                                 column_width(ts, &ts.columns[new_c]),
                             );
                             ts.selected_row = new_r;
@@ -1963,12 +1988,22 @@ impl VeloDbApp {
                         return;
                     }
                     if let Some(res) = ss.active_result() {
-                        if !res.rows.is_empty() && !res.columns.is_empty() {
-                            let cur_r = ss.selected_row.unwrap_or(0);
+                        let displayed_rows = super::sql_workbench::compute_sql_result_row_order(
+                            &res.rows,
+                            ss.sort_col_idx,
+                            ss.sort_asc,
+                            &ss.result_search_query,
+                        );
+                        if !displayed_rows.is_empty() && !res.columns.is_empty() {
+                            let cur_vis_r = ss
+                                .selected_row
+                                .and_then(|sel| displayed_rows.iter().position(|&ri| ri == sel))
+                                .unwrap_or(0);
                             let cur_c = ss.selected_col_idx.unwrap_or(0);
-                            let new_r = (cur_r as isize + dr)
-                                .clamp(0, (res.rows.len() - 1) as isize)
+                            let new_vis_r = (cur_vis_r as isize + dr)
+                                .clamp(0, (displayed_rows.len() - 1) as isize)
                                 as usize;
+                            let new_r = displayed_rows[new_vis_r];
                             let new_c = (cur_c as isize + dc)
                                 .clamp(0, (res.columns.len() - 1) as isize)
                                 as usize;
@@ -1977,7 +2012,10 @@ impl VeloDbApp {
                                     x + ss.column_width_for(i, res)
                                 });
                                 reveal_grid_cell(
-                                    &ss.vertical_scroll, &ss.horizontal_scroll, new_r, left,
+                                    &ss.vertical_scroll,
+                                    &ss.horizontal_scroll,
+                                    new_vis_r,
+                                    left,
                                     ss.column_width_for(new_c, res),
                                 );
                                 ss.selected_row = Some(new_r);
@@ -2153,6 +2191,8 @@ impl VeloDbApp {
                 if switching {
                     // Keep SQL drafts. Results and editable table views belong to the old database.
                     app.data.tabs.retain(|tab| tab.kind != TabKind::Table);
+                    app.recently_closed_tabs
+                        .retain(|s| !matches!(s, super::state::ClosedTabSnapshot::Table { .. }));
                     for sql in app
                         .data
                         .tabs
@@ -2161,6 +2201,9 @@ impl VeloDbApp {
                     {
                         sql.results.clear();
                         sql.active_result_idx = 0;
+                        sql.sort_col_idx = None;
+                        sql.sort_asc = true;
+                        sql.result_search_query.clear();
                         sql.pending_query = None;
                         sql.explainable_sql = None;
                         sql.explain = None;
@@ -2173,6 +2216,8 @@ impl VeloDbApp {
                 } else {
                     app.persist_sql_drafts(cx);
                     app.data.tabs.clear();
+                    app.recently_closed_tabs.clear();
+                    app.sql_param_state = None;
                 }
                 if app.active_tab().is_none() {
                     app.data.active_tab_id.clear();
@@ -2205,6 +2250,10 @@ impl VeloDbApp {
                 ) {
                     app.redis_browser.selected_key = None;
                     app.redis_browser.keys.clear();
+                    app.redis_browser.scan_pattern.clear();
+                    app.redis_browser.scan_limit = 500;
+                    app.redis_browser.has_more_keys = false;
+                    app.redis_browser.renaming_key = false;
                     app.load_redis_keys(cx);
                 } else if !connected_driver.uses_json() {
                     app.prefetch_sql_lsp_columns(cx);
@@ -2240,9 +2289,14 @@ impl VeloDbApp {
                         });
                     });
                 } else {
-                    let _ = app
-                        .window_cx
-                        .update(|window, _| window.set_window_title(&win_title));
+                    let this_weak = cx.weak_entity();
+                    let _ = app.window_cx.update(|window, cx| {
+                        window.set_window_title(&win_title);
+                        let _ = this_weak.update(cx, |app, cx| {
+                            app.sql_result_search_input
+                                .update(cx, |s, cx| s.set_value("", window, cx));
+                        });
+                    });
                 }
                 app.show_toast(message, cx);
             },
@@ -2338,6 +2392,14 @@ impl VeloDbApp {
         self.data.tabs.clear();
         self.data.active_tab_id.clear();
         self.data.staged_changes.clear();
+        self.recently_closed_tabs.clear();
+        self.sql_param_state = None;
+        self.redis_browser.selected_key = None;
+        self.redis_browser.keys.clear();
+        self.redis_browser.scan_pattern.clear();
+        self.redis_browser.scan_limit = 500;
+        self.redis_browser.has_more_keys = false;
+        self.redis_browser.renaming_key = false;
         self.data.active_modal = ActiveModal::None;
         self.data.monitor_metrics = None;
         self.data.monitor_refresh_secs = None;
@@ -2786,7 +2848,27 @@ impl VeloDbApp {
                             ts.structure = Some(Arc::new(st));
                             ts.ddl_needs_update = true;
                             ts.sync_ddl_editor(app.data.settings.tab_size, window, cx);
+                            let loaded_cols = Arc::clone(&ts.columns);
                             let needs_page = ts.subview == TableSubview::Data;
+                            if app.data.active_tab_id == tab_id
+                                && matches!(
+                                    app.data.active_modal,
+                                    ActiveModal::ExportImport { is_import: true }
+                                )
+                                && !app.data.import_state.source_headers.is_empty()
+                                && app
+                                    .data
+                                    .import_state
+                                    .mappings
+                                    .iter()
+                                    .all(|m| m.target_col.is_none())
+                            {
+                                app.data.import_state.mappings =
+                                    super::export_import::auto_map_columns(
+                                        &app.data.import_state.source_headers,
+                                        &loaded_cols,
+                                    );
+                            }
                             if old_rows_invalid && app.data.active_tab_id == tab_id {
                                 app.sync_inspector_for_active_cell(window, cx);
                             }
@@ -3034,6 +3116,11 @@ impl VeloDbApp {
                 }
                 match res {
                     Ok(Ok(metrics)) => {
+                        if let Some(armed) = app.data.monitor_armed_terminate_pid {
+                            if !metrics.sessions.iter().any(|s| s.pid == armed) {
+                                app.data.monitor_armed_terminate_pid = None;
+                            }
+                        }
                         app.data.monitor_metrics = Some(metrics);
                     }
                     Ok(Err(e)) => app.show_toast(format!("监控刷新失败: {e}"), cx),
@@ -3046,6 +3133,10 @@ impl VeloDbApp {
     }
 
     pub fn cancel_session(&mut self, pid: i32, terminate: bool, cx: &mut Context<Self>) {
+        if self.data.active_conn.as_ref().is_some_and(|c| c.read_only) {
+            self.show_toast("当前连接为只读模式，无法终止会话", cx);
+            return;
+        }
         let Some(adapter) = self.data.adapter.clone() else {
             return;
         };
@@ -3085,10 +3176,11 @@ impl VeloDbApp {
         cx.notify();
     }
 
-    pub fn explain_active_sql(&mut self, cx: &mut Context<Self>) {
+    pub fn explain_active_sql(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let run_behavior = self.data.settings.run_behavior.clone();
         let uses_json = self.active_driver().uses_json();
         let backslash_escapes = self.active_driver().is_mysql_family();
+        let tab_id = self.data.active_tab_id.clone();
         let Some(editor) = self.active_sql_editor() else {
             return;
         };
@@ -3108,6 +3200,16 @@ impl VeloDbApp {
             self.show_toast("没有可分析的 SQL 语句", cx);
             return;
         };
+        if !uses_json {
+            let params = crate::ui::sql_workbench::extract_sql_parameters(
+                std::slice::from_ref(&target),
+                backslash_escapes,
+            );
+            if !params.is_empty() {
+                self.open_sql_params_modal(tab_id, vec![target], params, true, window, cx);
+                return;
+            }
+        }
         self.request_explain(target.trim().trim_end_matches(';').trim().into(), cx);
     }
 
@@ -3306,6 +3408,10 @@ impl VeloDbApp {
         ss.pending_query = None;
         ss.is_loading = false;
         ss.messages.push("CANCELLED: 查询已取消".to_string());
+        if ss.messages.len() > 500 {
+            let drain = ss.messages.len() - 500;
+            ss.messages.drain(0..drain);
+        }
         if let Some(adapter) = self.data.adapter.clone() {
             self.rt.spawn(async move {
                 let _ = adapter.cancel_active_queries().await;
@@ -3358,51 +3464,64 @@ impl VeloDbApp {
                 backslash_escapes,
             );
             if !params.is_empty() {
-                let mut fields = Vec::with_capacity(params.len());
-                for (token, name) in params {
-                    let prev = self
-                        .last_sql_param_values
-                        .get(&token)
-                        .or_else(|| self.last_sql_param_values.get(&name))
-                        .cloned()
-                        .unwrap_or_default();
-                    let input = cx.new(|cx| {
-                        InputState::new(window, cx)
-                            .placeholder(format!("输入 {token} 的值（如 42、text 或 NULL）"))
-                            .default_value(prev)
-                    });
-                    cx.subscribe_in(&input, window, |this, _, ev: &InputEvent, _, cx| {
-                        match ev {
-                            InputEvent::Change => cx.notify(),
-                            InputEvent::PressEnter { .. } => {
-                                this.confirm_sql_parameters(cx);
-                            }
-                            _ => {}
-                        }
-                    })
-                    .detach();
-                    fields.push(crate::ui::state::SqlParamField {
-                        token,
-                        name,
-                        input,
-                        as_raw: false,
-                    });
-                }
-                if let Some(first) = fields.first() {
-                    first.input.focus_handle(cx).focus(window, cx);
-                }
-                self.sql_param_state = Some(crate::ui::state::SqlParamModalState {
-                    tab_id,
-                    statements,
-                    fields,
-                });
-                self.data.active_modal = ActiveModal::SqlParameters;
-                cx.notify();
+                self.open_sql_params_modal(tab_id, statements, params, false, window, cx);
                 return;
             }
         }
 
         self.run_or_confirm_sql_statements(tab_id, statements, uses_json, cx);
+    }
+
+    fn open_sql_params_modal(
+        &mut self,
+        tab_id: String,
+        statements: Vec<String>,
+        params: Vec<(String, String)>,
+        is_explain: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mut fields = Vec::with_capacity(params.len());
+        for (token, name) in params {
+            let prev = self
+                .last_sql_param_values
+                .get(&token)
+                .or_else(|| self.last_sql_param_values.get(&name))
+                .cloned()
+                .unwrap_or_default();
+            let input = cx.new(|cx| {
+                InputState::new(window, cx)
+                    .placeholder(format!("输入 {token} 的值（如 42、text 或 NULL）"))
+                    .default_value(prev)
+            });
+            cx.subscribe_in(&input, window, |this, _, ev: &InputEvent, _, cx| {
+                match ev {
+                    InputEvent::Change => cx.notify(),
+                    InputEvent::PressEnter { .. } => {
+                        this.confirm_sql_parameters(cx);
+                    }
+                    _ => {}
+                }
+            })
+            .detach();
+            fields.push(crate::ui::state::SqlParamField {
+                token,
+                name,
+                input,
+                as_raw: false,
+            });
+        }
+        if let Some(first) = fields.first() {
+            first.input.focus_handle(cx).focus(window, cx);
+        }
+        self.sql_param_state = Some(crate::ui::state::SqlParamModalState {
+            tab_id,
+            statements,
+            fields,
+            is_explain,
+        });
+        self.data.active_modal = ActiveModal::SqlParameters;
+        cx.notify();
     }
 
     pub fn confirm_sql_parameters(&mut self, cx: &mut Context<Self>) {
@@ -3428,6 +3547,12 @@ impl VeloDbApp {
             backslash_escapes,
         );
         self.data.active_modal = ActiveModal::None;
+        if state.is_explain {
+            if let Some(stmt) = substituted.into_iter().next() {
+                self.request_explain(stmt.trim().trim_end_matches(';').trim().into(), cx);
+            }
+            return;
+        }
         self.run_or_confirm_sql_statements(state.tab_id, substituted, uses_json, cx);
     }
 
@@ -3626,6 +3751,10 @@ impl VeloDbApp {
                                 for m in msgs {
                                     ss.messages.push(format!("[{ts_now}] ✓ {m}"));
                                 }
+                                if ss.messages.len() > 500 {
+                                    let drain = ss.messages.len() - 500;
+                                    ss.messages.drain(0..drain);
+                                }
                                 ss.results = results;
                                 ss.active_result_idx = 0;
                                 ss.sort_col_idx = None;
@@ -3651,6 +3780,8 @@ impl VeloDbApp {
                             }
                         }
                         if app.data.active_tab_id == tab_id {
+                            app.sql_result_search_input
+                                .update(cx, |s, cx| s.set_value("", window, cx));
                             app.sync_inspector_for_active_cell(window, cx);
                         }
                         app.show_toast(format!("查询完成 ({ms_str})"), cx);
@@ -3660,6 +3791,10 @@ impl VeloDbApp {
                             if let Some(ss) = t.sql_state.as_mut() {
                                 let ts_now = chrono::Local::now().format("%H:%M:%S").to_string();
                                 ss.messages.push(format!("[{ts_now}] ERROR: {e}"));
+                                if ss.messages.len() > 500 {
+                                    let drain = ss.messages.len() - 500;
+                                    ss.messages.drain(0..drain);
+                                }
                                 ss.result_tab = SqlResultTab::Messages;
                             }
                         }
@@ -3733,11 +3868,21 @@ impl VeloDbApp {
         let target = self
             .active_tab_mut()
             .and_then(|t| t.table_state.as_mut())
-            .and_then(|ts| ts.editing_cell.take());
-        let Some((row_idx, col_idx)) = target else {
+            .and_then(|ts| {
+                let (r, c) = ts.editing_cell.take()?;
+                let cur = ts.rows.get(r).and_then(|row| row.get(c)).cloned().flatten();
+                Some((r, c, cur))
+            });
+        let Some((row_idx, col_idx, cur_val)) = target else {
             return;
         };
         let value = self.inline_cell_input.read(cx).value().to_string();
+        // Preserve NULL when the user opens inline edit on a NULL cell and presses Enter without typing.
+        if cur_val.is_none() && value.is_empty() {
+            self.focus_handle.focus(window, cx);
+            cx.notify();
+            return;
+        }
         self.stage_cell_update(row_idx, col_idx, Some(value), cx);
         self.focus_handle.focus(window, cx);
         self.sync_inspector_for_active_cell(window, cx);
@@ -3787,7 +3932,9 @@ impl VeloDbApp {
         ts.selected_row = new_idx;
         ts.vertical_scroll
             .scroll_to_item(new_idx, gpui::ScrollStrategy::Nearest);
+        let tab_id = self.data.active_tab_id.clone();
         self.data.staged_changes.push(StagedChange {
+            tab_id,
             schema,
             table,
             row_idx: new_idx,
@@ -3840,6 +3987,7 @@ impl VeloDbApp {
             return;
         }
 
+        let tab_id = self.data.active_tab_id.clone();
         // Until the row is inserted it has no server-assigned key. Unedited
         // columns are omitted so the database evaluates their defaults.
         if is_insert {
@@ -3847,7 +3995,11 @@ impl VeloDbApp {
                 ts.rows[row_idx][col_idx] = new_val.clone();
             }
             for change in &mut self.data.staged_changes {
-                if change.schema == schema && change.table == table && change.row_idx == row_idx {
+                if change.tab_id == tab_id
+                    && change.schema == schema
+                    && change.table == table
+                    && change.row_idx == row_idx
+                {
                     if let StagedChangeKind::Insert { values } = &mut change.kind {
                         values.insert(col_name, new_val);
                         break;
@@ -3861,6 +4013,7 @@ impl VeloDbApp {
         let Some((pk_col, pk_val, extra_pk)) = StagedChange::extract_row_pks(
             &cols_arc,
             &row_snapshot,
+            &tab_id,
             &schema,
             &table,
             row_idx,
@@ -3874,7 +4027,8 @@ impl VeloDbApp {
         }
 
         if let Some(existing) = self.data.staged_changes.iter_mut().find(|s| {
-            s.schema == schema
+            s.tab_id == tab_id
+                && s.schema == schema
                 && s.table == table
                 && s.row_idx == row_idx
                 && matches!(&s.kind, StagedChangeKind::Update { col, .. } if col == &col_name)
@@ -3887,7 +4041,8 @@ impl VeloDbApp {
             {
                 if *orig == new_val {
                     self.data.staged_changes.retain(|s| {
-                        !(s.schema == schema
+                        !(s.tab_id == tab_id
+                            && s.schema == schema
                             && s.table == table
                             && s.row_idx == row_idx
                             && matches!(&s.kind, StagedChangeKind::Update { col, .. } if col == &col_name))
@@ -3898,6 +4053,7 @@ impl VeloDbApp {
             }
         } else {
             self.data.staged_changes.push(StagedChange {
+                tab_id,
                 schema,
                 table,
                 row_idx,
@@ -5091,11 +5247,11 @@ impl VeloDbApp {
             && !ks.modifiers.control
             && !ks.modifiers.alt
         {
-            if ks.modifiers.shift && ks.key == "[" {
+            if ks.modifiers.shift && matches!(ks.key.as_str(), "[" | "{") {
                 self.cycle_tab(false, window, cx);
                 return;
             }
-            if ks.modifiers.shift && ks.key == "]" {
+            if ks.modifiers.shift && matches!(ks.key.as_str(), "]" | "}") {
                 self.cycle_tab(true, window, cx);
                 return;
             }
@@ -5180,11 +5336,26 @@ impl VeloDbApp {
                 cx.notify();
                 return;
             }
+            if self.redis_browser.renaming_key {
+                self.redis_browser.renaming_key = false;
+                self.focus_handle.focus(window, cx);
+                cx.notify();
+                return;
+            }
+            if self.data.monitor_armed_terminate_pid.is_some() {
+                self.data.monitor_armed_terminate_pid = None;
+                cx.notify();
+                return;
+            }
             if self.grid_search_input.focus_handle(cx).is_focused(window) {
                 self.close_grid_search(window, cx);
                 return;
             }
-            if self.page_jump_input.focus_handle(cx).is_focused(window) {
+            if self
+                .active_tab()
+                .and_then(|t| t.table_state.as_ref())
+                .is_some_and(|ts| ts.page_jump_open)
+            {
                 if let Some(ts) = self.active_tab_mut().and_then(|t| t.table_state.as_mut()) {
                     ts.page_jump_open = false;
                 }
@@ -5243,16 +5414,24 @@ impl VeloDbApp {
                 "right" => self.move_grid_selection(0, 1, window, cx),
                 "enter" | "f2" => {
                     match self.active_tab().map(|t| t.kind) {
-                        Some(TabKind::Table) if self.is_grid_writable() => {
-                            if let Some((r, c)) = self
+                        Some(TabKind::Table) => {
+                            let info = self
                                 .active_tab()
                                 .and_then(|t| t.table_state.as_ref())
-                                .map(|ts| (ts.selected_row, ts.selected_col_idx))
-                            {
-                                self.start_inline_cell_edit(r, c, window, cx);
+                                .filter(|ts| ts.subview == TableSubview::Data)
+                                .map(|ts| (ts.selected_row, ts.selected_col_idx));
+                            if let Some((r, c)) = info {
+                                if self.is_grid_writable() {
+                                    self.start_inline_cell_edit(r, c, window, cx);
+                                } else {
+                                    self.data.drawer_open = true;
+                                    self.data.drawer_tab = DrawerTab::Cell;
+                                    self.sync_inspector_for_active_cell(window, cx);
+                                    cx.notify();
+                                }
                             }
                         }
-                        Some(TabKind::Table | TabKind::Sql) => {
+                        Some(TabKind::Sql) => {
                             self.data.drawer_open = true;
                             self.data.drawer_tab = DrawerTab::Cell;
                             self.sync_inspector_for_active_cell(window, cx);
@@ -6123,9 +6302,17 @@ impl Render for VeloDbApp {
                         this.data.open_dropdown = None;
                         changed = true;
                     }
+                    if this.data.monitor_armed_terminate_pid.is_some() {
+                        this.data.monitor_armed_terminate_pid = None;
+                        changed = true;
+                    }
                     if let Some(ts) = this.active_tab_mut().and_then(|t| t.table_state.as_mut()) {
                         if ts.filter_dropdown.is_some() {
                             ts.filter_dropdown = None;
+                            changed = true;
+                        }
+                        if ts.page_jump_open {
+                            ts.page_jump_open = false;
                             changed = true;
                         }
                     }

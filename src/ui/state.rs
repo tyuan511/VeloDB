@@ -483,6 +483,7 @@ pub struct SqlParamModalState {
     pub tab_id: String,
     pub statements: Vec<String>,
     pub fields: Vec<SqlParamField>,
+    pub is_explain: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -515,6 +516,9 @@ pub enum ActiveModal {
     GlobalSearch,
     CreateDatabase,
     CreateMongoCollection,
+    ConfirmDropMongoCollection {
+        collection: String,
+    },
     DatabaseDump,
 }
 

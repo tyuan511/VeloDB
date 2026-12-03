@@ -229,7 +229,7 @@ impl VeloDbApp {
                     .map(|x| {
                         x.sessions
                             .iter()
-                            .filter(|s| !hide_idle || !s.state.eq_ignore_ascii_case("idle"))
+                            .filter(|s| !hide_idle || !is_idle_session_state(&s.state))
                             .count()
                     })
                     .unwrap_or(0);
@@ -304,20 +304,27 @@ impl VeloDbApp {
                     .when_some(m, |d, metrics| {
                         let hide_idle = self.data.monitor_hide_idle;
                         let armed_pid = self.data.monitor_armed_terminate_pid;
+                        let read_only = self
+                            .data
+                            .active_conn
+                            .as_ref()
+                            .is_some_and(|c| c.read_only);
                         d.children(
                             metrics
                                 .sessions
                                 .iter()
-                                .filter(|s| !hide_idle || !s.state.eq_ignore_ascii_case("idle"))
+                                .filter(|s| !hide_idle || !is_idle_session_state(&s.state))
                                 .enumerate()
                                 .map(|(i, s)| {
                                     let pid = s.pid;
                                     let query_copy = s.query.clone();
                                     let is_armed = armed_pid == Some(pid);
-                                    let state_color = match s.state.as_str() {
-                                        "active" => t.green,
-                                        "idle" => t.amber,
-                                        _ => t.red,
+                                    let state_color = if s.state.eq_ignore_ascii_case("active") {
+                                        t.green
+                                    } else if is_idle_session_state(&s.state) {
+                                        t.amber
+                                    } else {
+                                        t.red
                                     };
                                     div()
                                         .flex()
@@ -357,7 +364,14 @@ impl VeloDbApp {
                                                 }))
                                                 .child(s.query.clone()),
                                         )
-                                        .child(
+                                        .child(if read_only {
+                                            div()
+                                                .w(px(136.0))
+                                                .text_size(t.fs_xs())
+                                                .text_color(t.text_3)
+                                                .child("只读连接")
+                                                .into_any_element()
+                                        } else {
                                             div()
                                                 .w(px(136.0))
                                                 .flex()
@@ -401,6 +415,10 @@ impl VeloDbApp {
                                                         .justify_center()
                                                         .cursor_pointer()
                                                         .hover(|s| s.opacity(0.9))
+                                                        .on_mouse_down(
+                                                            gpui::MouseButton::Left,
+                                                            |_, _, cx| cx.stop_propagation(),
+                                                        )
                                                         .on_click(cx.listener(move |this, _, _, cx| {
                                                             if this.data.monitor_armed_terminate_pid
                                                                 == Some(pid)
@@ -419,8 +437,9 @@ impl VeloDbApp {
                                                             }
                                                         }))
                                                         .child(if is_armed { "确认断开" } else { "断开" }),
-                                                ),
-                                        )
+                                                )
+                                                .into_any_element()
+                                        })
                                 }),
                         )
                     }),
@@ -479,4 +498,11 @@ impl VeloDbApp {
             )
             .into_any_element()
     }
+}
+
+fn is_idle_session_state(state: &str) -> bool {
+    matches!(
+        state.trim().to_ascii_lowercase().as_str(),
+        "idle" | "sleep" | "sleeping"
+    )
 }

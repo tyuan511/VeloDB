@@ -1401,6 +1401,9 @@ impl DatabaseAdapter for PostgresAdapter {
     }
 
     async fn cancel_session(&self, pid: i32, terminate: bool) -> AdapterResult<bool> {
+        if self.config.read_only {
+            return Err(AdapterError::ReadOnlyViolation);
+        }
         let client = self.get_client().await?;
         let fn_name = if terminate {
             "pg_terminate_backend"
@@ -1547,6 +1550,7 @@ mod tests {
     fn test_staged_sql_generation() {
         let changes = vec![
             StagedChange {
+                tab_id: String::new(),
                 schema: "public".into(),
                 table: "users".into(),
                 row_idx: 0,
@@ -1560,6 +1564,7 @@ mod tests {
                 },
             },
             StagedChange {
+                tab_id: String::new(),
                 schema: "public".into(),
                 table: "order_items".into(),
                 row_idx: 1,

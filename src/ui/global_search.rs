@@ -61,7 +61,7 @@ pub(super) fn build_table_search_sql(
             } else if driver.is_mysql_family() {
                 format!("CAST({q_col} AS CHAR) = {sql_lit}")
             } else if driver == DbDriver::Sqlserver {
-                format!("CAST({q_col} AS NVARCHAR(MAX)) = {sql_lit}")
+                format!("CAST({q_col} AS NVARCHAR(MAX)) = N{sql_lit}")
             } else {
                 format!("CAST({q_col} AS TEXT) = {sql_lit}")
             }
@@ -73,7 +73,7 @@ pub(super) fn build_table_search_sql(
         } else if driver.is_mysql_family() {
             format!("CAST({q_col} AS CHAR) LIKE {pattern}")
         } else if driver == DbDriver::Sqlserver {
-            format!("CAST({q_col} AS NVARCHAR(MAX)) LIKE {pattern} ESCAPE '\\'")
+            format!("CAST({q_col} AS NVARCHAR(MAX)) LIKE N{pattern} ESCAPE '\\'")
         } else {
             format!("CAST({q_col} AS TEXT) LIKE {pattern} ESCAPE '\\'")
         };
@@ -784,7 +784,7 @@ mod tests {
         )
         .unwrap();
         assert!(mssql.starts_with("SELECT TOP (5) * FROM [dbo].[orders] WHERE "));
-        assert!(mssql.contains("CAST([order_no] AS NVARCHAR(MAX)) LIKE '%ORD-1%'"));
+        assert!(mssql.contains("CAST([order_no] AS NVARCHAR(MAX)) LIKE N'%ORD-1%'"));
         assert!(!mssql.contains("LIMIT"));
         assert!(cell_matches_keyword("ORD-1", "ORD-1", "ord-1", true));
         assert!(cell_matches_keyword("ord-1", "ORD-1", "ord-1", true));

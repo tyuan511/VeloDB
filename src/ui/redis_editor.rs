@@ -2274,7 +2274,8 @@ impl VeloDbApp {
         };
         let key_type = self.redis_browser.selected_type.clone();
         let ttl = self.redis_browser.selected_ttl.clone();
-        let payload = json!({ "command": ["RENAME", old_key, new_key] }).to_string();
+        // Use RENAMENX so we never silently overwrite an existing target key.
+        let payload = json!({ "command": ["RENAMENX", old_key, new_key] }).to_string();
         let session = self.session_generation;
         let rt = self.rt.clone();
         let this = cx.weak_entity();
@@ -2289,10 +2290,23 @@ impl VeloDbApp {
                         return;
                     }
                     match res {
-                        Ok(Ok(_)) => {
-                            app.show_toast(format!("已重命名为 {new_key}"), cx);
-                            app.load_redis_keys(cx);
-                            app.select_redis_key(new_key, key_type, ttl, window, cx);
+                        Ok(Ok(qres)) => {
+                            let renamed = qres
+                                .rows
+                                .first()
+                                .and_then(|r| r.first())
+                                .and_then(|c| c.as_deref())
+                                .is_some_and(|v| v.trim() == "1" || v.trim().eq_ignore_ascii_case("true"));
+                            if renamed {
+                                app.show_toast(format!("已重命名为 {new_key}"), cx);
+                                app.load_redis_keys(cx);
+                                app.select_redis_key(new_key, key_type, ttl, window, cx);
+                            } else {
+                                app.show_toast(
+                                    format!("目标键名 {new_key} 已存在，未覆盖"),
+                                    cx,
+                                );
+                            }
                         }
                         Ok(Err(e)) => app.show_toast(format!("重命名失败：{e}"), cx),
                         Err(e) => app.show_toast(format!("重命名失败：{e}"), cx),
@@ -2307,6 +2321,7 @@ impl VeloDbApp {
         key: String,
         key_type: String,
         member: String,
+        list_index: Option<usize>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -2321,7 +2336,21 @@ impl VeloDbApp {
             "hash" => json!({ "command": ["HDEL", key, member] }),
             "zset" => json!({ "command": ["ZREM", key, member] }),
             "set" => json!({ "command": ["SREM", key, member] }),
-            "list" => json!({ "command": ["LREM", key, "1", member] }),
+            "list" => {
+                if let Some(idx) = list_index {
+                    // Atomically delete exact list index via unique sentinel (LSET + LREM in MULTI/EXEC)
+                    // so duplicate elements at earlier indices are not mistakenly removed.
+                    let sentinel = format!("__VELODB_DEL_{}__", uuid::Uuid::new_v4());
+                    json!({
+                        "commands": [
+                            ["LSET", key, idx.to_string(), sentinel],
+                            ["LREM", key, "1", sentinel]
+                        ]
+                    })
+                } else {
+                    json!({ "command": ["LREM", key, "1", member] })
+                }
+            }
             _ => return,
         };
         let payload = cmd.to_string();
@@ -2736,6 +2765,7 @@ fn render_redis_kv_table(
                                             del_key.clone(),
                                             key_type.to_string(),
                                             del_member.clone(),
+                                            None,
                                             window,
                                             cx,
                                         );
@@ -2844,6 +2874,7 @@ fn render_redis_list_table(
                                             del_key.clone(),
                                             key_type.to_string(),
                                             del_member.clone(),
+                                            is_list.then_some(i),
                                             window,
                                             cx,
                                         );

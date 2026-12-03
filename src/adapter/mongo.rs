@@ -484,20 +484,26 @@ impl DatabaseAdapter for MongoAdapter {
                     .await
                     .map_err(|e| AdapterError::Query(format!("Aggregate 失败: {e}")))?;
                 let mut docs = Vec::new();
+                let mut truncated = false;
                 while let Some(doc) = cursor
                     .try_next()
                     .await
                     .map_err(|e| AdapterError::Query(format!("读取聚合结果失败: {e}")))?
                 {
-                    docs.push(Bson::Document(doc).into_relaxed_extjson().to_string());
                     if docs.len() >= 1000 {
+                        truncated = true;
                         break;
                     }
+                    docs.push(Bson::Document(doc).into_relaxed_extjson().to_string());
                 }
-                return Ok(build_mongo_query_result(
+                let mut res = build_mongo_query_result(
                     &docs,
                     start.elapsed().as_secs_f64() * 1000.0,
-                ));
+                );
+                if truncated {
+                    res.message.push_str("（仅显示前 1000 条）");
+                }
+                return Ok(res);
             }
             if let Some(op) = val.get("op").and_then(Value::as_str) {
                 let is_read_op = matches!(op, "find_one" | "count" | "countDocuments" | "aggregate");
@@ -548,20 +554,26 @@ impl DatabaseAdapter for MongoAdapter {
                             .await
                             .map_err(|e| AdapterError::Query(format!("Aggregate 失败: {e}")))?;
                         let mut docs = Vec::new();
+                        let mut truncated = false;
                         while let Some(doc) = cursor
                             .try_next()
                             .await
                             .map_err(|e| AdapterError::Query(format!("读取聚合结果失败: {e}")))?
                         {
-                            docs.push(Bson::Document(doc).into_relaxed_extjson().to_string());
                             if docs.len() >= 1000 {
+                                truncated = true;
                                 break;
                             }
+                            docs.push(Bson::Document(doc).into_relaxed_extjson().to_string());
                         }
-                        return Ok(build_mongo_query_result(
+                        let mut res = build_mongo_query_result(
                             &docs,
                             start.elapsed().as_secs_f64() * 1000.0,
-                        ));
+                        );
+                        if truncated {
+                            res.message.push_str("（仅显示前 1000 条）");
+                        }
+                        return Ok(res);
                     }
                     "find_one" => {
                         let id_val = val

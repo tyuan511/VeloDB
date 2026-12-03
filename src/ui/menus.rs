@@ -260,8 +260,8 @@ impl VeloDbApp {
                         this.run_active_sql(window, cx)
                     }))
                         .on_action(
-                            cx.listener(|this, _: &ExplainQuery, _, cx| {
-                                this.explain_active_sql(cx)
+                            cx.listener(|this, _: &ExplainQuery, window, cx| {
+                                this.explain_active_sql(window, cx)
                             }),
                         )
                 })

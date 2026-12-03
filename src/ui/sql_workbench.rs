@@ -1325,62 +1325,244 @@ impl VeloDbApp {
                         .child(ss.messages.join("\n")),
                 )
                 .into_any_element(),
-            SqlResultTab::History => div()
-                .flex_1()
-                .overflow_y_scrollbar()
-                .p(px(12.0))
-                .flex()
-                .flex_col()
-                .gap(px(8.0))
-                .children(self.data.history.iter().enumerate().map(|(i, h)| {
-                    let sql = h.sql.clone();
-                    let editor = ss.editor.clone();
-                    div()
-                        .id(("hist-item", i))
-                        .p(px(10.0))
-                        .rounded(px(9.0))
-                        .bg(t.panel_bg)
-                        .border_1()
-                        .border_color(t.border)
-                        .cursor_pointer()
-                        .hover(|s| s.border_color(t.accent))
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            editor.update(cx, |s, cx| s.set_value(sql.to_string(), window, cx));
-                            this.show_toast("已载入历史 SQL", cx);
-                        }))
-                        .flex()
-                        .flex_col()
-                        .gap(px(4.0))
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .child(
+            SqlResultTab::History => {
+                let hist_query = self.history_search_input.read(cx).value();
+                let q_lower = hist_query.trim().to_ascii_lowercase();
+                let filtered: Vec<&crate::config::QueryHistoryEntry> = self
+                    .data
+                    .history
+                    .iter()
+                    .filter(|h| {
+                        q_lower.is_empty()
+                            || h.sql.to_ascii_lowercase().contains(&q_lower)
+                            || h.time.to_ascii_lowercase().contains(&q_lower)
+                    })
+                    .collect();
+                let total_hist = self.data.history.len();
+
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .px(px(12.0))
+                            .py(px(8.0))
+                            .border_b_1()
+                            .border_color(t.border)
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .h(px(28.0))
+                                    .px(px(8.0))
+                                    .rounded(px(6.0))
+                                    .bg(t.panel_bg)
+                                    .border_1()
+                                    .border_color(t.border)
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .child(hgi("search", 12.0, t.text_3))
+                                    .child(
+                                        div().flex_1().min_w_0().child(
+                                            gpui_component::input::Input::new(
+                                                &self.history_search_input,
+                                            )
+                                            .appearance(false)
+                                            .cleanable(true)
+                                            .px_0()
+                                            .py_0()
+                                            .h(px(22.0))
+                                            .text_size(t.fs_sm()),
+                                        ),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .text_size(t.fs_xs())
+                                    .text_color(t.text_3)
+                                    .child(format!("{} / {} 条", filtered.len(), total_hist)),
+                            )
+                            .when(total_hist > 0, |d| {
+                                d.child(
                                     div()
-                                        .text_size(t.fs_md())
-                                        .flex_1().min_w_0().truncate()
-                                        .child(sql_preview(&h.sql)),
-                                )
-                                .child(
-                                    div()
-                                        .px(px(5.0))
-                                        .py(px(1.0))
-                                        .rounded(px(4.0))
-                                        .bg(t.surface_2)
+                                        .id("hist-clear-btn")
+                                        .px(px(8.0))
+                                        .py(px(4.0))
+                                        .rounded(px(5.0))
+                                        .border_1()
+                                        .border_color(t.border)
+                                        .bg(t.panel_bg)
                                         .text_size(t.fs_xs())
+                                        .text_color(t.text_2)
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(t.red_soft).text_color(t.red))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.clear_sql_history(cx);
+                                        }))
+                                        .child("清空"),
+                                )
+                            }),
+                    )
+                    .child(
+                        div()
+                            .id("hist-list-scroll")
+                            .flex_1()
+                            .overflow_y_scrollbar()
+                            .p(px(12.0))
+                            .flex()
+                            .flex_col()
+                            .gap(px(8.0))
+                            .when(filtered.is_empty(), |d| {
+                                d.child(
+                                    div()
+                                        .py(px(24.0))
+                                        .text_center()
+                                        .text_size(t.fs_sm())
                                         .text_color(t.text_3)
-                                        .child(h.elapsed_ms.clone()),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .text_size(t.fs_sm())
-                                .text_color(t.text_3)
-                                .child(format!("Executed at {}", h.time)),
-                        )
-                }))
-                .into_any_element(),
+                                        .child(if total_hist == 0 {
+                                            "暂无查询历史"
+                                        } else {
+                                            "没有匹配的历史 SQL"
+                                        }),
+                                )
+                            })
+                            .children(filtered.into_iter().enumerate().map(|(i, h)| {
+                                let sql = h.sql.clone();
+                                let sql_copy = h.sql.clone();
+                                let sql_new_tab = h.sql.clone();
+                                let editor = ss.editor.clone();
+                                div()
+                                    .id(("hist-item", i))
+                                    .p(px(10.0))
+                                    .rounded(px(9.0))
+                                    .bg(t.panel_bg)
+                                    .border_1()
+                                    .border_color(t.border)
+                                    .cursor_pointer()
+                                    .hover(|s| s.border_color(t.accent))
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        editor.update(cx, |s, cx| {
+                                            s.set_value(sql.to_string(), window, cx)
+                                        });
+                                        this.show_toast("已载入历史 SQL", cx);
+                                    }))
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(5.0))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap(px(8.0))
+                                            .child(
+                                                div()
+                                                    .text_size(t.fs_md())
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .truncate()
+                                                    .child(sql_preview(&h.sql)),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex_shrink_0()
+                                                    .px(px(5.0))
+                                                    .py(px(1.0))
+                                                    .rounded(px(4.0))
+                                                    .bg(t.surface_2)
+                                                    .text_size(t.fs_xs())
+                                                    .text_color(t.text_3)
+                                                    .child(h.elapsed_ms.clone()),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap(px(8.0))
+                                            .child(
+                                                div()
+                                                    .text_size(t.fs_xs())
+                                                    .text_color(t.text_3)
+                                                    .child(format!("Executed at {}", h.time)),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap(px(6.0))
+                                                    .child(
+                                                        div()
+                                                            .id(("hist-copy", i))
+                                                            .px(px(6.0))
+                                                            .py(px(2.0))
+                                                            .rounded(px(4.0))
+                                                            .bg(t.surface_1)
+                                                            .border_1()
+                                                            .border_color(t.border)
+                                                            .text_size(t.fs_xs())
+                                                            .text_color(t.text_2)
+                                                            .cursor_pointer()
+                                                            .hover(|s| {
+                                                                s.bg(t.surface_2)
+                                                                    .text_color(t.text_1)
+                                                            })
+                                                            .on_click(cx.listener(
+                                                                move |this, _, _, cx| {
+                                                                    cx.stop_propagation();
+                                                                    cx.write_to_clipboard(
+                                                                        gpui::ClipboardItem::new_string(
+                                                                            sql_copy.to_string(),
+                                                                        ),
+                                                                    );
+                                                                    this.show_toast(
+                                                                        "已复制历史 SQL",
+                                                                        cx,
+                                                                    );
+                                                                },
+                                                            ))
+                                                            .child("复制"),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .id(("hist-newtab", i))
+                                                            .px(px(6.0))
+                                                            .py(px(2.0))
+                                                            .rounded(px(4.0))
+                                                            .bg(t.surface_1)
+                                                            .border_1()
+                                                            .border_color(t.border)
+                                                            .text_size(t.fs_xs())
+                                                            .text_color(t.text_2)
+                                                            .cursor_pointer()
+                                                            .hover(|s| {
+                                                                s.bg(t.surface_2)
+                                                                    .text_color(t.text_1)
+                                                            })
+                                                            .on_click(cx.listener(
+                                                                move |this, _, window, cx| {
+                                                                    cx.stop_propagation();
+                                                                    this.add_sql_tab_with_sql(
+                                                                        sql_new_tab.to_string(),
+                                                                        window,
+                                                                        cx,
+                                                                    );
+                                                                },
+                                                            ))
+                                                            .child("新标签"),
+                                                    ),
+                                            ),
+                                    )
+                            })),
+                    )
+                    .into_any_element()
+            }
         };
 
         div()

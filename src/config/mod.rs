@@ -507,6 +507,64 @@ pub fn save_favorites(favorites: &std::collections::HashSet<String>) {
     );
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SqlDraftTab {
+    pub title: String,
+    pub sql: String,
+    #[serde(default)]
+    pub file_path: Option<String>,
+}
+
+fn load_all_sql_drafts_in(
+    dir: &std::path::Path,
+) -> std::collections::BTreeMap<String, Vec<SqlDraftTab>> {
+    let path = dir.join("sql_drafts.json");
+    fs::read_to_string(path)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default()
+}
+
+fn save_all_sql_drafts_in(
+    dir: &std::path::Path,
+    map: &std::collections::BTreeMap<String, Vec<SqlDraftTab>>,
+) {
+    let path = dir.join("sql_drafts.json");
+    let _ = fs::write(
+        path,
+        serde_json::to_string_pretty(map).unwrap_or_default(),
+    );
+}
+
+pub fn load_sql_drafts_for(conn_id: &str) -> Vec<SqlDraftTab> {
+    if conn_id.trim().is_empty() {
+        return Vec::new();
+    }
+    load_all_sql_drafts_in(&config_dir())
+        .remove(conn_id)
+        .unwrap_or_default()
+}
+
+pub fn save_sql_drafts_for(conn_id: &str, drafts: &[SqlDraftTab]) {
+    if conn_id.trim().is_empty() {
+        return;
+    }
+    let dir = config_dir();
+    let mut map = load_all_sql_drafts_in(&dir);
+    let cleaned: Vec<SqlDraftTab> = drafts
+        .iter()
+        .filter(|d| !d.sql.trim().is_empty() || d.file_path.is_some())
+        .take(20)
+        .cloned()
+        .collect();
+    if cleaned.is_empty() {
+        map.remove(conn_id);
+    } else {
+        map.insert(conn_id.to_string(), cleaned);
+    }
+    save_all_sql_drafts_in(&dir, &map);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -635,5 +693,26 @@ mod tests {
         assert_eq!(list.len(), 1);
         assert_eq!(list[0].config.id, "conn-100");
         assert_eq!(list[0].config.database, "renamed_db");
+    }
+
+    #[test]
+    fn sql_drafts_roundtrip_and_prune_empty_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut map = std::collections::BTreeMap::new();
+        map.insert(
+            "conn-1".to_string(),
+            vec![SqlDraftTab {
+                title: "report.sql".into(),
+                sql: "SELECT count(*) FROM orders;".into(),
+                file_path: Some("/tmp/report.sql".into()),
+            }],
+        );
+        save_all_sql_drafts_in(dir.path(), &map);
+        let loaded = load_all_sql_drafts_in(dir.path());
+        assert_eq!(loaded.get("conn-1").unwrap().len(), 1);
+        assert_eq!(
+            loaded.get("conn-1").unwrap()[0].file_path.as_deref(),
+            Some("/tmp/report.sql")
+        );
     }
 }

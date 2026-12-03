@@ -19,6 +19,8 @@ actions!(
         ManageConnections,
         Disconnect,
         NewQuery,
+        OpenSqlFile,
+        SaveSqlFile,
         RunQuery,
         ExplainQuery,
         FormatQuery,
@@ -57,6 +59,8 @@ pub fn init(
         KeyBinding::new("cmd-n", NewWindow, None),
         KeyBinding::new("cmd-shift-n", NewConnection, None),
         KeyBinding::new("cmd-t", NewQuery, None),
+        KeyBinding::new("cmd-o", OpenSqlFile, None),
+        KeyBinding::new("cmd-s", SaveSqlFile, None),
         KeyBinding::new("cmd-enter", RunQuery, None),
         KeyBinding::new("cmd-k", CommandPalette, None),
         KeyBinding::new("cmd-r", Refresh, None),
@@ -96,6 +100,8 @@ pub fn init(
         ]),
         Menu::new("查询").items([
             MenuItem::action("新建 SQL 查询", NewQuery),
+            MenuItem::action("打开 SQL 文件…", OpenSqlFile),
+            MenuItem::action("保存 SQL 文件", SaveSqlFile),
             MenuItem::separator(),
             MenuItem::action("运行 SQL", RunQuery),
             MenuItem::action("查看执行计划（EXPLAIN）", ExplainQuery),
@@ -164,6 +170,7 @@ impl VeloDbApp {
         let kind = tab.map(|t| t.kind);
         root.on_action(cx.listener(|this, _: &Disconnect, _, cx| this.disconnect(cx)))
             .on_action(cx.listener(|this, _: &NewQuery, window, cx| this.add_sql_tab(window, cx)))
+            .on_action(cx.listener(|this, _: &OpenSqlFile, _, cx| this.open_sql_file(cx)))
             .when(self.active_driver().supports_monitor(), |el| {
                 el.on_action(cx.listener(|this, _: &Monitor, _, cx| this.open_monitor_tab(cx)))
             })
@@ -199,7 +206,10 @@ impl VeloDbApp {
                 }))
             })
             .when_some(tab.and_then(|t| t.sql_state.as_ref()), |el, sql| {
-                el.on_action(cx.listener(|this, _: &FormatQuery, window, cx| {
+                el.on_action(cx.listener(|this, _: &SaveSqlFile, _, cx| {
+                    this.save_sql_file(cx);
+                }))
+                .on_action(cx.listener(|this, _: &FormatQuery, window, cx| {
                     this.format_active_sql(window, cx);
                 }))
                 .on_action(cx.listener(|this, _: &SqlSnippets, window, cx| {

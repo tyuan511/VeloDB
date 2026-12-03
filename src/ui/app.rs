@@ -9,10 +9,11 @@ use crate::config::sync::{
 };
 use crate::config::{
     load_connection_groups, load_connections, load_favorites, load_history,
-    load_recent_quick_connections, load_settings, load_snippets, normalize_connection_groups,
-    save_connection_groups, save_connections, save_favorites, save_history,
-    save_recent_quick_connections, save_settings, save_snippets,
-    sync_recent_quick_connections_on_save, upsert_recent_quick_connection, QueryHistoryEntry,
+    load_recent_quick_connections, load_settings, load_snippets, load_sql_drafts_for,
+    normalize_connection_groups, save_connection_groups, save_connections, save_favorites,
+    save_history, save_recent_quick_connections, save_settings, save_snippets,
+    save_sql_drafts_for, sync_recent_quick_connections_on_save, upsert_recent_quick_connection,
+    QueryHistoryEntry, SqlDraftTab,
 };
 use crate::ui::state::{
     ActiveModal, AppData, ContextMenuState, DrawerTab, InspectorViewMode, LauncherGroupFilter,
@@ -217,6 +218,7 @@ pub struct VeloDbApp {
     pub db_search_input: Entity<InputState>,
     pub schema_search_input: Entity<InputState>,
     pub columns_search_input: Entity<InputState>,
+    pub history_search_input: Entity<InputState>,
 
     // New connection form inputs
     pub driver_search_input: Entity<InputState>,
@@ -309,6 +311,8 @@ impl VeloDbApp {
             cx.new(|cx| InputState::new(window, cx).placeholder("搜索 Schema…"));
         let columns_search_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("搜索列名或类型…"));
+        let history_search_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("搜索历史 SQL…"));
         cx.subscribe_in(&db_search_input, window, |this, input, ev: &InputEvent, _, cx| {
             match ev {
                 InputEvent::Change => cx.notify(),
@@ -354,6 +358,12 @@ impl VeloDbApp {
         )
         .detach();
         cx.subscribe(&columns_search_input, |_, _, ev: &InputEvent, cx| {
+            if matches!(ev, InputEvent::Change) {
+                cx.notify();
+            }
+        })
+        .detach();
+        cx.subscribe(&history_search_input, |_, _, ev: &InputEvent, cx| {
             if matches!(ev, InputEvent::Change) {
                 cx.notify();
             }
@@ -757,6 +767,7 @@ impl VeloDbApp {
             db_search_input,
             schema_search_input,
             columns_search_input,
+            history_search_input,
             driver_search_input,
             nc_uri_input,
             nc_name_input,
@@ -942,6 +953,7 @@ impl VeloDbApp {
             || self.db_search_input.focus_handle(cx).is_focused(window)
             || self.schema_search_input.focus_handle(cx).is_focused(window)
             || self.columns_search_input.focus_handle(cx).is_focused(window)
+            || self.history_search_input.focus_handle(cx).is_focused(window)
             || self.driver_search_input.focus_handle(cx).is_focused(window)
             || self.nc_uri_input.focus_handle(cx).is_focused(window)
             || self.nc_name_input.focus_handle(cx).is_focused(window)
@@ -1079,6 +1091,7 @@ impl VeloDbApp {
             self.data.active_tab_id = next_id;
             self.sync_inputs_for_active_tab(window, cx);
         }
+        self.persist_sql_drafts(cx);
         cx.notify();
     }
 
@@ -1121,6 +1134,7 @@ impl VeloDbApp {
     pub fn close_all_tabs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.data.tabs.clear();
         self.data.active_tab_id.clear();
+        self.persist_sql_drafts(cx);
         self.sync_inputs_for_active_tab(window, cx);
         cx.notify();
     }
@@ -1844,6 +1858,7 @@ impl VeloDbApp {
                         sql.is_loading = false;
                     }
                 } else {
+                    app.persist_sql_drafts(cx);
                     app.data.tabs.clear();
                 }
                 if app.active_tab().is_none() {
@@ -1891,9 +1906,25 @@ impl VeloDbApp {
                 } else {
                     format!("VeloDB — {} ({})", cfg_name_for_title, app.data.current_db)
                 };
-                let _ = app
-                    .window_cx
-                    .update(|window, _| window.set_window_title(&win_title));
+                if !switching {
+                    let conn_id_restore = app
+                        .data
+                        .active_conn
+                        .as_ref()
+                        .map(|c| c.id.clone())
+                        .unwrap_or_default();
+                    let this_weak = cx.weak_entity();
+                    let _ = app.window_cx.update(|window, cx| {
+                        window.set_window_title(&win_title);
+                        let _ = this_weak.update(cx, |app, cx| {
+                            app.restore_sql_drafts(&conn_id_restore, window, cx);
+                        });
+                    });
+                } else {
+                    let _ = app
+                        .window_cx
+                        .update(|window, _| window.set_window_title(&win_title));
+                }
                 app.show_toast(message, cx);
             },
             cx,
@@ -1979,6 +2010,7 @@ impl VeloDbApp {
     }
 
     pub fn disconnect(&mut self, cx: &mut Context<Self>) {
+        self.persist_sql_drafts(cx);
         self.pending_connection.take();
         self.session_generation += 1;
         self.data.is_connected = false;
@@ -2410,6 +2442,58 @@ impl VeloDbApp {
             .detach();
     }
 
+    pub fn persist_sql_drafts(&self, cx: &App) {
+        let Some(conn_id) = self.data.active_conn.as_ref().map(|c| c.id.as_str()) else {
+            return;
+        };
+        let drafts: Vec<SqlDraftTab> = self
+            .data
+            .tabs
+            .iter()
+            .filter_map(|tab| {
+                let ss = tab.sql_state.as_ref()?;
+                let sql = ss.editor.read(cx).text().to_string();
+                let file_path = ss.file_path.as_ref().map(|p| p.display().to_string());
+                if sql.trim().is_empty() && file_path.is_none() {
+                    return None;
+                }
+                Some(SqlDraftTab {
+                    title: tab.title.clone(),
+                    sql,
+                    file_path,
+                })
+            })
+            .collect();
+        save_sql_drafts_for(conn_id, &drafts);
+    }
+
+    fn restore_sql_drafts(&mut self, conn_id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let drafts = load_sql_drafts_for(conn_id);
+        if drafts.is_empty() {
+            return;
+        }
+        let mut first_id = None;
+        for draft in drafts {
+            let path = draft.file_path.map(std::path::PathBuf::from);
+            let id = self.add_sql_tab_inner(Some(draft.title), draft.sql, path, window, cx);
+            if first_id.is_none() {
+                first_id = Some(id);
+            }
+        }
+        if let Some(id) = first_id {
+            self.data.active_tab_id = id;
+            self.sync_inputs_for_active_tab(window, cx);
+            cx.notify();
+        }
+    }
+
+    pub fn clear_sql_history(&mut self, cx: &mut Context<Self>) {
+        self.data.history.clear();
+        save_history(&self.data.history);
+        self.show_toast("已清空 SQL 查询历史", cx);
+        cx.notify();
+    }
+
     pub fn add_sql_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let content = if self.active_driver().uses_json() {
             let table = self.data.schema_objects.values().flatten().next().map(|o| o.name.as_str()).unwrap_or("items");
@@ -2424,6 +2508,17 @@ impl VeloDbApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.add_sql_tab_inner(None, initial_sql, None, window, cx);
+    }
+
+    fn add_sql_tab_inner(
+        &mut self,
+        title_override: Option<String>,
+        initial_sql: String,
+        file_path: Option<std::path::PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> String {
         self.save_active_tab_inputs(cx);
         let count = self
             .data
@@ -2452,9 +2547,15 @@ impl VeloDbApp {
             }
             state
         });
+        cx.subscribe(&editor, |this, _, ev: &InputEvent, cx| {
+            if matches!(ev, InputEvent::Blur) {
+                this.persist_sql_drafts(cx);
+            }
+        })
+        .detach();
         self.data.tabs.push(TabItem {
             id: id.clone(),
-            title: format!("Query {count}"),
+            title: title_override.unwrap_or_else(|| format!("Query {count}")),
             kind: TabKind::Sql,
             table_state: None,
             sql_state: Some(SqlTabState {
@@ -2462,7 +2563,7 @@ impl VeloDbApp {
                 result_tab: SqlResultTab::Result,
                 results: Vec::new(),
                 active_result_idx: 0,
-                file_path: None,
+                file_path,
                 explainable_sql: None,
                 explain: None,
                 messages: vec!["Ready.".to_string()],
@@ -2478,9 +2579,10 @@ impl VeloDbApp {
                 horizontal_scroll: gpui::ScrollHandle::new(),
             }),
         });
-        self.data.active_tab_id = id;
+        self.data.active_tab_id = id.clone();
         self.sync_inputs_for_active_tab(window, cx);
         cx.notify();
+        id
     }
 
     pub fn open_monitor_tab(&mut self, cx: &mut Context<Self>) {
@@ -2658,12 +2760,15 @@ impl VeloDbApp {
                             ss.editor.update(cx, |ed, cx| ed.set_value(content, window, cx));
                             ss.file_path = Some(path);
                             tab.title = file_name.clone();
+                            app.persist_sql_drafts(cx);
                             app.show_toast(format!("已打开 {file_name}"), cx);
                             cx.notify();
                             return;
                         }
                     }
-                    app.add_sql_tab_with_sql(content, window, cx);
+                    app.add_sql_tab_inner(Some(file_name.clone()), content, Some(path), window, cx);
+                    app.persist_sql_drafts(cx);
+                    app.show_toast(format!("已打开 {file_name}"), cx);
                 }
                 Ok(Err(e)) => app.show_toast(format!("打开文件失败：{e}"), cx),
                 Err(e) => app.show_toast(format!("打开文件失败：{e}"), cx),
@@ -2745,6 +2850,7 @@ impl VeloDbApp {
                         }
                         tab.title = name.clone();
                     }
+                    app.persist_sql_drafts(cx);
                     app.show_toast(format!("已保存为 {name}"), cx);
                     cx.notify();
                 }
@@ -2780,6 +2886,7 @@ impl VeloDbApp {
             return;
         }
         let tab_id = self.data.active_tab_id.clone();
+        self.persist_sql_drafts(cx);
         let read_only = self.data.active_conn.as_ref().map(|c| c.read_only).unwrap_or(false);
         let run_behavior = self.data.settings.run_behavior.clone();
         let uses_json = self.active_driver().uses_json();
@@ -2862,6 +2969,7 @@ impl VeloDbApp {
             self.show_toast("请先连接数据库", cx);
             return;
         };
+        self.persist_sql_drafts(cx);
         let read_only = self.data.active_conn.as_ref().map(|c| c.read_only).unwrap_or(false);
         let timeout_secs = self.data.settings.query_timeout_secs;
         let session = self.session_generation;
@@ -2988,7 +3096,7 @@ impl VeloDbApp {
                                 sql,
                             },
                         );
-                        app.data.history.truncate(50);
+                        app.data.history.truncate(200);
                         save_history(&app.data.history);
 
                         if let Some(t) = app.data.tabs.iter_mut().find(|t| t.id == tab_id) {

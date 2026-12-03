@@ -1,5 +1,6 @@
 use crate::adapter::{ColumnDef, SchemaObjectType, TableStructure};
 use crate::ui::app::VeloDbApp;
+use crate::ui::checkbox::checkbox_control;
 use crate::ui::icons::hgi;
 use crate::ui::sidebar::{build_sidebar_tooltip, matches_search_query, SIDEBAR_TOOLTIP_DELAY};
 use crate::ui::state::{ErDiagramState, ErDragMode, ErEdge, ErNode, TabItem, TabKind};
@@ -800,20 +801,22 @@ impl VeloDbApp {
                             ),
                     )
                     .child(
-                        toolbar_btn(
+                        checkbox_control(
                             "er-only-related",
-                            format!(
-                                "{} 仅看有关联的表",
-                                if only_related { "☑" } else { "☐" }
-                            ),
+                            "仅看有关联的表",
                             only_related,
+                            t,
+                            cx.listener(|this, &checked, _, cx| {
+                                if let Some(st) = this.er_diagram_state.as_mut() {
+                                    st.only_related = checked;
+                                }
+                                this.fit_er_diagram_to_view(cx);
+                            }),
                         )
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            if let Some(st) = this.er_diagram_state.as_mut() {
-                                st.only_related = !st.only_related;
-                            }
-                            this.fit_er_diagram_to_view(cx);
-                        })),
+                        .h(px(26.0))
+                        .px(px(6.0))
+                        .text_size(t.fs_xs())
+                        .hover(|s| s.bg(t.surface_2)),
                     )
                     .child(
                         div()

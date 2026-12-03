@@ -6,6 +6,7 @@ use crate::adapter::{
 use crate::config::sync::{save_sync_config, SyncProvider, SyncPullStrategy};
 use crate::config::{save_settings, save_snippets, AppSettings, SqlSnippet};
 use crate::ui::app::{build_danger_table_sql, build_rename_table_sql, VeloDbApp};
+use crate::ui::checkbox::{checkbox_row, checkbox_size};
 use crate::ui::icons::{db_driver_icon, hgi, macos_icon};
 use crate::ui::sidebar::{build_sidebar_tooltip, matches_search_query, SIDEBAR_TOOLTIP_DELAY};
 use crate::ui::state::{ActiveModal, SettingsCategory, TableDangerAction};
@@ -84,11 +85,21 @@ impl VeloDbApp {
             .id("modal-backdrop")
             .absolute()
             .inset_0()
+            .occlude()
             .bg(gpui::hsla(0.0, 0.0, 0.0, 0.48))
             .flex()
             .items_start()
             .justify_center()
             .pt(px(56.0))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    if this.data.open_dropdown.is_some() {
+                        this.data.open_dropdown = None;
+                        cx.notify();
+                    }
+                }),
+            )
             .on_click(cx.listener(|this, _, _, cx| {
                 this.dismiss_active_modal(cx);
             }))
@@ -2461,49 +2472,48 @@ impl VeloDbApp {
                     .children(filtered.into_iter().enumerate().map(|(i, c)| {
                         let visible = !ts.hidden_cols.contains(&c.name);
                         let col_name = c.name.clone();
-                        div()
-                            .id(("col-vis-row", i))
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(8.0))
-                            .p(px(6.0))
-                            .rounded(px(6.0))
-                            .cursor_pointer()
-                            .hover(|s| s.bg(t.surface_1))
-                            .on_click(cx.listener(move |this, _, _, cx| {
+                        checkbox_row(
+                            ("col-vis-row", i),
+                            format!("{} ({})", c.name, c.data_type),
+                            visible,
+                            checkbox_size(t),
+                            t,
+                            cx.listener(move |this, &next_visible, _, cx| {
                                 if let Some(ts) =
                                     this.active_tab_mut().and_then(|t| t.table_state.as_mut())
                                 {
-                                    if ts.hidden_cols.contains(&col_name) {
+                                    if next_visible {
                                         ts.hidden_cols.remove(&col_name);
                                     } else {
                                         ts.hidden_cols.insert(col_name.clone());
                                     }
                                 }
                                 cx.notify();
-                            }))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(8.0))
-                                    .child(if visible { "☑" } else { "☐" })
-                                    .child(div().min_w_0().truncate().child(c.name.clone())),
-                            )
-                            .child(
-                                div()
-                                    .flex_shrink_0()
-                                    .px(px(5.0))
-                                    .py(px(1.0))
-                                    .rounded(px(4.0))
-                                    .bg(t.surface_2)
-                                    .text_size(t.fs_xs())
-                                    .text_color(t.text_3)
-                                    .child(c.data_type.clone()),
-                            )
+                            }),
+                        )
+                        .gap(px(8.0))
+                        .p(px(6.0))
+                        .rounded(px(6.0))
+                        .hover(|s| s.bg(t.surface_1))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_color(if visible { t.text_1 } else { t.text_3 })
+                                .child(c.name.clone()),
+                        )
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .px(px(5.0))
+                                .py(px(1.0))
+                                .rounded(px(4.0))
+                                .bg(t.surface_2)
+                                .text_size(t.fs_xs())
+                                .text_color(t.text_3)
+                                .child(c.data_type.clone()),
+                        )
                     })),
             )
             .into_any_element();
@@ -4096,8 +4106,7 @@ impl VeloDbApp {
                                     .justify_center()
                                     .cursor_pointer()
                                     .on_click(cx.listener(|this, _, _, cx| {
-                                        this.data.active_modal = ActiveModal::None;
-                                        cx.notify();
+                                        this.dismiss_active_modal(cx);
                                     }))
                                     .child(hgi("cancel", 14.0, t.text_2)),
                             ),

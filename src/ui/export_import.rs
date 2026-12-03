@@ -3,6 +3,7 @@ use crate::adapter::{
     AdapterResult, ColumnDef, DatabaseAdapter, DbDriver, ExportFormat, TableDataQuery,
 };
 use crate::ui::app::VeloDbApp;
+use crate::ui::checkbox::checkbox_control;
 use crate::ui::icons::hgi;
 use crate::ui::modals::dialog_button;
 use crate::ui::state::{
@@ -1006,54 +1007,34 @@ impl VeloDbApp {
                                         .gap(px(12.0))
                                         .when(st.format == ImportDataFormat::Csv, |row| {
                                             row.child(
-                                                div()
-                                                    .id("import-empty-null")
-                                                    .flex()
-                                                    .items_center()
-                                                    .gap(px(4.0))
-                                                    .cursor_pointer()
-                                                    .text_size(t.fs_xs())
-                                                    .text_color(if st.empty_as_null {
-                                                        t.accent
-                                                    } else {
-                                                        t.text_3
-                                                    })
-                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                checkbox_control(
+                                                    "import-empty-null",
+                                                    "空串转 NULL",
+                                                    st.empty_as_null,
+                                                    t,
+                                                    cx.listener(|this, &checked, _, cx| {
                                                         this.data.import_state.empty_as_null =
-                                                            !this.data.import_state.empty_as_null;
+                                                            checked;
                                                         cx.notify();
-                                                    }))
-                                                    .child(if st.empty_as_null {
-                                                        "☑ 空串转 NULL"
-                                                    } else {
-                                                        "☐ 空串转 NULL"
                                                     }),
+                                                )
+                                                .text_size(t.fs_xs()),
                                             )
                                         })
                                         .when(supports_conflict, |row| {
                                             row.child(
-                                                div()
-                                                    .id("import-conflict-ignore")
-                                                    .flex()
-                                                    .items_center()
-                                                    .gap(px(4.0))
-                                                    .cursor_pointer()
-                                                    .text_size(t.fs_xs())
-                                                    .text_color(if st.on_conflict_ignore {
-                                                        t.accent
-                                                    } else {
-                                                        t.text_3
-                                                    })
-                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                checkbox_control(
+                                                    "import-conflict-ignore",
+                                                    "冲突跳过",
+                                                    st.on_conflict_ignore,
+                                                    t,
+                                                    cx.listener(|this, &checked, _, cx| {
                                                         this.data.import_state.on_conflict_ignore =
-                                                            !this.data.import_state.on_conflict_ignore;
+                                                            checked;
                                                         cx.notify();
-                                                    }))
-                                                    .child(if st.on_conflict_ignore {
-                                                        "☑ 冲突跳过"
-                                                    } else {
-                                                        "☐ 冲突跳过"
                                                     }),
+                                                )
+                                                .text_size(t.fs_xs()),
                                             )
                                         }),
                                 ),

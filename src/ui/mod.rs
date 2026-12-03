@@ -1,5 +1,6 @@
 mod alter_structure;
 pub mod app;
+mod checkbox;
 pub(crate) mod code_editor;
 mod connection_import;
 mod create_table;

@@ -26,6 +26,85 @@ fn is_json_col_type(col_type: &str) -> bool {
     dt.eq_ignore_ascii_case("json") || dt.eq_ignore_ascii_case("jsonb")
 }
 
+fn is_compact_scalar_col_type(col_type: &str) -> bool {
+    let base = col_type
+        .trim()
+        .split(['(', ' '])
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    matches!(
+        base.as_str(),
+        "tinyint"
+            | "smallint"
+            | "mediumint"
+            | "int"
+            | "integer"
+            | "bigint"
+            | "int2"
+            | "int4"
+            | "int8"
+            | "float"
+            | "float4"
+            | "float8"
+            | "double"
+            | "real"
+            | "decimal"
+            | "numeric"
+            | "number"
+            | "money"
+            | "smallmoney"
+            | "serial"
+            | "bigserial"
+            | "smallserial"
+            | "bit"
+            | "bool"
+            | "boolean"
+            | "date"
+            | "time"
+            | "timetz"
+            | "datetime"
+            | "datetime2"
+            | "smalldatetime"
+            | "datetimeoffset"
+            | "timestamp"
+            | "timestamptz"
+            | "year"
+            | "interval"
+            | "uuid"
+    )
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct InspectorToolbarCapabilities {
+    show_json_controls: bool,
+    show_wrap_toggle: bool,
+}
+
+fn inspector_toolbar_capabilities(
+    col_type: &str,
+    content: &InspectorContentState,
+) -> InspectorToolbarCapabilities {
+    let show_json_controls = is_json_col_type(col_type)
+        || matches!(
+            content,
+            InspectorContentState::ValidJson { .. } | InspectorContentState::InvalidJson { .. }
+        );
+    let is_short_single_line = match content {
+        InspectorContentState::Null => true,
+        InspectorContentState::PlainText { chars, lines } => *lines <= 1 && *chars <= 64,
+        InspectorContentState::ValidJson { .. } | InspectorContentState::InvalidJson { .. } => {
+            false
+        }
+    };
+    let show_wrap_toggle =
+        show_json_controls || !(is_compact_scalar_col_type(col_type) && is_short_single_line);
+    InspectorToolbarCapabilities {
+        show_json_controls,
+        show_wrap_toggle,
+    }
+}
+
 #[derive(Debug)]
 enum InspectorContentState {
     Null,
@@ -614,6 +693,7 @@ impl VeloDbApp {
             );
             let content_state = &snapshot.content;
             let is_valid_json = matches!(content_state, InspectorContentState::ValidJson { .. });
+            let toolbar = inspector_toolbar_capabilities(&col_type, content_state);
             let is_modified = can_stage && snapshot.is_modified(orig_val);
             let view_mode = if is_valid_json {
                 self.data.inspector_view_mode
@@ -875,180 +955,210 @@ impl VeloDbApp {
                 .child(
                     div()
                         .flex_shrink_0()
+                        .min_h(px(28.0))
                         .flex()
                         .items_center()
-                        .justify_between()
+                        .when(toolbar.show_json_controls, |d| d.justify_between())
+                        .when(!toolbar.show_json_controls, |d| d.justify_end())
                         .gap(px(6.0))
-                        .child(
-                            div()
-                                .flex()
-                                .p(px(2.0))
-                                .rounded(px(6.0))
-                                .bg(t.surface_2)
-                                .border_1()
-                                .border_color(t.border)
-                                .child(
-                                    div()
-                                        .id("insp-mode-editor")
-                                        .px(px(8.0))
-                                        .py(px(2.0))
-                                        .rounded(px(4.0))
-                                        .text_size(t.fs_sm())
-                                        .cursor_pointer()
-                                        .bg(if view_mode == InspectorViewMode::Editor {
-                                            t.panel_bg
-                                        } else {
-                                            gpui::transparent_black()
-                                        })
-                                        .text_color(if view_mode == InspectorViewMode::Editor {
-                                            t.text_1
-                                        } else {
-                                            t.text_2
-                                        })
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.data.inspector_view_mode =
-                                                InspectorViewMode::Editor;
-                                            cx.notify();
-                                        }))
-                                        .child("源码"),
-                                )
-                                .child(
-                                    div()
-                                        .id("insp-mode-tree")
-                                        .px(px(8.0))
-                                        .py(px(2.0))
-                                        .rounded(px(4.0))
-                                        .text_size(t.fs_sm())
-                                        .bg(if view_mode == InspectorViewMode::Tree {
-                                            t.panel_bg
-                                        } else {
-                                            gpui::transparent_black()
-                                        })
-                                        .text_color(if !is_valid_json {
-                                            t.text_3
-                                        } else if view_mode == InspectorViewMode::Tree {
-                                            t.text_1
-                                        } else {
-                                            t.text_2
-                                        })
-                                        .when(is_valid_json, |d| {
-                                            d.cursor_pointer().on_click(cx.listener(
-                                                |this, _, _, cx| {
-                                                    this.data.inspector_view_mode =
-                                                        InspectorViewMode::Tree;
-                                                    cx.notify();
-                                                },
-                                            ))
-                                        })
-                                        .child("树形"),
-                                ),
-                        )
+                        .when(toolbar.show_json_controls, |d| {
+                            d.child(
+                                div()
+                                    .flex()
+                                    .p(px(2.0))
+                                    .rounded(px(6.0))
+                                    .bg(t.surface_2)
+                                    .border_1()
+                                    .border_color(t.border)
+                                    .child(
+                                        div()
+                                            .id("insp-mode-editor")
+                                            .px(px(8.0))
+                                            .py(px(2.0))
+                                            .rounded(px(4.0))
+                                            .text_size(t.fs_sm())
+                                            .cursor_pointer()
+                                            .bg(if view_mode == InspectorViewMode::Editor {
+                                                t.panel_bg
+                                            } else {
+                                                gpui::transparent_black()
+                                            })
+                                            .text_color(if view_mode == InspectorViewMode::Editor {
+                                                t.text_1
+                                            } else {
+                                                t.text_2
+                                            })
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.data.inspector_view_mode =
+                                                    InspectorViewMode::Editor;
+                                                cx.notify();
+                                            }))
+                                            .child("源码"),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("insp-mode-tree")
+                                            .px(px(8.0))
+                                            .py(px(2.0))
+                                            .rounded(px(4.0))
+                                            .text_size(t.fs_sm())
+                                            .bg(if view_mode == InspectorViewMode::Tree {
+                                                t.panel_bg
+                                            } else {
+                                                gpui::transparent_black()
+                                            })
+                                            .text_color(if !is_valid_json {
+                                                t.text_3
+                                            } else if view_mode == InspectorViewMode::Tree {
+                                                t.text_1
+                                            } else {
+                                                t.text_2
+                                            })
+                                            .when(is_valid_json, |d| {
+                                                d.cursor_pointer().on_click(cx.listener(
+                                                    |this, _, _, cx| {
+                                                        this.data.inspector_view_mode =
+                                                            InspectorViewMode::Tree;
+                                                        cx.notify();
+                                                    },
+                                                ))
+                                            })
+                                            .child("树形"),
+                                    ),
+                            )
+                        })
                         .child(
                             div()
                                 .flex()
                                 .items_center()
                                 .gap(px(4.0))
-                                .when(view_mode == InspectorViewMode::Editor, |d| {
-                                    d.child(
-                                        mini_btn(
-                                            "format-json-btn",
-                                            "格式化",
-                                            false,
-                                            !can_stage && !is_valid_json,
+                                .when(
+                                    toolbar.show_json_controls
+                                        && view_mode == InspectorViewMode::Editor,
+                                    |d| {
+                                        let format_disabled = !is_valid_json;
+                                        let minify_disabled = !can_stage || !is_valid_json;
+                                        d.child(
+                                            mini_btn(
+                                                "format-json-btn",
+                                                "格式化",
+                                                false,
+                                                format_disabled,
+                                            )
+                                            .when(!format_disabled, |b| {
+                                                b.on_click(cx.listener(|this, _, window, cx| {
+                                                    let raw = this
+                                                        .inspector_editor_input
+                                                        .read(cx)
+                                                        .text()
+                                                        .to_string();
+                                                    match serde_json::from_str::<serde_json::Value>(
+                                                        &raw,
+                                                    )
+                                                    .and_then(|v| serde_json::to_string_pretty(&v))
+                                                    {
+                                                        Ok(pretty) => {
+                                                            this.data.inspector_is_null = false;
+                                                            this.inspector_editor_input.update(
+                                                                cx,
+                                                                |s, cx| {
+                                                                    s.set_highlighter("json", cx);
+                                                                    s.set_value(pretty, window, cx);
+                                                                },
+                                                            );
+                                                            this.refresh_inspector_diagnostics(cx);
+                                                            this.show_toast("JSON 已格式化", cx);
+                                                        }
+                                                        Err(_) => this.show_toast(
+                                                            "当前内容不是合法 JSON",
+                                                            cx,
+                                                        ),
+                                                    }
+                                                }))
+                                            }),
                                         )
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            let raw = this
-                                                .inspector_editor_input
-                                                .read(cx)
-                                                .text()
-                                                .to_string();
-                                            match serde_json::from_str::<serde_json::Value>(&raw)
-                                                .and_then(|v| serde_json::to_string_pretty(&v))
-                                            {
-                                                Ok(pretty) => {
-                                                    this.data.inspector_is_null = false;
+                                        .child(
+                                            mini_btn(
+                                                "minify-json-btn",
+                                                "压缩",
+                                                false,
+                                                minify_disabled,
+                                            )
+                                            .when(!minify_disabled, |b| {
+                                                b.on_click(cx.listener(|this, _, window, cx| {
+                                                    let raw = this
+                                                        .inspector_editor_input
+                                                        .read(cx)
+                                                        .text()
+                                                        .to_string();
+                                                    match serde_json::from_str::<serde_json::Value>(
+                                                        &raw,
+                                                    )
+                                                    .and_then(|v| serde_json::to_string(&v))
+                                                    {
+                                                        Ok(compact) => {
+                                                            this.data.inspector_is_null = false;
+                                                            this.inspector_editor_input.update(
+                                                                cx,
+                                                                |s, cx| {
+                                                                    s.set_highlighter("json", cx);
+                                                                    s.set_value(
+                                                                        compact, window, cx,
+                                                                    );
+                                                                },
+                                                            );
+                                                            this.refresh_inspector_diagnostics(cx);
+                                                            this.show_toast("JSON 已压缩", cx);
+                                                        }
+                                                        Err(_) => this.show_toast(
+                                                            "当前内容不是合法 JSON",
+                                                            cx,
+                                                        ),
+                                                    }
+                                                }))
+                                            }),
+                                        )
+                                    },
+                                )
+                                .when(
+                                    toolbar.show_wrap_toggle
+                                        && view_mode == InspectorViewMode::Editor,
+                                    |d| {
+                                        d.child(
+                                            mini_btn("insp-wrap-btn", "换行", soft_wrap, false)
+                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                    this.data.inspector_soft_wrap =
+                                                        !this.data.inspector_soft_wrap;
+                                                    let wrap = this.data.inspector_soft_wrap;
                                                     this.inspector_editor_input.update(
                                                         cx,
-                                                        |s, cx| {
-                                                            s.set_highlighter("json", cx);
-                                                            s.set_value(pretty, window, cx);
-                                                        },
+                                                        |ed, cx| ed.set_soft_wrap(wrap, window, cx),
                                                     );
-                                                    this.refresh_inspector_diagnostics(cx);
-                                                    this.show_toast("JSON 已格式化", cx);
-                                                }
-                                                Err(_) => {
-                                                    this.show_toast("当前内容不是合法 JSON", cx)
-                                                }
-                                            }
-                                        })),
-                                    )
-                                    .child(
-                                        mini_btn(
-                                            "minify-json-btn",
-                                            "压缩",
-                                            false,
-                                            !can_stage,
+                                                    cx.notify();
+                                                })),
                                         )
-                                        .when(can_stage, |b| {
-                                            b.on_click(cx.listener(|this, _, window, cx| {
-                                                let raw = this
-                                                    .inspector_editor_input
-                                                    .read(cx)
-                                                    .text()
-                                                    .to_string();
-                                                match serde_json::from_str::<serde_json::Value>(&raw)
-                                                    .and_then(|v| serde_json::to_string(&v))
-                                                {
-                                                    Ok(compact) => {
-                                                        this.data.inspector_is_null = false;
-                                                        this.inspector_editor_input.update(
-                                                            cx,
-                                                            |s, cx| {
-                                                                s.set_highlighter("json", cx);
-                                                                s.set_value(compact, window, cx);
-                                                            },
-                                                        );
-                                                        this.refresh_inspector_diagnostics(cx);
-                                                        this.show_toast("JSON 已压缩", cx);
-                                                    }
-                                                    Err(_) => {
-                                                        this.show_toast("当前内容不是合法 JSON", cx)
-                                                    }
-                                                }
-                                            }))
-                                        }),
-                                    )
-                                    .child(
-                                        mini_btn("insp-wrap-btn", "换行", soft_wrap, false)
-                                            .on_click(cx.listener(|this, _, window, cx| {
-                                                this.data.inspector_soft_wrap =
-                                                    !this.data.inspector_soft_wrap;
-                                                let wrap = this.data.inspector_soft_wrap;
-                                                this.inspector_editor_input.update(
-                                                    cx,
-                                                    |ed, cx| ed.set_soft_wrap(wrap, window, cx),
-                                                );
-                                                cx.notify();
-                                            })),
-                                    )
-                                })
-                                .when(view_mode == InspectorViewMode::Tree, |d| {
-                                    d.child(
-                                        mini_btn("tree-expand-all-btn", "展开", false, false)
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.inspector_tree.reset(false);
-                                                cx.notify();
-                                            })),
-                                    )
-                                    .child(
-                                        mini_btn("tree-collapse-all-btn", "折叠", false, false)
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.inspector_tree.reset(true);
-                                                cx.notify();
-                                            })),
-                                    )
-                                })
+                                    },
+                                )
+                                .when(
+                                    toolbar.show_json_controls
+                                        && view_mode == InspectorViewMode::Tree,
+                                    |d| {
+                                        d.child(
+                                            mini_btn("tree-expand-all-btn", "展开", false, false)
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.inspector_tree.reset(false);
+                                                    cx.notify();
+                                                })),
+                                        )
+                                        .child(
+                                            mini_btn("tree-collapse-all-btn", "折叠", false, false)
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.inspector_tree.reset(true);
+                                                    cx.notify();
+                                                })),
+                                        )
+                                    },
+                                )
                                 .child(mini_btn("copy-insp-btn", "复制", false, false).on_click(
                                     cx.listener(|this, _, _, cx| {
                                         let val = if this.data.inspector_is_null {
@@ -1547,5 +1657,57 @@ mod tests {
         assert!(rows.truncated);
         assert_eq!(rows.rows.len(), 800);
         assert_eq!(node_copy_text(&wide).lines().count(), 802);
+    }
+
+    #[test]
+    fn toolbar_capabilities_match_column_type_and_content() {
+        let dt = analyze_inspector_content("2026-12-02 11:00:32", false);
+        assert_eq!(
+            inspector_toolbar_capabilities("datetime", &dt),
+            InspectorToolbarCapabilities {
+                show_json_controls: false,
+                show_wrap_toggle: false,
+            }
+        );
+        assert_eq!(
+            inspector_toolbar_capabilities("timestamp with time zone", &dt),
+            InspectorToolbarCapabilities {
+                show_json_controls: false,
+                show_wrap_toggle: false,
+            }
+        );
+        assert_eq!(
+            inspector_toolbar_capabilities("int(11) unsigned", &InspectorContentState::Null),
+            InspectorToolbarCapabilities {
+                show_json_controls: false,
+                show_wrap_toggle: false,
+            }
+        );
+
+        let plain_text = analyze_inspector_content("hello world", false);
+        assert_eq!(
+            inspector_toolbar_capabilities("varchar(255)", &plain_text),
+            InspectorToolbarCapabilities {
+                show_json_controls: false,
+                show_wrap_toggle: true,
+            }
+        );
+
+        let json_in_text = analyze_inspector_content(r#"{"a":1}"#, false);
+        assert_eq!(
+            inspector_toolbar_capabilities("text", &json_in_text),
+            InspectorToolbarCapabilities {
+                show_json_controls: true,
+                show_wrap_toggle: true,
+            }
+        );
+
+        assert_eq!(
+            inspector_toolbar_capabilities("jsonb", &InspectorContentState::Null),
+            InspectorToolbarCapabilities {
+                show_json_controls: true,
+                show_wrap_toggle: true,
+            }
+        );
     }
 }

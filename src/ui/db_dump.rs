@@ -1,5 +1,6 @@
 use crate::adapter::{ColumnDef, DatabaseAdapter, DbDriver, SchemaObjectType, TableDataQuery};
 use crate::ui::app::VeloDbApp;
+use crate::ui::checkbox::{checkbox_control, checkbox_row, checkbox_size};
 use crate::ui::icons::hgi;
 use crate::ui::modals::dialog_button;
 use crate::ui::sidebar::matches_search_query;
@@ -7,8 +8,7 @@ use crate::ui::sql_workbench::split_sql_statements_with_escapes;
 use crate::ui::state::{ActiveModal, DbDumpMode, DbDumpState};
 use crate::ui::theme::{with_alpha, VeloTheme};
 use gpui::{
-    div, prelude::*, px, AnyElement, Context, InteractiveElement, MouseButton, ParentElement,
-    Styled, Window,
+    div, prelude::*, px, AnyElement, Context, InteractiveElement, ParentElement, Styled, Window,
 };
 use gpui_component::input::{Input, InputEvent, InputState};
 use gpui_component::scroll::ScrollableElement;
@@ -665,22 +665,6 @@ impl VeloDbApp {
                 .child(label)
         };
 
-        let check_pill = |id: &'static str, label: &'static str, checked: bool| {
-            div()
-                .id(id)
-                .px(px(10.0))
-                .py(px(5.0))
-                .rounded(px(6.0))
-                .border_1()
-                .border_color(if checked { t.accent } else { t.border })
-                .bg(if checked { t.accent_soft } else { t.surface_1 })
-                .text_size(t.fs_xs())
-                .text_color(if checked { t.accent } else { t.text_2 })
-                .cursor_pointer()
-                .hover(|s| s.border_color(t.border_strong))
-                .child(format!("{} {label}", if checked { "☑" } else { "☐" }))
-        };
-
         let content = match mode {
             DbDumpMode::Export => {
                 let query = st.table_search_input.read(cx).value();
@@ -816,38 +800,32 @@ impl VeloDbApp {
                                 } else {
                                     tbl.1.clone()
                                 };
-                                div()
-                                    .id(("dump-tbl", i))
-                                    .px(px(8.0))
-                                    .py(px(5.0))
-                                    .rounded(px(5.0))
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(8.0))
-                                    .text_size(t.fs_sm())
-                                    .cursor_pointer()
-                                    .bg(if checked {
-                                        t.accent_soft
-                                    } else {
-                                        gpui::transparent_black()
-                                    })
-                                    .text_color(if checked { t.accent } else { t.text_1 })
-                                    .hover(|s| s.bg(t.surface_2))
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(move |this, _, _, cx| {
-                                            if let Some(st) = this.db_dump_state.as_mut() {
-                                                if st.selected_tables.contains(&tbl) {
-                                                    st.selected_tables.remove(&tbl);
-                                                } else {
-                                                    st.selected_tables.insert(tbl.clone());
-                                                }
+                                checkbox_row(
+                                    ("dump-tbl", i),
+                                    label.clone(),
+                                    checked,
+                                    checkbox_size(t),
+                                    t,
+                                    cx.listener(move |this, &next_checked, _, cx| {
+                                        if let Some(st) = this.db_dump_state.as_mut() {
+                                            if next_checked {
+                                                st.selected_tables.insert(tbl.clone());
+                                            } else {
+                                                st.selected_tables.remove(&tbl);
                                             }
-                                            cx.notify();
-                                        }),
-                                    )
-                                    .child(if checked { "☑" } else { "☐" })
-                                    .child(div().flex_1().min_w_0().truncate().child(label))
+                                        }
+                                        cx.notify();
+                                    }),
+                                )
+                                .px(px(8.0))
+                                .py(px(5.0))
+                                .rounded(px(5.0))
+                                .gap(px(8.0))
+                                .text_size(t.fs_sm())
+                                .text_color(if checked { t.text_1 } else { t.text_2 })
+                                .when(checked, |d| d.bg(t.row_selected))
+                                .hover(|s| s.bg(t.surface_2))
+                                .child(div().flex_1().min_w_0().truncate().child(label))
                             })),
                     )
                     .child(
@@ -855,37 +833,51 @@ impl VeloDbApp {
                             .flex()
                             .items_center()
                             .flex_wrap()
-                            .gap(px(8.0))
+                            .gap(px(10.0))
                             .child(
-                                check_pill("dump-opt-schema", "包含表结构 (DDL)", st.include_schema)
-                                    .on_click(cx.listener(|this, _, _, cx| {
+                                checkbox_control(
+                                    "dump-opt-schema",
+                                    "包含表结构 (DDL)",
+                                    st.include_schema,
+                                    t,
+                                    cx.listener(|this, &checked, _, cx| {
                                         if let Some(st) = this.db_dump_state.as_mut() {
-                                            st.include_schema = !st.include_schema;
+                                            st.include_schema = checked;
                                         }
                                         cx.notify();
-                                    })),
+                                    }),
+                                )
+                                .text_size(t.fs_xs()),
                             )
                             .child(
-                                check_pill("dump-opt-data", "包含表数据 (INSERT)", st.include_data)
-                                    .on_click(cx.listener(|this, _, _, cx| {
+                                checkbox_control(
+                                    "dump-opt-data",
+                                    "包含表数据 (INSERT)",
+                                    st.include_data,
+                                    t,
+                                    cx.listener(|this, &checked, _, cx| {
                                         if let Some(st) = this.db_dump_state.as_mut() {
-                                            st.include_data = !st.include_data;
+                                            st.include_data = checked;
                                         }
                                         cx.notify();
-                                    })),
+                                    }),
+                                )
+                                .text_size(t.fs_xs()),
                             )
                             .child(
-                                check_pill(
+                                checkbox_control(
                                     "dump-opt-drop",
                                     "添加 DROP TABLE IF EXISTS",
                                     st.include_drop,
+                                    t,
+                                    cx.listener(|this, &checked, _, cx| {
+                                        if let Some(st) = this.db_dump_state.as_mut() {
+                                            st.include_drop = checked;
+                                        }
+                                        cx.notify();
+                                    }),
                                 )
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    if let Some(st) = this.db_dump_state.as_mut() {
-                                        st.include_drop = !st.include_drop;
-                                    }
-                                    cx.notify();
-                                })),
+                                .text_size(t.fs_xs()),
                             ),
                     )
                     .into_any_element()
@@ -985,17 +977,19 @@ impl VeloDbApp {
                     })
                     .child(
                         div().flex().items_center().gap(px(8.0)).child(
-                            check_pill(
+                            checkbox_control(
                                 "dump-opt-continue",
                                 "遇错继续执行后续语句",
                                 st.continue_on_error,
+                                t,
+                                cx.listener(|this, &checked, _, cx| {
+                                    if let Some(st) = this.db_dump_state.as_mut() {
+                                        st.continue_on_error = checked;
+                                    }
+                                    cx.notify();
+                                }),
                             )
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                if let Some(st) = this.db_dump_state.as_mut() {
-                                    st.continue_on_error = !st.continue_on_error;
-                                }
-                                cx.notify();
-                            })),
+                            .text_size(t.fs_xs()),
                         ),
                     )
                     .into_any_element()

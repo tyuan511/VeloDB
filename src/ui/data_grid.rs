@@ -1,5 +1,6 @@
 use crate::adapter::{ColumnDef, DbDriver, StagedChange, StagedChangeKind};
 use crate::ui::app::VeloDbApp;
+use crate::ui::checkbox::checkbox_only;
 use crate::ui::icons::hgi;
 use crate::ui::sidebar::{build_sidebar_tooltip, matches_search_query, SIDEBAR_TOOLTIP_DELAY};
 use crate::ui::state::{
@@ -1218,27 +1219,24 @@ impl VeloDbApp {
                     .items_center()
                     .gap(px(6.0))
                     .child(
-                        div()
-                            .id(("fb-en", idx))
-                            .w(px(20.0))
-                            .h(px(26.0))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .cursor_pointer()
-                            .text_size(t.fs_md())
-                            .text_color(if cond.enabled { t.accent } else { t.text_3 })
-                            .on_click(cx.listener(move |this, _, _, cx| {
+                        checkbox_only(
+                            ("fb-en", idx),
+                            format!("启用第 {} 条筛选条件", idx + 1),
+                            cond.enabled,
+                            t,
+                            cx.listener(move |this, &checked, _, cx| {
                                 if let Some(ts) =
                                     this.active_tab_mut().and_then(|t| t.table_state.as_mut())
                                 {
                                     if let Some(c) = ts.filter_conditions.get_mut(idx) {
-                                        c.enabled = !c.enabled;
+                                        c.enabled = checked;
                                     }
                                 }
                                 cx.notify();
-                            }))
-                            .child(if cond.enabled { "☑" } else { "☐" }),
+                            }),
+                        )
+                        .w(px(22.0))
+                        .h(px(26.0)),
                     )
                     // Column searchable picker
                     .child(

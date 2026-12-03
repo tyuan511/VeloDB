@@ -1,12 +1,12 @@
 use crate::adapter::DbDriver;
 use crate::ui::app::VeloDbApp;
+use crate::ui::checkbox::checkbox_control;
 use crate::ui::create_table::default_text_type_for_driver;
 use crate::ui::modals::dialog_button;
 use crate::ui::state::{ActiveModal, AlterStructureModalState, AlterStructureMode};
 use crate::ui::theme::VeloTheme;
 use gpui::{
-    div, prelude::*, px, AnyElement, Context, Focusable, InteractiveElement, ParentElement, Styled,
-    Window,
+    div, prelude::*, px, AnyElement, Context, Focusable, ParentElement, Styled, Window,
 };
 use gpui_component::input::{Input, InputState};
 use gpui_component::scroll::ScrollableElement;
@@ -544,25 +544,22 @@ impl VeloDbApp {
                     )
                     .child(field("默认值表达式（可选）", &st.col_default_input))
                     .child(
-                        div()
-                            .id("alter-col-nullable")
-                            .flex()
-                            .items_center()
-                            .gap(px(6.0))
-                            .cursor_pointer()
-                            .text_size(t.fs_sm())
-                            .text_color(if st.nullable { t.text_2 } else { t.accent })
-                            .on_click(cx.listener(|this, _, _, cx| {
+                        div().flex().items_center().child(checkbox_control(
+                            "alter-col-nullable",
+                            if st.nullable {
+                                "NOT NULL（当前允许空值 NULL）"
+                            } else {
+                                "NOT NULL（非空约束）"
+                            },
+                            !st.nullable,
+                            t,
+                            cx.listener(|this, &not_null: &bool, _, cx| {
                                 if let Some(s) = this.alter_structure_state.as_mut() {
-                                    s.nullable = !s.nullable;
+                                    s.nullable = !not_null;
                                 }
                                 cx.notify();
-                            }))
-                            .child(if st.nullable {
-                                "☐ NOT NULL（当前允许空值 NULL）"
-                            } else {
-                                "☑ NOT NULL（非空约束）"
                             }),
+                        )),
                     );
             }
             AlterStructureMode::CreateIndex => {
@@ -576,25 +573,18 @@ impl VeloDbApp {
                             .child(field("索引字段（逗号分隔）", &st.idx_cols_input)),
                     )
                     .child(
-                        div()
-                            .id("alter-idx-unique")
-                            .flex()
-                            .items_center()
-                            .gap(px(6.0))
-                            .cursor_pointer()
-                            .text_size(t.fs_sm())
-                            .text_color(if st.idx_unique { t.accent } else { t.text_2 })
-                            .on_click(cx.listener(|this, _, _, cx| {
+                        div().flex().items_center().child(checkbox_control(
+                            "alter-idx-unique",
+                            "UNIQUE 唯一索引",
+                            st.idx_unique,
+                            t,
+                            cx.listener(|this, &unique, _, cx| {
                                 if let Some(s) = this.alter_structure_state.as_mut() {
-                                    s.idx_unique = !s.idx_unique;
+                                    s.idx_unique = unique;
                                 }
                                 cx.notify();
-                            }))
-                            .child(if st.idx_unique {
-                                "☑ UNIQUE 唯一索引"
-                            } else {
-                                "☐ UNIQUE 唯一索引"
                             }),
+                        )),
                     );
             }
             AlterStructureMode::DropColumn { column_name } => {

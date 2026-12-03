@@ -1,5 +1,6 @@
 use crate::adapter::{ColumnDef, DbDriver, SchemaObjectType};
 use crate::ui::app::VeloDbApp;
+use crate::ui::checkbox::checkbox_control;
 use crate::ui::icons::hgi;
 use crate::ui::modals::dialog_button;
 use crate::ui::sidebar::matches_search_query;
@@ -519,29 +520,23 @@ impl VeloDbApp {
                             ),
                     )
                     .child(
-                        div()
-                            .id("gs-exact-toggle")
-                            .h(px(28.0))
-                            .px(px(10.0))
-                            .rounded(px(6.0))
-                            .border_1()
-                            .border_color(if exact { t.accent } else { t.border })
-                            .bg(if exact { t.accent_soft } else { t.surface_1 })
-                            .text_color(if exact { t.accent } else { t.text_2 })
-                            .text_size(t.fs_xs())
-                            .font_weight(gpui::FontWeight::MEDIUM)
-                            .flex()
-                            .items_center()
-                            .gap(px(5.0))
-                            .cursor_pointer()
-                            .hover(|s| s.border_color(t.border_strong))
-                            .on_click(cx.listener(|this, _, _, cx| {
+                        checkbox_control(
+                            "gs-exact-toggle",
+                            "精确匹配",
+                            exact,
+                            t,
+                            cx.listener(|this, &checked, _, cx| {
                                 if let Some(st) = this.global_search_state.as_mut() {
-                                    st.exact_match = !st.exact_match;
+                                    st.exact_match = checked;
                                 }
                                 cx.notify();
-                            }))
-                            .child(if exact { "☑ 精确匹配" } else { "☐ 精确匹配" }),
+                            }),
+                        )
+                        .h(px(28.0))
+                        .px(px(8.0))
+                        .rounded(px(6.0))
+                        .text_size(t.fs_xs())
+                        .hover(|s| s.bg(t.surface_2)),
                     ),
             )
             .when_some(st.error.as_ref(), |d, err| {

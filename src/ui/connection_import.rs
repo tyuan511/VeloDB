@@ -1,12 +1,12 @@
 use super::{
-    app::VeloDbApp, icons::hgi, modals::dialog_button, state::ActiveModal, theme::VeloTheme,
+    app::VeloDbApp, checkbox::checkbox_row, icons::hgi, modals::dialog_button, state::ActiveModal,
+    theme::VeloTheme,
 };
 use crate::config::{
     config_dir,
     connection_import::{import_choices, save_selected, ImportChoice, Source},
 };
 use gpui::{div, img, prelude::*, px, Anchor, AnyElement, Context, Image, ImageFormat, Task};
-use gpui_base::{Checkbox, CheckboxState};
 use gpui_component::{
     button::Button,
     menu::{DropdownMenu, PopupMenuItem},
@@ -195,43 +195,25 @@ impl VeloDbApp {
             config.display_host()
         );
         let size = (t.font_size + 4.0).clamp(16.0, 20.0);
-        let indicator = div()
-            .size(px(size))
-            .flex_none()
-            .rounded(px(4.5))
-            .border_1()
-            .flex()
-            .items_center()
-            .justify_center()
-            .border_color(if entry.selected { t.accent } else { t.text_3 })
-            .when(entry.selected, |d| {
-                d.bg(t.accent)
-                    .child(hgi("check", size - 2.0, gpui::white()))
-            });
-        let toggle = cx.listener(move |app, next: &CheckboxState, _, cx| {
-            if let Some((_, entries)) = &mut app.connection_import.preview {
-                entries[index].selected = *next == CheckboxState::Checked;
-                cx.notify();
-            }
-        });
-        Checkbox::new(("import-select", index))
-            .checked(entry.selected)
-            .accessibility_label(format!("{}，{detail}", config.name))
-            .on_change(move |next, _, window, cx| toggle(&next, window, cx))
-            .w_full()
-            .flex()
-            .items_center()
-            .gap(px(12.0))
-            .px(px(12.0))
-            .py(px(9.0))
-            .border_1()
-            .border_color(gpui::transparent_black())
-            .rounded(px(7.0))
-            .cursor_pointer()
-            .hover(|s| s.bg(t.surface_2))
-            .when(entry.selected, |d| d.bg(t.row_selected))
-            .focus_visible(|s| s.border_color(t.accent))
-            .child(indicator)
+        checkbox_row(
+            ("import-select", index),
+            format!("{}，{detail}", config.name),
+            entry.selected,
+            size,
+            t,
+            cx.listener(move |app, &selected, _, cx| {
+                if let Some((_, entries)) = &mut app.connection_import.preview {
+                    entries[index].selected = selected;
+                    cx.notify();
+                }
+            }),
+        )
+        .gap(px(12.0))
+        .px(px(12.0))
+        .py(px(9.0))
+        .rounded(px(7.0))
+        .hover(|s| s.bg(t.surface_2))
+        .when(entry.selected, |d| d.bg(t.row_selected))
             .child(
                 div()
                     .flex_1()

@@ -4,8 +4,8 @@ use crate::ui::icons::hgi;
 use crate::ui::state::{TabKind, TableDangerAction, TableSubview};
 use crate::ui::theme::{with_alpha, VeloTheme};
 use gpui::{
-    deferred, div, prelude::*, px, uniform_list, AnyElement, AnyView, App, Context, InteractiveElement,
-    MouseButton, ParentElement, Styled, Window,
+    deferred, div, prelude::*, px, uniform_list, AnyElement, AnyView, App, Context, Focusable,
+    InteractiveElement, MouseButton, ParentElement, Styled, Window,
 };
 use gpui_component::input::Input;
 use gpui_component::scroll::{ScrollableElement, Scrollbar};
@@ -711,10 +711,17 @@ impl VeloDbApp {
                                     .on_mouse_down(MouseButton::Left, |_, _, cx| {
                                         cx.stop_propagation();
                                     })
-                                    .on_click(cx.listener(|this, _, _, cx| {
+                                    .on_click(cx.listener(|this, _, window, cx| {
                                         cx.stop_propagation();
                                         this.data.db_dropdown_open = !this.data.db_dropdown_open;
                                         this.data.schema_dropdown_open = false;
+                                        if this.data.db_dropdown_open {
+                                            this.db_search_input
+                                                .update(cx, |s, cx| s.set_value("", window, cx));
+                                            this.db_search_input
+                                                .focus_handle(cx)
+                                                .focus(window, cx);
+                                        }
                                         cx.notify();
                                     }))
                                     .tooltip_show_delay(SIDEBAR_TOOLTIP_DELAY)
@@ -933,11 +940,18 @@ impl VeloDbApp {
                                 .on_mouse_down(MouseButton::Left, |_, _, cx| {
                                     cx.stop_propagation();
                                 })
-                                .on_click(cx.listener(|this, _, _, cx| {
+                                .on_click(cx.listener(|this, _, window, cx| {
                                     cx.stop_propagation();
                                     this.data.schema_dropdown_open =
                                         !this.data.schema_dropdown_open;
                                     this.data.db_dropdown_open = false;
+                                    if this.data.schema_dropdown_open {
+                                        this.schema_search_input
+                                            .update(cx, |s, cx| s.set_value("", window, cx));
+                                        this.schema_search_input
+                                            .focus_handle(cx)
+                                            .focus(window, cx);
+                                    }
                                     cx.notify();
                                 }))
                                 .tooltip_show_delay(SIDEBAR_TOOLTIP_DELAY)
@@ -1179,10 +1193,16 @@ impl VeloDbApp {
                                                     .on_mouse_down(MouseButton::Left, |_, _, cx| {
                                                         cx.stop_propagation();
                                                     })
-                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                    .on_click(cx.listener(|this, _, window, cx| {
                                                         cx.stop_propagation();
                                                         this.data.db_dropdown_open = true;
                                                         this.data.schema_dropdown_open = false;
+                                                        this.db_search_input.update(cx, |s, cx| {
+                                                            s.set_value("", window, cx)
+                                                        });
+                                                        this.db_search_input
+                                                            .focus_handle(cx)
+                                                            .focus(window, cx);
                                                         cx.notify();
                                                     }))
                                                     .child("选择数据库"),
@@ -1253,6 +1273,14 @@ impl VeloDbApp {
             )
             // Database Dropdown Popover (rendered on top via deferred + absolute outer container)
             .when(self.data.db_dropdown_open, |d| {
+                let db_query = self.db_search_input.read(cx).value();
+                let filtered_dbs: Vec<&String> = self
+                    .data
+                    .databases
+                    .iter()
+                    .filter(|db| matches_search_query("", db, &db_query))
+                    .collect();
+                let total_dbs = self.data.databases.len();
                 d.child(
                     deferred(
                         div()
@@ -1272,19 +1300,43 @@ impl VeloDbApp {
                             .on_mouse_down(MouseButton::Left, |_, _, cx| {
                                 cx.stop_propagation();
                             })
+                            .when(total_dbs > 0, |pop| {
+                                pop.child(
+                                    div()
+                                        .px(px(8.0))
+                                        .py(px(6.0))
+                                        .border_b_1()
+                                        .border_color(t.border)
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(6.0))
+                                        .child(hgi("search", 12.0, t.text_3))
+                                        .child(
+                                            div().flex_1().min_w_0().child(
+                                                Input::new(&self.db_search_input)
+                                                    .appearance(false)
+                                                    .cleanable(true)
+                                                    .px_0()
+                                                    .py_0()
+                                                    .h(px(22.0))
+                                                    .text_size(t.fs_sm()),
+                                            ),
+                                        ),
+                                )
+                            })
                             .child(
                                 div()
                                     .id("db-dropdown-scroll")
                                     .w_full()
                                     .h_auto()
                                     .min_w_0()
-                                    .max_h(px(280.0))
+                                    .max_h(px(260.0))
                                     .overflow_y_scrollbar()
                                     .p(px(4.0))
                                     .flex()
                                     .flex_col()
                                     .gap(px(2.0))
-                                    .when(self.data.databases.is_empty(), |d| {
+                                    .when(total_dbs == 0, |d| {
                                         d.child(
                                             div()
                                                 .px(px(8.0))
@@ -1295,7 +1347,18 @@ impl VeloDbApp {
                                                 .child("暂无可选数据库"),
                                         )
                                     })
-                                    .children(self.data.databases.iter().enumerate().map(
+                                    .when(total_dbs > 0 && filtered_dbs.is_empty(), |d| {
+                                        d.child(
+                                            div()
+                                                .px(px(8.0))
+                                                .py(px(10.0))
+                                                .text_center()
+                                                .text_size(t.fs_sm())
+                                                .text_color(t.text_3)
+                                                .child("没有匹配的数据库"),
+                                        )
+                                    })
+                                    .children(filtered_dbs.into_iter().enumerate().map(
                                         |(i, db_name)| {
                                             let is_cur = db_name == &self.data.current_db;
                                             let target_db = db_name.clone();
@@ -1428,6 +1491,13 @@ impl VeloDbApp {
             })
             // Schema Dropdown Popover (PostgreSQL)
             .when(self.data.schema_dropdown_open && has_schema_picker, |d| {
+                let sch_query = self.schema_search_input.read(cx).value();
+                let filtered_schemas: Vec<&String> = self
+                    .data
+                    .schemas
+                    .iter()
+                    .filter(|sch| matches_search_query("", sch, &sch_query))
+                    .collect();
                 d.child(
                     deferred(
                         div()
@@ -1449,6 +1519,28 @@ impl VeloDbApp {
                             })
                             .child(
                                 div()
+                                    .px(px(8.0))
+                                    .py(px(6.0))
+                                    .border_b_1()
+                                    .border_color(t.border)
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .child(hgi("search", 12.0, t.text_3))
+                                    .child(
+                                        div().flex_1().min_w_0().child(
+                                            Input::new(&self.schema_search_input)
+                                                .appearance(false)
+                                                .cleanable(true)
+                                                .px_0()
+                                                .py_0()
+                                                .h(px(22.0))
+                                                .text_size(t.fs_sm()),
+                                        ),
+                                    ),
+                            )
+                            .child(
+                                div()
                                     .id("schema-dropdown-scroll")
                                     .w_full()
                                     .h_auto()
@@ -1459,7 +1551,18 @@ impl VeloDbApp {
                                     .flex()
                                     .flex_col()
                                     .gap(px(2.0))
-                                    .children(self.data.schemas.iter().enumerate().map(
+                                    .when(filtered_schemas.is_empty(), |d| {
+                                        d.child(
+                                            div()
+                                                .px(px(8.0))
+                                                .py(px(10.0))
+                                                .text_center()
+                                                .text_size(t.fs_sm())
+                                                .text_color(t.text_3)
+                                                .child("没有匹配的 Schema"),
+                                        )
+                                    })
+                                    .children(filtered_schemas.into_iter().enumerate().map(
                                         |(i, sch_name)| {
                                             let is_cur = sch_name == &self.data.current_schema;
                                             let target_sch = sch_name.clone();

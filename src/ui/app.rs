@@ -170,6 +170,9 @@ pub struct VeloDbApp {
     pub inline_cell_input: Entity<InputState>,
     pub rename_table_input: Entity<InputState>,
     pub create_db_input: Entity<InputState>,
+    pub db_search_input: Entity<InputState>,
+    pub schema_search_input: Entity<InputState>,
+    pub columns_search_input: Entity<InputState>,
 
     // New connection form inputs
     pub driver_search_input: Entity<InputState>,
@@ -257,6 +260,61 @@ impl VeloDbApp {
             InputState::new(window, cx).placeholder("输入新的表名...")
         });
         let create_db_input = cx.new(|cx| InputState::new(window, cx).placeholder("例如 analytics"));
+        let db_search_input = cx.new(|cx| InputState::new(window, cx).placeholder("搜索数据库…"));
+        let schema_search_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("搜索 Schema…"));
+        let columns_search_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("搜索列名或类型…"));
+        cx.subscribe_in(&db_search_input, window, |this, input, ev: &InputEvent, _, cx| {
+            match ev {
+                InputEvent::Change => cx.notify(),
+                InputEvent::PressEnter { .. } => {
+                    if this.data.db_dropdown_open {
+                        let q = input.read(cx).value().to_string();
+                        if let Some(target) = this
+                            .data
+                            .databases
+                            .iter()
+                            .find(|db| super::sidebar::matches_search_query("", db, &q))
+                            .cloned()
+                        {
+                            this.switch_database(target, cx);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        })
+        .detach();
+        cx.subscribe_in(
+            &schema_search_input,
+            window,
+            |this, input, ev: &InputEvent, _, cx| match ev {
+                InputEvent::Change => cx.notify(),
+                InputEvent::PressEnter { .. } => {
+                    if this.data.schema_dropdown_open {
+                        let q = input.read(cx).value().to_string();
+                        if let Some(target) = this
+                            .data
+                            .schemas
+                            .iter()
+                            .find(|sch| super::sidebar::matches_search_query("", sch, &q))
+                            .cloned()
+                        {
+                            this.refresh_schema(target, cx);
+                        }
+                    }
+                }
+                _ => {}
+            },
+        )
+        .detach();
+        cx.subscribe(&columns_search_input, |_, _, ev: &InputEvent, cx| {
+            if matches!(ev, InputEvent::Change) {
+                cx.notify();
+            }
+        })
+        .detach();
 
         let driver_search_input = cx.new(|cx| InputState::new(window, cx).placeholder("搜索数据库名称、别名或类别"));
         cx.subscribe(&driver_search_input, |_, _, ev: &InputEvent, cx| {
@@ -651,6 +709,9 @@ impl VeloDbApp {
             inline_cell_input,
             rename_table_input,
             create_db_input,
+            db_search_input,
+            schema_search_input,
+            columns_search_input,
             driver_search_input,
             nc_uri_input,
             nc_name_input,
@@ -830,6 +891,9 @@ impl VeloDbApp {
             || self.inline_cell_input.focus_handle(cx).is_focused(window)
             || self.rename_table_input.focus_handle(cx).is_focused(window)
             || self.create_db_input.focus_handle(cx).is_focused(window)
+            || self.db_search_input.focus_handle(cx).is_focused(window)
+            || self.schema_search_input.focus_handle(cx).is_focused(window)
+            || self.columns_search_input.focus_handle(cx).is_focused(window)
             || self.driver_search_input.focus_handle(cx).is_focused(window)
             || self.nc_uri_input.focus_handle(cx).is_focused(window)
             || self.nc_name_input.focus_handle(cx).is_focused(window)

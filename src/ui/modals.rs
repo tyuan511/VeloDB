@@ -2248,57 +2248,197 @@ impl VeloDbApp {
         let Some(ts) = self.active_tab().and_then(|tab| tab.table_state.as_ref()) else {
             return div().into_any_element();
         };
+        let query = self.columns_search_input.read(cx).value();
+        let filtered: Vec<&crate::adapter::ColumnDef> = ts
+            .columns
+            .iter()
+            .filter(|c| {
+                matches_search_query("", &c.name, &query)
+                    || matches_search_query("", &c.data_type, &query)
+            })
+            .collect();
+        let total_count = ts.columns.len();
+        let visible_count = total_count.saturating_sub(ts.hidden_cols.len());
+        let filtered_names_all: Vec<String> = filtered.iter().map(|c| c.name.clone()).collect();
+        let filtered_names_none = filtered_names_all.clone();
+        let filtered_names_invert = filtered_names_all.clone();
+
+        let action_pill = |id: &'static str, label: &'static str| {
+            div()
+                .id(id)
+                .px(px(8.0))
+                .py(px(3.0))
+                .rounded(px(5.0))
+                .bg(t.surface_1)
+                .border_1()
+                .border_color(t.border)
+                .text_size(t.fs_xs())
+                .text_color(t.text_2)
+                .cursor_pointer()
+                .hover(|s| s.bg(t.surface_2).text_color(t.text_1))
+                .child(label)
+        };
+
         let body = div()
             .p(px(16.0))
             .flex()
             .flex_col()
-            .gap(px(8.0))
-            .children(ts.columns.iter().enumerate().map(|(i, c)| {
-                let visible = !ts.hidden_cols.contains(&c.name);
-                let col_name = c.name.clone();
+            .gap(px(10.0))
+            .child(
                 div()
-                    .id(("col-vis-row", i))
+                    .h(t.control_h())
+                    .px(px(10.0))
+                    .rounded(px(6.0))
+                    .bg(t.surface_1)
+                    .border_1()
+                    .border_color(t.border)
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(hgi("search", 13.0, t.text_3))
+                    .child(
+                        div().flex_1().min_w_0().child(
+                            Input::new(&self.columns_search_input)
+                                .appearance(false)
+                                .cleanable(true)
+                                .px_0()
+                                .py_0()
+                                .h(px(24.0))
+                                .text_size(t.fs_sm()),
+                        ),
+                    ),
+            )
+            .child(
+                div()
                     .flex()
                     .items_center()
                     .justify_between()
-                    .p(px(6.0))
-                    .rounded(px(6.0))
-                    .cursor_pointer()
-                    .hover(|s| s.bg(t.surface_1))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        if let Some(ts) =
-                            this.active_tab_mut().and_then(|t| t.table_state.as_mut())
-                        {
-                            if ts.hidden_cols.contains(&col_name) {
-                                ts.hidden_cols.remove(&col_name);
-                            } else {
-                                ts.hidden_cols.insert(col_name.clone());
-                            }
-                        }
-                        cx.notify();
-                    }))
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .text_size(t.fs_xs())
+                            .text_color(t.text_3)
+                            .child(format!("显示 {visible_count} / {total_count} 列")),
+                    )
                     .child(
                         div()
                             .flex()
                             .items_center()
-                            .gap(px(8.0))
-                            .child(if visible { "☑" } else { "☐" })
-                            .child(c.name.clone()),
-                    )
-                    .child(
+                            .gap(px(6.0))
+                            .child(action_pill("col-vis-all", "全选").on_click(cx.listener(
+                                move |this, _, _, cx| {
+                                    if let Some(ts) = this
+                                        .active_tab_mut()
+                                        .and_then(|tab| tab.table_state.as_mut())
+                                    {
+                                        for name in &filtered_names_all {
+                                            ts.hidden_cols.remove(name);
+                                        }
+                                    }
+                                    cx.notify();
+                                },
+                            )))
+                            .child(action_pill("col-vis-invert", "反选").on_click(cx.listener(
+                                move |this, _, _, cx| {
+                                    if let Some(ts) = this
+                                        .active_tab_mut()
+                                        .and_then(|tab| tab.table_state.as_mut())
+                                    {
+                                        for name in &filtered_names_invert {
+                                            if ts.hidden_cols.contains(name) {
+                                                ts.hidden_cols.remove(name);
+                                            } else {
+                                                ts.hidden_cols.insert(name.clone());
+                                            }
+                                        }
+                                    }
+                                    cx.notify();
+                                },
+                            )))
+                            .child(action_pill("col-vis-none", "隐藏").on_click(cx.listener(
+                                move |this, _, _, cx| {
+                                    if let Some(ts) = this
+                                        .active_tab_mut()
+                                        .and_then(|tab| tab.table_state.as_mut())
+                                    {
+                                        for name in &filtered_names_none {
+                                            ts.hidden_cols.insert(name.clone());
+                                        }
+                                    }
+                                    cx.notify();
+                                },
+                            ))),
+                    ),
+            )
+            .child(
+                div()
+                    .id("col-vis-scroll")
+                    .max_h(px(360.0))
+                    .overflow_y_scrollbar()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.0))
+                    .when(filtered.is_empty(), |d| {
+                        d.child(
+                            div()
+                                .py(px(18.0))
+                                .text_center()
+                                .text_size(t.fs_sm())
+                                .text_color(t.text_3)
+                                .child("没有匹配的列"),
+                        )
+                    })
+                    .children(filtered.into_iter().enumerate().map(|(i, c)| {
+                        let visible = !ts.hidden_cols.contains(&c.name);
+                        let col_name = c.name.clone();
                         div()
-                            .px(px(5.0))
-                            .py(px(1.0))
-                            .rounded(px(4.0))
-                            .bg(t.surface_2)
-                            .text_size(t.fs_xs())
-                            .text_color(t.text_3)
-                            .child(c.data_type.clone()),
-                    )
-            }))
+                            .id(("col-vis-row", i))
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.0))
+                            .p(px(6.0))
+                            .rounded(px(6.0))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(t.surface_1))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if let Some(ts) =
+                                    this.active_tab_mut().and_then(|t| t.table_state.as_mut())
+                                {
+                                    if ts.hidden_cols.contains(&col_name) {
+                                        ts.hidden_cols.remove(&col_name);
+                                    } else {
+                                        ts.hidden_cols.insert(col_name.clone());
+                                    }
+                                }
+                                cx.notify();
+                            }))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .child(if visible { "☑" } else { "☐" })
+                                    .child(div().min_w_0().truncate().child(c.name.clone())),
+                            )
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .px(px(5.0))
+                                    .py(px(1.0))
+                                    .rounded(px(4.0))
+                                    .bg(t.surface_2)
+                                    .text_size(t.fs_xs())
+                                    .text_color(t.text_3)
+                                    .child(c.data_type.clone()),
+                            )
+                    })),
+            )
             .into_any_element();
 
-        self.modal_shell("cols-modal", 360.0, "列显示配置".into(), body, None, t, cx)
+        self.modal_shell("cols-modal", 400.0, "列显示配置".into(), body, None, t, cx)
     }
 
     fn modal_preview_sql(&self, t: &VeloTheme, cx: &mut Context<Self>) -> AnyElement {

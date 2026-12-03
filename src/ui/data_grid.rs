@@ -7,8 +7,8 @@ use crate::ui::state::{
 };
 use crate::ui::theme::{with_alpha, VeloTheme};
 use gpui::{
-    div, prelude::*, px, uniform_list, AnyElement, Context, InteractiveElement, MouseButton,
-    ParentElement, Pixels, ScrollHandle, Styled, UniformListScrollHandle,
+    div, prelude::*, px, uniform_list, AnyElement, Context, Focusable, InteractiveElement,
+    MouseButton, ParentElement, Pixels, ScrollHandle, Styled, UniformListScrollHandle,
 };
 use gpui_component::input::Input;
 use gpui_component::scroll::{ScrollableElement, Scrollbar};
@@ -797,7 +797,12 @@ impl VeloDbApp {
                             "cols-picker-btn",
                             "列显示",
                             t,
-                            cx.listener(|this, _, _, cx| {
+                            cx.listener(|this, _, window, cx| {
+                                this.columns_search_input
+                                    .update(cx, |s, cx| s.set_value("", window, cx));
+                                this.columns_search_input
+                                    .focus_handle(cx)
+                                    .focus(window, cx);
                                 this.data.active_modal = ActiveModal::ColumnsPicker;
                                 cx.notify();
                             }),

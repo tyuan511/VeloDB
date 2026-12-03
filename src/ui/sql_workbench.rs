@@ -350,6 +350,10 @@ pub fn detect_dangerous_sql(statements: &[String], uses_json: bool) -> Vec<Strin
                 }
                 if val.get("drop").is_some()
                     || val
+                        .get("op")
+                        .and_then(|o| o.as_str())
+                        .is_some_and(|o| o.eq_ignore_ascii_case("drop_collection"))
+                    || val
                         .get("action")
                         .and_then(|a| a.as_str())
                         .is_some_and(|a| a.eq_ignore_ascii_case("drop"))
@@ -357,13 +361,19 @@ pub fn detect_dangerous_sql(statements: &[String], uses_json: bool) -> Vec<Strin
                     push_unique("包含删除集合/数据库操作".to_string());
                 }
             } else {
-                let first = trimmed
-                    .split_whitespace()
-                    .next()
-                    .unwrap_or("")
-                    .to_ascii_uppercase();
-                if matches!(first.as_str(), "FLUSHDB" | "FLUSHALL") {
-                    push_unique(format!("包含高危 Redis 命令 {first}（将清空大量数据）"));
+                for line in trimmed.lines() {
+                    let l = line.trim();
+                    if l.is_empty() || l.starts_with('#') || l.starts_with("--") {
+                        continue;
+                    }
+                    let first = l
+                        .split_whitespace()
+                        .next()
+                        .unwrap_or("")
+                        .to_ascii_uppercase();
+                    if matches!(first.as_str(), "FLUSHDB" | "FLUSHALL" | "SHUTDOWN") {
+                        push_unique(format!("包含高危 Redis 命令 {first}（将清空大量数据或停服）"));
+                    }
                 }
             }
             continue;

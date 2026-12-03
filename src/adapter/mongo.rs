@@ -463,8 +463,44 @@ impl DatabaseAdapter for MongoAdapter {
     async fn execute_sql(&self, sql: &str, read_only_override: bool) -> AdapterResult<QueryResult> {
         let start = Instant::now();
         if let Ok(val) = serde_json::from_str::<Value>(sql) {
+            // Support shorthand {"collection":"orders","aggregate":[...]} as well as {"op":"aggregate",...}
+            if val.get("aggregate").and_then(Value::as_array).is_some() && val.get("op").is_none() {
+                let collection = val
+                    .get("collection")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                    .ok_or_else(|| AdapterError::Query("缺少 collection 字段".into()))?;
+                let (pipeline, is_write) = parse_mongo_aggregate_pipeline(
+                    val.get("aggregate").unwrap(),
+                )?;
+                if is_write && (self.config.read_only || read_only_override) {
+                    return Err(AdapterError::ReadOnlyViolation);
+                }
+                let client = self.get_client().await?;
+                let db = client.database(self.active_db_name());
+                let mut cursor = db
+                    .collection::<Document>(collection)
+                    .aggregate(pipeline)
+                    .await
+                    .map_err(|e| AdapterError::Query(format!("Aggregate 失败: {e}")))?;
+                let mut docs = Vec::new();
+                while let Some(doc) = cursor
+                    .try_next()
+                    .await
+                    .map_err(|e| AdapterError::Query(format!("读取聚合结果失败: {e}")))?
+                {
+                    docs.push(Bson::Document(doc).into_relaxed_extjson().to_string());
+                    if docs.len() >= 1000 {
+                        break;
+                    }
+                }
+                return Ok(build_mongo_query_result(
+                    &docs,
+                    start.elapsed().as_secs_f64() * 1000.0,
+                ));
+            }
             if let Some(op) = val.get("op").and_then(Value::as_str) {
-                let is_read_op = op == "find_one";
+                let is_read_op = matches!(op, "find_one" | "count" | "countDocuments" | "aggregate");
                 if !is_read_op && (self.config.read_only || read_only_override) {
                     return Err(AdapterError::ReadOnlyViolation);
                 }
@@ -476,6 +512,57 @@ impl DatabaseAdapter for MongoAdapter {
                     .filter(|s| !s.trim().is_empty())
                     .ok_or_else(|| AdapterError::Query("缺少 collection 字段".into()))?;
                 match op {
+                    "count" | "countDocuments" => {
+                        let filter_doc = match val.get("filter") {
+                            Some(v) => mongodb::bson::to_document(v)
+                                .map_err(|e| AdapterError::Query(format!("filter 无效: {e}")))?,
+                            None => Document::new(),
+                        };
+                        let total = db
+                            .collection::<Document>(collection)
+                            .count_documents(filter_doc)
+                            .await
+                            .map_err(|e| AdapterError::Query(format!("统计文档数失败: {e}")))?;
+                        let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
+                        return Ok(QueryResult {
+                            columns: vec!["count".into()],
+                            column_types: vec!["Number".into()],
+                            rows: vec![vec![Some(total.to_string())]],
+                            affected_rows: total,
+                            elapsed_ms,
+                            message: format!("✓ 集合 {collection} 共 {total} 条匹配文档 ({elapsed_ms:.1} ms)"),
+                        });
+                    }
+                    "aggregate" => {
+                        let pipeline_val = val
+                            .get("pipeline")
+                            .or_else(|| val.get("aggregate"))
+                            .ok_or_else(|| AdapterError::Query("缺少 pipeline 数组字段".into()))?;
+                        let (pipeline, is_write) = parse_mongo_aggregate_pipeline(pipeline_val)?;
+                        if is_write && (self.config.read_only || read_only_override) {
+                            return Err(AdapterError::ReadOnlyViolation);
+                        }
+                        let mut cursor = db
+                            .collection::<Document>(collection)
+                            .aggregate(pipeline)
+                            .await
+                            .map_err(|e| AdapterError::Query(format!("Aggregate 失败: {e}")))?;
+                        let mut docs = Vec::new();
+                        while let Some(doc) = cursor
+                            .try_next()
+                            .await
+                            .map_err(|e| AdapterError::Query(format!("读取聚合结果失败: {e}")))?
+                        {
+                            docs.push(Bson::Document(doc).into_relaxed_extjson().to_string());
+                            if docs.len() >= 1000 {
+                                break;
+                            }
+                        }
+                        return Ok(build_mongo_query_result(
+                            &docs,
+                            start.elapsed().as_secs_f64() * 1000.0,
+                        ));
+                    }
                     "find_one" => {
                         let id_val = val
                             .get("id")
@@ -650,6 +737,23 @@ impl DatabaseAdapter for MongoAdapter {
     }
 }
 
+fn parse_mongo_aggregate_pipeline(val: &Value) -> AdapterResult<(Vec<Document>, bool)> {
+    let arr = val
+        .as_array()
+        .ok_or_else(|| AdapterError::Query("aggregate/pipeline 必须是阶段对象数组".into()))?;
+    let mut pipeline = Vec::with_capacity(arr.len());
+    let mut is_write = false;
+    for (idx, stage) in arr.iter().enumerate() {
+        let doc = mongodb::bson::to_document(stage)
+            .map_err(|e| AdapterError::Query(format!("聚合第 {} 阶段无效: {e}", idx + 1)))?;
+        if doc.contains_key("$out") || doc.contains_key("$merge") {
+            is_write = true;
+        }
+        pipeline.push(doc);
+    }
+    Ok((pipeline, is_write))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -708,5 +812,23 @@ mod tests {
                 Some("Second".into())
             ]
         );
+    }
+
+    #[test]
+    fn parses_mongo_aggregate_pipeline_and_flags_write_stages() {
+        let (pipe, is_write) = parse_mongo_aggregate_pipeline(&json!([
+            {"$match": {"status": "paid"}},
+            {"$group": {"_id": "$currency", "total": {"$sum": "$amount"}}}
+        ]))
+        .expect("valid pipeline");
+        assert_eq!(pipe.len(), 2);
+        assert!(!is_write);
+
+        let (_, write_flag) = parse_mongo_aggregate_pipeline(&json!([
+            {"$match": {}},
+            {"$out": "archive_orders"}
+        ]))
+        .expect("write pipeline");
+        assert!(write_flag);
     }
 }

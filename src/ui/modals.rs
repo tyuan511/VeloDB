@@ -79,6 +79,7 @@ impl VeloDbApp {
             ActiveModal::SchemaDiff => self.modal_schema_diff(t, cx),
             ActiveModal::GlobalSearch => self.modal_global_search(t, cx),
             ActiveModal::CreateDatabase => self.modal_create_database(t, cx),
+            ActiveModal::CreateMongoCollection => self.modal_create_mongo_collection(t, cx),
             ActiveModal::DatabaseDump => self.modal_database_dump(t, cx),
         };
 
@@ -2872,6 +2873,69 @@ impl VeloDbApp {
             "preview-sql-modal",
             580.0,
             "预览事务 SQL".into(),
+            body,
+            Some(footer),
+            t,
+            cx,
+        )
+    }
+
+    fn modal_create_mongo_collection(&self, t: &VeloTheme, cx: &mut Context<Self>) -> AnyElement {
+        let body = div()
+            .p(px(16.0))
+            .flex()
+            .flex_col()
+            .gap(px(10.0))
+            .child(
+                div()
+                    .text_size(t.fs_md())
+                    .text_color(t.text_2)
+                    .child(format!("在数据库 {} 中新建集合：", self.data.current_db)),
+            )
+            .child(
+                div()
+                    .rounded(px(7.0))
+                    .bg(t.surface_1)
+                    .border_1()
+                    .border_color(t.border_strong)
+                    .px(px(10.0))
+                    .py(px(2.0))
+                    .child(
+                        Input::new(&self.create_db_input)
+                            .appearance(false)
+                            .px_0()
+                            .py_0()
+                            .h(px(30.0))
+                            .text_size(t.fs_md()),
+                    ),
+            )
+            .into_any_element();
+
+        let footer = div()
+            .flex()
+            .justify_end()
+            .gap(px(8.0))
+            .child(
+                dialog_button("cancel-mongo-coll", "取消", false, t).on_click(cx.listener(
+                    |this, _, _, cx| {
+                        this.data.active_modal = ActiveModal::None;
+                        cx.notify();
+                    },
+                )),
+            )
+            .child(
+                dialog_button("confirm-mongo-coll", "创建集合", true, t).on_click(cx.listener(
+                    |this, _, window, cx| {
+                        this.confirm_create_mongo_collection(window, cx);
+                    },
+                )),
+            )
+            .into_any_element();
+
+        self.modal_shell(
+            "create-mongo-coll-modal",
+            440.0,
+            "新建 MongoDB 集合".into(),
             body,
             Some(footer),
             t,

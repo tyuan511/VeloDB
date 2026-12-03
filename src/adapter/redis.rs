@@ -464,7 +464,49 @@ impl DatabaseAdapter for RedisAdapter {
 
     async fn execute_sql(&self, sql: &str, read_only_override: bool) -> AdapterResult<QueryResult> {
         let start = Instant::now();
-        let val: Value = serde_json::from_str(sql)
+        let trimmed = sql.trim();
+        if trimmed.is_empty() {
+            return Err(AdapterError::Query(
+                "请输入 Redis 命令（如 GET mykey）或 JSON（如 {\"command\":[\"GET\",\"mykey\"]}）"
+                    .into(),
+            ));
+        }
+        if !trimmed.starts_with('{') {
+            let cli_cmds = parse_redis_cli_commands(trimmed)
+                .map_err(|e| AdapterError::Query(format!("Redis 命令解析失败：{e}")))?;
+            if cli_cmds.len() == 1 {
+                return self.run_command(&cli_cmds[0], read_only_override, start).await;
+            }
+            let mut rows = Vec::with_capacity(cli_cmds.len());
+            for argv in &cli_cmds {
+                let single = self
+                    .run_command(argv, read_only_override, Instant::now())
+                    .await?;
+                let cmd_str = argv
+                    .iter()
+                    .map(|v| v.as_str().map(str::to_string).unwrap_or_else(|| v.to_string()))
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                let res_str = single
+                    .rows
+                    .first()
+                    .and_then(|r| r.first())
+                    .and_then(|c| c.clone())
+                    .unwrap_or_else(|| single.message.clone());
+                rows.push(vec![Some(cmd_str), Some(res_str)]);
+            }
+            let count = rows.len() as u64;
+            let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
+            return Ok(QueryResult {
+                columns: vec!["command".into(), "result".into()],
+                column_types: vec!["TEXT".into(), "JSON".into()],
+                rows,
+                affected_rows: count,
+                elapsed_ms,
+                message: format!("✓ 已依次执行 {count} 条 Redis 命令 ({elapsed_ms:.1} ms)"),
+            });
+        }
+        let val: Value = serde_json::from_str(trimmed)
             .map_err(|e| AdapterError::Query(format!("JSON 解析失败：{e}")))?;
         if let Some(cmd) = val.get("command").and_then(Value::as_array) {
             return self.run_command(cmd, read_only_override, start).await;
@@ -472,7 +514,7 @@ impl DatabaseAdapter for RedisAdapter {
         if let Some(cmds) = val.get("commands").and_then(Value::as_array) {
             return self.run_transaction(cmds, read_only_override, start).await;
         }
-        let spec = parse_doc_query_spec(sql)?;
+        let spec = parse_doc_query_spec(trimmed)?;
         let entries = self
             .scan_key_entries(
                 &spec.collection,
@@ -683,6 +725,70 @@ fn parse_redis_metrics(
     )
 }
 
+pub fn parse_redis_cli_commands(input: &str) -> Result<Vec<Vec<Value>>, String> {
+    let mut commands = Vec::new();
+    for (line_no, raw_line) in input.lines().enumerate() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') || line.starts_with("--") {
+            continue;
+        }
+        let mut tokens = Vec::new();
+        let mut cur = String::new();
+        let mut in_token = false;
+        let mut quote: Option<char> = None;
+        let mut chars = line.chars().peekable();
+        while let Some(ch) = chars.next() {
+            if let Some(q) = quote {
+                if ch == '\\' && q == '"' {
+                    if let Some(next) = chars.next() {
+                        match next {
+                            'n' => cur.push('\n'),
+                            'r' => cur.push('\r'),
+                            't' => cur.push('\t'),
+                            '"' => cur.push('"'),
+                            '\\' => cur.push('\\'),
+                            other => {
+                                cur.push('\\');
+                                cur.push(other);
+                            }
+                        }
+                    } else {
+                        cur.push('\\');
+                    }
+                } else if ch == q {
+                    quote = None;
+                } else {
+                    cur.push(ch);
+                }
+            } else if ch == '"' || ch == '\'' {
+                quote = Some(ch);
+                in_token = true;
+            } else if ch.is_whitespace() {
+                if in_token {
+                    tokens.push(Value::String(std::mem::take(&mut cur)));
+                    in_token = false;
+                }
+            } else {
+                cur.push(ch);
+                in_token = true;
+            }
+        }
+        if quote.is_some() {
+            return Err(format!("第 {} 行引号未闭合", line_no + 1));
+        }
+        if in_token {
+            tokens.push(Value::String(cur));
+        }
+        if !tokens.is_empty() {
+            commands.push(tokens);
+        }
+    }
+    if commands.is_empty() {
+        return Err("没有可执行的 Redis 命令".into());
+    }
+    Ok(commands)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -704,5 +810,34 @@ mod tests {
         assert_eq!(metrics.sessions[1].state, "idle");
         assert_eq!(metrics.top_tables.len(), 1);
         assert_eq!(metrics.top_tables[0].name, "db0");
+    }
+
+    #[test]
+    fn parses_plain_redis_cli_commands_with_quotes_and_comments() {
+        let script = r#"
+            # comment line
+            GET user:1
+            SET "greeting:key" "hello \"world\"\n2" EX 60
+            -- another comment
+            HSET 'user:2' name 'Alice Bob'
+        "#;
+        let cmds = parse_redis_cli_commands(script).expect("valid cli script");
+        assert_eq!(cmds.len(), 3);
+        assert_eq!(cmds[0], vec![json!("GET"), json!("user:1")]);
+        assert_eq!(
+            cmds[1],
+            vec![
+                json!("SET"),
+                json!("greeting:key"),
+                json!("hello \"world\"\n2"),
+                json!("EX"),
+                json!("60"),
+            ]
+        );
+        assert_eq!(
+            cmds[2],
+            vec![json!("HSET"), json!("user:2"), json!("name"), json!("Alice Bob")]
+        );
+        assert!(parse_redis_cli_commands("SET a \"unterminated").is_err());
     }
 }

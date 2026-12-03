@@ -354,6 +354,11 @@ pub struct RedisBrowserState {
     pub keys_elapsed_ms: f64,
     pub keys_error: Option<String>,
     pub keys_req_id: u64,
+    pub scan_pattern: String,
+    pub scan_limit: usize,
+    pub has_more_keys: bool,
+    pub renaming_key: bool,
+    pub rename_input: Option<gpui::Entity<gpui_component::input::InputState>>,
     pub tree_mode: bool,
     pub collapsed_prefixes: std::collections::HashSet<String>,
     pub type_filter: Option<String>,
@@ -507,6 +512,7 @@ pub enum ActiveModal {
     SchemaDiff,
     GlobalSearch,
     CreateDatabase,
+    CreateMongoCollection,
     DatabaseDump,
 }
 

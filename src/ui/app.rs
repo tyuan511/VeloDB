@@ -571,7 +571,12 @@ impl VeloDbApp {
                     cx.notify();
                 }
                 InputEvent::PressEnter { .. } => {
-                    this.open_first_filtered_object(window, cx);
+                    if matches!(this.active_driver(), DbDriver::Redis | DbDriver::Valkey) {
+                        let q = input.read(cx).value().to_string();
+                        this.apply_redis_scan_pattern(&q, cx);
+                    } else {
+                        this.open_first_filtered_object(window, cx);
+                    }
                 }
                 _ => {}
             },
@@ -596,13 +601,18 @@ impl VeloDbApp {
             window,
             |this, _, ev: &InputEvent, window, cx| match ev {
                 InputEvent::Change => {
-                    if matches!(this.data.active_modal, ActiveModal::CreateDatabase) {
+                    if matches!(
+                        this.data.active_modal,
+                        ActiveModal::CreateDatabase | ActiveModal::CreateMongoCollection
+                    ) {
                         cx.notify();
                     }
                 }
                 InputEvent::PressEnter { .. } => {
                     if matches!(this.data.active_modal, ActiveModal::CreateDatabase) {
                         this.confirm_create_database(window, cx);
+                    } else if matches!(this.data.active_modal, ActiveModal::CreateMongoCollection) {
+                        this.confirm_create_mongo_collection(window, cx);
                     }
                 }
                 _ => {}
@@ -1023,6 +1033,11 @@ impl VeloDbApp {
             || self
                 .redis_browser
                 .ttl_input
+                .as_ref()
+                .is_some_and(|inp| inp.focus_handle(cx).is_focused(window))
+            || self
+                .redis_browser
+                .rename_input
                 .as_ref()
                 .is_some_and(|inp| inp.focus_handle(cx).is_focused(window))
             || self.redis_key_state.as_ref().is_some_and(|st| {

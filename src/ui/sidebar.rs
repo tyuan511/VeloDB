@@ -776,7 +776,14 @@ impl VeloDbApp {
                                     })
                             })
                             .when(
-                                (self.active_driver().supports_ddl() && has_selected_db)
+                                ((self.active_driver().supports_ddl()
+                                    || self.active_driver() == crate::adapter::DbDriver::Mongodb)
+                                    && has_selected_db
+                                    && !self
+                                        .data
+                                        .active_conn
+                                        .as_ref()
+                                        .is_some_and(|c| c.read_only))
                                     || (matches!(
                                         self.active_driver(),
                                         crate::adapter::DbDriver::Redis
@@ -793,6 +800,8 @@ impl VeloDbApp {
                                         crate::adapter::DbDriver::Redis
                                             | crate::adapter::DbDriver::Valkey
                                     );
+                                    let is_mongo = self.active_driver()
+                                        == crate::adapter::DbDriver::Mongodb;
                                     d.child(
                                         div()
                                             .id("create-table-btn")
@@ -813,6 +822,8 @@ impl VeloDbApp {
                                                 build_sidebar_tooltip(
                                                     if is_rd {
                                                         "新增 Redis 键".to_string()
+                                                    } else if is_mongo {
+                                                        "新建 MongoDB 集合".to_string()
                                                     } else {
                                                         "新建数据表".to_string()
                                                     },
@@ -824,6 +835,10 @@ impl VeloDbApp {
                                             .on_click(cx.listener(move |this, _, window, cx| {
                                                 if is_rd {
                                                     this.open_redis_new_key_modal(window, cx);
+                                                } else if is_mongo {
+                                                    this.open_create_mongo_collection_modal(
+                                                        window, cx,
+                                                    );
                                                 } else {
                                                     this.open_create_table_modal(window, cx);
                                                 }
@@ -2319,6 +2334,25 @@ impl VeloDbApp {
                     ))
                 })
             })
+            .when(
+                is_table && self.active_driver() == crate::adapter::DbDriver::Mongodb,
+                |d| {
+                    let n_drop_coll = name.clone();
+                    d.child(div().h(px(1.0)).bg(t.border).my(px(4.0)))
+                        .child(menu_item(
+                            "sb-ctx-mongo-drop-coll",
+                            "trash",
+                            t.red,
+                            "删除集合 (drop)",
+                            true,
+                            read_only,
+                            Box::new(cx.listener(move |this, _, _, cx| {
+                                this.data.sidebar_ctx_menu.open = false;
+                                this.drop_mongo_collection(n_drop_coll.clone(), cx);
+                            })),
+                        ))
+                },
+            )
             .when(is_table && self.active_driver().supports_grid_edit(), |d| {
                 d.child(div().h(px(1.0)).bg(t.border).my(px(4.0)))
                     .child(menu_item(

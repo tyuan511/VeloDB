@@ -3903,6 +3903,25 @@ impl VeloDbApp {
                             })),
                         ))
                         .child(item(
+                            "ctx-mongo-clone",
+                            "克隆 MongoDB 文档".to_string(),
+                            false,
+                            Box::new(cx.listener(move |this, _, window, cx| {
+                                this.data.ctx_menu.open = false;
+                                if let Some((coll, doc_id)) = this
+                                    .active_tab()
+                                    .and_then(|t| t.table_state.as_ref())
+                                    .and_then(|ts| {
+                                        let id_idx = ts.columns.iter().position(|c| c.name == "_id")?;
+                                        let id = ts.rows.get(row_idx)?.get(id_idx)?.clone()?;
+                                        Some((ts.table.clone(), id))
+                                    })
+                                {
+                                    this.duplicate_mongo_doc(coll, doc_id, window, cx);
+                                }
+                            })),
+                        ))
+                        .child(item(
                             "ctx-mongo-del",
                             "删除 MongoDB 文档".to_string(),
                             true,

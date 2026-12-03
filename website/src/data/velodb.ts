@@ -1,64 +1,104 @@
-export const VELODB_VERSION = "v0.5.1";
-export const VELODB_RELEASE_DATE = "2026-12-03";
-export const GITHUB_REPO_URL = "https://github.com/tyuan511/VeloDB";
+export const GITHUB_REPO = "tyuan511/VeloDB";
+export const GITHUB_REPO_URL = `https://github.com/${GITHUB_REPO}`;
 export const GITHUB_RELEASES_LATEST_URL = `${GITHUB_REPO_URL}/releases/latest`;
-export const GITHUB_RELEASE_TAG_URL = `${GITHUB_REPO_URL}/releases/tag/${VELODB_VERSION}`;
+export const GITHUB_RELEASES_URL = `${GITHUB_REPO_URL}/releases`;
 
-export type PlatformId = "macos-arm64" | "macos-x86_64" | "windows-x86_64" | "linux-x86_64";
+export const FALLBACK_VERSION = "0.5.1";
+export const FALLBACK_TAG = `v${FALLBACK_VERSION}`;
+export const VELODB_VERSION = FALLBACK_TAG;
+export const VELODB_RELEASE_DATE = "2026-12-03";
+export const GITHUB_RELEASE_TAG_URL = `${GITHUB_REPO_URL}/releases/tag/${FALLBACK_TAG}`;
 
-export interface DownloadPackage {
+export type PlatformId =
+  | "macos-arm64"
+  | "macos-x86_64"
+  | "windows-x86_64"
+  | "linux-x86_64";
+
+export interface ReleaseAsset {
   id: PlatformId;
   osLabel: string;
   archLabel: string;
   badge: string;
   filename: string;
+  sizeLabel: string;
   url: string;
+  sha256: string | null;
+  buttonLabel: string;
   installNote: string;
   updateNote: string;
 }
 
-export const DOWNLOAD_PACKAGES: DownloadPackage[] = [
-  {
-    id: "macos-arm64",
-    osLabel: "macOS",
-    archLabel: "Apple Silicon (M1 – M4)",
-    badge: "ARM64 · .dmg",
-    filename: `VeloDB-${VELODB_VERSION}-macos-arm64.dmg`,
-    url: `${GITHUB_REPO_URL}/releases/download/${VELODB_VERSION}/VeloDB-${VELODB_VERSION}-macos-arm64.dmg`,
-    installNote: "打开磁盘映像后，将 VeloDB 拖入「应用程序」文件夹即可使用。",
-    updateNote: "支持应用内自动检测并重启更新",
-  },
-  {
-    id: "macos-x86_64",
-    osLabel: "macOS",
-    archLabel: "Intel 处理器",
-    badge: "x86_64 · .dmg",
-    filename: `VeloDB-${VELODB_VERSION}-macos-x86_64.dmg`,
-    url: `${GITHUB_REPO_URL}/releases/download/${VELODB_VERSION}/VeloDB-${VELODB_VERSION}-macos-x86_64.dmg`,
-    installNote: "打开磁盘映像后，将 VeloDB 拖入「应用程序」文件夹即可使用。",
-    updateNote: "支持应用内自动检测并重启更新",
-  },
-  {
-    id: "windows-x86_64",
-    osLabel: "Windows",
-    archLabel: "Windows 10 / 11 (64 位)",
-    badge: "x86_64 · .zip",
-    filename: `VeloDB-${VELODB_VERSION}-windows-x86_64.zip`,
-    url: `${GITHUB_REPO_URL}/releases/download/${VELODB_VERSION}/VeloDB-${VELODB_VERSION}-windows-x86_64.zip`,
-    installNote: "解压压缩包后直接运行 velodb.exe，内含独立 velodb-mcp.exe。",
-    updateNote: "发现新版时自动引导前往发布页下载",
-  },
-  {
-    id: "linux-x86_64",
-    osLabel: "Linux",
-    archLabel: "Wayland / X11 (64 位)",
-    badge: "x86_64 · .tar.gz",
-    filename: `VeloDB-${VELODB_VERSION}-linux-x86_64.tar.gz`,
-    url: `${GITHUB_REPO_URL}/releases/download/${VELODB_VERSION}/VeloDB-${VELODB_VERSION}-linux-x86_64.tar.gz`,
-    installNote: "解压归档文件后直接执行其中的 velodb 二进制文件。",
-    updateNote: "发现新版时自动引导前往发布页下载",
-  },
-];
+export interface LatestReleaseData {
+  version: string;
+  tag: string;
+  releaseUrl: string;
+  publishedAt: string | null;
+  assets: ReleaseAsset[];
+  source: "github" | "fallback";
+}
+
+export const FALLBACK_RELEASE: LatestReleaseData = {
+  version: FALLBACK_VERSION,
+  tag: FALLBACK_TAG,
+  releaseUrl: `${GITHUB_REPO_URL}/releases/tag/${FALLBACK_TAG}`,
+  publishedAt: "2026-12-03T07:06:57Z",
+  source: "fallback",
+  assets: [
+    {
+      id: "macos-arm64",
+      osLabel: "macOS",
+      archLabel: "Apple Silicon (M1 – M4)",
+      badge: "ARM64 · .dmg",
+      filename: `VeloDB-${FALLBACK_TAG}-macos-arm64.dmg`,
+      sizeLabel: "14.03 MiB",
+      url: `${GITHUB_REPO_URL}/releases/download/${FALLBACK_TAG}/VeloDB-${FALLBACK_TAG}-macos-arm64.dmg`,
+      sha256: "ac7f662631601efdc60de6aca8a65807c6b22613eb4f4406d5f2eac546154d83",
+      buttonLabel: "下载 macOS (Apple Silicon)",
+      installNote: "打开磁盘映像后，将 VeloDB 拖入「应用程序」文件夹即可使用。",
+      updateNote: "支持应用内自动检测并重启更新",
+    },
+    {
+      id: "macos-x86_64",
+      osLabel: "macOS",
+      archLabel: "Intel 处理器",
+      badge: "x86_64 · .dmg",
+      filename: `VeloDB-${FALLBACK_TAG}-macos-x86_64.dmg`,
+      sizeLabel: "15.20 MiB",
+      url: `${GITHUB_REPO_URL}/releases/download/${FALLBACK_TAG}/VeloDB-${FALLBACK_TAG}-macos-x86_64.dmg`,
+      sha256: "35e4962919d12f5a9de25abf987c4a90c559065361a268cb1ae98b8f141dd345",
+      buttonLabel: "下载 macOS (Intel)",
+      installNote: "打开磁盘映像后，将 VeloDB 拖入「应用程序」文件夹即可使用。",
+      updateNote: "支持应用内自动检测并重启更新",
+    },
+    {
+      id: "windows-x86_64",
+      osLabel: "Windows",
+      archLabel: "Windows 10 / 11 (64 位)",
+      badge: "x86_64 · .zip",
+      filename: `VeloDB-${FALLBACK_TAG}-windows-x86_64.zip`,
+      sizeLabel: "18.70 MiB",
+      url: `${GITHUB_REPO_URL}/releases/download/${FALLBACK_TAG}/VeloDB-${FALLBACK_TAG}-windows-x86_64.zip`,
+      sha256: "ab575dbd7fd61d03f4a13136850697efb2d457d284f2fb70d734a5b93c42256d",
+      buttonLabel: "下载 Windows (x64)",
+      installNote: "解压压缩包后直接运行 velodb.exe，内含独立 velodb-mcp.exe。",
+      updateNote: "发现新版时自动引导前往发布页下载",
+    },
+    {
+      id: "linux-x86_64",
+      osLabel: "Linux",
+      archLabel: "Wayland / X11 (64 位)",
+      badge: "x86_64 · .tar.gz",
+      filename: `VeloDB-${FALLBACK_TAG}-linux-x86_64.tar.gz`,
+      sizeLabel: "20.80 MiB",
+      url: `${GITHUB_REPO_URL}/releases/download/${FALLBACK_TAG}/VeloDB-${FALLBACK_TAG}-linux-x86_64.tar.gz`,
+      sha256: "f98639f8bffb5d5baa11071029c9a866bf172e118f44253d148b066484c63e08",
+      buttonLabel: "下载 Linux (x64)",
+      installNote: "解压归档文件后直接执行其中的 velodb 二进制文件。",
+      updateNote: "发现新版时自动引导前往发布页下载",
+    },
+  ],
+};
 
 export interface ShowcaseTab {
   id: string;

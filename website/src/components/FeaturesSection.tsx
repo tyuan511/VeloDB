@@ -155,7 +155,8 @@ export function FeaturesSection() {
                     alt={app.name}
                     width={36}
                     height={36}
-                    className="h-auto max-h-9 w-auto max-w-9 rounded-lg object-contain"
+                    style={{ width: "auto", height: "auto" }}
+                    className="max-h-9 max-w-9 rounded-lg object-contain"
                   />
                 </div>
                 <div className="mt-2.5 text-xs font-semibold text-slate-900 dark:text-white">

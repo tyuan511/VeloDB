@@ -1,6 +1,6 @@
 import Image from "next/image";
 import { Download, ArrowUpRight } from "lucide-react";
-import { GITHUB_REPO_URL, VELODB_VERSION } from "@/data/velodb";
+import { GITHUB_REPO_URL } from "@/data/velodb";
 import { ThemeToggle } from "@/components/ThemeToggle";
 
 const NAV_LINKS = [
@@ -10,7 +10,7 @@ const NAV_LINKS = [
   { href: "#download", label: "下载安装包" },
 ];
 
-export function Navbar() {
+export function Navbar({ tag }: { tag: string }) {
   return (
     <header className="sticky top-0 z-50 border-b border-slate-900/[0.07] bg-white/80 backdrop-blur-xl dark:border-white/[0.08] dark:bg-[#0b0f17]/80">
       <div className="mx-auto flex h-16 max-w-6xl items-center justify-between px-4 sm:px-6 lg:px-8">
@@ -26,7 +26,7 @@ export function Navbar() {
             VeloDB
           </span>
           <span className="rounded-full border border-emerald-600/20 bg-emerald-50 px-2 py-0.5 font-mono text-[11px] font-medium text-emerald-700 dark:border-emerald-400/25 dark:bg-emerald-500/15 dark:text-emerald-300">
-            {VELODB_VERSION}
+            {tag}
           </span>
         </a>
 

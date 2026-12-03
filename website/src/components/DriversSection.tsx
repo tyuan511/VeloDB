@@ -81,7 +81,8 @@ export function DriversSection() {
                         alt={driver.name}
                         width={28}
                         height={28}
-                        className="h-auto max-h-7 w-auto max-w-7 object-contain"
+                        style={{ width: "auto", height: "auto" }}
+                        className="max-h-7 max-w-7 object-contain"
                       />
                     </div>
                     <div>

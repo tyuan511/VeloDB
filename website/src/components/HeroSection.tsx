@@ -1,6 +1,6 @@
 "use client";
 
-import { useState, useSyncExternalStore } from "react";
+import { useState } from "react";
 import Image from "next/image";
 import {
   Download,
@@ -11,38 +11,28 @@ import {
   ArrowRight,
 } from "lucide-react";
 import {
-  DOWNLOAD_PACKAGES,
-  GITHUB_RELEASES_LATEST_URL,
-  GITHUB_RELEASE_TAG_URL,
   SHOWCASE_TABS,
-  VELODB_RELEASE_DATE,
-  VELODB_VERSION,
-  type DownloadPackage,
+  type LatestReleaseData,
 } from "@/data/velodb";
+import { useDetectedPlatform } from "@/components/useDetectedPlatform";
+import { useDownloadRoute } from "@/components/DownloadRouteContext";
 
-const emptySubscribe = () => () => {};
-
-function getClientPackageId(): DownloadPackage["id"] {
-  const ua = navigator.userAgent.toLowerCase();
-  if (ua.includes("win")) return "windows-x86_64";
-  if (ua.includes("linux") && !ua.includes("android")) return "linux-x86_64";
-  return "macos-arm64";
+function formatPublishDate(publishedAt: string | null): string | null {
+  if (!publishedAt) return null;
+  const date = new Date(publishedAt);
+  if (Number.isNaN(date.getTime())) return null;
+  return date.toISOString().slice(0, 10);
 }
 
-function getServerPackageId(): DownloadPackage["id"] {
-  return "macos-arm64";
-}
-
-export function HeroSection() {
+export function HeroSection({ release }: { release: LatestReleaseData }) {
   const [activeTabId, setActiveTabId] = useState<string>(SHOWCASE_TABS[0].id);
-  const preferredPkgId = useSyncExternalStore(
-    emptySubscribe,
-    getClientPackageId,
-    getServerPackageId
-  );
+  const detectedPlatform = useDetectedPlatform();
+  const { resolveUrl } = useDownloadRoute();
+
   const preferredPkg =
-    DOWNLOAD_PACKAGES.find((p) => p.id === preferredPkgId) ??
-    DOWNLOAD_PACKAGES[0];
+    release.assets.find((p) => p.id === detectedPlatform) ?? release.assets[0];
+  const primaryHref = resolveUrl(preferredPkg.url);
+  const publishDate = formatPublishDate(release.publishedAt);
 
   const activeTab =
     SHOWCASE_TABS.find((t) => t.id === activeTabId) ?? SHOWCASE_TABS[0];
@@ -55,14 +45,14 @@ export function HeroSection() {
       <div className="relative mx-auto max-w-6xl px-4 pt-14 pb-20 sm:px-6 sm:pt-20 sm:pb-24 lg:px-8">
         <div className="mx-auto max-w-3xl text-center">
           <a
-            href={GITHUB_RELEASE_TAG_URL}
+            href={release.releaseUrl}
             target="_blank"
             rel="noopener noreferrer"
             className="inline-flex items-center gap-2 rounded-full border border-slate-900/10 bg-white/90 px-3.5 py-1 text-xs font-medium text-slate-600 shadow-xs transition hover:border-emerald-600/30 hover:text-slate-900 dark:border-white/12 dark:bg-white/[0.05] dark:text-slate-300 dark:hover:border-emerald-400/40 dark:hover:text-white"
           >
             <span className="inline-flex h-2 w-2 rounded-full bg-emerald-500" />
             <span>
-              {VELODB_VERSION} 已发布（{VELODB_RELEASE_DATE}）· ER 关系图自由缩放 &amp; 跨库 Schema Diff
+              {release.tag} 已发布{publishDate ? `（${publishDate}）` : ""} · ER 关系图自由缩放 &amp; 跨库 Schema Diff
             </span>
             <ArrowRight className="h-3 w-3 text-slate-400" />
           </a>
@@ -82,29 +72,32 @@ export function HeroSection() {
             <strong className="font-semibold text-slate-800 dark:text-white">MCP Server</strong> 让 AI 助手安全复用数据库连接。
           </p>
 
-          <div className="mt-8 flex flex-col items-center justify-center gap-3 sm:flex-row">
+          <div className="mt-8 flex flex-col items-center justify-center gap-3 sm:flex-row sm:flex-wrap">
             <a
-              href={preferredPkg.url}
-              className="inline-flex w-full items-center justify-center gap-2 rounded-xl bg-[#177b5c] px-6 py-3 text-sm font-medium text-white shadow-md shadow-emerald-900/10 transition hover:bg-[#13684d] dark:bg-emerald-600 dark:shadow-emerald-950/40 dark:hover:bg-emerald-500 sm:w-auto"
+              href={primaryHref}
+              className="inline-flex w-full shrink-0 items-center justify-center gap-2 whitespace-nowrap rounded-xl bg-[#177b5c] px-5 py-3 text-sm font-medium text-white shadow-md shadow-emerald-900/10 transition hover:bg-[#13684d] dark:bg-emerald-600 dark:shadow-emerald-950/40 dark:hover:bg-emerald-500 sm:w-auto"
             >
-              <Download className="h-4 w-4" />
-              <span>
-                下载 {preferredPkg.osLabel} 版（{preferredPkg.badge}）
-              </span>
+              <Download className="h-4 w-4 shrink-0" />
+              <span>{preferredPkg.buttonLabel}</span>
+              {preferredPkg.sizeLabel && (
+                <span className="rounded-md bg-white/20 px-2 py-0.5 font-mono text-[11px] font-medium text-white">
+                  {release.tag} · {preferredPkg.sizeLabel}
+                </span>
+              )}
             </a>
 
             <a
               href="#download"
-              className="inline-flex w-full items-center justify-center gap-2 rounded-xl border border-slate-900/12 bg-white px-5 py-3 text-sm font-medium text-slate-700 transition hover:border-slate-900/20 hover:bg-slate-50 hover:text-slate-950 dark:border-white/12 dark:bg-white/[0.04] dark:text-slate-200 dark:hover:border-white/25 dark:hover:bg-white/[0.08] dark:hover:text-white sm:w-auto"
+              className="inline-flex w-full shrink-0 items-center justify-center gap-2 whitespace-nowrap rounded-xl border border-slate-900/12 bg-white px-5 py-3 text-sm font-medium text-slate-700 transition hover:border-slate-900/20 hover:bg-slate-50 hover:text-slate-950 dark:border-white/12 dark:bg-white/[0.04] dark:text-slate-200 dark:hover:border-white/25 dark:hover:bg-white/[0.08] dark:hover:text-white sm:w-auto"
             >
-              <span>macOS / Windows / Linux 全部安装包</span>
+              <span>全部平台安装包</span>
             </a>
 
             <a
-              href={GITHUB_RELEASES_LATEST_URL}
+              href={release.releaseUrl}
               target="_blank"
               rel="noopener noreferrer"
-              className="inline-flex items-center gap-1.5 px-3 py-2 text-sm font-medium text-slate-500 transition hover:text-slate-900 dark:text-slate-400 dark:hover:text-white"
+              className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap px-3 py-2 text-sm font-medium text-slate-500 transition hover:text-slate-900 dark:text-slate-400 dark:hover:text-white"
             >
               <span>Releases</span>
               <ArrowRight className="h-3.5 w-3.5" />

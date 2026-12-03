@@ -2,10 +2,9 @@ import Image from "next/image";
 import {
   GITHUB_RELEASES_LATEST_URL,
   GITHUB_REPO_URL,
-  VELODB_VERSION,
 } from "@/data/velodb";
 
-export function Footer() {
+export function Footer({ tag }: { tag: string }) {
   return (
     <footer className="bg-white py-10 dark:bg-[#0b0f17]">
       <div className="mx-auto flex max-w-6xl flex-col items-start justify-between gap-6 px-4 sm:flex-row sm:items-center sm:px-6 lg:px-8">
@@ -19,7 +18,7 @@ export function Footer() {
           />
           <div>
             <div className="text-sm font-semibold text-slate-900 dark:text-white">
-              VeloDB {VELODB_VERSION}
+              VeloDB {tag}
             </div>
             <div className="text-xs text-slate-500 dark:text-slate-400">
               Rust + GPUI 原生跨平台数据库工作台 · macOS / Windows / Linux

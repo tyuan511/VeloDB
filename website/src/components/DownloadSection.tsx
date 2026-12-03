@@ -12,14 +12,14 @@ import {
   Server,
 } from "lucide-react";
 import {
-  DOWNLOAD_PACKAGES,
-  GITHUB_RELEASES_LATEST_URL,
+  GITHUB_RELEASES_URL,
   GITHUB_REPO_URL,
   RELEASE_HIGHLIGHTS,
-  VELODB_RELEASE_DATE,
-  VELODB_VERSION,
+  type LatestReleaseData,
   type PlatformId,
 } from "@/data/velodb";
+import { useDetectedPlatform } from "@/components/useDetectedPlatform";
+import { useDownloadRoute } from "@/components/DownloadRouteContext";
 
 const PLATFORM_ICONS: Record<PlatformId, typeof Apple> = {
   "macos-arm64": Apple,
@@ -35,14 +35,26 @@ cargo run --locked --bin velodb`;
 const LINUX_DEPS_COMMAND = `sudo apt install libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev \\
   wayland-protocols libfontconfig1-dev libfreetype6-dev libssl-dev pkg-config`;
 
-export function DownloadSection() {
-  const [copiedSource, setCopiedSource] = useState(false);
+function formatPublishDate(publishedAt: string | null): string | null {
+  if (!publishedAt) return null;
+  const date = new Date(publishedAt);
+  if (Number.isNaN(date.getTime())) return null;
+  return date.toISOString().slice(0, 10);
+}
 
-  async function copyCommand(text: string) {
+export function DownloadSection({ release }: { release: LatestReleaseData }) {
+  const detectedPlatform = useDetectedPlatform();
+  const { resolveUrl } = useDownloadRoute();
+  const [copiedKey, setCopiedKey] = useState<string | null>(null);
+  const publishDate = formatPublishDate(release.publishedAt);
+
+  async function copyText(key: string, text: string) {
     try {
       await navigator.clipboard.writeText(text);
-      setCopiedSource(true);
-      setTimeout(() => setCopiedSource(false), 1800);
+      setCopiedKey(key);
+      setTimeout(() => {
+        setCopiedKey((prev) => (prev === key ? null : prev));
+      }, 1800);
     } catch {
       // Clipboard API unavailable
     }
@@ -57,22 +69,27 @@ export function DownloadSection() {
         <div className="flex flex-col justify-between gap-4 md:flex-row md:items-end">
           <div className="max-w-2xl">
             <span className="font-mono text-xs font-semibold uppercase tracking-wider text-[#177b5c] dark:text-emerald-400">
-              Download VeloDB {VELODB_VERSION}
+              Download VeloDB · {release.tag}
             </span>
             <h2 className="mt-2 text-3xl font-semibold tracking-tight text-slate-950 dark:text-white sm:text-4xl">
               获取最新版本，全平台原生运行
             </h2>
             <p className="mt-3 text-base text-slate-600 dark:text-slate-300">
-              当前最新版本{" "}
-              <span className="font-mono font-semibold text-slate-900 dark:text-white">
-                {VELODB_VERSION}
-              </span>
-              （发布于 {VELODB_RELEASE_DATE}），所有安装包均由 GitHub Actions 自动构建并发布至 GitHub Releases。
+              全平台安装包自动同步自{" "}
+              <a
+                href={release.releaseUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="font-mono font-semibold text-slate-900 underline decoration-emerald-600/35 underline-offset-4 hover:text-[#177b5c] dark:text-white dark:decoration-emerald-400/40 dark:hover:text-emerald-300"
+              >
+                GitHub Releases ({release.tag})
+              </a>
+              {publishDate ? `（发布于 ${publishDate}）` : ""}，支持直接下载或核验 SHA-256 摘要。
             </p>
           </div>
 
           <a
-            href={GITHUB_RELEASES_LATEST_URL}
+            href={GITHUB_RELEASES_URL}
             target="_blank"
             rel="noopener noreferrer"
             className="inline-flex shrink-0 items-center gap-1.5 rounded-xl border border-slate-900/12 bg-white px-4 py-2.5 text-sm font-medium text-slate-700 shadow-2xs transition hover:border-slate-900/25 hover:text-slate-950 dark:border-white/12 dark:bg-white/[0.05] dark:text-slate-200 dark:hover:border-white/25 dark:hover:bg-white/10 dark:hover:text-white"
@@ -84,26 +101,37 @@ export function DownloadSection() {
 
         {/* 4 Platform Download Cards */}
         <div className="mt-10 grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
-          {DOWNLOAD_PACKAGES.map((pkg) => {
+          {release.assets.map((pkg) => {
             const Icon = PLATFORM_ICONS[pkg.id];
-            const isPrimary = pkg.id === "macos-arm64";
+            const isRecommended =
+              detectedPlatform === pkg.id ||
+              (detectedPlatform === null && pkg.id === "macos-arm64");
+            const isShaCopied = copiedKey === pkg.id;
+
             return (
               <div
                 key={pkg.id}
                 className={`shadow-card flex flex-col justify-between rounded-2xl border p-6 transition ${
-                  isPrimary
-                    ? "border-emerald-600/30 bg-white ring-1 ring-emerald-600/10 dark:border-emerald-400/40 dark:bg-[#151c2c] dark:ring-emerald-400/20"
+                  isRecommended
+                    ? "border-emerald-600/35 bg-white ring-1 ring-emerald-600/15 dark:border-emerald-400/45 dark:bg-[#151c2c] dark:ring-emerald-400/25"
                     : "border-slate-900/[0.08] bg-white dark:border-white/[0.08] dark:bg-[#151c2c]"
                 }`}
               >
                 <div>
-                  <div className="flex items-center justify-between">
+                  <div className="flex items-center justify-between gap-2">
                     <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-slate-100 text-slate-800 dark:bg-white/[0.08] dark:text-slate-100">
                       <Icon className="h-5 w-5" />
                     </div>
-                    <span className="rounded-md bg-slate-100 px-2 py-0.5 font-mono text-[11px] font-medium text-slate-700 dark:bg-white/[0.08] dark:text-slate-300">
-                      {pkg.badge}
-                    </span>
+                    <div className="flex flex-col items-end gap-1">
+                      <span className="rounded-md bg-slate-100 px-2 py-0.5 font-mono text-[11px] font-medium text-slate-700 dark:bg-white/[0.08] dark:text-slate-300">
+                        {pkg.badge}
+                      </span>
+                      {detectedPlatform === pkg.id && (
+                        <span className="rounded-full bg-emerald-50 px-2 py-0.5 text-[10px] font-medium text-emerald-700 dark:bg-emerald-500/15 dark:text-emerald-300">
+                          当前设备推荐
+                        </span>
+                      )}
+                    </div>
                   </div>
 
                   <h3 className="mt-4 text-lg font-semibold text-slate-950 dark:text-white">
@@ -111,6 +139,7 @@ export function DownloadSection() {
                   </h3>
                   <p className="text-xs font-medium text-slate-500 dark:text-slate-400">
                     {pkg.archLabel}
+                    {pkg.sizeLabel ? ` · ${pkg.sizeLabel}` : ""}
                   </p>
 
                   <p className="mt-3 text-xs leading-relaxed text-slate-600 dark:text-slate-300">
@@ -118,11 +147,11 @@ export function DownloadSection() {
                   </p>
                 </div>
 
-                <div className="mt-6">
+                <div className="mt-6 space-y-2.5">
                   <a
-                    href={pkg.url}
+                    href={resolveUrl(pkg.url)}
                     className={`flex w-full items-center justify-center gap-2 rounded-xl px-4 py-2.5 text-sm font-medium transition ${
-                      isPrimary
+                      isRecommended
                         ? "bg-[#177b5c] text-white shadow-sm hover:bg-[#13684d] dark:bg-emerald-600 dark:hover:bg-emerald-500"
                         : "border border-slate-900/12 bg-slate-900 text-white hover:bg-slate-800 dark:border-white/15 dark:bg-white dark:text-slate-950 dark:hover:bg-slate-200"
                     }`}
@@ -130,13 +159,49 @@ export function DownloadSection() {
                     <Download className="h-4 w-4" />
                     <span>下载安装包</span>
                   </a>
+
                   <div
-                    className="mt-2.5 truncate font-mono text-[11px] text-slate-400"
+                    className="truncate font-mono text-[11px] text-slate-500 dark:text-slate-400"
                     title={pkg.filename}
                   >
                     {pkg.filename}
                   </div>
-                  <div className="mt-1 text-[11px] text-emerald-700 dark:text-emerald-400">
+
+                  {pkg.sha256 && (
+                    <div className="flex items-center justify-between gap-1.5 rounded-lg border border-slate-900/[0.07] bg-slate-50 px-2.5 py-1.5 dark:border-white/[0.08] dark:bg-black/25">
+                      <div className="flex min-w-0 items-center gap-1.5">
+                        <span className="shrink-0 font-mono text-[10px] uppercase tracking-wider text-slate-400">
+                          SHA256
+                        </span>
+                        <code
+                          className="truncate font-mono text-[10px] text-slate-600 dark:text-slate-300"
+                          title={pkg.sha256}
+                        >
+                          {pkg.sha256}
+                        </code>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => copyText(pkg.id, pkg.sha256!)}
+                        aria-label={`复制 ${pkg.filename} 的 SHA-256`}
+                        className="inline-flex shrink-0 items-center gap-1 rounded border border-slate-900/10 bg-white px-1.5 py-0.5 text-[10px] font-medium text-slate-600 transition hover:bg-slate-100 hover:text-slate-900 dark:border-white/12 dark:bg-white/[0.06] dark:text-slate-300 dark:hover:bg-white/12 dark:hover:text-white"
+                      >
+                        {isShaCopied ? (
+                          <>
+                            <Check className="h-2.5 w-2.5 text-emerald-600 dark:text-emerald-400" />
+                            <span>已复制</span>
+                          </>
+                        ) : (
+                          <>
+                            <Copy className="h-2.5 w-2.5" />
+                            <span>复制</span>
+                          </>
+                        )}
+                      </button>
+                    </div>
+                  )}
+
+                  <div className="text-[11px] text-emerald-700 dark:text-emerald-400">
                     {pkg.updateNote}
                   </div>
                 </div>
@@ -157,10 +222,10 @@ export function DownloadSection() {
               </div>
               <button
                 type="button"
-                onClick={() => copyCommand(SOURCE_COMMAND)}
+                onClick={() => copyText("source", SOURCE_COMMAND)}
                 className="inline-flex items-center gap-1 rounded-lg border border-slate-900/10 bg-slate-50 px-2.5 py-1 text-xs font-medium text-slate-600 transition hover:bg-slate-100 hover:text-slate-900 dark:border-white/10 dark:bg-white/[0.06] dark:text-slate-300 dark:hover:bg-white/10 dark:hover:text-white"
               >
-                {copiedSource ? (
+                {copiedKey === "source" ? (
                   <>
                     <Check className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400" />
                     <span>已复制</span>
@@ -198,7 +263,7 @@ export function DownloadSection() {
                 近期版本更新日志
               </h3>
               <a
-                href={GITHUB_RELEASES_LATEST_URL}
+                href={GITHUB_RELEASES_URL}
                 target="_blank"
                 rel="noopener noreferrer"
                 className="text-xs font-medium text-[#177b5c] hover:underline dark:text-emerald-400"

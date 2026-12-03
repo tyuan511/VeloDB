@@ -604,6 +604,11 @@ pub struct TableTabState {
     pub deleted_rows: HashSet<usize>,
     pub editing_cell: Option<(usize, usize)>,
     pub col_widths: HashMap<String, f32>,
+    pub grid_search_open: bool,
+    pub grid_search_query: String,
+    pub grid_search_filter_rows: bool,
+    pub grid_search_match_idx: usize,
+    pub page_jump_open: bool,
     pub vertical_scroll: gpui::UniformListScrollHandle,
     pub horizontal_scroll: gpui::ScrollHandle,
 }
@@ -779,6 +784,15 @@ pub struct ContextMenuState {
     pub is_sql: bool,
 }
 
+#[derive(Clone, Debug, Default)]
+pub struct HeaderContextMenu {
+    pub open: bool,
+    pub x: f32,
+    pub y: f32,
+    pub col_idx: usize,
+    pub col_name: String,
+}
+
 #[derive(Clone, Debug)]
 pub struct SidebarContextMenu {
     pub open: bool,
@@ -873,6 +887,7 @@ pub struct AppData {
     pub import_state: ImportModalState,
     pub new_conn: NewConnForm,
     pub ctx_menu: ContextMenuState,
+    pub header_ctx_menu: HeaderContextMenu,
     pub sidebar_ctx_menu: SidebarContextMenu,
     pub tab_ctx_menu: TabContextMenu,
     pub toast: Option<String>,

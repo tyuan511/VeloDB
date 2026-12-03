@@ -73,6 +73,8 @@ pub(super) fn summarize_column(
     let mut non_null = 0usize;
     let mut numeric_count = 0usize;
     let mut sum = 0.0_f64;
+    let mut min_val = f64::INFINITY;
+    let mut max_val = f64::NEG_INFINITY;
     let mut distinct = std::collections::HashSet::new();
     for r in rows {
         if let Some(Some(val)) = r.get(col_idx) {
@@ -82,20 +84,34 @@ pub(super) fn summarize_column(
                 if num.is_finite() {
                     numeric_count += 1;
                     sum += num;
+                    if num < min_val {
+                        min_val = num;
+                    }
+                    if num > max_val {
+                        max_val = num;
+                    }
                 }
             }
         }
     }
+    let null_count = rows.len().saturating_sub(non_null);
+    let null_suffix = if null_count > 0 {
+        format!(" · NULL {null_count}")
+    } else {
+        String::new()
+    };
     if non_null > 0 && numeric_count == non_null {
         let avg = sum / numeric_count as f64;
         Some(format!(
-            "{col_name}: 非空 {non_null} · SUM {} · AVG {}",
+            "{col_name}: 非空 {non_null}{null_suffix} · SUM {} · AVG {} · MIN {} · MAX {}",
             fmt_stat_num(sum),
-            fmt_stat_num(avg)
+            fmt_stat_num(avg),
+            fmt_stat_num(min_val),
+            fmt_stat_num(max_val),
         ))
     } else {
         Some(format!(
-            "{col_name}: 非空 {non_null}/{} · 去重 {}",
+            "{col_name}: 非空 {non_null}/{}{null_suffix} · 去重 {}",
             rows.len(),
             distinct.len()
         ))
@@ -2064,11 +2080,11 @@ mod tests {
         );
         assert_eq!(
             summarize_column("id", &rows, 0).as_deref(),
-            Some("id: 非空 2 · SUM 30 · AVG 15")
+            Some("id: 非空 2 · SUM 30 · AVG 15 · MIN 10 · MAX 20")
         );
         assert_eq!(
             summarize_column("note", &rows, 1).as_deref(),
-            Some("note: 非空 1/2 · 去重 1")
+            Some("note: 非空 1/2 · NULL 1 · 去重 1")
         );
     }
 

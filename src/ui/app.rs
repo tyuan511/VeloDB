@@ -16,10 +16,10 @@ use crate::config::{
     QueryHistoryEntry, SqlDraftTab,
 };
 use crate::ui::state::{
-    ActiveModal, AppData, ContextMenuState, DrawerTab, InspectorViewMode, LauncherGroupFilter,
-    LauncherViewMode, NewConnForm, SettingsCategory, SidebarContextMenu, SqlResultTab, SqlTabState,
-    StructTab, TabContextMenu, TabItem, TabKind, TableDangerAction, TableRead, TableSubview,
-    TableTabState,
+    ActiveModal, AppData, ContextMenuState, DrawerTab, HeaderContextMenu, InspectorViewMode,
+    LauncherGroupFilter, LauncherViewMode, NewConnForm, SettingsCategory, SidebarContextMenu,
+    SqlResultTab, SqlTabState, StructTab, TabContextMenu, TabItem, TabKind, TableDangerAction,
+    TableRead, TableSubview, TableTabState,
 };
 use crate::ui::code_editor::{build_code_editor_state, new_code_editor_state, CodeEditorOptions};
 use crate::ui::icons::hgi;
@@ -220,6 +220,8 @@ pub struct VeloDbApp {
     pub schema_search_input: Entity<InputState>,
     pub columns_search_input: Entity<InputState>,
     pub history_search_input: Entity<InputState>,
+    pub grid_search_input: Entity<InputState>,
+    pub page_jump_input: Entity<InputState>,
 
     // New connection form inputs
     pub driver_search_input: Entity<InputState>,
@@ -303,6 +305,12 @@ impl VeloDbApp {
             InputState::new(window, cx).placeholder("输入片段名称（例如：月活用户统计）")
         });
         let inline_cell_input = cx.new(|cx| InputState::new(window, cx));
+        cx.subscribe_in(&inline_cell_input, window, |this, _, ev: &InputEvent, window, cx| {
+            if matches!(ev, InputEvent::PressEnter { .. }) {
+                this.commit_inline_cell_edit(window, cx);
+            }
+        })
+        .detach();
         let rename_table_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder("输入新的表名...")
         });
@@ -314,6 +322,34 @@ impl VeloDbApp {
             cx.new(|cx| InputState::new(window, cx).placeholder("搜索列名或类型…"));
         let history_search_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("搜索历史 SQL…"));
+        let grid_search_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("在当前结果中查找…"));
+        let page_jump_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("页码"));
+        cx.subscribe_in(&grid_search_input, window, |this, input, ev: &InputEvent, _, cx| {
+            match ev {
+                InputEvent::Change => {
+                    let q = input.read(cx).value().to_string();
+                    if let Some(ts) = this.active_tab_mut().and_then(|t| t.table_state.as_mut()) {
+                        ts.grid_search_query = q;
+                        ts.grid_search_match_idx = 0;
+                    }
+                    cx.notify();
+                }
+                InputEvent::PressEnter { .. } => {
+                    this.jump_grid_search_match(true, cx);
+                }
+                _ => {}
+            }
+        })
+        .detach();
+        cx.subscribe_in(&page_jump_input, window, |this, input, ev: &InputEvent, window, cx| {
+            if matches!(ev, InputEvent::PressEnter { .. }) {
+                let raw = input.read(cx).value().to_string();
+                this.commit_page_jump(&raw, window, cx);
+            }
+        })
+        .detach();
         cx.subscribe_in(&db_search_input, window, |this, input, ev: &InputEvent, _, cx| {
             match ev {
                 InputEvent::Change => cx.notify(),
@@ -715,6 +751,7 @@ impl VeloDbApp {
                 col_idx: 0,
                 is_sql: false,
             },
+            header_ctx_menu: HeaderContextMenu::default(),
             sidebar_ctx_menu: SidebarContextMenu::default(),
             tab_ctx_menu: TabContextMenu::default(),
             toast: None,
@@ -767,6 +804,8 @@ impl VeloDbApp {
             schema_search_input,
             columns_search_input,
             history_search_input,
+            grid_search_input,
+            page_jump_input,
             driver_search_input,
             nc_uri_input,
             nc_name_input,
@@ -966,6 +1005,8 @@ impl VeloDbApp {
             || self.schema_search_input.focus_handle(cx).is_focused(window)
             || self.columns_search_input.focus_handle(cx).is_focused(window)
             || self.history_search_input.focus_handle(cx).is_focused(window)
+            || self.grid_search_input.focus_handle(cx).is_focused(window)
+            || self.page_jump_input.focus_handle(cx).is_focused(window)
             || self.driver_search_input.focus_handle(cx).is_focused(window)
             || self.nc_uri_input.focus_handle(cx).is_focused(window)
             || self.nc_name_input.focus_handle(cx).is_focused(window)
@@ -1066,7 +1107,10 @@ impl VeloDbApp {
             editor.focus_handle(cx).focus(window, cx);
         } else if let Some(ts) = self.active_tab().and_then(|tab| tab.table_state.as_ref()) {
             let filter = ts.where_clause.clone();
+            let search = ts.grid_search_query.clone();
             self.where_input.update(cx, |s, cx| s.set_value(filter, window, cx));
+            self.grid_search_input
+                .update(cx, |s, cx| s.set_value(search, window, cx));
         }
         self.sync_inspector_for_active_cell(window, cx);
     }
@@ -1902,6 +1946,7 @@ impl VeloDbApp {
                 }
                 app.data.monitor_metrics = None;
                 app.data.ctx_menu.open = false;
+                app.data.header_ctx_menu.open = false;
                 app.data.sidebar_ctx_menu.open = false;
                 app.data.tab_ctx_menu.open = false;
                 app.data.drawer_open = false;
@@ -2291,6 +2336,11 @@ impl VeloDbApp {
                 deleted_rows: HashSet::new(),
                 editing_cell: None,
                 col_widths: std::collections::HashMap::new(),
+                grid_search_open: false,
+                grid_search_query: String::new(),
+                grid_search_filter_rows: false,
+                grid_search_match_idx: 0,
+                page_jump_open: false,
                 vertical_scroll: gpui::UniformListScrollHandle::new(),
                 horizontal_scroll: gpui::ScrollHandle::new(),
             }),
@@ -3194,6 +3244,133 @@ impl VeloDbApp {
         .detach();
     }
 
+    pub fn is_grid_writable(&self) -> bool {
+        self.active_driver().supports_grid_edit()
+            && !self.data.active_conn.as_ref().is_some_and(|c| c.read_only)
+    }
+
+    pub fn start_inline_cell_edit(
+        &mut self,
+        row_idx: usize,
+        col_idx: usize,
+        window: &mut gpui::Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.is_grid_writable() {
+            self.data.drawer_open = true;
+            self.data.drawer_tab = DrawerTab::Cell;
+            self.sync_inspector_for_active_cell(window, cx);
+            cx.notify();
+            return;
+        }
+        let info = self.active_tab().and_then(|tab| tab.table_state.as_ref()).and_then(|ts| {
+            let col = ts.columns.get(col_idx)?;
+            let val = ts.rows.get(row_idx)?.get(col_idx)?.clone();
+            let has_pk = ts.columns.iter().any(|c| c.is_pk) || ts.added_rows.contains(&row_idx);
+            let dt = col.data_type.trim().to_ascii_lowercase();
+            let is_complex = matches!(dt.as_str(), "json" | "jsonb" | "array")
+                || val
+                    .as_deref()
+                    .is_some_and(|s| s.contains('\n') || s.contains('\r') || s.chars().count() > 120);
+            Some((val, has_pk, is_complex))
+        });
+        let Some((val, has_pk, is_complex)) = info else {
+            return;
+        };
+        if !has_pk {
+            self.show_toast("当前表没有主键，暂不支持网格编辑（请使用 SQL 修改）", cx);
+            return;
+        }
+        if is_complex {
+            self.data.drawer_open = true;
+            self.data.drawer_tab = DrawerTab::Cell;
+            self.sync_inspector_for_active_cell(window, cx);
+            cx.notify();
+            return;
+        }
+        if let Some(ts) = self.active_tab_mut().and_then(|t| t.table_state.as_mut()) {
+            ts.selected_row = row_idx;
+            ts.selected_col_idx = col_idx;
+            ts.editing_cell = Some((row_idx, col_idx));
+        }
+        self.inline_cell_input
+            .update(cx, |s, cx| s.set_value(val.unwrap_or_default(), window, cx));
+        self.inline_cell_input.focus_handle(cx).focus(window, cx);
+        cx.notify();
+    }
+
+    pub fn commit_inline_cell_edit(&mut self, window: &mut gpui::Window, cx: &mut Context<Self>) {
+        let target = self
+            .active_tab_mut()
+            .and_then(|t| t.table_state.as_mut())
+            .and_then(|ts| ts.editing_cell.take());
+        let Some((row_idx, col_idx)) = target else {
+            return;
+        };
+        let value = self.inline_cell_input.read(cx).value().to_string();
+        self.stage_cell_update(row_idx, col_idx, Some(value), cx);
+        self.focus_handle.focus(window, cx);
+        self.sync_inspector_for_active_cell(window, cx);
+        cx.notify();
+    }
+
+    pub fn cancel_inline_cell_edit(
+        &mut self,
+        window: &mut gpui::Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let had_edit = self
+            .active_tab_mut()
+            .and_then(|t| t.table_state.as_mut())
+            .and_then(|ts| ts.editing_cell.take())
+            .is_some();
+        if had_edit {
+            self.focus_handle.focus(window, cx);
+            cx.notify();
+        }
+        had_edit
+    }
+
+    pub fn duplicate_table_row(&mut self, row_idx: usize, cx: &mut Context<Self>) {
+        if !self.is_grid_writable() {
+            self.show_toast("当前连接为只读，无法克隆行", cx);
+            return;
+        }
+        let Some(ts) = self.active_tab_mut().and_then(|t| t.table_state.as_mut()) else {
+            return;
+        };
+        let Some(src_row) = ts.rows.get(row_idx).cloned() else {
+            return;
+        };
+        let (new_row, insert_values) = super::data_grid::build_duplicated_row(&ts.columns, &src_row);
+        let new_idx = ts.rows.len();
+        let schema = ts.schema.clone();
+        let table = ts.table.clone();
+        let pk_col = ts
+            .columns
+            .iter()
+            .find(|c| c.is_pk)
+            .map(|c| c.name.clone())
+            .unwrap_or_else(|| "id".into());
+        ts.rows.push(new_row);
+        ts.added_rows.insert(new_idx);
+        ts.selected_row = new_idx;
+        ts.vertical_scroll
+            .scroll_to_item(new_idx, gpui::ScrollStrategy::Nearest);
+        self.data.staged_changes.push(StagedChange {
+            schema,
+            table,
+            row_idx: new_idx,
+            pk_col,
+            pk_val: None,
+            extra_pk: Vec::new(),
+            kind: StagedChangeKind::Insert {
+                values: insert_values,
+            },
+        });
+        self.show_toast("已克隆该行到暂存区，可修改后提交", cx);
+    }
+
     pub fn stage_cell_update(
         &mut self,
         row_idx: usize,
@@ -3201,7 +3378,14 @@ impl VeloDbApp {
         new_val: Option<String>,
         cx: &mut Context<Self>,
     ) {
-        if !self.active_driver().supports_grid_edit() { self.show_toast("当前数据库的网格为只读", cx); return; }
+        if self.data.active_conn.as_ref().is_some_and(|c| c.read_only) {
+            self.show_toast("当前连接为只读，无法编辑数据", cx);
+            return;
+        }
+        if !self.active_driver().supports_grid_edit() {
+            self.show_toast("当前数据库的网格为只读", cx);
+            return;
+        }
         let (schema, table, col_name, old_val, is_insert, cols_arc, row_snapshot) = {
             let Some(tab) = self.active_tab() else {
                 return;
@@ -4493,13 +4677,29 @@ impl VeloDbApp {
                     .as_ref()
                     .is_some_and(|st| st.editor.focus_handle(cx).is_focused(window));
             if self.data.is_connected && self.data.active_modal == ActiveModal::None && !in_code_editor {
-                self.focus_sidebar_search(window, cx);
+                let on_table_data = self
+                    .active_tab()
+                    .and_then(|t| t.table_state.as_ref())
+                    .is_some_and(|ts| ts.subview == TableSubview::Data)
+                    && !matches!(
+                        self.active_driver(),
+                        DbDriver::Redis | DbDriver::Valkey
+                    );
+                if on_table_data {
+                    self.open_grid_search(window, cx);
+                } else {
+                    self.focus_sidebar_search(window, cx);
+                }
                 return;
             }
         }
 
         if ks.key == "escape" {
+            if self.cancel_inline_cell_edit(window, cx) {
+                return;
+            }
             if self.data.ctx_menu.open
+                || self.data.header_ctx_menu.open
                 || self.data.sidebar_ctx_menu.open
                 || self.data.tab_ctx_menu.open
                 || self.data.db_dropdown_open
@@ -4511,6 +4711,7 @@ impl VeloDbApp {
                     .is_some_and(|ts| ts.filter_dropdown.is_some())
             {
                 self.data.ctx_menu.open = false;
+                self.data.header_ctx_menu.open = false;
                 self.data.sidebar_ctx_menu.open = false;
                 self.data.tab_ctx_menu.open = false;
                 self.data.db_dropdown_open = false;
@@ -4519,6 +4720,18 @@ impl VeloDbApp {
                 if let Some(ts) = self.active_tab_mut().and_then(|t| t.table_state.as_mut()) {
                     ts.filter_dropdown = None;
                 }
+                cx.notify();
+                return;
+            }
+            if self.grid_search_input.focus_handle(cx).is_focused(window) {
+                self.close_grid_search(window, cx);
+                return;
+            }
+            if self.page_jump_input.focus_handle(cx).is_focused(window) {
+                if let Some(ts) = self.active_tab_mut().and_then(|t| t.table_state.as_mut()) {
+                    ts.page_jump_open = false;
+                }
+                self.focus_handle.focus(window, cx);
                 cx.notify();
                 return;
             }
@@ -4571,14 +4784,36 @@ impl VeloDbApp {
                 "down" => self.move_grid_selection(1, 0, window, cx),
                 "left" => self.move_grid_selection(0, -1, window, cx),
                 "right" => self.move_grid_selection(0, 1, window, cx),
-                "enter" => {
+                "enter" | "f2" => {
+                    match self.active_tab().map(|t| t.kind) {
+                        Some(TabKind::Table) if self.is_grid_writable() => {
+                            if let Some((r, c)) = self
+                                .active_tab()
+                                .and_then(|t| t.table_state.as_ref())
+                                .map(|ts| (ts.selected_row, ts.selected_col_idx))
+                            {
+                                self.start_inline_cell_edit(r, c, window, cx);
+                            }
+                        }
+                        Some(TabKind::Table | TabKind::Sql) => {
+                            self.data.drawer_open = true;
+                            self.data.drawer_tab = DrawerTab::Cell;
+                            self.sync_inspector_for_active_cell(window, cx);
+                            cx.notify();
+                        }
+                        _ => {}
+                    }
+                }
+                "space" => {
                     if matches!(
                         self.active_tab().map(|t| t.kind),
                         Some(TabKind::Table | TabKind::Sql)
                     ) {
-                        self.data.drawer_open = true;
-                        self.data.drawer_tab = DrawerTab::Cell;
-                        self.sync_inspector_for_active_cell(window, cx);
+                        self.data.drawer_open = !self.data.drawer_open;
+                        if self.data.drawer_open {
+                            self.data.drawer_tab = DrawerTab::Cell;
+                            self.sync_inspector_for_active_cell(window, cx);
+                        }
                         cx.notify();
                     }
                 }
@@ -5406,6 +5641,10 @@ impl Render for VeloDbApp {
                         this.data.ctx_menu.open = false;
                         changed = true;
                     }
+                    if this.data.header_ctx_menu.open {
+                        this.data.header_ctx_menu.open = false;
+                        changed = true;
+                    }
                     if this.data.sidebar_ctx_menu.open {
                         this.data.sidebar_ctx_menu.open = false;
                         changed = true;
@@ -5575,6 +5814,9 @@ impl Render for VeloDbApp {
             .child(self.render_statusbar(&t, cx))
             .when(self.data.ctx_menu.open, |d| {
                 d.child(self.render_context_menu(&t, window, cx))
+            })
+            .when(self.data.header_ctx_menu.open, |d| {
+                d.child(self.render_header_context_menu(&t, window, cx))
             })
             .when(self.data.sidebar_ctx_menu.open, |d| {
                 d.child(self.render_sidebar_context_menu(&t, window, cx))

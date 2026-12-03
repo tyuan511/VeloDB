@@ -25,6 +25,8 @@ struct TableRowLayout {
     height: Pixels,
     font_size: Pixels,
     updated_columns: HashMap<usize, HashSet<String>>,
+    search_needle: Option<String>,
+    active_search_cell: Option<(usize, usize)>,
 }
 
 pub(super) struct GridColumn {
@@ -847,6 +849,50 @@ impl VeloDbApp {
                                 }))
                                 .child(hgi("refresh", 13.0, t.text_2)),
                         )
+                        .when(is_data, |d| {
+                            let search_active = ts.grid_search_open || !ts.grid_search_query.is_empty();
+                            let tip_theme = *t;
+                            d.child(
+                                div()
+                                    .id("grid-search-toggle-btn")
+                                    .h(t.control_h())
+                                    .w(t.control_h())
+                                    .rounded(px(6.0))
+                                    .bg(if search_active { t.accent_soft } else { t.surface_2 })
+                                    .border_1()
+                                    .border_color(if search_active { t.accent } else { t.border })
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .cursor_pointer()
+                                    .hover(|s| s.border_color(t.border_strong))
+                                    .tooltip_show_delay(SIDEBAR_TOOLTIP_DELAY)
+                                    .tooltip(move |window, cx| {
+                                        build_sidebar_tooltip(
+                                            "在当前结果中查找 (⌘F)".to_string(),
+                                            tip_theme,
+                                            window,
+                                            cx,
+                                        )
+                                    })
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        let is_open = this
+                                            .active_tab()
+                                            .and_then(|t| t.table_state.as_ref())
+                                            .is_some_and(|ts| ts.grid_search_open);
+                                        if is_open {
+                                            this.close_grid_search(window, cx);
+                                        } else {
+                                            this.open_grid_search(window, cx);
+                                        }
+                                    }))
+                                    .child(hgi(
+                                        "search",
+                                        13.0,
+                                        if search_active { t.accent } else { t.text_2 },
+                                    )),
+                            )
+                        })
                         .child(self.toolbar_btn(
                             "cols-picker-btn",
                             "列显示",
@@ -861,7 +907,7 @@ impl VeloDbApp {
                                 cx.notify();
                             }),
                         ))
-                        .when(self.active_driver().supports_grid_edit(), |d| d
+                        .when(self.is_grid_writable(), |d| d
                             .child(div().w(px(1.0)).h(px(14.0)).bg(t.border_strong).mx(px(2.0)))
                             .child(self.toolbar_btn(
                             "add-row-btn",
@@ -1075,6 +1121,9 @@ impl VeloDbApp {
             .when(is_data && !driver.uses_json() && ts.filter_builder_open, |d| {
                 d.child(self.render_filter_builder(ts, t, cx))
             })
+            .when(is_data && ts.grid_search_open, |d| {
+                d.child(self.render_grid_search_bar(ts, t, cx))
+            })
             .when(ts.is_loading(), |d| {
                 d.child(div().w_full().h(px(2.0)).bg(t.accent_soft).child(div().w(px(140.0)).h_full().bg(t.accent)))
             })
@@ -1102,6 +1151,293 @@ impl VeloDbApp {
             })
             .child(body)
             .into_any_element()
+    }
+
+    pub(super) fn open_grid_search(&mut self, window: &mut gpui::Window, cx: &mut Context<Self>) {
+        let cur_q = if let Some(ts) = self.active_tab_mut().and_then(|t| t.table_state.as_mut()) {
+            ts.grid_search_open = true;
+            ts.grid_search_query.clone()
+        } else {
+            return;
+        };
+        self.grid_search_input
+            .update(cx, |s, cx| s.set_value(cur_q, window, cx));
+        self.grid_search_input.focus_handle(cx).focus(window, cx);
+        cx.notify();
+    }
+
+    pub(super) fn close_grid_search(&mut self, window: &mut gpui::Window, cx: &mut Context<Self>) {
+        if let Some(ts) = self.active_tab_mut().and_then(|t| t.table_state.as_mut()) {
+            ts.grid_search_open = false;
+            ts.grid_search_query.clear();
+            ts.grid_search_filter_rows = false;
+            ts.grid_search_match_idx = 0;
+        }
+        self.grid_search_input
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        self.focus_handle.focus(window, cx);
+        cx.notify();
+    }
+
+    pub(super) fn jump_grid_search_match(&mut self, forward: bool, cx: &mut Context<Self>) {
+        let Some(ts) = self.active_tab_mut().and_then(|t| t.table_state.as_mut()) else {
+            return;
+        };
+        let visible_cols: Vec<usize> = ts
+            .columns
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| !ts.hidden_cols.contains(&c.name))
+            .map(|(i, _)| i)
+            .collect();
+        let matches = collect_grid_search_matches(&ts.rows, &visible_cols, &ts.grid_search_query);
+        if matches.is_empty() {
+            return;
+        }
+        let len = matches.len();
+        let next_idx = if forward {
+            (ts.grid_search_match_idx + 1) % len
+        } else {
+            (ts.grid_search_match_idx + len - 1) % len
+        };
+        ts.grid_search_match_idx = next_idx;
+        let (target_row, target_col) = matches[next_idx];
+        ts.selected_row = target_row;
+        ts.selected_col_idx = target_col;
+        let vis_row = if ts.grid_search_filter_rows {
+            let mut matched_rows: Vec<usize> = matches.iter().map(|(r, _)| *r).collect();
+            matched_rows.dedup();
+            matched_rows
+                .iter()
+                .position(|&r| r == target_row)
+                .unwrap_or(0)
+        } else {
+            target_row
+        };
+        let col_pos = visible_cols.iter().position(|&c| c == target_col).unwrap_or(0);
+        let left = visible_cols[..col_pos]
+            .iter()
+            .fold(ROW_NUMBER_WIDTH, |x, &i| x + column_width(ts, &ts.columns[i]));
+        reveal_grid_cell(
+            &ts.vertical_scroll,
+            &ts.horizontal_scroll,
+            vis_row,
+            left,
+            column_width(ts, &ts.columns[target_col]),
+        );
+        cx.notify();
+    }
+
+    pub(super) fn commit_page_jump(
+        &mut self,
+        raw: &str,
+        window: &mut gpui::Window,
+        cx: &mut Context<Self>,
+    ) {
+        let parsed = raw.trim().parse::<usize>().ok().filter(|&n| n >= 1);
+        if let Some(ts) = self.active_tab_mut().and_then(|t| t.table_state.as_mut()) {
+            ts.page_jump_open = false;
+            if let Some(page_num) = parsed {
+                let target_page = page_num - 1;
+                if target_page != ts.page {
+                    ts.page = target_page;
+                    ts.vertical_scroll
+                        .scroll_to_item(0, gpui::ScrollStrategy::Top);
+                    self.focus_handle.focus(window, cx);
+                    self.query_active_table(cx);
+                    return;
+                }
+            }
+        }
+        self.focus_handle.focus(window, cx);
+        cx.notify();
+    }
+
+    fn render_grid_search_bar(
+        &self,
+        ts: &TableTabState,
+        t: &VeloTheme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let visible_cols: Vec<usize> = ts
+            .columns
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| !ts.hidden_cols.contains(&c.name))
+            .map(|(i, _)| i)
+            .collect();
+        let needle = ts.grid_search_query.trim();
+        let matches = collect_grid_search_matches(&ts.rows, &visible_cols, needle);
+        let match_count = matches.len();
+        let matched_row_count = {
+            let mut rows_set: Vec<usize> = matches.iter().map(|(r, _)| *r).collect();
+            rows_set.dedup();
+            rows_set.len()
+        };
+        let status_label = if needle.is_empty() {
+            "输入关键词高亮当前页".to_string()
+        } else if match_count == 0 {
+            "无匹配单元格".to_string()
+        } else {
+            let cur = (ts.grid_search_match_idx % match_count) + 1;
+            format!("{cur}/{match_count} · {matched_row_count} 行")
+        };
+        let filter_on = ts.grid_search_filter_rows;
+
+        div()
+            .px(px(12.0))
+            .py(px(6.0))
+            .border_b_1()
+            .border_color(t.border)
+            .bg(t.surface_1)
+            .flex()
+            .items_center()
+            .gap(px(8.0))
+            .child(
+                div()
+                    .w(px(260.0))
+                    .h(px(26.0))
+                    .px(px(8.0))
+                    .rounded(px(6.0))
+                    .bg(t.panel_bg)
+                    .border_1()
+                    .border_color(t.accent)
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(hgi("search", 12.0, t.accent))
+                    .child(
+                        div().flex_1().min_w_0().h_full().flex().items_center().child(
+                            Input::new(&self.grid_search_input)
+                                .appearance(false)
+                                .px_0()
+                                .py_0()
+                                .h_full()
+                                .text_size(t.fs_sm()),
+                        ),
+                    ),
+            )
+            .child(
+                div()
+                    .text_size(t.fs_xs())
+                    .text_color(if !needle.is_empty() && match_count == 0 {
+                        t.red
+                    } else {
+                        t.text_2
+                    })
+                    .child(status_label),
+            )
+            .child(
+                div()
+                    .id("grid-search-prev")
+                    .h(px(24.0))
+                    .px(px(7.0))
+                    .rounded(px(5.0))
+                    .bg(t.surface_2)
+                    .border_1()
+                    .border_color(t.border)
+                    .text_size(t.fs_sm())
+                    .text_color(t.text_1)
+                    .flex()
+                    .items_center()
+                    .opacity(if match_count > 0 { 1.0 } else { 0.45 })
+                    .when(match_count > 0, |d| {
+                        d.cursor_pointer().hover(|s| s.bg(t.surface_3))
+                    })
+                    .on_click(cx.listener(|this, _, _, cx| this.jump_grid_search_match(false, cx)))
+                    .child("‹"),
+            )
+            .child(
+                div()
+                    .id("grid-search-next")
+                    .h(px(24.0))
+                    .px(px(7.0))
+                    .rounded(px(5.0))
+                    .bg(t.surface_2)
+                    .border_1()
+                    .border_color(t.border)
+                    .text_size(t.fs_sm())
+                    .text_color(t.text_1)
+                    .flex()
+                    .items_center()
+                    .opacity(if match_count > 0 { 1.0 } else { 0.45 })
+                    .when(match_count > 0, |d| {
+                        d.cursor_pointer().hover(|s| s.bg(t.surface_3))
+                    })
+                    .on_click(cx.listener(|this, _, _, cx| this.jump_grid_search_match(true, cx)))
+                    .child("›"),
+            )
+            .child(
+                div()
+                    .id("grid-search-filter-toggle")
+                    .h(px(24.0))
+                    .px(px(8.0))
+                    .rounded(px(5.0))
+                    .bg(if filter_on { t.accent_soft } else { t.surface_2 })
+                    .border_1()
+                    .border_color(if filter_on { t.accent } else { t.border })
+                    .text_size(t.fs_xs())
+                    .text_color(if filter_on { t.accent } else { t.text_2 })
+                    .flex()
+                    .items_center()
+                    .cursor_pointer()
+                    .hover(|s| s.border_color(t.border_strong))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        if let Some(ts) = this.active_tab_mut().and_then(|t| t.table_state.as_mut())
+                        {
+                            ts.grid_search_filter_rows = !ts.grid_search_filter_rows;
+                            ts.vertical_scroll
+                                .scroll_to_item(0, gpui::ScrollStrategy::Top);
+                        }
+                        cx.notify();
+                    }))
+                    .child("仅看匹配行"),
+            )
+            .child(div().flex_1())
+            .child(
+                div()
+                    .id("grid-search-close")
+                    .w(px(22.0))
+                    .h(px(22.0))
+                    .rounded(px(5.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .hover(|s| s.bg(t.surface_2))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.close_grid_search(window, cx);
+                    }))
+                    .child(hgi("cancel", 11.0, t.text_2)),
+            )
+            .into_any_element()
+    }
+
+    fn add_filter_condition_for_column(
+        &mut self,
+        col_name: String,
+        window: &mut gpui::Window,
+        cx: &mut Context<Self>,
+    ) {
+        let val_input = cx.new(|cx| InputState::new(window, cx).placeholder("输入匹配值…"));
+        cx.subscribe_in(&val_input, window, |this, _, ev: &InputEvent, window, cx| {
+            if matches!(ev, InputEvent::PressEnter { .. }) {
+                this.apply_filter_builder(window, cx);
+            }
+        })
+        .detach();
+        if let Some(ts) = self.active_tab_mut().and_then(|t| t.table_state.as_mut()) {
+            ts.filter_builder_open = true;
+            ts.filter_dropdown = None;
+            ts.filter_conditions.push(FilterCondition {
+                column: col_name,
+                op: FilterOp::Eq,
+                value_input: val_input.clone(),
+                enabled: true,
+            });
+        }
+        val_input.focus_handle(cx).focus(window, cx);
+        cx.notify();
     }
 
     fn toggle_filter_builder(&mut self, window: &mut gpui::Window, cx: &mut Context<Self>) {
@@ -2011,10 +2347,42 @@ impl VeloDbApp {
             return div().into_any_element();
         };
 
+        let visible_col_indices: Vec<usize> = ts
+            .columns
+            .iter()
+            .enumerate()
+            .filter(|(_, col)| !ts.hidden_cols.contains(&col.name))
+            .map(|(i, _)| i)
+            .collect();
+        let search_needle = if ts.grid_search_open && !ts.grid_search_query.trim().is_empty() {
+            Some(ts.grid_search_query.trim().to_ascii_lowercase())
+        } else {
+            None
+        };
+        let search_matches = if let Some(ref q) = search_needle {
+            collect_grid_search_matches(&ts.rows, &visible_col_indices, q)
+        } else {
+            Vec::new()
+        };
+        let active_search_cell = if !search_matches.is_empty() {
+            Some(search_matches[ts.grid_search_match_idx % search_matches.len()])
+        } else {
+            None
+        };
+        let displayed_rows: Rc<Vec<usize>> = if ts.grid_search_filter_rows && search_needle.is_some() {
+            let mut matched_rows: Vec<usize> = search_matches.iter().map(|(r, _)| *r).collect();
+            matched_rows.dedup();
+            Rc::new(matched_rows)
+        } else {
+            Rc::new((0..ts.rows.len()).collect())
+        };
+
         let mut layout = TableRowLayout {
             height: t.table_row_h(&self.data.settings.row_density),
             font_size: t.fs_md(),
             updated_columns: HashMap::new(),
+            search_needle,
+            active_search_cell,
         };
         for change in &self.data.staged_changes {
             if change.schema == ts.schema && change.table == ts.table {
@@ -2029,11 +2397,9 @@ impl VeloDbApp {
         }
         let columns = Rc::new(GridColumns::new(
             px(ROW_NUMBER_WIDTH),
-            ts.columns
+            visible_col_indices
                 .iter()
-                .enumerate()
-                .filter(|(_, col)| !ts.hidden_cols.contains(&col.name))
-                .map(|(i, col)| (i, px(column_width(ts, col)))),
+                .map(|&i| (i, px(column_width(ts, &ts.columns[i])))),
         ));
         let total_width = columns.width;
         let theme = *t;
@@ -2046,15 +2412,18 @@ impl VeloDbApp {
             cx,
             Self::table_header_cells,
         );
+        let row_map = Rc::clone(&displayed_rows);
         let list = grid_rows(
             gpui::SharedString::from(format!("table-rows-{}", self.data.active_tab_id)),
-            ts.rows.len(),
+            displayed_rows.len(),
             cx.processor(move |this, range: std::ops::Range<usize>, window, cx| {
                 let Some(ts) = this.active_tab().and_then(|tab| tab.table_state.as_ref()) else {
                     return Vec::new();
                 };
                 let visible = columns.visible(&ts.horizontal_scroll, window);
                 range
+                    .filter_map(|vis_i| row_map.get(vis_i).copied())
+                    .filter(|&ri| ri < ts.rows.len())
                     .map(|ri| this.render_table_row(ts, ri, &layout, visible, &theme, cx))
                     .collect()
             }),
@@ -2062,12 +2431,16 @@ impl VeloDbApp {
         .size_full()
         .track_scroll(&ts.vertical_scroll);
 
+        let col_stats = ts.columns.get(ts.selected_col_idx).and_then(|col| {
+            super::sql_workbench::summarize_column(&col.name, &ts.rows, ts.selected_col_idx)
+        });
+
         let row_summary = if ts.is_loading() {
             format!("正在加载第 {} 页…", ts.page + 1)
         } else if ts.load_error().is_some() {
             if ts.rows.is_empty() { "查询失败" } else { "查询失败 · 保留上次结果" }.to_string()
         } else if ts.checked_rows.is_empty() {
-            format_loaded_row_summary(
+            let base = format_loaded_row_summary(
                 ts.rows.len(),
                 ts.page,
                 ts.limit,
@@ -2075,7 +2448,12 @@ impl VeloDbApp {
                 !ts.applied_where_clause.trim().is_empty(),
                 ts.total_estimate,
                 ts.elapsed_ms,
-            )
+            );
+            if ts.grid_search_filter_rows && !ts.grid_search_query.trim().is_empty() {
+                format!("匹配 {}/{} 行 · {base}", displayed_rows.len(), ts.rows.len())
+            } else {
+                base
+            }
         } else {
             format!(
                 "已选 {} 行 / 共 {} 行",
@@ -2102,7 +2480,7 @@ impl VeloDbApp {
             .min_h_0()
             .relative()
             .child(list)
-            .when(ts.rows.is_empty(), |d| {
+            .when(displayed_rows.is_empty(), |d| {
                 d.child(
                     div()
                         .absolute()
@@ -2116,6 +2494,8 @@ impl VeloDbApp {
                             "正在加载数据..."
                         } else if ts.load_error().is_some() {
                             "未能加载数据"
+                        } else if !ts.rows.is_empty() && ts.grid_search_filter_rows {
+                            "当前页没有匹配查找词的行"
                         } else if !ts.applied_where_clause.trim().is_empty() {
                             "没有符合筛选条件的行"
                         } else {
@@ -2140,7 +2520,7 @@ impl VeloDbApp {
                 &ts.vertical_scroll,
                 &ts.horizontal_scroll,
             ))
-            // Pagination footer
+            // Pagination & column stats footer
             .child(
                 div()
                     .h(px(34.0))
@@ -2152,14 +2532,38 @@ impl VeloDbApp {
                     .flex()
                     .items_center()
                     .justify_between()
+                    .gap(px(10.0))
                     .text_size(t.fs_sm())
                     .text_color(t.text_2)
-                    .child(row_summary)
                     .child(
                         div()
                             .flex()
                             .items_center()
-                            .gap(px(6.0))
+                            .gap(px(10.0))
+                            .min_w_0()
+                            .flex_1()
+                            .child(div().flex_shrink_0().child(row_summary))
+                            .when_some(col_stats, |d, stats| {
+                                d.child(
+                                    div()
+                                        .min_w_0()
+                                        .truncate()
+                                        .px(px(7.0))
+                                        .py(px(2.0))
+                                        .rounded(px(4.0))
+                                        .bg(t.surface_2)
+                                        .text_size(t.fs_xs())
+                                        .text_color(t.text_2)
+                                        .child(stats),
+                                )
+                            }),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_shrink_0()
+                            .items_center()
+                            .gap(px(5.0))
                             .child(
                                 div()
                                     .id("cycle-limit-btn")
@@ -2170,16 +2574,13 @@ impl VeloDbApp {
                                     .border_1()
                                     .border_color(t.border)
                                     .cursor_pointer()
+                                    .hover(|s| s.bg(t.surface_3))
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         if let Some(ts) = this
                                             .active_tab_mut()
                                             .and_then(|t| t.table_state.as_mut())
                                         {
-                                            ts.limit = match ts.limit {
-                                                100 => 500,
-                                                500 => 1000,
-                                                _ => 100,
-                                            };
+                                            ts.limit = next_limit_step(ts.limit);
                                             ts.page = 0;
                                             ts.vertical_scroll
                                                 .scroll_to_item(0, gpui::ScrollStrategy::Top);
@@ -2187,6 +2588,36 @@ impl VeloDbApp {
                                         this.query_active_table(cx);
                                     }))
                                     .child(format!("LIMIT {}", ts.limit)),
+                            )
+                            .child(
+                                div()
+                                    .id("first-page-btn")
+                                    .h(px(22.0))
+                                    .px(px(5.0))
+                                    .rounded(px(4.0))
+                                    .bg(t.surface_2)
+                                    .border_1()
+                                    .border_color(t.border)
+                                    .flex()
+                                    .items_center()
+                                    .opacity(if has_prev { 1.0 } else { 0.4 })
+                                    .when(has_prev, |d| {
+                                        d.cursor_pointer().hover(|s| s.bg(t.surface_3))
+                                    })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        if let Some(ts) = this
+                                            .active_tab_mut()
+                                            .and_then(|t| t.table_state.as_mut())
+                                        {
+                                            if ts.page > 0 && !ts.is_loading() {
+                                                ts.page = 0;
+                                                ts.vertical_scroll
+                                                    .scroll_to_item(0, gpui::ScrollStrategy::Top);
+                                                this.query_active_table(cx);
+                                            }
+                                        }
+                                    }))
+                                    .child("«"),
                             )
                             .child(
                                 div()
@@ -2206,7 +2637,55 @@ impl VeloDbApp {
                                     .on_click(cx.listener(|this, _, _, cx| this.change_table_page(false, cx)))
                                     .child("‹"),
                             )
-                            .child(page_label)
+                            .child(if ts.page_jump_open {
+                                div()
+                                    .w(px(62.0))
+                                    .h(px(22.0))
+                                    .px(px(6.0))
+                                    .rounded(px(4.0))
+                                    .bg(t.panel_bg)
+                                    .border_1()
+                                    .border_color(t.accent)
+                                    .flex()
+                                    .items_center()
+                                    .child(
+                                        Input::new(&self.page_jump_input)
+                                            .appearance(false)
+                                            .px_0()
+                                            .py_0()
+                                            .h_full()
+                                            .text_size(t.fs_xs()),
+                                    )
+                                    .into_any_element()
+                            } else {
+                                div()
+                                    .id("page-jump-trigger")
+                                    .px(px(5.0))
+                                    .py(px(2.0))
+                                    .rounded(px(4.0))
+                                    .when(ready, |d| {
+                                        d.cursor_pointer().hover(|s| s.bg(t.surface_2))
+                                    })
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        let cur_page = this
+                                            .active_tab_mut()
+                                            .and_then(|t| t.table_state.as_mut())
+                                            .map(|ts| {
+                                                ts.page_jump_open = true;
+                                                (ts.page + 1).to_string()
+                                            });
+                                        if let Some(p) = cur_page {
+                                            this.page_jump_input
+                                                .update(cx, |s, cx| s.set_value(p, window, cx));
+                                            this.page_jump_input
+                                                .focus_handle(cx)
+                                                .focus(window, cx);
+                                            cx.notify();
+                                        }
+                                    }))
+                                    .child(page_label)
+                                    .into_any_element()
+                            })
                             .child(
                                 div()
                                     .id("next-page-btn")
@@ -2256,7 +2735,11 @@ impl VeloDbApp {
             return div();
         };
         let header_h = t.table_header_h();
+        let all_checked = !ts.rows.is_empty() && ts.checked_rows.len() == ts.rows.len();
+        let some_checked = !ts.checked_rows.is_empty() && !all_checked;
+        let box_size = (t.font_size + 2.0).clamp(14.0, 17.0);
         let mut header_cells: Vec<AnyElement> = vec![div()
+            .id("th-select-all")
             .w(px(ROW_NUMBER_WIDTH))
             .h(header_h)
             .flex_shrink_0()
@@ -2268,7 +2751,46 @@ impl VeloDbApp {
             .justify_center()
             .text_size(t.fs_sm())
             .text_color(t.text_3)
-            .child("#")
+            .cursor_pointer()
+            .hover(|s| s.bg(t.surface_2))
+            .on_click(cx.listener(|this, _, _, cx| {
+                if let Some(ts) = this.active_tab_mut().and_then(|t| t.table_state.as_mut()) {
+                    if ts.rows.is_empty() {
+                        return;
+                    }
+                    if ts.checked_rows.len() == ts.rows.len() {
+                        ts.checked_rows.clear();
+                    } else {
+                        ts.checked_rows = (0..ts.rows.len()).collect();
+                    }
+                }
+                cx.notify();
+            }))
+            .child(if all_checked {
+                div()
+                    .size(px(box_size))
+                    .rounded(px(4.0))
+                    .bg(t.accent)
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(hgi("check", box_size, gpui::white()))
+                    .into_any_element()
+            } else if some_checked {
+                div()
+                    .size(px(box_size))
+                    .rounded(px(4.0))
+                    .bg(t.accent_soft)
+                    .border_1()
+                    .border_color(t.accent)
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(div().w(px(8.0)).h(px(2.0)).rounded(px(1.0)).bg(t.accent))
+                    .into_any_element()
+            } else {
+                div().child("#").into_any_element()
+            })
             .into_any_element()];
 
         if visible.leading_space > px(0.0) {
@@ -2283,6 +2805,7 @@ impl VeloDbApp {
             let ci = column.index;
             let col = &ts.columns[ci];
             let col_name = col.name.clone();
+            let col_name_ctx = col.name.clone();
             let resize_col_name = col.name.clone();
             let reset_col_name = col.name.clone();
             let arrow = if ts.sort_col.as_deref() == Some(&col.name) {
@@ -2344,15 +2867,28 @@ impl VeloDbApp {
                             ts.page = 0;
                             ts.vertical_scroll
                                 .scroll_to_item(0, gpui::ScrollStrategy::Top);
-                            if ts.sort_col.as_deref() == Some(&col_name) {
-                                ts.sort_asc = !ts.sort_asc;
-                            } else {
-                                ts.sort_col = Some(col_name.clone());
-                                ts.sort_asc = true;
-                            }
+                            let (next_col, next_asc) =
+                                next_sort_state(ts.sort_col.as_deref(), ts.sort_asc, &col_name);
+                            ts.sort_col = next_col;
+                            ts.sort_asc = next_asc;
                         }
                         this.query_active_table(cx);
                     }))
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
+                            cx.stop_propagation();
+                            this.data.ctx_menu.open = false;
+                            this.data.sidebar_ctx_menu.open = false;
+                            this.data.tab_ctx_menu.open = false;
+                            this.data.header_ctx_menu.open = true;
+                            this.data.header_ctx_menu.x = ev.position.x.into();
+                            this.data.header_ctx_menu.y = ev.position.y.into();
+                            this.data.header_ctx_menu.col_idx = ci;
+                            this.data.header_ctx_menu.col_name = col_name_ctx.clone();
+                            cx.notify();
+                        }),
+                    )
                     .child(
                         div()
                             .flex_1()
@@ -2546,6 +3082,11 @@ impl VeloDbApp {
             let is_sel_cell = ts.selected_row == ri && ts.selected_col_idx == col_idx;
             let is_editing = ts.editing_cell == Some((ri, col_idx));
             let is_dirty = updated_columns.is_some_and(|cols| cols.contains(&col.name));
+            let is_search_hit = layout
+                .search_needle
+                .as_deref()
+                .is_some_and(|needle| cell_matches_needle(val.map(String::as_str), needle));
+            let is_active_search_hit = layout.active_search_cell == Some((ri, col_idx));
 
             let cell_content: AnyElement = if is_editing {
                 div()
@@ -2580,14 +3121,8 @@ impl VeloDbApp {
                             .text_size(t.fs_xs())
                             .text_color(t.accent)
                             .cursor_pointer()
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                let v = this.inline_cell_input.read(cx).value().to_string();
-                                if let Some(ts) =
-                                    this.active_tab_mut().and_then(|t| t.table_state.as_mut())
-                                {
-                                    ts.editing_cell = None;
-                                }
-                                this.stage_cell_update(ri, col_idx, Some(v), cx);
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.commit_inline_cell_edit(window, cx);
                             }))
                             .child("✓"),
                     )
@@ -2650,6 +3185,10 @@ impl VeloDbApp {
                     .border_color(if is_dirty { t.amber } else { t.border })
                     .bg(if is_dirty {
                         t.amber_soft
+                    } else if is_active_search_hit {
+                        with_alpha(t.amber, 0.30)
+                    } else if is_search_hit {
+                        with_alpha(t.amber, 0.14)
                     } else {
                         gpui::transparent_black()
                     })
@@ -2681,6 +3220,10 @@ impl VeloDbApp {
                                     this.open_redis_edit_key_modal(k, ty, ttl, window, cx);
                                     return;
                                 }
+                            }
+                            if this.is_grid_writable() {
+                                this.start_inline_cell_edit(ri, col_idx, window, cx);
+                                return;
                             }
                             this.data.drawer_open = true;
                             this.data.drawer_tab = DrawerTab::Cell;
@@ -2814,6 +3357,177 @@ impl VeloDbApp {
             .into_any_element()
     }
 
+    pub fn render_header_context_menu(
+        &self,
+        t: &VeloTheme,
+        window: &gpui::Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let hm = &self.data.header_ctx_menu;
+        let col_idx = hm.col_idx;
+        let col_name = hm.col_name.clone();
+        let is_sql_driver = !self.active_driver().uses_json();
+        let is_sorted = self
+            .active_tab()
+            .and_then(|tab| tab.table_state.as_ref())
+            .is_some_and(|ts| ts.sort_col.as_deref() == Some(col_name.as_str()));
+        let vp = window.viewport_size();
+        let max_x = (f32::from(vp.width) - 208.0).max(8.0);
+        let max_y = (f32::from(vp.height) - 270.0).max(8.0);
+
+        let item = |id: &'static str,
+                    label: &'static str,
+                    on_click: Box<dyn Fn(&gpui::ClickEvent, &mut gpui::Window, &mut gpui::App)>| {
+            div()
+                .id(id)
+                .px(px(10.0))
+                .py(px(5.0))
+                .rounded(px(5.0))
+                .text_size(t.fs_md())
+                .text_color(t.text_1)
+                .cursor_pointer()
+                .hover(|s| s.bg(t.accent).text_color(gpui::white()))
+                .on_click(on_click)
+                .child(label)
+        };
+
+        let col_asc = col_name.clone();
+        let col_desc = col_name.clone();
+        let col_filter = col_name.clone();
+        let col_fit = col_name.clone();
+        let col_reset = col_name.clone();
+        let col_hide = col_name.clone();
+        let col_copy = col_name.clone();
+
+        div()
+            .id("header-ctx-menu")
+            .absolute()
+            .left(px(hm.x.clamp(8.0, max_x)))
+            .top(px(hm.y.clamp(8.0, max_y)))
+            .w(px(196.0))
+            .p(px(5.0))
+            .rounded(px(9.0))
+            .bg(t.panel_bg)
+            .border_1()
+            .border_color(t.border_strong)
+            .shadow_lg()
+            .flex()
+            .flex_col()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(item(
+                "hctx-sort-asc",
+                "升序排列 (ASC ↑)",
+                Box::new(cx.listener(move |this, _, _, cx| {
+                    this.data.header_ctx_menu.open = false;
+                    if let Some(ts) = this.active_tab_mut().and_then(|t| t.table_state.as_mut()) {
+                        ts.sort_col = Some(col_asc.clone());
+                        ts.sort_asc = true;
+                        ts.page = 0;
+                    }
+                    this.query_active_table(cx);
+                })),
+            ))
+            .child(item(
+                "hctx-sort-desc",
+                "降序排列 (DESC ↓)",
+                Box::new(cx.listener(move |this, _, _, cx| {
+                    this.data.header_ctx_menu.open = false;
+                    if let Some(ts) = this.active_tab_mut().and_then(|t| t.table_state.as_mut()) {
+                        ts.sort_col = Some(col_desc.clone());
+                        ts.sort_asc = false;
+                        ts.page = 0;
+                    }
+                    this.query_active_table(cx);
+                })),
+            ))
+            .when(is_sorted, |d| {
+                d.child(item(
+                    "hctx-sort-clear",
+                    "清除排序",
+                    Box::new(cx.listener(move |this, _, _, cx| {
+                        this.data.header_ctx_menu.open = false;
+                        if let Some(ts) = this.active_tab_mut().and_then(|t| t.table_state.as_mut())
+                        {
+                            ts.sort_col = None;
+                            ts.page = 0;
+                        }
+                        this.query_active_table(cx);
+                    })),
+                ))
+            })
+            .when(is_sql_driver, |d| {
+                d.child(div().h(px(1.0)).bg(t.border).my(px(4.0))).child(item(
+                    "hctx-filter-col",
+                    "筛选此列…",
+                    Box::new(cx.listener(move |this, _, window, cx| {
+                        this.data.header_ctx_menu.open = false;
+                        this.add_filter_condition_for_column(col_filter.clone(), window, cx);
+                    })),
+                ))
+            })
+            .child(div().h(px(1.0)).bg(t.border).my(px(4.0)))
+            .child(item(
+                "hctx-autofit",
+                "自动适配列宽",
+                Box::new(cx.listener(move |this, _, _, cx| {
+                    this.data.header_ctx_menu.open = false;
+                    if let Some(ts) = this.active_tab_mut().and_then(|t| t.table_state.as_mut()) {
+                        if let Some(col) = ts.columns.get(col_idx) {
+                            let w = compute_auto_fit_col_width(
+                                &col.name,
+                                &col.data_type,
+                                &ts.rows,
+                                col_idx,
+                            );
+                            ts.col_widths.insert(col_fit.clone(), w);
+                        }
+                    }
+                    cx.notify();
+                })),
+            ))
+            .child(item(
+                "hctx-reset-width",
+                "重置列宽",
+                Box::new(cx.listener(move |this, _, _, cx| {
+                    this.data.header_ctx_menu.open = false;
+                    if let Some(ts) = this.active_tab_mut().and_then(|t| t.table_state.as_mut()) {
+                        ts.col_widths.remove(&col_reset);
+                    }
+                    cx.notify();
+                })),
+            ))
+            .child(item(
+                "hctx-hide-col",
+                "隐藏此列",
+                Box::new(cx.listener(move |this, _, _, cx| {
+                    this.data.header_ctx_menu.open = false;
+                    if let Some(ts) = this.active_tab_mut().and_then(|t| t.table_state.as_mut()) {
+                        let visible_count = ts
+                            .columns
+                            .iter()
+                            .filter(|c| !ts.hidden_cols.contains(&c.name))
+                            .count();
+                        if visible_count <= 1 {
+                            this.show_toast("至少保留一列显示", cx);
+                            return;
+                        }
+                        ts.hidden_cols.insert(col_hide.clone());
+                        this.show_toast(format!("已隐藏列 {col_hide}（可在「列显示」中恢复）"), cx);
+                    }
+                })),
+            ))
+            .child(item(
+                "hctx-copy-col-name",
+                "复制列名",
+                Box::new(cx.listener(move |this, _, _, cx| {
+                    this.data.header_ctx_menu.open = false;
+                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(col_copy.clone()));
+                    this.show_toast(format!("已复制列名 {col_copy}"), cx);
+                })),
+            ))
+            .into_any_element()
+    }
+
     pub fn render_context_menu(
         &self,
         t: &VeloTheme,
@@ -2824,18 +3538,41 @@ impl VeloDbApp {
         let row_idx = cm.row_idx;
         let col_idx = cm.col_idx;
         let is_sql = cm.is_sql;
+        let driver = self.active_driver();
+        let grid_writable = !is_sql && self.is_grid_writable();
+        let is_sql_driver = !driver.uses_json();
+        let checked_count = if !is_sql {
+            self.active_tab()
+                .and_then(|t| t.table_state.as_ref())
+                .map(|ts| ts.checked_rows.len())
+                .unwrap_or(0)
+        } else {
+            0
+        };
+        let row_scope_suffix = if checked_count > 1 {
+            format!("（{checked_count} 行）")
+        } else {
+            String::new()
+        };
+        let approx_h = if grid_writable {
+            490.0
+        } else if is_sql_driver {
+            340.0
+        } else {
+            280.0
+        };
         let vp = window.viewport_size();
-        let max_x = (f32::from(vp.width) - 204.0).max(8.0);
-        let max_y = (f32::from(vp.height) - 280.0).max(8.0);
+        let max_x = (f32::from(vp.width) - 226.0).max(8.0);
+        let max_y = (f32::from(vp.height) - approx_h).max(8.0);
 
         let item = |id: &'static str,
-                    label: &'static str,
+                    label: String,
                     danger: bool,
                     on_click: Box<dyn Fn(&gpui::ClickEvent, &mut gpui::Window, &mut gpui::App)>| {
             div()
                 .id(id)
                 .px(px(10.0))
-                .py(px(6.0))
+                .py(px(5.0))
                 .rounded(px(5.0))
                 .text_size(t.fs_md())
                 .text_color(if danger { t.red } else { t.text_1 })
@@ -2850,7 +3587,9 @@ impl VeloDbApp {
             .absolute()
             .left(px(cm.x.clamp(8.0, max_x)))
             .top(px(cm.y.clamp(8.0, max_y)))
-            .w(px(190.0))
+            .w(px(214.0))
+            .max_h(px((f32::from(vp.height) - 24.0).max(200.0)))
+            .overflow_y_scrollbar()
             .p(px(5.0))
             .rounded(px(9.0))
             .bg(t.panel_bg)
@@ -2860,9 +3599,20 @@ impl VeloDbApp {
             .flex()
             .flex_col()
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .when(grid_writable, |d| {
+                d.child(item(
+                    "ctx-inline-edit",
+                    "编辑单元格 (Enter)".to_string(),
+                    false,
+                    Box::new(cx.listener(move |this, _, window, cx| {
+                        this.data.ctx_menu.open = false;
+                        this.start_inline_cell_edit(row_idx, col_idx, window, cx);
+                    })),
+                ))
+            })
             .child(item(
                 "ctx-inspect",
-                "在右侧检视器查看",
+                "在右侧检视器查看 (Space)".to_string(),
                 false,
                 Box::new(cx.listener(move |this, _, window, cx| {
                     this.data.ctx_menu.open = false;
@@ -2872,9 +3622,10 @@ impl VeloDbApp {
                     cx.notify();
                 })),
             ))
+            .child(div().h(px(1.0)).bg(t.border).my(px(4.0)))
             .child(item(
                 "ctx-copy",
-                "复制单元格 (⌘C)",
+                "复制单元格 (⌘C)".to_string(),
                 false,
                 Box::new(cx.listener(move |this, _, _, cx| {
                     this.data.ctx_menu.open = false;
@@ -2902,115 +3653,135 @@ impl VeloDbApp {
             ))
             .child(item(
                 "ctx-copy-json",
-                "复制整行 JSON",
+                format!("复制为 JSON{row_scope_suffix}"),
                 false,
                 Box::new(cx.listener(move |this, _, _, cx| {
                     this.data.ctx_menu.open = false;
-                    let mut map = serde_json::Map::new();
-                    if is_sql {
-                        if let Some(res) = this
-                            .active_tab()
-                            .and_then(|t| t.sql_state.as_ref())
-                            .and_then(|ss| ss.active_result())
-                        {
-                            if let Some(row) = res.rows.get(row_idx) {
-                                for (i, col_name) in res.columns.iter().enumerate() {
-                                    let v = row
-                                        .get(i)
-                                        .and_then(|x| x.as_ref())
-                                        .map(|s| serde_json::Value::String(s.clone()))
-                                        .unwrap_or(serde_json::Value::Null);
-                                    map.insert(col_name.clone(), v);
-                                }
-                            }
-                        }
-                    } else if let Some(ts) = this.active_tab().and_then(|t| t.table_state.as_ref())
-                    {
-                        if let Some(row) = ts.rows.get(row_idx) {
-                            for (i, c) in ts.columns.iter().enumerate() {
-                                let v = row
-                                    .get(i)
-                                    .and_then(|x| x.as_ref())
-                                    .map(|s| serde_json::Value::String(s.clone()))
-                                    .unwrap_or(serde_json::Value::Null);
-                                map.insert(c.name.clone(), v);
-                            }
-                        }
-                    }
-                    if !map.is_empty() {
-                        let json_str = serde_json::to_string_pretty(&map).unwrap_or_default();
-                        cx.write_to_clipboard(gpui::ClipboardItem::new_string(json_str));
-                        this.show_toast("已复制整行 JSON", cx);
-                    }
+                    let Some((cols, types, rows, _)) = extract_ctx_copy_rows(this, is_sql, row_idx) else {
+                        return;
+                    };
+                    let row_refs: Vec<&Vec<Option<String>>> = rows.iter().collect();
+                    let json_str = format_rows_as_json(&cols, types.as_deref(), &row_refs);
+                    let count = rows.len();
+                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(json_str));
+                    this.show_toast(
+                        if count > 1 {
+                            format!("已复制 {count} 行 JSON")
+                        } else {
+                            "已复制整行 JSON".to_string()
+                        },
+                        cx,
+                    );
                 })),
             ))
-            .when(!self.active_driver().uses_json(), |d| {
-                d.when(!is_sql, |d2| {
+            .child(item(
+                "ctx-copy-csv",
+                format!("复制为 CSV{row_scope_suffix}"),
+                false,
+                Box::new(cx.listener(move |this, _, _, cx| {
+                    this.data.ctx_menu.open = false;
+                    let Some((cols, _, rows, _)) = extract_ctx_copy_rows(this, is_sql, row_idx) else {
+                        return;
+                    };
+                    let row_refs: Vec<&Vec<Option<String>>> = rows.iter().collect();
+                    let csv_str = format_rows_as_csv(&cols, &row_refs);
+                    let count = rows.len();
+                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(csv_str));
+                    this.show_toast(format!("已复制 {count} 行 CSV"), cx);
+                })),
+            ))
+            .child(item(
+                "ctx-copy-tsv",
+                format!("复制为 TSV（表格）{row_scope_suffix}"),
+                false,
+                Box::new(cx.listener(move |this, _, _, cx| {
+                    this.data.ctx_menu.open = false;
+                    let Some((cols, _, rows, _)) = extract_ctx_copy_rows(this, is_sql, row_idx) else {
+                        return;
+                    };
+                    let row_refs: Vec<&Vec<Option<String>>> = rows.iter().collect();
+                    let tsv_str = format_rows_as_tsv(&cols, &row_refs);
+                    let count = rows.len();
+                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(tsv_str));
+                    this.show_toast(format!("已复制 {count} 行 TSV（可直接粘贴到 Excel）"), cx);
+                })),
+            ))
+            .child(item(
+                "ctx-copy-md",
+                format!("复制为 Markdown{row_scope_suffix}"),
+                false,
+                Box::new(cx.listener(move |this, _, _, cx| {
+                    this.data.ctx_menu.open = false;
+                    let Some((cols, _, rows, _)) = extract_ctx_copy_rows(this, is_sql, row_idx) else {
+                        return;
+                    };
+                    let md = super::sql_workbench::format_markdown_table(&cols, &rows);
+                    let count = rows.len();
+                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(md));
+                    this.show_toast(format!("已复制 {count} 行 Markdown 表格"), cx);
+                })),
+            ))
+            .when(is_sql_driver, |d| {
+                d.child(item(
+                    "ctx-copy-insert-sql",
+                    format!("复制为 INSERT SQL{row_scope_suffix}"),
+                    false,
+                    Box::new(cx.listener(move |this, _, _, cx| {
+                        this.data.ctx_menu.open = false;
+                        let driver = this.active_driver();
+                        let Some((cols, types, rows, table_meta)) =
+                            extract_ctx_copy_rows(this, is_sql, row_idx)
+                        else {
+                            return;
+                        };
+                        let (schema, table) = table_meta
+                            .as_ref()
+                            .map(|(s, t, _)| (s.as_str(), t.as_str()))
+                            .unwrap_or(("", "query_result"));
+                        let row_refs: Vec<&Vec<Option<String>>> = rows.iter().collect();
+                        let sql = format_rows_as_insert_sql(
+                            driver,
+                            schema,
+                            table,
+                            &cols,
+                            types.as_deref(),
+                            &row_refs,
+                        );
+                        if !sql.is_empty() {
+                            let count = rows.len();
+                            cx.write_to_clipboard(gpui::ClipboardItem::new_string(sql));
+                            this.show_toast(format!("已复制 {count} 条 INSERT SQL"), cx);
+                        }
+                    })),
+                ))
+                .when(!is_sql, |d2| {
                     d2.child(item(
-                        "ctx-copy-insert-sql",
-                        "复制为 INSERT SQL",
+                        "ctx-copy-update-sql",
+                        format!("复制为 UPDATE SQL{row_scope_suffix}"),
                         false,
                         Box::new(cx.listener(move |this, _, _, cx| {
                             this.data.ctx_menu.open = false;
                             let driver = this.active_driver();
-                            let Some(ts) = this.active_tab().and_then(|t| t.table_state.as_ref())
+                            let Some((_, _, rows, Some((schema, table, col_defs)))) =
+                                extract_ctx_copy_rows(this, false, row_idx)
                             else {
                                 return;
                             };
-                            let target_rows: Vec<usize> = if !ts.checked_rows.is_empty() {
-                                let mut v: Vec<usize> = ts.checked_rows.iter().copied().collect();
-                                v.sort_unstable();
-                                v
-                            } else {
-                                vec![row_idx]
-                            };
-                            let q_tbl = if ts.schema.is_empty()
-                                || driver == crate::adapter::DbDriver::Sqlite
-                            {
-                                driver.quote_ident(&ts.table)
-                            } else {
-                                format!(
-                                    "{}.{}",
-                                    driver.quote_ident(&ts.schema),
-                                    driver.quote_ident(&ts.table)
-                                )
-                            };
-                            let cols_sql = ts
-                                .columns
-                                .iter()
-                                .map(|c| driver.quote_ident(&c.name))
-                                .collect::<Vec<_>>()
-                                .join(", ");
-                            let mut stmts = Vec::new();
-                            for ri in target_rows {
-                                if let Some(row) = ts.rows.get(ri) {
-                                    let vals = ts
-                                        .columns
-                                        .iter()
-                                        .enumerate()
-                                        .map(|(ci, _)| {
-                                            driver.sql_literal(row.get(ci).unwrap_or(&None))
-                                        })
-                                        .collect::<Vec<_>>()
-                                        .join(", ");
-                                    stmts.push(format!(
-                                        "INSERT INTO {q_tbl} ({cols_sql}) VALUES ({vals});"
-                                    ));
-                                }
-                            }
-                            if !stmts.is_empty() {
-                                let count = stmts.len();
-                                cx.write_to_clipboard(gpui::ClipboardItem::new_string(
-                                    stmts.join("\n"),
-                                ));
-                                this.show_toast(format!("已复制 {count} 条 INSERT SQL"), cx);
+                            let row_refs: Vec<&Vec<Option<String>>> = rows.iter().collect();
+                            let sql = format_rows_as_update_sql(
+                                driver, &schema, &table, &col_defs, &row_refs,
+                            );
+                            if !sql.is_empty() {
+                                let count = rows.len();
+                                cx.write_to_clipboard(gpui::ClipboardItem::new_string(sql));
+                                this.show_toast(format!("已复制 {count} 条 UPDATE SQL"), cx);
                             }
                         })),
                     ))
                 })
                 .child(item(
                     "ctx-copy-in-clause",
-                    "复制该列为 IN (…)",
+                    "复制该列为 IN (…)".to_string(),
                     false,
                     Box::new(cx.listener(move |this, _, _, cx| {
                         this.data.ctx_menu.open = false;
@@ -3079,11 +3850,11 @@ impl VeloDbApp {
                     })),
                 ))
             })
-            .when(!is_sql && !self.active_driver().uses_json(), |d| {
+            .when(!is_sql && is_sql_driver, |d| {
                 d.child(div().h(px(1.0)).bg(t.border).my(px(4.0)))
                     .child(item(
                         "ctx-filter-eq",
-                        "筛选：仅看此值",
+                        "筛选：仅看此值".to_string(),
                         false,
                         Box::new(cx.listener(move |this, _, window, cx| {
                             this.data.ctx_menu.open = false;
@@ -3092,7 +3863,7 @@ impl VeloDbApp {
                     ))
                     .child(item(
                         "ctx-filter-neq",
-                        "筛选：排除此值",
+                        "筛选：排除此值".to_string(),
                         false,
                         Box::new(cx.listener(move |this, _, window, cx| {
                             this.data.ctx_menu.open = false;
@@ -3102,13 +3873,13 @@ impl VeloDbApp {
             })
             .when(
                 !is_sql
-                    && self.active_driver() == crate::adapter::DbDriver::Mongodb
+                    && driver == crate::adapter::DbDriver::Mongodb
                     && !self.data.active_conn.as_ref().is_some_and(|c| c.read_only),
                 |d| {
                     d.child(div().h(px(1.0)).bg(t.border).my(px(4.0)))
                         .child(item(
                             "ctx-mongo-edit",
-                            "编辑 MongoDB 文档",
+                            "编辑 MongoDB 文档".to_string(),
                             false,
                             Box::new(cx.listener(move |this, _, window, cx| {
                                 this.data.ctx_menu.open = false;
@@ -3133,7 +3904,7 @@ impl VeloDbApp {
                         ))
                         .child(item(
                             "ctx-mongo-del",
-                            "删除 MongoDB 文档",
+                            "删除 MongoDB 文档".to_string(),
                             true,
                             Box::new(cx.listener(move |this, _, _, cx| {
                                 this.data.ctx_menu.open = false;
@@ -3155,7 +3926,7 @@ impl VeloDbApp {
             .when(
                 !is_sql
                     && matches!(
-                        self.active_driver(),
+                        driver,
                         crate::adapter::DbDriver::Redis | crate::adapter::DbDriver::Valkey
                     )
                     && !self.data.active_conn.as_ref().is_some_and(|c| c.read_only),
@@ -3163,7 +3934,7 @@ impl VeloDbApp {
                     d.child(div().h(px(1.0)).bg(t.border).my(px(4.0)))
                         .child(item(
                             "ctx-redis-edit",
-                            "编辑 Redis 键",
+                            "编辑 Redis 键".to_string(),
                             false,
                             Box::new(cx.listener(move |this, _, window, cx| {
                                 this.data.ctx_menu.open = false;
@@ -3178,7 +3949,7 @@ impl VeloDbApp {
                         ))
                         .child(item(
                             "ctx-redis-del",
-                            "删除 Redis 键",
+                            "删除 Redis 键".to_string(),
                             true,
                             Box::new(cx.listener(move |this, _, _, cx| {
                                 this.data.ctx_menu.open = false;
@@ -3193,11 +3964,11 @@ impl VeloDbApp {
                         ))
                 },
             )
-            .when(!is_sql && self.active_driver().supports_grid_edit(), |d| {
+            .when(grid_writable, |d| {
                 d.child(div().h(px(1.0)).bg(t.border).my(px(4.0)))
                     .child(item(
                         "ctx-set-null",
-                        "设为 NULL",
+                        "设为 NULL".to_string(),
                         false,
                         Box::new(cx.listener(move |this, _, _, cx| {
                             this.data.ctx_menu.open = false;
@@ -3205,8 +3976,46 @@ impl VeloDbApp {
                         })),
                     ))
                     .child(item(
+                        "ctx-set-empty",
+                        "设为空字符串 ''".to_string(),
+                        false,
+                        Box::new(cx.listener(move |this, _, _, cx| {
+                            this.data.ctx_menu.open = false;
+                            this.stage_cell_update(row_idx, col_idx, Some(String::new()), cx);
+                        })),
+                    ))
+                    .child(item(
+                        "ctx-set-now",
+                        "设为当前时间 (NOW)".to_string(),
+                        false,
+                        Box::new(cx.listener(move |this, _, _, cx| {
+                            this.data.ctx_menu.open = false;
+                            let now = current_timestamp_for_timezone(&this.data.settings.timezone);
+                            this.stage_cell_update(row_idx, col_idx, Some(now), cx);
+                        })),
+                    ))
+                    .child(item(
+                        "ctx-set-uuid",
+                        "生成 UUID v4".to_string(),
+                        false,
+                        Box::new(cx.listener(move |this, _, _, cx| {
+                            this.data.ctx_menu.open = false;
+                            let id = uuid::Uuid::new_v4().to_string();
+                            this.stage_cell_update(row_idx, col_idx, Some(id), cx);
+                        })),
+                    ))
+                    .child(item(
+                        "ctx-clone-row",
+                        "克隆该行".to_string(),
+                        false,
+                        Box::new(cx.listener(move |this, _, _, cx| {
+                            this.data.ctx_menu.open = false;
+                            this.duplicate_table_row(row_idx, cx);
+                        })),
+                    ))
+                    .child(item(
                         "ctx-del-row",
-                        "删除该行",
+                        "删除该行".to_string(),
                         true,
                         Box::new(cx.listener(move |this, _, _, cx| {
                             this.data.ctx_menu.open = false;
@@ -3249,6 +4058,440 @@ impl VeloDbApp {
             })
             .into_any_element()
     }
+}
+
+fn extract_ctx_copy_rows(
+    app: &VeloDbApp,
+    is_sql: bool,
+    row_idx: usize,
+) -> Option<(
+    Vec<String>,
+    Option<Vec<String>>,
+    Vec<Vec<Option<String>>>,
+    Option<(String, String, Vec<ColumnDef>)>,
+)> {
+    if is_sql {
+        let res = app
+            .active_tab()
+            .and_then(|t| t.sql_state.as_ref())
+            .and_then(|ss| ss.active_result())?;
+        let row = res.rows.get(row_idx)?.clone();
+        Some((res.columns.clone(), None, vec![row], None))
+    } else {
+        let ts = app.active_tab().and_then(|t| t.table_state.as_ref())?;
+        let indices: Vec<usize> = if !ts.checked_rows.is_empty() {
+            let mut v: Vec<usize> = ts.checked_rows.iter().copied().collect();
+            v.sort_unstable();
+            v
+        } else {
+            vec![row_idx]
+        };
+        let rows: Vec<Vec<Option<String>>> = indices
+            .into_iter()
+            .filter_map(|ri| ts.rows.get(ri).cloned())
+            .collect();
+        if rows.is_empty() {
+            return None;
+        }
+        let cols: Vec<String> = ts.columns.iter().map(|c| c.name.clone()).collect();
+        let types: Vec<String> = ts.columns.iter().map(|c| c.data_type.clone()).collect();
+        Some((
+            cols,
+            Some(types),
+            rows,
+            Some((ts.schema.clone(), ts.table.clone(), ts.columns.to_vec())),
+        ))
+    }
+}
+
+pub(crate) fn next_sort_state(
+    current_col: Option<&str>,
+    current_asc: bool,
+    clicked_col: &str,
+) -> (Option<String>, bool) {
+    if current_col == Some(clicked_col) {
+        if current_asc {
+            (Some(clicked_col.to_string()), false)
+        } else {
+            (None, true)
+        }
+    } else {
+        (Some(clicked_col.to_string()), true)
+    }
+}
+
+pub(crate) fn next_limit_step(current: usize) -> usize {
+    match current {
+        0..=49 => 50,
+        50..=99 => 100,
+        100..=199 => 200,
+        200..=499 => 500,
+        500..=999 => 1000,
+        1000..=1999 => 2000,
+        _ => 50,
+    }
+}
+
+pub(crate) fn compute_auto_fit_col_width(
+    col_name: &str,
+    data_type: &str,
+    rows: &[Vec<Option<String>>],
+    col_idx: usize,
+) -> f32 {
+    let header_chars = col_name.chars().count() + data_type.chars().count().min(12) + 6;
+    let mut max_chars = header_chars;
+    for row in rows.iter().take(200) {
+        if let Some(Some(val)) = row.get(col_idx) {
+            let line_len = val
+                .lines()
+                .next()
+                .map(|l| l.trim().chars().count())
+                .unwrap_or(0)
+                .min(60);
+            if line_len > max_chars {
+                max_chars = line_len;
+            }
+        }
+    }
+    ((max_chars as f32) * 7.6 + 34.0).clamp(90.0, 460.0)
+}
+
+pub(crate) fn cell_matches_needle(cell: Option<&str>, needle_lower: &str) -> bool {
+    if needle_lower.is_empty() {
+        return false;
+    }
+    match cell {
+        Some(val) => val.to_ascii_lowercase().contains(needle_lower),
+        None => needle_lower == "null",
+    }
+}
+
+pub(crate) fn collect_grid_search_matches(
+    rows: &[Vec<Option<String>>],
+    visible_cols: &[usize],
+    query: &str,
+) -> Vec<(usize, usize)> {
+    let needle = query.trim().to_ascii_lowercase();
+    if needle.is_empty() {
+        return Vec::new();
+    }
+    let mut hits = Vec::new();
+    for (ri, row) in rows.iter().enumerate() {
+        for &ci in visible_cols {
+            let cell = row.get(ci).and_then(|v| v.as_deref());
+            if cell_matches_needle(cell, &needle) {
+                hits.push((ri, ci));
+            }
+        }
+    }
+    hits
+}
+
+pub(crate) fn current_timestamp_for_timezone(timezone: &str) -> String {
+    if timezone.eq_ignore_ascii_case("local") {
+        chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string()
+    } else {
+        chrono::Utc::now().format("%Y-%m-%d %H:%M:%S").to_string()
+    }
+}
+
+fn is_auto_generated_pk(col: &ColumnDef) -> bool {
+    if !col.is_pk {
+        return false;
+    }
+    let dt = col.data_type.trim().to_ascii_lowercase();
+    if dt.contains("serial") {
+        return true;
+    }
+    if let Some(def) = col.default_expr.as_deref() {
+        let d = def.to_ascii_lowercase();
+        if d.contains("nextval(")
+            || d.contains("auto_increment")
+            || d.contains("autoincrement")
+            || d.contains("identity")
+            || d.contains("gen_random_uuid")
+            || d.contains("uuid_generate")
+        {
+            return true;
+        }
+    }
+    false
+}
+
+pub(crate) fn build_duplicated_row(
+    columns: &[ColumnDef],
+    source_row: &[Option<String>],
+) -> (Vec<Option<String>>, BTreeMap<String, Option<String>>) {
+    let mut new_row = Vec::with_capacity(columns.len());
+    let mut insert_values = BTreeMap::new();
+    for (idx, col) in columns.iter().enumerate() {
+        if is_auto_generated_pk(col) {
+            new_row.push(col.default_expr.clone());
+            continue;
+        }
+        let val = source_row.get(idx).cloned().unwrap_or(None);
+        insert_values.insert(col.name.clone(), val.clone());
+        new_row.push(val);
+    }
+    (new_row, insert_values)
+}
+
+pub(crate) fn json_value_for_cell(
+    val: Option<&str>,
+    data_type: Option<&str>,
+) -> serde_json::Value {
+    let Some(raw) = val else {
+        return serde_json::Value::Null;
+    };
+    let trimmed = raw.trim();
+    if let Some(dt) = data_type {
+        if is_bool_type(dt) {
+            match trimmed.to_ascii_lowercase().as_str() {
+                "true" | "t" | "1" => return serde_json::Value::Bool(true),
+                "false" | "f" | "0" => return serde_json::Value::Bool(false),
+                _ => {}
+            }
+        }
+        if is_int_type(dt) || is_clickhouse_numeric_type(dt) || is_numeric_type(dt) {
+            if let Ok(i) = trimmed.parse::<i64>() {
+                return serde_json::Value::Number(i.into());
+            }
+            if let Ok(u) = trimmed.parse::<u64>() {
+                return serde_json::Value::Number(u.into());
+            }
+            if let Ok(f) = trimmed.parse::<f64>() {
+                if let Some(n) = serde_json::Number::from_f64(f) {
+                    return serde_json::Value::Number(n);
+                }
+            }
+        }
+        if is_json_type(dt) || dt.eq_ignore_ascii_case("object") {
+            if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(trimmed) {
+                return parsed;
+            }
+        }
+    } else if (trimmed.starts_with('{') && trimmed.ends_with('}'))
+        || (trimmed.starts_with('[') && trimmed.ends_with(']'))
+    {
+        if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(trimmed) {
+            return parsed;
+        }
+    }
+    serde_json::Value::String(raw.to_string())
+}
+
+pub(crate) fn format_rows_as_json(
+    columns: &[String],
+    col_types: Option<&[String]>,
+    rows: &[&Vec<Option<String>>],
+) -> String {
+    let row_to_obj = |row: &Vec<Option<String>>| -> serde_json::Value {
+        let mut map = serde_json::Map::new();
+        for (i, col_name) in columns.iter().enumerate() {
+            let cell = row.get(i).and_then(|v| v.as_deref());
+            let dt = col_types.and_then(|ts| ts.get(i)).map(String::as_str);
+            map.insert(col_name.clone(), json_value_for_cell(cell, dt));
+        }
+        serde_json::Value::Object(map)
+    };
+    if rows.len() == 1 {
+        serde_json::to_string_pretty(&row_to_obj(rows[0])).unwrap_or_default()
+    } else {
+        let arr: Vec<serde_json::Value> = rows.iter().map(|r| row_to_obj(r)).collect();
+        serde_json::to_string_pretty(&arr).unwrap_or_default()
+    }
+}
+
+fn csv_escape_field(cell: &str) -> String {
+    if cell.contains(',') || cell.contains('"') || cell.contains('\n') || cell.contains('\r') {
+        format!("\"{}\"", cell.replace('"', "\"\""))
+    } else {
+        cell.to_string()
+    }
+}
+
+pub(crate) fn format_rows_as_csv(
+    columns: &[String],
+    rows: &[&Vec<Option<String>>],
+) -> String {
+    let mut lines = Vec::with_capacity(rows.len() + 1);
+    lines.push(
+        columns
+            .iter()
+            .map(|c| csv_escape_field(c))
+            .collect::<Vec<_>>()
+            .join(","),
+    );
+    for row in rows {
+        let cells: Vec<String> = (0..columns.len())
+            .map(|i| {
+                row.get(i)
+                    .and_then(|v| v.as_deref())
+                    .map(csv_escape_field)
+                    .unwrap_or_default()
+            })
+            .collect();
+        lines.push(cells.join(","));
+    }
+    lines.join("\n")
+}
+
+pub(crate) fn format_rows_as_tsv(
+    columns: &[String],
+    rows: &[&Vec<Option<String>>],
+) -> String {
+    let sanitize = |s: &str| s.replace('\t', " ").replace('\r', "").replace('\n', " ");
+    let mut lines = Vec::with_capacity(rows.len() + 1);
+    lines.push(
+        columns
+            .iter()
+            .map(|c| sanitize(c))
+            .collect::<Vec<_>>()
+            .join("\t"),
+    );
+    for row in rows {
+        let cells: Vec<String> = (0..columns.len())
+            .map(|i| {
+                row.get(i)
+                    .and_then(|v| v.as_deref())
+                    .map(sanitize)
+                    .unwrap_or_default()
+            })
+            .collect();
+        lines.push(cells.join("\t"));
+    }
+    lines.join("\n")
+}
+
+fn sql_literal_for_col(driver: DbDriver, data_type: Option<&str>, cell: &Option<String>) -> String {
+    if let (Some(dt), Some(raw)) = (data_type, cell.as_deref()) {
+        let trimmed = raw.trim();
+        if (is_int_type(dt) || is_numeric_type(dt) || is_clickhouse_numeric_type(dt))
+            && !trimmed.is_empty()
+            && trimmed.parse::<f64>().is_ok_and(f64::is_finite)
+        {
+            return trimmed.to_string();
+        }
+        if is_bool_type(dt) {
+            match trimmed.to_ascii_lowercase().as_str() {
+                "true" | "t" => return "TRUE".to_string(),
+                "false" | "f" => return "FALSE".to_string(),
+                _ => {}
+            }
+        }
+    }
+    driver.sql_literal(cell)
+}
+
+pub(crate) fn format_rows_as_insert_sql(
+    driver: DbDriver,
+    schema: &str,
+    table: &str,
+    columns: &[String],
+    col_types: Option<&[String]>,
+    rows: &[&Vec<Option<String>>],
+) -> String {
+    if columns.is_empty() || rows.is_empty() {
+        return String::new();
+    }
+    let q_tbl = if schema.trim().is_empty() || driver == DbDriver::Sqlite {
+        driver.quote_ident(table)
+    } else {
+        format!("{}.{}", driver.quote_ident(schema), driver.quote_ident(table))
+    };
+    let cols_sql = columns
+        .iter()
+        .map(|c| driver.quote_ident(c))
+        .collect::<Vec<_>>()
+        .join(", ");
+    rows.iter()
+        .map(|row| {
+            let vals = columns
+                .iter()
+                .enumerate()
+                .map(|(ci, _)| {
+                    let dt = col_types.and_then(|ts| ts.get(ci)).map(String::as_str);
+                    sql_literal_for_col(driver, dt, row.get(ci).unwrap_or(&None))
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!("INSERT INTO {q_tbl} ({cols_sql}) VALUES ({vals});")
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+pub(crate) fn format_rows_as_update_sql(
+    driver: DbDriver,
+    schema: &str,
+    table: &str,
+    columns: &[ColumnDef],
+    rows: &[&Vec<Option<String>>],
+) -> String {
+    if columns.is_empty() || rows.is_empty() {
+        return String::new();
+    }
+    let q_tbl = if schema.trim().is_empty() || driver == DbDriver::Sqlite {
+        driver.quote_ident(table)
+    } else {
+        format!("{}.{}", driver.quote_ident(schema), driver.quote_ident(table))
+    };
+    let pk_indices: Vec<usize> = columns
+        .iter()
+        .enumerate()
+        .filter_map(|(i, c)| c.is_pk.then_some(i))
+        .collect();
+    let has_pk = !pk_indices.is_empty();
+    let set_indices: Vec<usize> = if has_pk {
+        let non_pk: Vec<usize> = (0..columns.len())
+            .filter(|i| !columns[*i].is_pk)
+            .collect();
+        if non_pk.is_empty() {
+            (0..columns.len()).collect()
+        } else {
+            non_pk
+        }
+    } else {
+        (0..columns.len()).collect()
+    };
+
+    let mut out = Vec::new();
+    if !has_pk {
+        out.push("-- 注意：表无主键，WHERE 条件已按全列匹配生成".to_string());
+    }
+    for row in rows {
+        let set_clause = set_indices
+            .iter()
+            .map(|&ci| {
+                let col = &columns[ci];
+                let lit = sql_literal_for_col(
+                    driver,
+                    Some(&col.data_type),
+                    row.get(ci).unwrap_or(&None),
+                );
+                format!("{} = {lit}", driver.quote_ident(&col.name))
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        let where_indices = if has_pk { &pk_indices } else { &set_indices };
+        let where_clause = where_indices
+            .iter()
+            .map(|&ci| {
+                let col = &columns[ci];
+                let val = row.get(ci).unwrap_or(&None);
+                match val {
+                    None => format!("{} IS NULL", driver.quote_ident(&col.name)),
+                    Some(_) => {
+                        let lit = sql_literal_for_col(driver, Some(&col.data_type), val);
+                        format!("{} = {lit}", driver.quote_ident(&col.name))
+                    }
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(" AND ");
+        out.push(format!("UPDATE {q_tbl} SET {set_clause} WHERE {where_clause};"));
+    }
+    out.join("\n")
 }
 
 fn format_loaded_row_summary(
@@ -3544,6 +4787,115 @@ mod tests {
         assert_eq!(
             format_loaded_row_summary(100, 0, 100, true, false, 100, 5.0),
             "显示 100 行 · 5.0 ms"
+        );
+    }
+
+    #[test]
+    fn formats_rows_for_rich_copy_as_json_csv_tsv_insert_and_update() {
+        let col = |name: &str, data_type: &str, is_pk: bool, default_expr: Option<&str>| ColumnDef {
+            name: name.into(),
+            data_type: data_type.into(),
+            is_pk,
+            fk_table: None,
+            fk_column: None,
+            nullable: !is_pk,
+            default_expr: default_expr.map(str::to_string),
+            comment: None,
+            enum_values: Vec::new(),
+        };
+        let col_defs = vec![
+            col("id", "bigint", true, Some("nextval('users_id_seq')")),
+            col("name", "varchar(64)", false, None),
+            col("active", "boolean", false, None),
+            col("meta", "jsonb", false, None),
+        ];
+        let cols: Vec<String> = col_defs.iter().map(|c| c.name.clone()).collect();
+        let types: Vec<String> = col_defs.iter().map(|c| c.data_type.clone()).collect();
+        let r1 = vec![
+            Some("42".into()),
+            Some("Alice, \"A\"".into()),
+            Some("true".into()),
+            Some(r#"{"tier":1}"#.into()),
+        ];
+        let r2 = vec![Some("43".into()), Some("Bob\tB".into()), Some("false".into()), None];
+
+        // Single-row JSON preserves types
+        let json1 = format_rows_as_json(&cols, Some(&types), &[&r1]);
+        let parsed1: serde_json::Value = serde_json::from_str(&json1).unwrap();
+        assert_eq!(parsed1["id"], serde_json::json!(42));
+        assert_eq!(parsed1["active"], serde_json::json!(true));
+        assert_eq!(parsed1["meta"], serde_json::json!({"tier": 1}));
+
+        // Multi-row JSON outputs an array
+        let json2 = format_rows_as_json(&cols, Some(&types), &[&r1, &r2]);
+        let parsed2: serde_json::Value = serde_json::from_str(&json2).unwrap();
+        assert_eq!(parsed2.as_array().unwrap().len(), 2);
+        assert!(parsed2[1]["meta"].is_null());
+
+        // CSV & TSV escaping
+        let csv = format_rows_as_csv(&cols, &[&r1, &r2]);
+        assert!(csv.contains("\"Alice, \"\"A\"\"\""));
+        let tsv = format_rows_as_tsv(&cols, &[&r2]);
+        assert!(tsv.contains("43\tBob B\tfalse\t"));
+
+        // INSERT & UPDATE SQL generation
+        let insert_sql =
+            format_rows_as_insert_sql(DbDriver::Postgres, "public", "users", &cols, Some(&types), &[&r1]);
+        assert_eq!(
+            insert_sql,
+            "INSERT INTO \"public\".\"users\" (\"id\", \"name\", \"active\", \"meta\") VALUES (42, 'Alice, \"A\"', TRUE, '{\"tier\":1}');"
+        );
+        let update_sql = format_rows_as_update_sql(DbDriver::Postgres, "public", "users", &col_defs, &[&r1]);
+        assert_eq!(
+            update_sql,
+            "UPDATE \"public\".\"users\" SET \"name\" = 'Alice, \"A\"', \"active\" = TRUE, \"meta\" = '{\"tier\":1}' WHERE \"id\" = 42;"
+        );
+
+        // Duplicated row omits auto-generated PK so DB assigns a fresh key
+        let (dup_row, insert_map) = build_duplicated_row(&col_defs, &r1);
+        assert_eq!(dup_row[0].as_deref(), Some("nextval('users_id_seq')"));
+        assert!(!insert_map.contains_key("id"));
+        assert_eq!(insert_map.get("name"), Some(&Some("Alice, \"A\"".into())));
+    }
+
+    #[test]
+    fn three_state_sort_limit_step_autofit_and_grid_search_work() {
+        // 3-state sort cycle: None -> ASC -> DESC -> None
+        let (c1, a1) = next_sort_state(None, true, "id");
+        assert_eq!((c1.as_deref(), a1), (Some("id"), true));
+        let (c2, a2) = next_sort_state(c1.as_deref(), a1, "id");
+        assert_eq!((c2.as_deref(), a2), (Some("id"), false));
+        let (c3, a3) = next_sort_state(c2.as_deref(), a2, "id");
+        assert_eq!((c3.as_deref(), a3), (None, true));
+        let (c4, a4) = next_sort_state(Some("id"), false, "name");
+        assert_eq!((c4.as_deref(), a4), (Some("name"), true));
+
+        // Limit steps
+        assert_eq!(next_limit_step(50), 100);
+        assert_eq!(next_limit_step(100), 200);
+        assert_eq!(next_limit_step(200), 500);
+        assert_eq!(next_limit_step(500), 1000);
+        assert_eq!(next_limit_step(1000), 2000);
+        assert_eq!(next_limit_step(2000), 50);
+
+        // Auto-fit width & in-grid search
+        let rows = vec![
+            vec![Some("1".into()), Some("alice@example.com".into())],
+            vec![Some("2".into()), None],
+            vec![Some("3".into()), Some("ALICE_ADMIN".into())],
+        ];
+        let w_short = compute_auto_fit_col_width("id", "int", &rows, 0);
+        let w_email = compute_auto_fit_col_width("email", "text", &rows, 1);
+        assert!(w_email > w_short);
+        assert!((90.0..=460.0).contains(&w_email));
+
+        assert_eq!(
+            collect_grid_search_matches(&rows, &[0, 1], "alice"),
+            vec![(0, 1), (2, 1)]
+        );
+        assert_eq!(
+            collect_grid_search_matches(&rows, &[0, 1], "NULL"),
+            vec![(1, 1)]
         );
     }
 }

@@ -77,6 +77,7 @@ impl VeloDbApp {
             ActiveModal::SchemaDiff => self.modal_schema_diff(t, cx),
             ActiveModal::GlobalSearch => self.modal_global_search(t, cx),
             ActiveModal::CreateDatabase => self.modal_create_database(t, cx),
+            ActiveModal::DatabaseDump => self.modal_database_dump(t, cx),
         };
 
         div()
@@ -301,6 +302,22 @@ impl VeloDbApp {
                 app.show_toast(format!("主题已切换：{}", app.data.settings.theme), cx);
             }),
         ));
+        if self.data.is_connected && !self.active_driver().uses_json() {
+            cmd_items.push((
+                "整库 / 多表 SQL 备份导出 (.sql)…".into(),
+                "备份",
+                Box::new(|app, window, cx| {
+                    app.open_db_dump_modal(super::state::DbDumpMode::Export, window, cx);
+                }),
+            ));
+            cmd_items.push((
+                "导入执行 .sql 脚本文件…".into(),
+                "导入",
+                Box::new(|app, window, cx| {
+                    app.open_db_dump_modal(super::state::DbDumpMode::ImportScript, window, cx);
+                }),
+            ));
+        }
         if self.data.is_connected {
             cmd_items.push((
                 "断开连接并返回首页".into(),

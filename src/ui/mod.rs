@@ -4,6 +4,7 @@ pub(crate) mod code_editor;
 mod connection_import;
 mod create_table;
 pub mod data_grid;
+mod db_dump;
 mod export_import;
 mod global_search;
 pub mod icons;

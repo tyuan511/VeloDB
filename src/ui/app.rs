@@ -185,6 +185,7 @@ pub struct VeloDbApp {
     pub(super) mongo_doc_state: Option<super::state::MongoDocModalState>,
     pub(super) schema_diff_state: Option<super::state::SchemaDiffState>,
     pub(super) global_search_state: Option<super::state::GlobalSearchState>,
+    pub(super) db_dump_state: Option<super::state::DbDumpState>,
     pub(super) redis_browser: super::state::RedisBrowserState,
     pub(super) export_task: Option<tokio::task::AbortHandle>,
     pub(super) recent_drivers: crate::config::recent_drivers::RecentDrivers,
@@ -732,6 +733,7 @@ impl VeloDbApp {
             mongo_doc_state: None,
             schema_diff_state: None,
             global_search_state: None,
+            db_dump_state: None,
             redis_browser: super::state::RedisBrowserState {
                 tree_mode: true,
                 string_pretty_json: true,
@@ -935,6 +937,10 @@ impl VeloDbApp {
                 .schema_diff_state
                 .as_ref()
                 .is_some_and(|st| st.search_input.focus_handle(cx).is_focused(window))
+            || self
+                .db_dump_state
+                .as_ref()
+                .is_some_and(|st| st.table_search_input.focus_handle(cx).is_focused(window))
             || self.active_tab().and_then(|t| t.table_state.as_ref()).is_some_and(|ts| {
                 ts.filter_conditions
                     .iter()
@@ -1020,6 +1026,10 @@ impl VeloDbApp {
                 .schema_diff_state
                 .as_ref()
                 .is_some_and(|st| st.search_input.focus_handle(cx).is_focused(window))
+            || self
+                .db_dump_state
+                .as_ref()
+                .is_some_and(|st| st.table_search_input.focus_handle(cx).is_focused(window))
             || self.active_tab().and_then(|t| t.table_state.as_ref()).is_some_and(|ts| {
                 ts.filter_conditions
                     .iter()

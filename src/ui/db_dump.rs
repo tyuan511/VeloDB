@@ -1,0 +1,1262 @@
+use crate::adapter::{DatabaseAdapter, DbDriver, SchemaObjectType, TableDataQuery};
+use crate::ui::app::VeloDbApp;
+use crate::ui::icons::hgi;
+use crate::ui::modals::dialog_button;
+use crate::ui::sidebar::matches_search_query;
+use crate::ui::sql_workbench::split_sql_statements_with_escapes;
+use crate::ui::state::{ActiveModal, DbDumpMode, DbDumpState};
+use crate::ui::theme::{with_alpha, VeloTheme};
+use gpui::{
+    div, prelude::*, px, AnyElement, Context, InteractiveElement, MouseButton, ParentElement,
+    Styled, Window,
+};
+use gpui_component::input::{Input, InputEvent, InputState};
+use gpui_component::scroll::ScrollableElement;
+use std::collections::HashSet;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use tokio::io::AsyncWriteExt;
+
+const DUMP_PAGE_SIZE: usize = 500;
+
+pub(super) fn format_qualified_table(driver: DbDriver, schema: &str, table: &str) -> String {
+    if schema.is_empty() || driver == DbDriver::Sqlite {
+        driver.quote_ident(table)
+    } else {
+        format!(
+            "{}.{}",
+            driver.quote_ident(schema),
+            driver.quote_ident(table)
+        )
+    }
+}
+
+pub(super) fn format_dump_ddl(driver: DbDriver, schema: &str, table: &str, raw_ddl: &str, include_drop: bool) -> String {
+    let mut out = String::new();
+    let q_tbl = format_qualified_table(driver, schema, table);
+    out.push_str(&format!("-- ----------------------------\n-- Table: {q_tbl}\n-- ----------------------------\n"));
+    if include_drop {
+        out.push_str(&format!("DROP TABLE IF EXISTS {q_tbl};\n"));
+    }
+    let ddl = raw_ddl.trim();
+    if !ddl.is_empty() {
+        out.push_str(ddl);
+        if !ddl.ends_with(';') {
+            out.push(';');
+        }
+        out.push('\n');
+    }
+    out
+}
+
+pub(super) fn format_dump_inserts(
+    driver: DbDriver,
+    schema: &str,
+    table: &str,
+    col_names: &[String],
+    rows: &[Vec<Option<String>>],
+) -> String {
+    if col_names.is_empty() || rows.is_empty() {
+        return String::new();
+    }
+    let q_tbl = format_qualified_table(driver, schema, table);
+    let q_cols = col_names
+        .iter()
+        .map(|c| driver.quote_ident(c))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let mut out = String::new();
+    for chunk in rows.chunks(50) {
+        let value_tuples: Vec<String> = chunk
+            .iter()
+            .map(|row| {
+                let vals = (0..col_names.len())
+                    .map(|ci| {
+                        let cell = row.get(ci).and_then(|v| v.as_ref()).cloned();
+                        driver.sql_literal(&cell)
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                format!("({vals})")
+            })
+            .collect();
+        out.push_str(&format!(
+            "INSERT INTO {q_tbl} ({q_cols}) VALUES\n  {};\n",
+            value_tuples.join(",\n  ")
+        ));
+    }
+    out
+}
+
+enum DumpProgressEvent {
+    ExportStep {
+        done_tables: usize,
+        total_rows: usize,
+        label: String,
+    },
+    ExportDone {
+        tables: usize,
+        rows: usize,
+        dest: PathBuf,
+    },
+    ImportStep {
+        done_stmts: usize,
+        errors: usize,
+        last_error: Option<String>,
+    },
+    ImportDone {
+        executed: usize,
+        errors: usize,
+    },
+    Failed(String),
+}
+
+impl VeloDbApp {
+    pub fn open_db_dump_modal(
+        &mut self,
+        mode: DbDumpMode,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.active_driver().uses_json() {
+            self.show_toast("当前文档/键值数据库暂不支持 SQL Dump 备份导入", cx);
+            return;
+        }
+        let tables: Vec<(String, String)> = self
+            .data
+            .schema_objects
+            .values()
+            .flat_map(|v| v.iter())
+            .filter(|o| o.object_type == SchemaObjectType::Table)
+            .map(|o| (o.schema.clone(), o.name.clone()))
+            .collect();
+        let selected_tables: HashSet<(String, String)> = tables.iter().cloned().collect();
+        let table_search_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("搜索要导出的表…"));
+        cx.subscribe(&table_search_input, |_, _, ev: &InputEvent, cx| {
+            if matches!(ev, InputEvent::Change) {
+                cx.notify();
+            }
+        })
+        .detach();
+
+        self.data.db_dropdown_open = false;
+        self.data.schema_dropdown_open = false;
+        self.data.open_dropdown = None;
+        self.db_dump_state = Some(DbDumpState {
+            mode,
+            tables,
+            selected_tables,
+            table_search_input,
+            include_schema: true,
+            include_data: true,
+            include_drop: false,
+            script_path: None,
+            script_statements: Vec::new(),
+            script_preview: String::new(),
+            continue_on_error: false,
+            busy: false,
+            progress_done: 0,
+            progress_total: 0,
+            progress_label: String::new(),
+            status_message: None,
+            error: None,
+            cancel_flag: None,
+            task_abort: None,
+            req_id: 0,
+        });
+        self.data.active_modal = ActiveModal::DatabaseDump;
+        cx.notify();
+    }
+
+    pub(super) fn cancel_db_dump(&mut self, cx: &mut Context<Self>) {
+        let mut had_running = false;
+        if let Some(st) = self.db_dump_state.as_mut() {
+            if let Some(flag) = st.cancel_flag.take() {
+                flag.store(true, Ordering::SeqCst);
+            }
+            if let Some(abort) = st.task_abort.take() {
+                abort.abort();
+                had_running = true;
+            }
+            if st.busy {
+                st.busy = false;
+                st.status_message = Some("操作已取消".into());
+                had_running = true;
+            }
+        }
+        if had_running {
+            if let Some(adapter) = self.data.adapter.clone() {
+                let rt = self.rt.clone();
+                rt.spawn(async move {
+                    let _ = adapter.cancel_active_queries().await;
+                });
+            }
+            cx.notify();
+        }
+    }
+
+    fn pick_sql_script_for_import(&mut self, cx: &mut Context<Self>) {
+        let driver = self.active_driver();
+        let backslash_escapes = driver.is_mysql_family();
+        let picker = cx.prompt_for_paths(gpui::PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("选择要导入执行的 .sql 脚本文件".into()),
+        });
+        let rt = self.rt.clone();
+        let session = self.session_generation;
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(paths))) = picker.await else {
+                return;
+            };
+            let Some(path) = paths.into_iter().next() else {
+                return;
+            };
+            let read_res = rt
+                .spawn({
+                    let path = path.clone();
+                    async move { tokio::fs::read_to_string(&path).await }
+                })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                if app.session_generation != session {
+                    return;
+                }
+                let Some(st) = app.db_dump_state.as_mut() else {
+                    return;
+                };
+                match read_res {
+                    Ok(Ok(content)) => {
+                        let stmts: Vec<String> =
+                            split_sql_statements_with_escapes(&content, backslash_escapes)
+                                .into_iter()
+                                .map(|s| s.sql)
+                                .collect();
+                        let preview = stmts
+                            .iter()
+                            .take(4)
+                            .map(|s| {
+                                let trimmed = s.trim();
+                                if trimmed.chars().count() > 140 {
+                                    format!(
+                                        "{}…;",
+                                        trimmed.chars().take(140).collect::<String>()
+                                    )
+                                } else {
+                                    format!("{trimmed};")
+                                }
+                            })
+                            .collect::<Vec<_>>()
+                            .join("\n");
+                        st.script_path = Some(path);
+                        st.script_statements = stmts;
+                        st.script_preview = preview;
+                        st.error = None;
+                        st.status_message = None;
+                    }
+                    Ok(Err(e)) => st.error = Some(format!("读取 SQL 文件失败：{e}")),
+                    Err(e) => st.error = Some(format!("读取 SQL 文件失败：{e}")),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn start_sql_dump_export(&mut self, cx: &mut Context<Self>) {
+        let Some(adapter) = self.data.adapter.clone() else {
+            return;
+        };
+        let (targets, include_schema, include_data, include_drop) = {
+            let Some(st) = self.db_dump_state.as_mut() else {
+                return;
+            };
+            if st.busy {
+                return;
+            }
+            if !st.include_schema && !st.include_data {
+                st.error = Some("请至少勾选「包含表结构」或「包含表数据」".into());
+                cx.notify();
+                return;
+            }
+            let targets: Vec<(String, String)> = st
+                .tables
+                .iter()
+                .filter(|t| st.selected_tables.contains(*t))
+                .cloned()
+                .collect();
+            if targets.is_empty() {
+                st.error = Some("请至少选择 1 张表进行导出".into());
+                cx.notify();
+                return;
+            }
+            st.error = None;
+            st.status_message = None;
+            (targets, st.include_schema, st.include_data, st.include_drop)
+        };
+
+        let db_name = if self.data.current_db.is_empty() {
+            "database".to_string()
+        } else {
+            self.data.current_db.clone()
+        };
+        let date_tag = chrono::Local::now().format("%Y%m%d_%H%M%S");
+        let suggested = format!("{db_name}_dump_{date_tag}.sql");
+        let start_dir = dirs::download_dir()
+            .or_else(dirs::document_dir)
+            .or_else(dirs::home_dir)
+            .unwrap_or_else(|| PathBuf::from("."));
+        let picker = cx.prompt_for_new_path(&start_dir, Some(&suggested));
+        let driver = self.active_driver();
+        let session = self.session_generation;
+        let rt = self.rt.clone();
+
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(dest))) = picker.await else {
+                return;
+            };
+
+            let cancel_flag = Arc::new(AtomicBool::new(false));
+            let total_tables = targets.len();
+            let req_id_opt = this
+                .update(cx, |app, cx| {
+                    if app.session_generation != session {
+                        return None;
+                    }
+                    let st = app.db_dump_state.as_mut()?;
+                    st.req_id = st.req_id.wrapping_add(1);
+                    st.busy = true;
+                    st.error = None;
+                    st.status_message = None;
+                    st.progress_done = 0;
+                    st.progress_total = total_tables;
+                    st.progress_label = "正在准备导出…".into();
+                    st.cancel_flag = Some(Arc::clone(&cancel_flag));
+                    cx.notify();
+                    Some(st.req_id)
+                })
+                .ok()
+                .flatten();
+            let Some(req_id) = req_id_opt else {
+                return;
+            };
+
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<DumpProgressEvent>();
+            let bg_cancel = Arc::clone(&cancel_flag);
+            let db_label = db_name.clone();
+            let handle = rt.spawn(async move {
+                let res = run_dump_export_task(
+                    adapter,
+                    driver,
+                    &db_label,
+                    targets,
+                    include_schema,
+                    include_data,
+                    include_drop,
+                    dest,
+                    bg_cancel,
+                    tx.clone(),
+                )
+                .await;
+                if let Err(err) = res {
+                    let _ = tx.send(DumpProgressEvent::Failed(err));
+                }
+            });
+
+            let _ = this.update(cx, |app, _| {
+                if let Some(st) = app.db_dump_state.as_mut() {
+                    if st.req_id == req_id {
+                        st.task_abort = Some(handle.abort_handle());
+                    }
+                }
+            });
+
+            while let Some(ev) = rx.recv().await {
+                let mut done = false;
+                let updated = this.update(cx, |app, cx| {
+                    if app.session_generation != session {
+                        done = true;
+                        return;
+                    }
+                    let Some(st) = app.db_dump_state.as_mut() else {
+                        done = true;
+                        return;
+                    };
+                    if st.req_id != req_id {
+                        done = true;
+                        return;
+                    }
+                    match ev {
+                        DumpProgressEvent::ExportStep {
+                            done_tables,
+                            total_rows,
+                            label,
+                        } => {
+                            st.progress_done = done_tables;
+                            st.progress_label = format!(
+                                "正在导出 {done_tables} / {} 张表（{}）· 已写入 {total_rows} 行",
+                                st.progress_total, label
+                            );
+                        }
+                        DumpProgressEvent::ExportDone { tables, rows, dest } => {
+                            st.busy = false;
+                            st.progress_done = st.progress_total;
+                            st.cancel_flag = None;
+                            st.task_abort = None;
+                            let fname = dest
+                                .file_name()
+                                .and_then(|n| n.to_str())
+                                .unwrap_or("dump.sql");
+                            st.status_message = Some(format!(
+                                "导出完成：共 {tables} 张表、{rows} 行数据 → {fname}"
+                            ));
+                            app.show_toast(format!("已导出 SQL Dump：{fname}"), cx);
+                            done = true;
+                        }
+                        DumpProgressEvent::Failed(err) => {
+                            st.busy = false;
+                            st.cancel_flag = None;
+                            st.task_abort = None;
+                            st.error = Some(err);
+                            done = true;
+                        }
+                        _ => {}
+                    }
+                    cx.notify();
+                });
+                if updated.is_err() || done {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn start_sql_script_import(&mut self, cx: &mut Context<Self>) {
+        if self.data.active_conn.as_ref().is_some_and(|c| c.read_only) {
+            self.show_toast("只读连接不允许导入执行 SQL 脚本", cx);
+            return;
+        }
+        let Some(adapter) = self.data.adapter.clone() else {
+            return;
+        };
+        let (statements, continue_on_error, req_id) = {
+            let Some(st) = self.db_dump_state.as_mut() else {
+                return;
+            };
+            if st.busy {
+                return;
+            }
+            if st.script_statements.is_empty() {
+                st.error = Some("请先选择包含可执行语句的 .sql 脚本文件".into());
+                cx.notify();
+                return;
+            }
+            st.req_id = st.req_id.wrapping_add(1);
+            st.busy = true;
+            st.error = None;
+            st.status_message = None;
+            st.progress_done = 0;
+            st.progress_total = st.script_statements.len();
+            st.progress_label = "正在执行 SQL 脚本…".into();
+            (
+                st.script_statements.clone(),
+                st.continue_on_error,
+                st.req_id,
+            )
+        };
+
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<DumpProgressEvent>();
+        let bg_cancel = Arc::clone(&cancel_flag);
+        let session = self.session_generation;
+        let rt = self.rt.clone();
+
+        let handle = rt.spawn(async move {
+            let mut executed = 0usize;
+            let mut errors = 0usize;
+            let mut first_err: Option<String> = None;
+            for (idx, stmt) in statements.iter().enumerate() {
+                if bg_cancel.load(Ordering::Relaxed) {
+                    return;
+                }
+                match adapter.execute_sql(stmt, false).await {
+                    Ok(_) => {
+                        executed += 1;
+                    }
+                    Err(e) => {
+                        errors += 1;
+                        let msg = format!("第 {} 条语句执行失败：{e}", idx + 1);
+                        if first_err.is_none() {
+                            first_err = Some(msg.clone());
+                        }
+                        if !continue_on_error {
+                            let _ = tx.send(DumpProgressEvent::Failed(msg));
+                            return;
+                        }
+                        let _ = tx.send(DumpProgressEvent::ImportStep {
+                            done_stmts: idx + 1,
+                            errors,
+                            last_error: Some(msg),
+                        });
+                        continue;
+                    }
+                }
+                if (idx + 1) % 5 == 0 || idx + 1 == statements.len() {
+                    let _ = tx.send(DumpProgressEvent::ImportStep {
+                        done_stmts: idx + 1,
+                        errors,
+                        last_error: first_err.clone(),
+                    });
+                }
+            }
+            let _ = tx.send(DumpProgressEvent::ImportDone { executed, errors });
+        });
+
+        if let Some(st) = self.db_dump_state.as_mut() {
+            st.cancel_flag = Some(cancel_flag);
+            st.task_abort = Some(handle.abort_handle());
+        }
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            while let Some(ev) = rx.recv().await {
+                let mut done = false;
+                let updated = this.update(cx, |app, cx| {
+                    if app.session_generation != session {
+                        done = true;
+                        return;
+                    }
+                    let Some(st) = app.db_dump_state.as_mut() else {
+                        done = true;
+                        return;
+                    };
+                    if st.req_id != req_id {
+                        done = true;
+                        return;
+                    }
+                    match ev {
+                        DumpProgressEvent::ImportStep {
+                            done_stmts,
+                            errors,
+                            last_error,
+                        } => {
+                            st.progress_done = done_stmts;
+                            st.progress_label = if errors > 0 {
+                                format!(
+                                    "已执行 {done_stmts} / {} 条语句（失败 {errors} 条）",
+                                    st.progress_total
+                                )
+                            } else {
+                                format!("已执行 {done_stmts} / {} 条语句…", st.progress_total)
+                            };
+                            if let Some(err) = last_error {
+                                st.error = Some(err);
+                            }
+                        }
+                        DumpProgressEvent::ImportDone { executed, errors } => {
+                            st.busy = false;
+                            st.progress_done = st.progress_total;
+                            st.cancel_flag = None;
+                            st.task_abort = None;
+                            st.status_message = Some(if errors > 0 {
+                                format!("脚本导入完成：成功 {executed} 条，失败 {errors} 条")
+                            } else {
+                                format!("脚本导入完成：成功执行 {executed} 条 SQL 语句")
+                            });
+                            app.show_toast(format!("已导入执行 {executed} 条 SQL 语句"), cx);
+                            let cur_schema = app.data.current_schema.clone();
+                            app.refresh_schema(cur_schema, cx);
+                            done = true;
+                        }
+                        DumpProgressEvent::Failed(err) => {
+                            st.busy = false;
+                            st.cancel_flag = None;
+                            st.task_abort = None;
+                            st.error = Some(err);
+                            done = true;
+                        }
+                        _ => {}
+                    }
+                    cx.notify();
+                });
+                if updated.is_err() || done {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    pub(super) fn modal_database_dump(
+        &self,
+        t: &VeloTheme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let Some(st) = self.db_dump_state.as_ref() else {
+            return div().into_any_element();
+        };
+        let mode = st.mode;
+        let busy = st.busy;
+        let read_only = self.data.active_conn.as_ref().is_some_and(|c| c.read_only);
+        let progress_ratio = if st.progress_total > 0 {
+            (st.progress_done as f32 / st.progress_total as f32).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+
+        let tab_btn = |id: &'static str, label: &'static str, tab_mode: DbDumpMode| {
+            let active = mode == tab_mode;
+            div()
+                .id(id)
+                .px(px(12.0))
+                .py(px(6.0))
+                .rounded(px(6.0))
+                .cursor_pointer()
+                .bg(if active { t.accent_soft } else { t.surface_1 })
+                .border_1()
+                .border_color(if active { t.accent } else { t.border })
+                .text_size(t.fs_sm())
+                .font_weight(if active {
+                    gpui::FontWeight::SEMIBOLD
+                } else {
+                    gpui::FontWeight::NORMAL
+                })
+                .text_color(if active { t.accent } else { t.text_2 })
+                .hover(|s| s.border_color(t.border_strong))
+                .when(!busy, |d| {
+                    d.on_click(cx.listener(move |this, _, _, cx| {
+                        if let Some(st) = this.db_dump_state.as_mut() {
+                            st.mode = tab_mode;
+                            st.error = None;
+                            st.status_message = None;
+                        }
+                        cx.notify();
+                    }))
+                })
+                .child(label)
+        };
+
+        let check_pill = |id: &'static str, label: &'static str, checked: bool| {
+            div()
+                .id(id)
+                .px(px(10.0))
+                .py(px(5.0))
+                .rounded(px(6.0))
+                .border_1()
+                .border_color(if checked { t.accent } else { t.border })
+                .bg(if checked { t.accent_soft } else { t.surface_1 })
+                .text_size(t.fs_xs())
+                .text_color(if checked { t.accent } else { t.text_2 })
+                .cursor_pointer()
+                .hover(|s| s.border_color(t.border_strong))
+                .child(format!("{} {label}", if checked { "☑" } else { "☐" }))
+        };
+
+        let content = match mode {
+            DbDumpMode::Export => {
+                let query = st.table_search_input.read(cx).value();
+                let filtered: Vec<(String, String)> = st
+                    .tables
+                    .iter()
+                    .filter(|(sch, tbl)| matches_search_query(sch, tbl, &query))
+                    .cloned()
+                    .collect();
+                let total_tables = st.tables.len();
+                let selected_count = st.selected_tables.len();
+                let filtered_all = filtered.clone();
+                let filtered_none = filtered.clone();
+                let multi_schema = st
+                    .tables
+                    .first()
+                    .is_some_and(|first| st.tables.iter().any(|(s, _)| s != &first.0));
+
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(10.0))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .h(px(28.0))
+                                    .px(px(8.0))
+                                    .rounded(px(6.0))
+                                    .bg(t.surface_1)
+                                    .border_1()
+                                    .border_color(t.border)
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .child(hgi("search", 12.0, t.text_3))
+                                    .child(
+                                        div().flex_1().min_w_0().child(
+                                            Input::new(&st.table_search_input)
+                                                .appearance(false)
+                                                .cleanable(true)
+                                                .px_0()
+                                                .py_0()
+                                                .h(px(22.0))
+                                                .text_size(t.fs_sm()),
+                                        ),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .text_size(t.fs_xs())
+                                    .text_color(t.text_3)
+                                    .child(format!("已选 {selected_count} / {total_tables} 张表")),
+                            )
+                            .child(
+                                div()
+                                    .id("dump-sel-all")
+                                    .px(px(8.0))
+                                    .py(px(4.0))
+                                    .rounded(px(5.0))
+                                    .bg(t.surface_1)
+                                    .border_1()
+                                    .border_color(t.border)
+                                    .text_size(t.fs_xs())
+                                    .text_color(t.text_2)
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(t.surface_2))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        if let Some(st) = this.db_dump_state.as_mut() {
+                                            for tbl in &filtered_all {
+                                                st.selected_tables.insert(tbl.clone());
+                                            }
+                                        }
+                                        cx.notify();
+                                    }))
+                                    .child("全选"),
+                            )
+                            .child(
+                                div()
+                                    .id("dump-sel-none")
+                                    .px(px(8.0))
+                                    .py(px(4.0))
+                                    .rounded(px(5.0))
+                                    .bg(t.surface_1)
+                                    .border_1()
+                                    .border_color(t.border)
+                                    .text_size(t.fs_xs())
+                                    .text_color(t.text_2)
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(t.surface_2))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        if let Some(st) = this.db_dump_state.as_mut() {
+                                            for tbl in &filtered_none {
+                                                st.selected_tables.remove(tbl);
+                                            }
+                                        }
+                                        cx.notify();
+                                    }))
+                                    .child("清空"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("dump-tables-scroll")
+                            .h(px(210.0))
+                            .rounded(px(7.0))
+                            .bg(t.surface_1)
+                            .border_1()
+                            .border_color(t.border)
+                            .overflow_y_scrollbar()
+                            .p(px(6.0))
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .when(filtered.is_empty(), |d| {
+                                d.child(
+                                    div()
+                                        .py(px(20.0))
+                                        .text_center()
+                                        .text_size(t.fs_sm())
+                                        .text_color(t.text_3)
+                                        .child("没有匹配的数据表"),
+                                )
+                            })
+                            .children(filtered.into_iter().enumerate().map(|(i, tbl)| {
+                                let checked = st.selected_tables.contains(&tbl);
+                                let label = if multi_schema && !tbl.0.is_empty() {
+                                    format!("{}.{}", tbl.0, tbl.1)
+                                } else {
+                                    tbl.1.clone()
+                                };
+                                div()
+                                    .id(("dump-tbl", i))
+                                    .px(px(8.0))
+                                    .py(px(5.0))
+                                    .rounded(px(5.0))
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .text_size(t.fs_sm())
+                                    .cursor_pointer()
+                                    .bg(if checked {
+                                        t.accent_soft
+                                    } else {
+                                        gpui::transparent_black()
+                                    })
+                                    .text_color(if checked { t.accent } else { t.text_1 })
+                                    .hover(|s| s.bg(t.surface_2))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _, _, cx| {
+                                            if let Some(st) = this.db_dump_state.as_mut() {
+                                                if st.selected_tables.contains(&tbl) {
+                                                    st.selected_tables.remove(&tbl);
+                                                } else {
+                                                    st.selected_tables.insert(tbl.clone());
+                                                }
+                                            }
+                                            cx.notify();
+                                        }),
+                                    )
+                                    .child(if checked { "☑" } else { "☐" })
+                                    .child(div().flex_1().min_w_0().truncate().child(label))
+                            })),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .flex_wrap()
+                            .gap(px(8.0))
+                            .child(
+                                check_pill("dump-opt-schema", "包含表结构 (DDL)", st.include_schema)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        if let Some(st) = this.db_dump_state.as_mut() {
+                                            st.include_schema = !st.include_schema;
+                                        }
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                check_pill("dump-opt-data", "包含表数据 (INSERT)", st.include_data)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        if let Some(st) = this.db_dump_state.as_mut() {
+                                            st.include_data = !st.include_data;
+                                        }
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                check_pill(
+                                    "dump-opt-drop",
+                                    "添加 DROP TABLE IF EXISTS",
+                                    st.include_drop,
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    if let Some(st) = this.db_dump_state.as_mut() {
+                                        st.include_drop = !st.include_drop;
+                                    }
+                                    cx.notify();
+                                })),
+                            ),
+                    )
+                    .into_any_element()
+            }
+            DbDumpMode::ImportScript => {
+                let file_label = st
+                    .script_path
+                    .as_ref()
+                    .and_then(|p| p.file_name())
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("尚未选择 .sql 脚本文件");
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(10.0))
+                    .when(read_only, |d| {
+                        d.child(
+                            div()
+                                .px(px(10.0))
+                                .py(px(7.0))
+                                .rounded(px(6.0))
+                                .bg(t.amber_soft)
+                                .text_color(t.amber)
+                                .text_size(t.fs_sm())
+                                .child("当前连接为只读模式，无法导入执行 SQL 脚本。"),
+                        )
+                    })
+                    .child(
+                        div()
+                            .p(px(12.0))
+                            .rounded(px(8.0))
+                            .bg(t.surface_1)
+                            .border_1()
+                            .border_color(t.border)
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(10.0))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(3.0))
+                                    .child(
+                                        div()
+                                            .text_size(t.fs_md())
+                                            .font_weight(gpui::FontWeight::MEDIUM)
+                                            .text_color(t.text_1)
+                                            .truncate()
+                                            .child(file_label.to_string()),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(t.fs_xs())
+                                            .text_color(t.text_3)
+                                            .child(if st.script_statements.is_empty() {
+                                                "支持包含多条 DDL / INSERT / UPDATE 语句的标准 .sql 文件"
+                                                    .to_string()
+                                            } else {
+                                                format!(
+                                                    "已解析出 {} 条可执行 SQL 语句",
+                                                    st.script_statements.len()
+                                                )
+                                            }),
+                                    ),
+                            )
+                            .child(
+                                dialog_button("dump-pick-sql", "选择 .sql 文件", false, t)
+                                    .when(busy, |b| b.opacity(0.45))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        if !this
+                                            .db_dump_state
+                                            .as_ref()
+                                            .is_some_and(|s| s.busy)
+                                        {
+                                            this.pick_sql_script_for_import(cx);
+                                        }
+                                    })),
+                            ),
+                    )
+                    .when(!st.script_preview.is_empty(), |d| {
+                        d.child(
+                            div()
+                                .max_h(px(150.0))
+                                .overflow_y_scrollbar()
+                                .p(px(10.0))
+                                .rounded(px(6.0))
+                                .bg(t.surface_1)
+                                .border_1()
+                                .border_color(t.border)
+                                .text_size(t.fs_xs())
+                                .text_color(t.text_2)
+                                .child(st.script_preview.clone()),
+                        )
+                    })
+                    .child(
+                        div().flex().items_center().gap(px(8.0)).child(
+                            check_pill(
+                                "dump-opt-continue",
+                                "遇错继续执行后续语句",
+                                st.continue_on_error,
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if let Some(st) = this.db_dump_state.as_mut() {
+                                    st.continue_on_error = !st.continue_on_error;
+                                }
+                                cx.notify();
+                            })),
+                        ),
+                    )
+                    .into_any_element()
+            }
+        };
+
+        let body = div()
+            .p(px(16.0))
+            .flex()
+            .flex_col()
+            .gap(px(12.0))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(tab_btn("dump-tab-export", "导出 SQL Dump", DbDumpMode::Export))
+                    .child(tab_btn(
+                        "dump-tab-import",
+                        "导入执行 .sql 脚本",
+                        DbDumpMode::ImportScript,
+                    )),
+            )
+            .child(content)
+            .when(st.busy || st.progress_done > 0, |d| {
+                d.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(5.0))
+                        .child(
+                            div()
+                                .text_size(t.fs_xs())
+                                .text_color(t.text_2)
+                                .child(st.progress_label.clone()),
+                        )
+                        .child(
+                            div()
+                                .w_full()
+                                .h(px(4.0))
+                                .rounded(px(2.0))
+                                .bg(t.surface_2)
+                                .overflow_hidden()
+                                .child(
+                                    div()
+                                        .h_full()
+                                        .w(gpui::relative(progress_ratio))
+                                        .bg(t.accent),
+                                ),
+                        ),
+                )
+            })
+            .when_some(st.status_message.as_ref(), |d, msg| {
+                d.child(
+                    div()
+                        .px(px(10.0))
+                        .py(px(7.0))
+                        .rounded(px(6.0))
+                        .bg(t.green_soft)
+                        .border_1()
+                        .border_color(with_alpha(t.green, 0.3))
+                        .text_color(t.green)
+                        .text_size(t.fs_sm())
+                        .child(msg.clone()),
+                )
+            })
+            .when_some(st.error.as_ref(), |d, err| {
+                d.child(
+                    div()
+                        .px(px(10.0))
+                        .py(px(7.0))
+                        .rounded(px(6.0))
+                        .bg(t.red_soft)
+                        .text_color(t.red)
+                        .text_size(t.fs_sm())
+                        .child(err.clone()),
+                )
+            })
+            .into_any_element();
+
+        let footer = div()
+            .w_full()
+            .flex()
+            .items_center()
+            .justify_end()
+            .gap(px(8.0))
+            .child(
+                dialog_button("dump-close", "关闭", false, t).on_click(cx.listener(
+                    |this, _, _, cx| {
+                        this.cancel_db_dump(cx);
+                        this.data.active_modal = ActiveModal::None;
+                        this.db_dump_state = None;
+                        cx.notify();
+                    },
+                )),
+            )
+            .when(busy, |d| {
+                d.child(
+                    div()
+                        .id("dump-stop")
+                        .min_w(px(76.0))
+                        .h(px(t.font_size + 23.0))
+                        .px(px(16.0))
+                        .rounded(px(8.0))
+                        .bg(t.red)
+                        .text_color(gpui::white())
+                        .text_size(t.fs_lg())
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .cursor_pointer()
+                        .hover(|s| s.opacity(0.88))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.cancel_db_dump(cx);
+                        }))
+                        .child("停止"),
+                )
+            })
+            .when(!busy && mode == DbDumpMode::Export, |d| {
+                d.child(
+                    dialog_button("dump-start-export", "导出为 .sql", true, t).on_click(
+                        cx.listener(|this, _, _, cx| {
+                            this.start_sql_dump_export(cx);
+                        }),
+                    ),
+                )
+            })
+            .when(!busy && mode == DbDumpMode::ImportScript && !read_only, |d| {
+                d.child(
+                    dialog_button("dump-start-import", "开始导入执行", true, t).on_click(
+                        cx.listener(|this, _, _, cx| {
+                            this.start_sql_script_import(cx);
+                        }),
+                    ),
+                )
+            })
+            .into_any_element();
+
+        self.modal_shell(
+            "db-dump-modal",
+            660.0,
+            format!("数据库 SQL 备份与导入（{}）", self.data.current_db),
+            body,
+            Some(footer),
+            t,
+            cx,
+        )
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_dump_export_task(
+    adapter: Arc<dyn DatabaseAdapter>,
+    driver: DbDriver,
+    db_name: &str,
+    targets: Vec<(String, String)>,
+    include_schema: bool,
+    include_data: bool,
+    include_drop: bool,
+    dest: PathBuf,
+    cancel: Arc<AtomicBool>,
+    tx: tokio::sync::mpsc::UnboundedSender<DumpProgressEvent>,
+) -> Result<(), String> {
+    let file = tokio::fs::File::create(&dest)
+        .await
+        .map_err(|e| format!("无法创建导出文件：{e}"))?;
+    let mut writer = tokio::io::BufWriter::new(file);
+
+    let header = format!(
+        "-- VeloDB SQL Dump\n-- Driver: {}\n-- Database: {db_name}\n-- Generated: {}\n\n",
+        driver.display_name(),
+        chrono::Local::now().format("%Y-%m-%d %H:%M:%S")
+    );
+    writer
+        .write_all(header.as_bytes())
+        .await
+        .map_err(|e| format!("写入失败：{e}"))?;
+
+    let mut total_rows = 0usize;
+    for (idx, (sch, tbl)) in targets.iter().enumerate() {
+        if cancel.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        let _ = tx.send(DumpProgressEvent::ExportStep {
+            done_tables: idx,
+            total_rows,
+            label: tbl.clone(),
+        });
+
+        if include_schema || include_drop {
+            let ddl = if include_schema {
+                adapter
+                    .get_table_structure(sch, tbl)
+                    .await
+                    .map(|s| s.ddl)
+                    .unwrap_or_default()
+            } else {
+                String::new()
+            };
+            let block = format_dump_ddl(driver, sch, tbl, &ddl, include_drop);
+            writer
+                .write_all(block.as_bytes())
+                .await
+                .map_err(|e| format!("写入 DDL 失败：{e}"))?;
+        }
+
+        if include_data {
+            let mut offset = 0usize;
+            loop {
+                if cancel.load(Ordering::Relaxed) {
+                    return Ok(());
+                }
+                let page = adapter
+                    .query_table_data(&TableDataQuery {
+                        schema: sch.clone(),
+                        table: tbl.clone(),
+                        limit: DUMP_PAGE_SIZE,
+                        offset,
+                        where_clause: None,
+                        sort_col: None,
+                        sort_asc: true,
+                    })
+                    .await
+                    .map_err(|e| format!("读取表 {tbl} 数据失败：{e}"))?;
+
+                if page.rows.is_empty() {
+                    break;
+                }
+                let col_names: Vec<String> = page.columns.iter().map(|c| c.name.clone()).collect();
+                let inserts = format_dump_inserts(driver, sch, tbl, &col_names, &page.rows);
+                writer
+                    .write_all(inserts.as_bytes())
+                    .await
+                    .map_err(|e| format!("写入数据失败：{e}"))?;
+                total_rows += page.rows.len();
+                offset += page.rows.len();
+                if page.rows.len() < DUMP_PAGE_SIZE {
+                    break;
+                }
+            }
+        }
+
+        writer
+            .write_all(b"\n")
+            .await
+            .map_err(|e| format!("写入失败：{e}"))?;
+    }
+
+    writer
+        .flush()
+        .await
+        .map_err(|e| format!("刷新导出文件失败：{e}"))?;
+
+    let _ = tx.send(DumpProgressEvent::ExportDone {
+        tables: targets.len(),
+        rows: total_rows,
+        dest,
+    });
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn formats_dump_ddl_and_batched_inserts() {
+        let ddl = format_dump_ddl(
+            DbDriver::Postgres,
+            "public",
+            "users",
+            "CREATE TABLE public.users (id int)",
+            true,
+        );
+        assert!(ddl.contains("DROP TABLE IF EXISTS \"public\".\"users\";"));
+        assert!(ddl.contains("CREATE TABLE public.users (id int);"));
+
+        let cols = vec!["id".to_string(), "name".to_string()];
+        let rows = vec![
+            vec![Some("1".to_string()), Some("Alice".to_string())],
+            vec![Some("2".to_string()), None],
+        ];
+        let sql = format_dump_inserts(DbDriver::Mysql, "shop", "users", &cols, &rows);
+        assert!(sql.contains("INSERT INTO `shop`.`users` (`id`, `name`) VALUES"));
+        assert!(sql.contains("('1', 'Alice')"));
+        assert!(sql.contains("('2', NULL)"));
+    }
+}

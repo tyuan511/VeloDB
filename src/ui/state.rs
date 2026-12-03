@@ -374,6 +374,35 @@ pub struct RedisBrowserState {
     pub value_editor: Option<gpui::Entity<gpui_component::input::EditorState>>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DbDumpMode {
+    Export,
+    ImportScript,
+}
+
+pub struct DbDumpState {
+    pub mode: DbDumpMode,
+    pub tables: Vec<(String, String)>,
+    pub selected_tables: HashSet<(String, String)>,
+    pub table_search_input: gpui::Entity<gpui_component::input::InputState>,
+    pub include_schema: bool,
+    pub include_data: bool,
+    pub include_drop: bool,
+    pub script_path: Option<std::path::PathBuf>,
+    pub script_statements: Vec<String>,
+    pub script_preview: String,
+    pub continue_on_error: bool,
+    pub busy: bool,
+    pub progress_done: usize,
+    pub progress_total: usize,
+    pub progress_label: String,
+    pub status_message: Option<String>,
+    pub error: Option<String>,
+    pub cancel_flag: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    pub task_abort: Option<tokio::task::AbortHandle>,
+    pub req_id: u64,
+}
+
 #[derive(Clone, Debug)]
 pub struct PendingDangerousSql {
     pub tab_id: String,
@@ -412,6 +441,7 @@ pub enum ActiveModal {
     SchemaDiff,
     GlobalSearch,
     CreateDatabase,
+    DatabaseDump,
 }
 
 #[derive(Debug)]

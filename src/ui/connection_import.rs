@@ -147,6 +147,10 @@ impl VeloDbApp {
             self.cancel_global_search(cx);
             self.global_search_state = None;
         }
+        if self.data.active_modal == ActiveModal::DatabaseDump {
+            self.cancel_db_dump(cx);
+            self.db_dump_state = None;
+        }
         self.data.open_dropdown = None;
         self.connection_import = ImportDialog::default();
         self.data.active_modal = if return_to_manager {

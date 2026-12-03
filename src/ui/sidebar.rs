@@ -1453,38 +1453,99 @@ impl VeloDbApp {
                                         },
                                     )),
                             )
-                            .when(
-                                self.active_driver().supports_ddl()
+                            .when(!self.active_driver().uses_json(), |d| {
+                                let can_create_db = self.active_driver().supports_ddl()
                                     && self.active_driver().can_switch_database()
-                                    && !self.data.active_conn.as_ref().is_some_and(|c| c.read_only),
-                                |d| {
-                                    d.child(div().h(px(1.0)).bg(t.border).mx(px(4.0))).child(
-                                        div().p(px(4.0)).child(
+                                    && !self.data.active_conn.as_ref().is_some_and(|c| c.read_only);
+                                d.child(div().h(px(1.0)).bg(t.border).mx(px(4.0))).child(
+                                    div()
+                                        .p(px(4.0))
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(2.0))
+                                        .when(can_create_db, |col| {
+                                            col.child(
+                                                div()
+                                                    .id("sb-create-database")
+                                                    .px(px(8.0))
+                                                    .py(px(6.0))
+                                                    .rounded(px(5.0))
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap(px(6.0))
+                                                    .text_size(t.fs_md())
+                                                    .text_color(t.accent)
+                                                    .cursor_pointer()
+                                                    .hover(|s| s.bg(t.surface_2))
+                                                    .on_mouse_down(
+                                                        MouseButton::Left,
+                                                        cx.listener(|this, _, window, cx| {
+                                                            cx.stop_propagation();
+                                                            this.open_create_database_modal(
+                                                                window, cx,
+                                                            );
+                                                        }),
+                                                    )
+                                                    .child(hgi("plus", 12.0, t.accent))
+                                                    .child("新建数据库…"),
+                                            )
+                                        })
+                                        .child(
                                             div()
-                                                .id("sb-create-database")
+                                                .id("sb-dump-export")
                                                 .px(px(8.0))
                                                 .py(px(6.0))
                                                 .rounded(px(5.0))
                                                 .flex()
                                                 .items_center()
                                                 .gap(px(6.0))
-                                                .text_size(t.fs_md())
-                                                .text_color(t.accent)
+                                                .text_size(t.fs_sm())
+                                                .text_color(t.text_1)
                                                 .cursor_pointer()
                                                 .hover(|s| s.bg(t.surface_2))
                                                 .on_mouse_down(
                                                     MouseButton::Left,
                                                     cx.listener(|this, _, window, cx| {
                                                         cx.stop_propagation();
-                                                        this.open_create_database_modal(window, cx);
+                                                        this.open_db_dump_modal(
+                                                            super::state::DbDumpMode::Export,
+                                                            window,
+                                                            cx,
+                                                        );
                                                     }),
                                                 )
-                                                .child(hgi("plus", 12.0, t.accent))
-                                                .child("新建数据库…"),
+                                                .child(hgi("download", 12.0, t.text_2))
+                                                .child("备份导出 (.sql)…"),
+                                        )
+                                        .child(
+                                            div()
+                                                .id("sb-dump-import")
+                                                .px(px(8.0))
+                                                .py(px(6.0))
+                                                .rounded(px(5.0))
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(6.0))
+                                                .text_size(t.fs_sm())
+                                                .text_color(t.text_1)
+                                                .cursor_pointer()
+                                                .hover(|s| s.bg(t.surface_2))
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(|this, _, window, cx| {
+                                                        cx.stop_propagation();
+                                                        this.open_db_dump_modal(
+                                                            super::state::DbDumpMode::ImportScript,
+                                                            window,
+                                                            cx,
+                                                        );
+                                                    }),
+                                                )
+                                                .child(hgi("upload", 12.0, t.text_2))
+                                                .child("导入 SQL 脚本…"),
                                         ),
-                                    )
-                                },
-                            ),
+                                )
+                            }),
                     )
                     .with_priority(10),
                 )

@@ -10,10 +10,13 @@ use crate::ui::state::{
 use crate::ui::theme::{with_alpha, VeloTheme};
 use gpui::{
     deferred, div, prelude::*, px, uniform_list, AnyElement, Context, Focusable,
-    InteractiveElement, MouseButton, ParentElement, Pixels, ScrollHandle, Styled,
+    InteractiveElement, KeyDownEvent, MouseButton, ParentElement, Pixels, ScrollHandle, Styled,
     UniformListScrollHandle,
 };
-use gpui_component::input::{Input, InputEvent, InputState};
+use gpui_component::input::{
+    Enter, Escape, IndentInline, Input, InputEvent, InputState, MoveDown, MoveEnd, MoveHome,
+    MoveLeft, MoveRight, MoveUp,
+};
 use gpui_component::scroll::{ScrollableElement, Scrollbar};
 use gpui_component::InteractiveElementExt;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -734,14 +737,93 @@ impl VeloDbApp {
                                 }),
                         )
                         .child(
-                            div().flex_1().min_w_0().h_full().flex().items_center().child(
-                                Input::new(&self.where_input)
-                                    .appearance(false)
-                                    .px_0()
-                                    .py_0()
-                                    .h_full()
-                                    .text_size(t.fs_md()),
-                            ),
+                            div()
+                                .relative()
+                                .flex_1()
+                                .min_w_0()
+                                .h_full()
+                                .flex()
+                                .items_center()
+                                .capture_key_down(cx.listener(
+                                    |this, ev: &KeyDownEvent, window, cx| {
+                                        if ev.keystroke.modifiers.control
+                                            && !ev.keystroke.modifiers.platform
+                                            && !ev.keystroke.modifiers.alt
+                                            && ev.keystroke.key == "space"
+                                        {
+                                            this.refresh_where_autocomplete(true, cx);
+                                            window.prevent_default();
+                                            cx.stop_propagation();
+                                        }
+                                    },
+                                ))
+                                .capture_action(cx.listener(|this, _: &MoveDown, _, cx| {
+                                    if this.where_autocomplete.open {
+                                        this.where_autocomplete.move_selection(1);
+                                        cx.notify();
+                                        cx.stop_propagation();
+                                    } else {
+                                        this.refresh_where_autocomplete(true, cx);
+                                        if this.where_autocomplete.open {
+                                            cx.stop_propagation();
+                                        }
+                                    }
+                                }))
+                                .capture_action(cx.listener(|this, _: &MoveUp, _, cx| {
+                                    if this.where_autocomplete.open {
+                                        this.where_autocomplete.move_selection(-1);
+                                        cx.notify();
+                                        cx.stop_propagation();
+                                    }
+                                }))
+                                .capture_action(cx.listener(
+                                    |this, _: &IndentInline, window, cx| {
+                                        if this.where_autocomplete.open {
+                                            let idx = this.where_autocomplete.selected_idx;
+                                            this.accept_where_completion(idx, window, cx);
+                                            window.prevent_default();
+                                            cx.stop_propagation();
+                                        }
+                                    },
+                                ))
+                                .capture_action(cx.listener(
+                                    |this, action: &Enter, window, cx| {
+                                        if this.where_autocomplete.open && !action.secondary {
+                                            let idx = this.where_autocomplete.selected_idx;
+                                            this.accept_where_completion(idx, window, cx);
+                                            cx.stop_propagation();
+                                        } else if this.where_autocomplete.open {
+                                            this.close_where_autocomplete(cx);
+                                        }
+                                    },
+                                ))
+                                .capture_action(cx.listener(|this, _: &Escape, _, cx| {
+                                    if this.where_autocomplete.open {
+                                        this.close_where_autocomplete(cx);
+                                        cx.stop_propagation();
+                                    }
+                                }))
+                                .capture_action(cx.listener(|this, _: &MoveLeft, _, cx| {
+                                    this.close_where_autocomplete(cx);
+                                }))
+                                .capture_action(cx.listener(|this, _: &MoveRight, _, cx| {
+                                    this.close_where_autocomplete(cx);
+                                }))
+                                .capture_action(cx.listener(|this, _: &MoveHome, _, cx| {
+                                    this.close_where_autocomplete(cx);
+                                }))
+                                .capture_action(cx.listener(|this, _: &MoveEnd, _, cx| {
+                                    this.close_where_autocomplete(cx);
+                                }))
+                                .child(
+                                    Input::new(&self.where_input)
+                                        .appearance(false)
+                                        .px_0()
+                                        .py_0()
+                                        .h_full()
+                                        .text_size(t.fs_md()),
+                                )
+                                .children(self.render_where_autocomplete_popup(t, cx)),
                         )
                         .when(has_where, |bar| {
                             bar.child(

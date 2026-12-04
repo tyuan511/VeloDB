@@ -214,6 +214,7 @@ pub struct VeloDbApp {
     pub group_name_input: Entity<InputState>,
     pub sidebar_filter_input: Entity<InputState>,
     pub where_input: Entity<InputState>,
+    pub(super) where_autocomplete: super::where_autocomplete::WhereAutocompleteState,
     pub inspector_editor_input: Entity<EditorState>,
     pub(super) inspector_cache: super::inspector::InspectorCache,
     pub(super) inspector_tree: super::inspector::InspectorTree,
@@ -623,16 +624,27 @@ impl VeloDbApp {
         )
         .detach();
 
-        cx.subscribe_in(&where_input, window, |this, input, ev: &InputEvent, _, cx| {
+        cx.subscribe_in(&where_input, window, |this, input, ev: &InputEvent, window, cx| {
             match ev {
                 InputEvent::Change => {
                     let val = input.read(cx).value().to_string();
                     if let Some(ts) = this.active_tab_mut().and_then(|t| t.table_state.as_mut()) {
                         ts.where_clause = val;
                     }
+                    if this.where_autocomplete.suppress_next_change {
+                        this.where_autocomplete.suppress_next_change = false;
+                    } else if input.focus_handle(cx).is_focused(window) {
+                        this.refresh_where_autocomplete(false, cx);
+                    } else {
+                        this.where_autocomplete.close();
+                    }
                     cx.notify();
                 }
+                InputEvent::Blur => {
+                    this.close_where_autocomplete(cx);
+                }
                 InputEvent::PressEnter { .. } => {
+                    this.where_autocomplete.close();
                     this.apply_table_filter(input.read(cx).value().to_string(), cx);
                 }
                 _ => {}
@@ -843,6 +855,7 @@ impl VeloDbApp {
             group_name_input,
             sidebar_filter_input,
             where_input,
+            where_autocomplete: Default::default(),
             inspector_editor_input,
             inspector_cache: Default::default(),
             inspector_tree: Default::default(),
@@ -1172,6 +1185,7 @@ impl VeloDbApp {
     }
 
     pub fn sync_inputs_for_active_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.where_autocomplete.close();
         if let Some(ss) = self.active_tab().and_then(|tab| tab.sql_state.as_ref()) {
             let editor = ss.editor.clone();
             let result_search = ss.result_search_query.clone();
@@ -2750,6 +2764,7 @@ impl VeloDbApp {
     }
 
     pub(super) fn apply_table_filter(&mut self, filter: String, cx: &mut Context<Self>) {
+        self.where_autocomplete.close();
         if let Some(ts) = self.active_tab_mut().and_then(|tab| tab.table_state.as_mut()) {
             ts.where_clause.clone_from(&filter);
             ts.applied_where_clause = filter;
@@ -5454,6 +5469,10 @@ impl VeloDbApp {
                 self.focus_handle.focus(window, cx);
                 return;
             }
+            if self.where_autocomplete.close() {
+                cx.notify();
+                return;
+            }
             if self.cancel_inline_cell_edit(window, cx) {
                 return;
             }
@@ -6446,6 +6465,9 @@ impl Render for VeloDbApp {
                     }
                     if this.data.monitor_armed_terminate_pid.is_some() {
                         this.data.monitor_armed_terminate_pid = None;
+                        changed = true;
+                    }
+                    if this.where_autocomplete.close() {
                         changed = true;
                     }
                     if let Some(ts) = this.active_tab_mut().and_then(|t| t.table_state.as_mut()) {

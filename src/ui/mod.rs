@@ -26,3 +26,4 @@ pub mod state;
 pub mod structure_view;
 pub mod theme;
 mod updates;
+mod where_autocomplete;

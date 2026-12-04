@@ -1,45 +1,89 @@
+"use client";
+
+import { useState } from "react";
 import Image from "next/image";
-import { Download, ArrowUpRight } from "lucide-react";
+import { ArrowUpRight, Download } from "lucide-react";
+import { motion, useMotionValueEvent, useScroll, useSpring } from "motion/react";
 import { GITHUB_REPO_URL } from "@/data/velodb";
 import { ThemeToggle } from "@/components/ThemeToggle";
+import { useActiveSection } from "@/components/useActiveSection";
 
 const NAV_LINKS = [
-  { href: "#features", label: "核心功能" },
-  { href: "#drivers", label: "15 种原生驱动" },
-  { href: "#mcp", label: "接入 MCP" },
-  { href: "#download", label: "下载安装包" },
+  { href: "#showcase", id: "showcase", label: "产品实景" },
+  { href: "#drivers", id: "drivers", label: "15 种驱动" },
+  { href: "#features", id: "features", label: "核心能力" },
+  { href: "#performance", id: "performance", label: "体积与性能" },
+  { href: "#mcp", id: "mcp", label: "MCP" },
+  { href: "#download", id: "download", label: "下载" },
 ];
 
+const SECTION_IDS = ["showcase", "drivers", "features", "performance", "mcp", "download"];
+
 export function Navbar({ tag }: { tag: string }) {
+  const [hidden, setHidden] = useState(false);
+  const [scrolled, setScrolled] = useState(false);
+  const active = useActiveSection(SECTION_IDS);
+  const { scrollY, scrollYProgress } = useScroll();
+  const progress = useSpring(scrollYProgress, { stiffness: 220, damping: 40, mass: 0.4 });
+
+  useMotionValueEvent(scrollY, "change", (y) => {
+    const previous = scrollY.getPrevious() ?? 0;
+    setHidden(y > previous && y > 200);
+    setScrolled(y > 8);
+  });
+
   return (
-    <header className="sticky top-0 z-50 border-b border-slate-900/[0.07] bg-white/80 backdrop-blur-xl dark:border-white/[0.08] dark:bg-[#0b0f17]/80">
-      <div className="mx-auto flex h-16 max-w-6xl items-center justify-between px-4 sm:px-6 lg:px-8">
-        <a href="#" className="group flex items-center gap-2.5">
-          <Image
-            src="/images/app-icon.png"
-            alt="VeloDB 图标"
-            width={32}
-            height={32}
-            className="h-8 w-8 rounded-[9px] shadow-sm transition-transform duration-200 group-hover:scale-105"
-          />
-          <span className="text-[17px] font-semibold tracking-tight text-slate-900 dark:text-white">
-            VeloDB
-          </span>
-          <span className="rounded-full border border-emerald-600/20 bg-emerald-50 px-2 py-0.5 font-mono text-[11px] font-medium text-emerald-700 dark:border-emerald-400/25 dark:bg-emerald-500/15 dark:text-emerald-300">
+    <motion.header
+      initial={{ y: -12, opacity: 0 }}
+      animate={{ y: hidden ? "-100%" : 0, opacity: 1 }}
+      transition={{ duration: 0.35, ease: [0.16, 1, 0.3, 1] }}
+      className={`sticky top-0 z-50 border-b backdrop-blur-xl transition-colors ${
+        scrolled
+          ? "border-zinc-900/[0.07] bg-white/80 dark:border-white/[0.08] dark:bg-[#07090e]/80"
+          : "border-transparent bg-[#fafafa]/70 dark:bg-[#07090e]/70"
+      }`}
+    >
+      <div className="mx-auto flex h-15 max-w-6xl items-center justify-between px-4 sm:px-6 lg:px-8">
+        <a href="#top" className="group flex items-center gap-2.5" aria-label="VeloDB 首页">
+          <motion.span whileHover={{ rotate: -5, scale: 1.05 }} transition={{ type: "spring", stiffness: 400, damping: 18 }}>
+            <Image
+              src="/images/app-icon.png"
+              alt="VeloDB 图标"
+              width={28}
+              height={28}
+              className="h-7 w-7 rounded-[8px] shadow-xs"
+            />
+          </motion.span>
+          <span className="text-[16px] font-semibold tracking-tight text-zinc-950 dark:text-white">VeloDB</span>
+          <span className="rounded-full border border-zinc-900/10 bg-zinc-900/[0.04] px-2 py-0.5 font-mono text-[10.5px] font-medium text-zinc-600 dark:border-white/10 dark:bg-white/[0.05] dark:text-zinc-400">
             {tag}
           </span>
         </a>
 
-        <nav className="hidden items-center gap-7 text-sm font-medium text-slate-600 dark:text-slate-300 md:flex">
-          {NAV_LINKS.map((link) => (
-            <a
-              key={link.href}
-              href={link.href}
-              className="transition-colors hover:text-slate-950 dark:hover:text-white"
-            >
-              {link.label}
-            </a>
-          ))}
+        <nav className="hidden items-center gap-0.5 text-[13px] font-medium md:flex" aria-label="页面导航">
+          {NAV_LINKS.map((link) => {
+            const isActive = active === link.id;
+            return (
+              <a
+                key={link.href}
+                href={link.href}
+                className={`relative rounded-lg px-3 py-1.5 transition-colors ${
+                  isActive
+                    ? "text-zinc-950 dark:text-white"
+                    : "text-zinc-500 hover:text-zinc-950 dark:text-zinc-400 dark:hover:text-white"
+                }`}
+              >
+                {isActive ? (
+                  <motion.span
+                    layoutId="nav-active"
+                    className="absolute inset-0 rounded-lg bg-zinc-900/[0.05] dark:bg-white/[0.07]"
+                    transition={{ type: "spring", stiffness: 380, damping: 32 }}
+                  />
+                ) : null}
+                <span className="relative">{link.label}</span>
+              </a>
+            );
+          })}
         </nav>
 
         <div className="flex items-center gap-2">
@@ -48,20 +92,25 @@ export function Navbar({ tag }: { tag: string }) {
             href={GITHUB_REPO_URL}
             target="_blank"
             rel="noopener noreferrer"
-            className="inline-flex shrink-0 whitespace-nowrap items-center gap-1 rounded-lg border border-slate-900/10 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 transition hover:border-slate-900/20 hover:bg-slate-50 hover:text-slate-950 dark:border-white/12 dark:bg-white/[0.05] dark:text-slate-200 dark:hover:border-white/25 dark:hover:bg-white/10 dark:hover:text-white sm:px-3 sm:text-sm"
+            className="hidden h-8 shrink-0 items-center gap-1 rounded-lg border border-zinc-900/10 bg-white px-2.5 text-xs font-medium text-zinc-700 transition hover:border-zinc-900/20 hover:text-zinc-950 dark:border-white/10 dark:bg-white/[0.04] dark:text-zinc-300 dark:hover:border-white/20 dark:hover:text-white sm:inline-flex"
           >
             <span>GitHub</span>
-            <ArrowUpRight className="h-3.5 w-3.5 text-slate-400" />
+            <ArrowUpRight className="h-3.5 w-3.5 text-zinc-400" />
           </a>
           <a
             href="#download"
-            className="inline-flex shrink-0 whitespace-nowrap items-center gap-1.5 rounded-lg bg-[#177b5c] px-3 py-1.5 text-xs font-medium text-white shadow-sm transition hover:bg-[#13684d] dark:bg-emerald-600 dark:hover:bg-emerald-500 sm:px-3.5 sm:text-sm"
+            className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-lg bg-[#10785a] px-3 text-xs font-medium text-white shadow-xs transition hover:bg-[#0d634a] dark:bg-emerald-500 dark:text-zinc-950 dark:hover:bg-emerald-400"
           >
             <Download className="h-3.5 w-3.5" />
-            <span>立即下载</span>
+            <span>下载</span>
           </a>
         </div>
       </div>
-    </header>
+      <motion.div
+        aria-hidden
+        className="absolute inset-x-0 bottom-0 h-px origin-left bg-[#10785a]/70 dark:bg-emerald-400/70"
+        style={{ scaleX: progress }}
+      />
+    </motion.header>
   );
 }

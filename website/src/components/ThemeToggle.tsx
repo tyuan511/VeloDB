@@ -49,7 +49,7 @@ export function ThemeToggle() {
       onClick={toggleTheme}
       aria-label={isDark ? "切换为浅色模式" : "切换为深色模式"}
       title={isDark ? "切换为浅色模式" : "切换为深色模式"}
-      className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-slate-900/10 bg-white text-slate-600 transition hover:border-slate-900/20 hover:bg-slate-50 hover:text-slate-950 dark:border-white/12 dark:bg-white/[0.05] dark:text-slate-300 dark:hover:border-white/25 dark:hover:bg-white/10 dark:hover:text-white"
+      className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-zinc-900/10 bg-white text-zinc-600 transition hover:border-zinc-900/20 hover:text-zinc-950 dark:border-white/10 dark:bg-white/[0.04] dark:text-zinc-300 dark:hover:border-white/20 dark:hover:text-white"
     >
       {isDark ? (
         <Sun className="h-4 w-4 text-amber-400" />

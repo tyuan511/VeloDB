@@ -1,28 +1,26 @@
 "use client";
 
 import { useState } from "react";
-import {
-  Download,
-  ExternalLink,
-  Copy,
-  Check,
-  Apple,
-  Monitor,
-  Server,
-} from "lucide-react";
+import Image from "next/image";
+import { AnimatePresence, motion } from "motion/react";
+import { Download, ExternalLink, Copy, Check } from "lucide-react";
 import {
   GITHUB_RELEASES_URL,
   type LatestReleaseData,
   type PlatformId,
+  type ReleaseAsset,
 } from "@/data/velodb";
 import { useDetectedPlatform } from "@/components/useDetectedPlatform";
 import { useDownloadRoute } from "@/components/DownloadRouteContext";
+import { Reveal, Stagger, fadeUp } from "@/components/motion/primitives";
 
-const PLATFORM_ICONS: Record<PlatformId, typeof Apple> = {
-  "macos-arm64": Apple,
-  "macos-x86_64": Apple,
-  "windows-x86_64": Monitor,
-  "linux-x86_64": Server,
+type MacArch = "macos-arm64" | "macos-x86_64";
+
+const PLATFORM_ICONS: Record<PlatformId, { src: string; alt: string; invertDark?: boolean }> = {
+  "macos-arm64": { src: "/images/platforms/macos.svg", alt: "macOS", invertDark: true },
+  "macos-x86_64": { src: "/images/platforms/macos.svg", alt: "macOS", invertDark: true },
+  "windows-x86_64": { src: "/images/platforms/windows.svg", alt: "Windows" },
+  "linux-x86_64": { src: "/images/platforms/linux.svg", alt: "Linux" },
 };
 
 function formatPublishDate(publishedAt: string | null): string | null {
@@ -36,7 +34,55 @@ export function DownloadSection({ release }: { release: LatestReleaseData }) {
   const detectedPlatform = useDetectedPlatform();
   const { resolveUrl } = useDownloadRoute();
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
+  const [selectedMacArch, setSelectedMacArch] = useState<MacArch | null>(null);
   const publishDate = formatPublishDate(release.publishedAt);
+
+  const macArm = release.assets.find((a) => a.id === "macos-arm64");
+  const macIntel = release.assets.find((a) => a.id === "macos-x86_64");
+  const winPkg = release.assets.find((a) => a.id === "windows-x86_64");
+  const linuxPkg = release.assets.find((a) => a.id === "linux-x86_64");
+
+  const activeMacArch: MacArch =
+    selectedMacArch ?? (detectedPlatform === "macos-x86_64" ? "macos-x86_64" : "macos-arm64");
+  const activeMacPkg =
+    (activeMacArch === "macos-x86_64" ? macIntel : macArm) ?? macArm ?? macIntel;
+
+  const isMacDetected =
+    detectedPlatform === "macos-arm64" || detectedPlatform === "macos-x86_64";
+
+  const cards: Array<{
+    key: string;
+    pkg: ReleaseAsset;
+    isMac?: boolean;
+    isRecommended: boolean;
+    showRecommendedBadge: boolean;
+  }> = [];
+
+  if (activeMacPkg) {
+    cards.push({
+      key: "macos",
+      pkg: activeMacPkg,
+      isMac: Boolean(macArm && macIntel),
+      isRecommended: isMacDetected || detectedPlatform === null,
+      showRecommendedBadge: isMacDetected,
+    });
+  }
+  if (winPkg) {
+    cards.push({
+      key: winPkg.id,
+      pkg: winPkg,
+      isRecommended: detectedPlatform === winPkg.id,
+      showRecommendedBadge: detectedPlatform === winPkg.id,
+    });
+  }
+  if (linuxPkg) {
+    cards.push({
+      key: linuxPkg.id,
+      pkg: linuxPkg,
+      isRecommended: detectedPlatform === linuxPkg.id,
+      showRecommendedBadge: detectedPlatform === linuxPkg.id,
+    });
+  }
 
   async function copyText(key: string, text: string) {
     try {
@@ -53,86 +99,146 @@ export function DownloadSection({ release }: { release: LatestReleaseData }) {
   return (
     <section
       id="download"
-      className="border-b border-slate-900/[0.06] bg-[#f8fafc] py-20 dark:border-white/[0.06] dark:bg-[#0f1522] sm:py-24"
+      className="border-b border-zinc-900/[0.06] bg-[#fafafa] py-20 dark:border-white/[0.06] dark:bg-[#07090e] sm:py-24"
     >
       <div className="mx-auto max-w-6xl px-4 sm:px-6 lg:px-8">
-        <div className="flex flex-col justify-between gap-4 md:flex-row md:items-end">
-          <div className="max-w-2xl">
-            <span className="font-mono text-xs font-semibold uppercase tracking-wider text-[#177b5c] dark:text-emerald-400">
-              Download VeloDB · {release.tag}
-            </span>
-            <h2 className="mt-2 text-3xl font-semibold tracking-tight text-slate-950 dark:text-white sm:text-4xl">
-              获取最新版本，全平台原生运行
-            </h2>
-            <p className="mt-3 text-base text-slate-600 dark:text-slate-300">
-              全平台安装包自动同步自{" "}
-              <a
-                href={release.releaseUrl}
-                target="_blank"
-                rel="noopener noreferrer"
-                className="font-mono font-semibold text-slate-900 underline decoration-emerald-600/35 underline-offset-4 hover:text-[#177b5c] dark:text-white dark:decoration-emerald-400/40 dark:hover:text-emerald-300"
-              >
-                GitHub Releases ({release.tag})
-              </a>
-              {publishDate ? `（发布于 ${publishDate}）` : ""}，支持直接下载或核验 SHA-256 摘要。
-            </p>
+        <Reveal>
+          <div className="flex flex-col justify-between gap-4 md:flex-row md:items-end">
+            <div className="max-w-xl">
+              <span className="inline-flex items-center gap-2 font-mono text-[11px] font-medium uppercase tracking-[0.14em] text-[#10785a] dark:text-emerald-400">
+                <span className="inline-block h-1.5 w-1.5 rounded-full bg-[#10785a] dark:bg-emerald-400" />
+                Download · {release.tag}
+              </span>
+              <h2 className="mt-3 text-3xl font-semibold tracking-[-0.03em] text-zinc-950 dark:text-white sm:text-[38px]">
+                全平台原生运行
+              </h2>
+              <p className="mt-3 text-[15px] text-zinc-600 dark:text-zinc-400">
+                自动同步自{" "}
+                <a
+                  href={release.releaseUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="font-mono font-medium text-zinc-900 underline decoration-zinc-300 underline-offset-4 hover:text-[#10785a] dark:text-zinc-100 dark:decoration-zinc-700 dark:hover:text-emerald-400"
+                >
+                  GitHub Releases ({release.tag})
+                </a>
+                {publishDate ? ` · ${publishDate}` : ""}，支持直接下载或核验 SHA-256。
+              </p>
+            </div>
+
+            <a
+              href={GITHUB_RELEASES_URL}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="inline-flex shrink-0 items-center gap-1.5 self-start rounded-xl border border-zinc-900/12 bg-white px-4 py-2 text-xs font-medium text-zinc-700 transition hover:border-zinc-900/25 hover:text-zinc-950 dark:border-white/12 dark:bg-white/[0.04] dark:text-zinc-300 dark:hover:border-white/25 dark:hover:text-white md:self-auto"
+            >
+              <span>全部历史版本</span>
+              <ExternalLink className="h-3.5 w-3.5 text-zinc-400" />
+            </a>
           </div>
+        </Reveal>
 
-          <a
-            href={GITHUB_RELEASES_URL}
-            target="_blank"
-            rel="noopener noreferrer"
-            className="inline-flex shrink-0 items-center gap-1.5 rounded-xl border border-slate-900/12 bg-white px-4 py-2.5 text-sm font-medium text-slate-700 shadow-2xs transition hover:border-slate-900/25 hover:text-slate-950 dark:border-white/12 dark:bg-white/[0.05] dark:text-slate-200 dark:hover:border-white/25 dark:hover:bg-white/10 dark:hover:text-white"
-          >
-            <span>前往 GitHub Releases 全部版本</span>
-            <ExternalLink className="h-4 w-4 text-slate-400" />
-          </a>
-        </div>
-
-        {/* 4 Platform Download Cards */}
-        <div className="mt-10 grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
-          {release.assets.map((pkg) => {
-            const Icon = PLATFORM_ICONS[pkg.id];
-            const isRecommended =
-              detectedPlatform === pkg.id ||
-              (detectedPlatform === null && pkg.id === "macos-arm64");
+        <Stagger stagger={0.08} amount={0.05} className="mt-10 grid gap-5 md:grid-cols-3">
+          {cards.map(({ key, pkg, isMac, isRecommended, showRecommendedBadge }) => {
+            const icon = PLATFORM_ICONS[pkg.id];
             const isShaCopied = copiedKey === pkg.id;
 
             return (
-              <div
-                key={pkg.id}
-                className={`shadow-card flex flex-col justify-between rounded-2xl border p-6 transition ${
+              <motion.div
+                key={key}
+                variants={fadeUp}
+                whileHover={{ y: -2 }}
+                transition={{ y: { type: "spring", stiffness: 320, damping: 24 } }}
+                className={`surface-card relative flex flex-col justify-between overflow-hidden rounded-2xl p-6 ${
                   isRecommended
-                    ? "border-emerald-600/35 bg-white ring-1 ring-emerald-600/15 dark:border-emerald-400/45 dark:bg-[#151c2c] dark:ring-emerald-400/25"
-                    : "border-slate-900/[0.08] bg-white dark:border-white/[0.08] dark:bg-[#151c2c]"
+                    ? "ring-1 ring-[#10785a]/45 dark:ring-emerald-400/45"
+                    : ""
                 }`}
               >
                 <div>
                   <div className="flex items-center justify-between gap-2">
-                    <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-slate-100 text-slate-800 dark:bg-white/[0.08] dark:text-slate-100">
-                      <Icon className="h-5 w-5" />
+                    <div className="flex h-11 w-11 items-center justify-center rounded-xl border border-zinc-900/[0.08] bg-zinc-50 p-2 dark:border-white/[0.08] dark:bg-white/[0.05]">
+                      <Image
+                        src={icon.src}
+                        alt={icon.alt}
+                        width={26}
+                        height={26}
+                        className={`h-[26px] w-[26px] object-contain ${icon.invertDark ? "dark:invert" : ""}`}
+                      />
                     </div>
-                    <div className="flex flex-col items-end gap-1">
-                      <span className="rounded-md bg-slate-100 px-2 py-0.5 font-mono text-[11px] font-medium text-slate-700 dark:bg-white/[0.08] dark:text-slate-300">
-                        {pkg.badge}
-                      </span>
-                      {detectedPlatform === pkg.id && (
-                        <span className="rounded-full bg-emerald-50 px-2 py-0.5 text-[10px] font-medium text-emerald-700 dark:bg-emerald-500/15 dark:text-emerald-300">
+                    <div className="flex items-center gap-1.5">
+                      {showRecommendedBadge ? (
+                        <span className="rounded-full bg-emerald-500/12 px-2 py-0.5 text-[10.5px] font-medium text-[#10785a] dark:text-emerald-300">
                           当前设备推荐
                         </span>
-                      )}
+                      ) : null}
+                      <span className="rounded-md bg-zinc-100 px-2 py-0.5 font-mono text-[10.5px] text-zinc-600 dark:bg-white/[0.06] dark:text-zinc-400">
+                        {pkg.badge}
+                      </span>
                     </div>
                   </div>
 
-                  <h3 className="mt-4 text-lg font-semibold text-slate-950 dark:text-white">
-                    {pkg.osLabel}
-                  </h3>
-                  <p className="text-xs font-medium text-slate-500 dark:text-slate-400">
-                    {pkg.archLabel}
-                    {pkg.sizeLabel ? ` · ${pkg.sizeLabel}` : ""}
-                  </p>
+                  <div className="mt-4 flex items-center justify-between gap-3">
+                    <h3 className="text-lg font-semibold tracking-tight text-zinc-950 dark:text-white">
+                      {pkg.osLabel}
+                    </h3>
 
-                  <p className="mt-3 text-xs leading-relaxed text-slate-600 dark:text-slate-300">
+                    {isMac ? (
+                      <div
+                        className="inline-flex rounded-lg border border-zinc-900/[0.08] bg-zinc-100/80 p-0.5 dark:border-white/[0.08] dark:bg-white/[0.04]"
+                        role="tablist"
+                        aria-label="选择 macOS 芯片架构"
+                      >
+                        {(
+                          [
+                            { id: "macos-arm64", label: "Apple Silicon" },
+                            { id: "macos-x86_64", label: "Intel" },
+                          ] as const
+                        ).map((opt) => {
+                          const active = activeMacArch === opt.id;
+                          return (
+                            <button
+                              key={opt.id}
+                              type="button"
+                              role="tab"
+                              aria-selected={active}
+                              onClick={() => setSelectedMacArch(opt.id)}
+                              className={`relative whitespace-nowrap rounded-md px-2.5 py-1 text-[11px] font-medium transition-colors ${
+                                active
+                                  ? "text-zinc-950 dark:text-white"
+                                  : "text-zinc-500 hover:text-zinc-800 dark:text-zinc-400 dark:hover:text-zinc-200"
+                              }`}
+                            >
+                              {active ? (
+                                <motion.span
+                                  layoutId="mac-arch-pill"
+                                  className="absolute inset-0 rounded-md bg-white shadow-2xs ring-1 ring-zinc-900/[0.06] dark:bg-white/[0.1] dark:ring-white/[0.08]"
+                                  transition={{ type: "spring", stiffness: 420, damping: 34 }}
+                                />
+                              ) : null}
+                              <span className="relative">{opt.label}</span>
+                            </button>
+                          );
+                        })}
+                      </div>
+                    ) : null}
+                  </div>
+
+                  <AnimatePresence mode="wait" initial={false}>
+                    <motion.p
+                      key={pkg.id}
+                      initial={{ opacity: 0, y: 2 }}
+                      animate={{ opacity: 1, y: 0 }}
+                      exit={{ opacity: 0, y: -2 }}
+                      transition={{ duration: 0.16 }}
+                      className="mt-1 text-xs font-medium text-zinc-500 dark:text-zinc-400"
+                    >
+                      {pkg.archLabel}
+                      {pkg.sizeLabel ? ` · ${pkg.sizeLabel}` : ""}
+                    </motion.p>
+                  </AnimatePresence>
+
+                  <p className="mt-3 text-xs leading-relaxed text-zinc-500 dark:text-zinc-400">
                     {pkg.installNote}
                   </p>
                 </div>
@@ -140,33 +246,25 @@ export function DownloadSection({ release }: { release: LatestReleaseData }) {
                 <div className="mt-6 space-y-2.5">
                   <a
                     href={resolveUrl(pkg.url)}
-                    className={`flex w-full items-center justify-center gap-2 rounded-xl px-4 py-2.5 text-sm font-medium transition ${
+                    className={`flex w-full items-center justify-center gap-2 rounded-xl px-4 py-2.5 text-xs font-medium transition ${
                       isRecommended
-                        ? "bg-[#177b5c] text-white shadow-sm hover:bg-[#13684d] dark:bg-emerald-600 dark:hover:bg-emerald-500"
-                        : "border border-slate-900/12 bg-slate-900 text-white hover:bg-slate-800 dark:border-white/15 dark:bg-white dark:text-slate-950 dark:hover:bg-slate-200"
+                        ? "bg-[#10785a] text-white shadow-xs hover:bg-[#0d634a] dark:bg-emerald-500 dark:text-zinc-950 dark:hover:bg-emerald-400"
+                        : "bg-zinc-900 text-white hover:bg-zinc-800 dark:bg-white dark:text-zinc-950 dark:hover:bg-zinc-200"
                     }`}
                   >
-                    <Download className="h-4 w-4" />
-                    <span>下载安装包</span>
+                    <Download className="h-3.5 w-3.5" />
+                    <span>
+                      {isMac
+                        ? `下载 ${activeMacArch === "macos-arm64" ? "Apple Silicon" : "Intel"} 安装包`
+                        : "下载安装包"}
+                    </span>
                   </a>
 
-                  <div
-                    className="truncate font-mono text-[11px] text-slate-500 dark:text-slate-400"
-                    title={pkg.filename}
-                  >
-                    {pkg.filename}
-                  </div>
-
-                  {pkg.sha256 && (
-                    <div className="flex items-center justify-between gap-1.5 rounded-lg border border-slate-900/[0.07] bg-slate-50 px-2.5 py-1.5 dark:border-white/[0.08] dark:bg-black/25">
+                  {pkg.sha256 ? (
+                    <div className="flex items-center justify-between gap-1.5 rounded-lg border border-zinc-900/[0.07] bg-zinc-50 px-2.5 py-1.5 dark:border-white/[0.07] dark:bg-white/[0.025]">
                       <div className="flex min-w-0 items-center gap-1.5">
-                        <span className="shrink-0 font-mono text-[10px] uppercase tracking-wider text-slate-400">
-                          SHA256
-                        </span>
-                        <code
-                          className="truncate font-mono text-[10px] text-slate-600 dark:text-slate-300"
-                          title={pkg.sha256}
-                        >
+                        <span className="shrink-0 font-mono text-[9.5px] uppercase text-zinc-400">SHA256</span>
+                        <code className="truncate font-mono text-[10.5px] text-zinc-600 dark:text-zinc-400" title={pkg.sha256}>
                           {pkg.sha256}
                         </code>
                       </div>
@@ -174,31 +272,22 @@ export function DownloadSection({ release }: { release: LatestReleaseData }) {
                         type="button"
                         onClick={() => copyText(pkg.id, pkg.sha256!)}
                         aria-label={`复制 ${pkg.filename} 的 SHA-256`}
-                        className="inline-flex shrink-0 items-center gap-1 rounded border border-slate-900/10 bg-white px-1.5 py-0.5 text-[10px] font-medium text-slate-600 transition hover:bg-slate-100 hover:text-slate-900 dark:border-white/12 dark:bg-white/[0.06] dark:text-slate-300 dark:hover:bg-white/12 dark:hover:text-white"
+                        className="inline-flex shrink-0 items-center gap-1 rounded px-1.5 py-0.5 text-[10.5px] font-medium text-zinc-600 transition hover:bg-zinc-200/70 hover:text-zinc-950 dark:text-zinc-400 dark:hover:bg-white/10 dark:hover:text-white"
                       >
-                        {isShaCopied ? (
-                          <>
-                            <Check className="h-2.5 w-2.5 text-emerald-600 dark:text-emerald-400" />
-                            <span>已复制</span>
-                          </>
-                        ) : (
-                          <>
-                            <Copy className="h-2.5 w-2.5" />
-                            <span>复制</span>
-                          </>
-                        )}
+                        {isShaCopied ? <Check className="h-2.5 w-2.5 text-emerald-500" /> : <Copy className="h-2.5 w-2.5" />}
+                        <span>{isShaCopied ? "已复制" : "复制"}</span>
                       </button>
                     </div>
-                  )}
+                  ) : null}
 
-                  <div className="text-[11px] text-emerald-700 dark:text-emerald-400">
+                  <div className="text-[11px] text-zinc-400 dark:text-zinc-500">
                     {pkg.updateNote}
                   </div>
                 </div>
-              </div>
+              </motion.div>
             );
           })}
-        </div>
+        </Stagger>
       </div>
     </section>
   );

@@ -109,6 +109,7 @@ async function parseManifestResponse(
       ...template,
       filename: match.name,
       sizeLabel: formatMiB(match.size) || template.sizeLabel,
+      sizeBytes: Number.isFinite(match.size) && match.size > 0 ? match.size : template.sizeBytes,
       url: match.url,
       sha256: normalizeSha256(match.sha256),
     };
@@ -217,6 +218,7 @@ async function fetchFromGitHubApi(): Promise<LatestReleaseData | null> {
       ...template,
       filename: match.name,
       sizeLabel: formatMiB(match.size) || template.sizeLabel,
+      sizeBytes: Number.isFinite(match.size) && match.size > 0 ? match.size : template.sizeBytes,
       url: match.browser_download_url,
       sha256: normalizeSha256(match.digest),
     };
@@ -280,6 +282,7 @@ async function fetchFromUngh(): Promise<LatestReleaseData | null> {
       ...template,
       filename,
       sizeLabel: formatMiB(match.size) || template.sizeLabel,
+      sizeBytes: Number.isFinite(match.size) && match.size > 0 ? match.size : template.sizeBytes,
       url: match.downloadUrl,
       sha256: fallbackSha,
     };

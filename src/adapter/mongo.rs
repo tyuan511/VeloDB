@@ -62,7 +62,7 @@ impl MongoAdapter {
         let filter: Document = if where_map.is_empty() {
             Document::new()
         } else {
-            mongodb::bson::to_document(&Value::Object(where_map))
+            json_value_to_bson_doc(&Value::Object(where_map))
                 .map_err(|e| AdapterError::Query(format!("无效筛选条件: {e}")))?
         };
         let coll = db.collection::<Document>(collection);
@@ -343,6 +343,7 @@ impl DatabaseAdapter for MongoAdapter {
                     name,
                     data_type,
                     is_pk,
+                    is_auto_increment: false,
                     fk_table: None,
                     fk_column: None,
                     nullable: !is_pk,
@@ -464,65 +465,43 @@ impl DatabaseAdapter for MongoAdapter {
         let start = Instant::now();
         if let Ok(val) = serde_json::from_str::<Value>(sql) {
             // Support shorthand {"collection":"orders","aggregate":[...]} as well as {"op":"aggregate",...}
-            if val.get("aggregate").and_then(Value::as_array).is_some() && val.get("op").is_none() {
+            if let Some(agg_val) = val.get("aggregate").filter(|v| v.is_array() && val.get("op").is_none()) {
                 let collection = val
                     .get("collection")
                     .and_then(Value::as_str)
                     .filter(|s| !s.trim().is_empty())
                     .ok_or_else(|| AdapterError::Query("缺少 collection 字段".into()))?;
-                let (pipeline, is_write) = parse_mongo_aggregate_pipeline(
-                    val.get("aggregate").unwrap(),
-                )?;
-                if is_write && (self.config.read_only || read_only_override) {
-                    return Err(AdapterError::ReadOnlyViolation);
-                }
-                let client = self.get_client().await?;
-                let db = client.database(self.active_db_name());
-                let mut cursor = db
-                    .collection::<Document>(collection)
-                    .aggregate(pipeline)
-                    .await
-                    .map_err(|e| AdapterError::Query(format!("Aggregate 失败: {e}")))?;
-                let mut docs = Vec::new();
-                let mut truncated = false;
-                while let Some(doc) = cursor
-                    .try_next()
-                    .await
-                    .map_err(|e| AdapterError::Query(format!("读取聚合结果失败: {e}")))?
-                {
-                    if docs.len() >= 1000 {
-                        truncated = true;
-                        break;
-                    }
-                    docs.push(Bson::Document(doc).into_relaxed_extjson().to_string());
-                }
-                let mut res = build_mongo_query_result(
-                    &docs,
-                    start.elapsed().as_secs_f64() * 1000.0,
-                );
-                if truncated {
-                    res.message.push_str("（仅显示前 1000 条）");
-                }
-                return Ok(res);
+                return self
+                    .run_aggregate(collection, agg_val, read_only_override, start)
+                    .await;
             }
             if let Some(op) = val.get("op").and_then(Value::as_str) {
                 let is_read_op = matches!(op, "find_one" | "count" | "countDocuments" | "aggregate");
                 if !is_read_op && (self.config.read_only || read_only_override) {
                     return Err(AdapterError::ReadOnlyViolation);
                 }
-                let client = self.get_client().await?;
-                let db = client.database(self.active_db_name());
                 let collection = val
                     .get("collection")
                     .and_then(Value::as_str)
                     .filter(|s| !s.trim().is_empty())
                     .ok_or_else(|| AdapterError::Query("缺少 collection 字段".into()))?;
+                if op == "aggregate" {
+                    let pipeline_val = val
+                        .get("pipeline")
+                        .or_else(|| val.get("aggregate"))
+                        .ok_or_else(|| AdapterError::Query("缺少 pipeline 数组字段".into()))?;
+                    return self
+                        .run_aggregate(collection, pipeline_val, read_only_override, start)
+                        .await;
+                }
+                let client = self.get_client().await?;
+                let db = client.database(self.active_db_name());
                 match op {
                     "count" | "countDocuments" => {
                         let filter_doc = match val.get("filter") {
-                            Some(v) => mongodb::bson::to_document(v)
+                            None | Some(Value::Null) => Document::new(),
+                            Some(v) => json_value_to_bson_doc(v)
                                 .map_err(|e| AdapterError::Query(format!("filter 无效: {e}")))?,
-                            None => Document::new(),
                         };
                         let total = db
                             .collection::<Document>(collection)
@@ -538,42 +517,6 @@ impl DatabaseAdapter for MongoAdapter {
                             elapsed_ms,
                             message: format!("✓ 集合 {collection} 共 {total} 条匹配文档 ({elapsed_ms:.1} ms)"),
                         });
-                    }
-                    "aggregate" => {
-                        let pipeline_val = val
-                            .get("pipeline")
-                            .or_else(|| val.get("aggregate"))
-                            .ok_or_else(|| AdapterError::Query("缺少 pipeline 数组字段".into()))?;
-                        let (pipeline, is_write) = parse_mongo_aggregate_pipeline(pipeline_val)?;
-                        if is_write && (self.config.read_only || read_only_override) {
-                            return Err(AdapterError::ReadOnlyViolation);
-                        }
-                        let mut cursor = db
-                            .collection::<Document>(collection)
-                            .aggregate(pipeline)
-                            .await
-                            .map_err(|e| AdapterError::Query(format!("Aggregate 失败: {e}")))?;
-                        let mut docs = Vec::new();
-                        let mut truncated = false;
-                        while let Some(doc) = cursor
-                            .try_next()
-                            .await
-                            .map_err(|e| AdapterError::Query(format!("读取聚合结果失败: {e}")))?
-                        {
-                            if docs.len() >= 1000 {
-                                truncated = true;
-                                break;
-                            }
-                            docs.push(Bson::Document(doc).into_relaxed_extjson().to_string());
-                        }
-                        let mut res = build_mongo_query_result(
-                            &docs,
-                            start.elapsed().as_secs_f64() * 1000.0,
-                        );
-                        if truncated {
-                            res.message.push_str("（仅显示前 1000 条）");
-                        }
-                        return Ok(res);
                     }
                     "find_one" => {
                         let id_val = val
@@ -603,7 +546,7 @@ impl DatabaseAdapter for MongoAdapter {
                         let doc_val = val
                             .get("document")
                             .ok_or_else(|| AdapterError::Query("缺少 document 字段".into()))?;
-                        let doc = mongodb::bson::to_document(doc_val)
+                        let doc = json_value_to_bson_doc(doc_val)
                             .map_err(|e| AdapterError::Query(format!("文档 JSON 无效: {e}")))?;
                         let res = db
                             .collection::<Document>(collection)
@@ -628,7 +571,7 @@ impl DatabaseAdapter for MongoAdapter {
                         let doc_val = val
                             .get("document")
                             .ok_or_else(|| AdapterError::Query("缺少 document 字段".into()))?;
-                        let mut doc = mongodb::bson::to_document(doc_val)
+                        let mut doc = json_value_to_bson_doc(doc_val)
                             .map_err(|e| AdapterError::Query(format!("文档 JSON 无效: {e}")))?;
                         let id_bson = parse_mongo_id_bson(id_val);
                         doc.remove("_id");
@@ -749,6 +692,55 @@ impl DatabaseAdapter for MongoAdapter {
     }
 }
 
+impl MongoAdapter {
+    async fn run_aggregate(
+        &self,
+        collection: &str,
+        pipeline_val: &Value,
+        read_only_override: bool,
+        start: Instant,
+    ) -> AdapterResult<QueryResult> {
+        let (pipeline, is_write) = parse_mongo_aggregate_pipeline(pipeline_val)?;
+        if is_write && (self.config.read_only || read_only_override) {
+            return Err(AdapterError::ReadOnlyViolation);
+        }
+        let client = self.get_client().await?;
+        let db = client.database(self.active_db_name());
+        let mut cursor = db
+            .collection::<Document>(collection)
+            .aggregate(pipeline)
+            .await
+            .map_err(|e| AdapterError::Query(format!("Aggregate 失败: {e}")))?;
+        let mut docs = Vec::new();
+        let mut truncated = false;
+        while let Some(doc) = cursor
+            .try_next()
+            .await
+            .map_err(|e| AdapterError::Query(format!("读取聚合结果失败: {e}")))?
+        {
+            if docs.len() >= 1000 {
+                truncated = true;
+                break;
+            }
+            docs.push(Bson::Document(doc).into_relaxed_extjson().to_string());
+        }
+        let mut res = build_mongo_query_result(&docs, start.elapsed().as_secs_f64() * 1000.0);
+        if truncated {
+            res.message.push_str("（仅显示前 1000 条）");
+        }
+        Ok(res)
+    }
+}
+
+/// Convert a JSON object into a BSON `Document`, decoding MongoDB Extended JSON v2
+/// (`$oid`, `$date`, `$numberDecimal`, `$binary`, etc.) while keeping regular query operators intact.
+fn json_value_to_bson_doc(val: &Value) -> Result<Document, String> {
+    let map = val
+        .as_object()
+        .ok_or_else(|| "需要 JSON 对象".to_string())?;
+    Document::try_from(map.clone()).map_err(|e| e.to_string())
+}
+
 fn parse_mongo_aggregate_pipeline(val: &Value) -> AdapterResult<(Vec<Document>, bool)> {
     let arr = val
         .as_array()
@@ -756,7 +748,7 @@ fn parse_mongo_aggregate_pipeline(val: &Value) -> AdapterResult<(Vec<Document>, 
     let mut pipeline = Vec::with_capacity(arr.len());
     let mut is_write = false;
     for (idx, stage) in arr.iter().enumerate() {
-        let doc = mongodb::bson::to_document(stage)
+        let doc = json_value_to_bson_doc(stage)
             .map_err(|e| AdapterError::Query(format!("聚合第 {} 阶段无效: {e}", idx + 1)))?;
         if doc.contains_key("$out") || doc.contains_key("$merge") {
             is_write = true;
@@ -842,5 +834,23 @@ mod tests {
         ]))
         .expect("write pipeline");
         assert!(write_flag);
+
+        // Extended JSON ($oid, $date) must decode into real BSON types inside documents and pipelines.
+        let decoded = json_value_to_bson_doc(&json!({
+            "userId": {"$oid": "507f1f77bcf86cd799439011"},
+            "createdAt": {"$date": "2026-01-01T00:00:00Z"},
+            "status": "paid"
+        }))
+        .expect("extjson doc");
+        assert!(matches!(decoded.get("userId"), Some(Bson::ObjectId(_))));
+        assert!(matches!(decoded.get("createdAt"), Some(Bson::DateTime(_))));
+
+        let (ext_pipe, _) = parse_mongo_aggregate_pipeline(&json!([
+            {"$match": {"userId": {"$oid": "507f1f77bcf86cd799439011"}, "amount": {"$gte": 10}}}
+        ]))
+        .expect("extjson pipeline");
+        let match_doc = ext_pipe[0].get_document("$match").unwrap();
+        assert!(matches!(match_doc.get("userId"), Some(Bson::ObjectId(_))));
+        assert_eq!(match_doc.get_document("amount").unwrap().get_i64("$gte").ok().or_else(|| match_doc.get_document("amount").unwrap().get_i32("$gte").ok().map(i64::from)), Some(10));
     }
 }

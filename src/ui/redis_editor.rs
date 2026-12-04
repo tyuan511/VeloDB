@@ -735,7 +735,12 @@ impl VeloDbApp {
         )
     }
 
-    pub fn apply_redis_scan_pattern(&mut self, raw: &str, cx: &mut Context<Self>) {
+    pub fn apply_redis_scan_pattern(
+        &mut self,
+        raw: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let trimmed = raw.trim();
         let pattern = if trimmed.is_empty() {
             String::new()
@@ -746,6 +751,11 @@ impl VeloDbApp {
         };
         self.redis_browser.scan_pattern = pattern;
         self.redis_browser.scan_limit = 500;
+        // Clear the local substring filter so glob patterns like `user:*` returned by
+        // server-side SCAN MATCH aren't hidden by a literal `.contains("user:*")` check.
+        self.data.sidebar_filter.clear();
+        self.sidebar_filter_input
+            .update(cx, |s, cx| s.set_value("", window, cx));
         self.load_redis_keys(cx);
     }
 
@@ -765,10 +775,12 @@ impl VeloDbApp {
         cx.notify();
 
         cx.spawn(async move |this, cx| {
+            let where_clause = (!scan_pattern.is_empty())
+                .then(|| json!({ "match": scan_pattern }).to_string());
             let query = TableDataQuery {
                 schema,
                 table: "keys".to_string(),
-                where_clause: (!scan_pattern.is_empty()).then_some(scan_pattern),
+                where_clause,
                 sort_col: None,
                 sort_asc: true,
                 limit,
@@ -1349,7 +1361,8 @@ impl VeloDbApp {
                                 ),
                             )
                             .when(!query.is_empty(), |d| {
-                                let scan_q = query.clone();
+                                // Preserve exact case for Redis SCAN MATCH (which is case-sensitive).
+                                let scan_q = self.data.sidebar_filter.trim().to_string();
                                 d.child(
                                     div()
                                         .id("rd-server-scan-btn")
@@ -1362,8 +1375,8 @@ impl VeloDbApp {
                                         .text_size(t.fs_xs())
                                         .cursor_pointer()
                                         .hover(|s| s.bg(t.accent).text_color(gpui::white()))
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.apply_redis_scan_pattern(&scan_q, cx);
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.apply_redis_scan_pattern(&scan_q, window, cx);
                                         }))
                                         .child("SCAN"),
                                 )
@@ -1391,8 +1404,8 @@ impl VeloDbApp {
                                         .id("rd-clear-scan-pat")
                                         .cursor_pointer()
                                         .hover(|s| s.text_color(t.red))
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.apply_redis_scan_pattern("", cx);
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.apply_redis_scan_pattern("", window, cx);
                                         }))
                                         .child("×"),
                                 ),
@@ -1879,6 +1892,7 @@ impl VeloDbApp {
                             )
                             .child({
                                 let raw_val_copy = rb.raw_value.clone();
+                                let loading_detail = rb.loading_detail;
                                 redis_detail_btn(
                                     "rd-copy-key-val",
                                     "复制值",
@@ -1886,10 +1900,13 @@ impl VeloDbApp {
                                     px(6.0),
                                     t.fs_sm(),
                                     RedisBtnTone::Neutral,
-                                    !rb.loading_detail,
+                                    !loading_detail,
                                     t,
                                 )
                                 .on_click(cx.listener(move |this, _, _, cx| {
+                                    if loading_detail {
+                                        return;
+                                    }
                                     cx.write_to_clipboard(gpui::ClipboardItem::new_string(
                                         raw_val_copy.clone(),
                                     ));
@@ -2300,7 +2317,10 @@ impl VeloDbApp {
                             if renamed {
                                 app.show_toast(format!("已重命名为 {new_key}"), cx);
                                 app.load_redis_keys(cx);
-                                app.select_redis_key(new_key, key_type, ttl, window, cx);
+                                if app.redis_browser.selected_key.as_deref() == Some(old_key.as_str())
+                                {
+                                    app.select_redis_key(new_key, key_type, ttl, window, cx);
+                                }
                             } else {
                                 app.show_toast(
                                     format!("目标键名 {new_key} 已存在，未覆盖"),
@@ -2329,6 +2349,9 @@ impl VeloDbApp {
             self.show_toast("当前连接为只读模式", cx);
             return;
         }
+        if self.redis_browser.saving_detail {
+            return;
+        }
         let Some(adapter) = self.data.adapter.clone() else {
             return;
         };
@@ -2353,6 +2376,8 @@ impl VeloDbApp {
             }
             _ => return,
         };
+        self.redis_browser.saving_detail = true;
+        cx.notify();
         let payload = cmd.to_string();
         let ttl = self.redis_browser.selected_ttl.clone();
         let session = self.session_generation;
@@ -2368,14 +2393,20 @@ impl VeloDbApp {
                     if app.session_generation != session {
                         return;
                     }
+                    app.redis_browser.saving_detail = false;
                     match res {
                         Ok(Ok(_)) => {
                             app.show_toast("已移除该项", cx);
-                            app.select_redis_key(key, key_type, ttl, window, cx);
+                            // Refresh sidebar keys because removing the last element auto-deletes the key in Redis.
+                            app.load_redis_keys(cx);
+                            if app.redis_browser.selected_key.as_deref() == Some(key.as_str()) {
+                                app.select_redis_key(key, key_type, ttl, window, cx);
+                            }
                         }
                         Ok(Err(e)) => app.show_toast(format!("移除失败：{e}"), cx),
                         Err(e) => app.show_toast(format!("移除失败：{e}"), cx),
                     }
+                    cx.notify();
                 });
             })
             .detach();

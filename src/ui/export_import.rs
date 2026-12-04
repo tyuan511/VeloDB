@@ -309,9 +309,13 @@ async fn write_rows_chunk<W: tokio::io::AsyncWrite + Unpin>(
         ExportFormat::Tsv => {
             let clean = |s: &str| s.replace('\t', " ").replace('\r', "").replace('\n', " ");
             for r in rows {
-                let line = r
-                    .iter()
-                    .map(|cell| cell.as_deref().map(clean).unwrap_or_default())
+                let line = (0..columns.len())
+                    .map(|idx| {
+                        r.get(idx)
+                            .and_then(|v| v.as_deref())
+                            .map(clean)
+                            .unwrap_or_default()
+                    })
                     .collect::<Vec<_>>()
                     .join("\t");
                 writer
@@ -376,7 +380,10 @@ async fn write_rows_chunk<W: tokio::io::AsyncWrite + Unpin>(
             }
         }
         ExportFormat::Markdown => {
-            let esc = |s: &str| s.replace('|', "\\|").replace('\r', "").replace('\n', "<br>");
+            if columns.is_empty() {
+                return Ok(());
+            }
+            let esc = crate::adapter::escape_markdown_cell;
             for r in rows {
                 let line = (0..columns.len())
                     .map(|idx| {
@@ -469,16 +476,18 @@ async fn stream_export_to_file(
                 .map_err(|e| format!("写入文件失败：{e}"))?;
         }
         ExportFormat::Markdown => {
-            let esc = |s: &str| s.replace('|', "\\|").replace('\r', "").replace('\n', "<br>");
-            let header = format!(
-                "| {} |\n| {} |",
-                columns.iter().map(|c| esc(c)).collect::<Vec<_>>().join(" | "),
-                vec!["---"; columns.len()].join(" | ")
-            );
-            writer
-                .write_all(header.as_bytes())
-                .await
-                .map_err(|e| format!("写入文件失败：{e}"))?;
+            if !columns.is_empty() {
+                let esc = crate::adapter::escape_markdown_cell;
+                let header = format!(
+                    "| {} |\n| {} |",
+                    columns.iter().map(|c| esc(c)).collect::<Vec<_>>().join(" | "),
+                    vec!["---"; columns.len()].join(" | ")
+                );
+                writer
+                    .write_all(header.as_bytes())
+                    .await
+                    .map_err(|e| format!("写入文件失败：{e}"))?;
+            }
         }
         ExportFormat::Json => {
             writer
@@ -646,13 +655,21 @@ impl VeloDbApp {
                 }
             }
             ExportTarget::SqlResult => {
-                let res = self
-                    .active_tab()
-                    .and_then(|tab| tab.sql_state.as_ref())
-                    .and_then(|ss| ss.active_result())?;
+                let ss = self.active_tab().and_then(|tab| tab.sql_state.as_ref())?;
+                let res = ss.active_result()?;
+                let order = super::sql_workbench::compute_sql_result_row_order(
+                    &res.rows,
+                    ss.sort_col_idx,
+                    ss.sort_asc,
+                    &ss.result_search_query,
+                );
+                let rows: Vec<Vec<Option<String>>> = order
+                    .into_iter()
+                    .filter_map(|ri| res.rows.get(ri).cloned())
+                    .collect();
                 Some((
                     res.columns.clone(),
-                    res.rows.clone(),
+                    rows,
                     String::new(),
                     "query_result".to_string(),
                 ))
@@ -1426,6 +1443,7 @@ impl VeloDbApp {
             .child(
                 div()
                     .flex()
+                    .flex_wrap()
                     .items_center()
                     .justify_between()
                     .gap(px(8.0))
@@ -1588,6 +1606,7 @@ mod tests {
                 name: "id".into(),
                 data_type: "int4".into(),
                 is_pk: true,
+                is_auto_increment: false,
                 fk_table: None,
                 fk_column: None,
                 nullable: false,
@@ -1599,6 +1618,7 @@ mod tests {
                 name: "email".into(),
                 data_type: "text".into(),
                 is_pk: false,
+                is_auto_increment: false,
                 fk_table: None,
                 fk_column: None,
                 nullable: false,

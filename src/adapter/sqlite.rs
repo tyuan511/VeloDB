@@ -144,6 +144,7 @@ fn structure(db: &Connection, table: &str) -> AdapterResult<TableStructure> {
                 name: r.get(0)?,
                 data_type: r.get(1)?,
                 is_pk: r.get::<_, i64>(2)? > 0,
+                is_auto_increment: false,
                 nullable: !r.get::<_, bool>(3)?,
                 default_expr: r.get(4)?,
                 fk_table: None,
@@ -161,6 +162,14 @@ fn structure(db: &Connection, table: &str) -> AdapterResult<TableStructure> {
         |r| r.get::<_, String>(0),
     )?;
     if !primary.is_empty() {
+        if primary.len() == 1 {
+            let pk_name = &primary[0];
+            if let Some(col) = columns.iter_mut().find(|c| c.name == *pk_name) {
+                if col.data_type.trim().eq_ignore_ascii_case("integer") {
+                    col.is_auto_increment = true;
+                }
+            }
+        }
         constraints.push(ConstraintDef {
             name: "PRIMARY KEY".into(),
             constraint_type: "PRIMARY KEY".into(),
@@ -441,7 +450,8 @@ impl DatabaseAdapter for SqliteAdapter {
     }
 
     async fn explain_sql(&self, sql: &str) -> AdapterResult<ExplainPlan> {
-        let query = format!("EXPLAIN QUERY PLAN {sql}");
+        let inner = super::strip_explain_prefix(sql);
+        let query = format!("EXPLAIN QUERY PLAN {inner}");
         self.run(false, move |db| {
             let rows = collect(db, &query, [], |r| {
                 Ok((

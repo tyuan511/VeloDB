@@ -1294,6 +1294,7 @@ mod tests {
             name: name.into(),
             data_type: data_type.into(),
             is_pk: name == "id",
+            is_auto_increment: false,
             fk_table: None,
             fk_column: None,
             nullable: true,

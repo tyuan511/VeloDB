@@ -246,9 +246,7 @@ impl VeloDbApp {
                     this.format_active_sql(window, cx);
                 }))
                 .on_action(cx.listener(|this, _: &SqlSnippets, window, cx| {
-                    this.focus_handle.focus(window, cx);
-                    this.data.active_modal = ActiveModal::SnippetsManager;
-                    cx.notify();
+                    this.open_snippets_modal(window, cx);
                 }))
                 .when(sql.is_loading, |el| {
                     el.on_action(cx.listener(|this, _: &CancelQuery, _, cx| {
@@ -256,14 +254,15 @@ impl VeloDbApp {
                     }))
                 })
                 .when(!sql.is_loading, |el| {
+                    let can_explain = self.active_driver().supports_explain();
                     el.on_action(cx.listener(|this, _: &RunQuery, window, cx| {
                         this.run_active_sql(window, cx)
                     }))
-                        .on_action(
-                            cx.listener(|this, _: &ExplainQuery, window, cx| {
-                                this.explain_active_sql(window, cx)
-                            }),
-                        )
+                    .when(can_explain, |el| {
+                        el.on_action(cx.listener(|this, _: &ExplainQuery, window, cx| {
+                            this.explain_active_sql(window, cx)
+                        }))
+                    })
                 })
             })
     }

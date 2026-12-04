@@ -319,8 +319,16 @@ fn is_clickhouse_numeric_type(data_type: &str) -> bool {
 }
 
 fn is_bool_type(data_type: &str) -> bool {
-    let ty = data_type.trim().to_ascii_lowercase();
-    ty == "bool" || ty == "boolean" || ty == "tinyint(1)" || ty == "bit"
+    let mut ty = data_type.trim();
+    while let Some(inner) = ty
+        .strip_prefix("Nullable(")
+        .or_else(|| ty.strip_prefix("LowCardinality("))
+        .and_then(|s| s.strip_suffix(')'))
+    {
+        ty = inner.trim();
+    }
+    let lower = ty.to_ascii_lowercase();
+    lower == "bool" || lower == "boolean" || lower == "tinyint(1)" || lower == "bit"
 }
 
 fn is_int_type(data_type: &str) -> bool {
@@ -992,9 +1000,17 @@ impl VeloDbApp {
                                         return;
                                     }
                                     let mut new_changes = Vec::new();
+                                    let mut cancelled_inserts = std::collections::HashSet::new();
                                     let mut count = 0;
+                                    let mut missing_pk = false;
                                     for i in targets {
                                         if i < ts.rows.len() && !ts.deleted_rows.contains(&i) {
+                                            if ts.added_rows.remove(&i) {
+                                                cancelled_inserts.insert(i);
+                                                ts.deleted_rows.insert(i);
+                                                count += 1;
+                                                continue;
+                                            }
                                             if let Some((pk_col, pk_val, extra_pk)) =
                                                 StagedChange::extract_row_pks(
                                                     &ts.columns,
@@ -1018,12 +1034,27 @@ impl VeloDbApp {
                                                     kind: StagedChangeKind::Delete,
                                                 });
                                                 count += 1;
+                                            } else {
+                                                missing_pk = true;
                                             }
                                         }
                                     }
                                     ts.checked_rows.clear();
+                                    if !cancelled_inserts.is_empty() {
+                                        this.data.staged_changes.retain(|c| {
+                                            !(c.tab_id == tab_id
+                                                && c.schema == schema
+                                                && c.table == table
+                                                && cancelled_inserts.contains(&c.row_idx)
+                                                && matches!(c.kind, StagedChangeKind::Insert { .. }))
+                                        });
+                                    }
                                     this.data.staged_changes.extend(new_changes);
-                                    this.show_toast(format!("已标记删除 {count} 行"), cx);
+                                    if count > 0 {
+                                        this.show_toast(format!("已标记删除 {count} 行"), cx);
+                                    } else if missing_pk {
+                                        this.show_toast("当前表没有主键，暂不支持网格删除（请使用 SQL 删除）", cx);
+                                    }
                                 }))
                                 .child("删除"),
                         ))
@@ -1221,9 +1252,8 @@ impl VeloDbApp {
         ts.selected_row = target_row;
         ts.selected_col_idx = target_col;
         let vis_row = if ts.grid_search_filter_rows {
-            let mut matched_rows: Vec<usize> = matches.iter().map(|(r, _)| *r).collect();
-            matched_rows.dedup();
-            matched_rows
+            let displayed = compute_displayed_table_rows(ts);
+            displayed
                 .iter()
                 .position(|&r| r == target_row)
                 .unwrap_or(0)
@@ -1262,7 +1292,12 @@ impl VeloDbApp {
                 }
                 Some(page_num) => {
                     let target_page = page_num - 1;
-                    if !ts.has_next_page && target_page > ts.page {
+                    let valid_offset = target_page
+                        .checked_mul(ts.limit)
+                        .is_some_and(|off| off <= i64::MAX as usize);
+                    if !valid_offset {
+                        toast_msg = Some("页码超出有效范围".to_string());
+                    } else if !ts.has_next_page && target_page > ts.page {
                         toast_msg = Some(format!("当前已是末页（第 {} 页）", ts.page + 1));
                     } else if target_page != ts.page {
                         ts.page = target_page;
@@ -2702,6 +2737,7 @@ impl VeloDbApp {
                                         let cur_page = this
                                             .active_tab_mut()
                                             .and_then(|t| t.table_state.as_mut())
+                                            .filter(|ts| !ts.is_loading())
                                             .map(|ts| {
                                                 ts.page_jump_open = true;
                                                 (ts.page + 1).to_string()
@@ -3563,6 +3599,20 @@ impl VeloDbApp {
                             return;
                         }
                         ts.hidden_cols.insert(col_hide.clone());
+                        if ts
+                            .columns
+                            .get(ts.selected_col_idx)
+                            .is_some_and(|c| ts.hidden_cols.contains(&c.name))
+                        {
+                            if let Some(first_vis) = ts
+                                .columns
+                                .iter()
+                                .position(|c| !ts.hidden_cols.contains(&c.name))
+                            {
+                                ts.selected_col_idx = first_vis;
+                            }
+                            ts.editing_cell = None;
+                        }
                         this.show_toast(format!("已隐藏列 {col_hide}（可在「列显示」中恢复）"), cx);
                     }
                 })),
@@ -4109,6 +4159,19 @@ impl VeloDbApp {
                                 if row_idx < ts.rows.len() && !ts.deleted_rows.contains(&row_idx) {
                                     let schema = ts.schema.clone();
                                     let table = ts.table.clone();
+                                    if ts.added_rows.remove(&row_idx) {
+                                        ts.deleted_rows.insert(row_idx);
+                                        this.data.staged_changes.retain(|c| {
+                                            !(c.tab_id == tab_id
+                                                && c.schema == schema
+                                                && c.table == table
+                                                && c.row_idx == row_idx
+                                                && matches!(c.kind, StagedChangeKind::Insert { .. }))
+                                        });
+                                        this.show_toast("已取消该新增行", cx);
+                                        cx.notify();
+                                        return;
+                                    }
                                     let Some((pk_col, pk_val, extra_pk)) =
                                         StagedChange::extract_row_pks(
                                             &ts.columns,
@@ -4160,6 +4223,12 @@ pub(super) fn compute_displayed_table_rows(ts: &TableTabState) -> Vec<usize> {
                 .into_iter()
                 .map(|(r, _)| r)
                 .collect();
+        for &added_ri in &ts.added_rows {
+            if added_ri < ts.rows.len() {
+                matched_rows.push(added_ri);
+            }
+        }
+        matched_rows.sort_unstable();
         matched_rows.dedup();
         matched_rows
     } else {
@@ -4183,7 +4252,8 @@ fn extract_ctx_copy_rows(
             .and_then(|t| t.sql_state.as_ref())
             .and_then(|ss| ss.active_result())?;
         let row = res.rows.get(row_idx)?.clone();
-        Some((res.columns.clone(), None, vec![row], None))
+        let types = (!res.column_types.is_empty()).then(|| res.column_types.clone());
+        Some((res.columns.clone(), types, vec![row], None))
     } else {
         let ts = app.active_tab().and_then(|t| t.table_state.as_ref())?;
         let use_checked = ts.checked_rows.len() > 1 || ts.checked_rows.contains(&row_idx);
@@ -4269,7 +4339,16 @@ pub(crate) fn cell_matches_needle(cell: Option<&str>, needle_lower: &str) -> boo
         return false;
     }
     match cell {
-        Some(val) => val.to_ascii_lowercase().contains(needle_lower),
+        Some(val) => {
+            if needle_lower.is_ascii() {
+                let nb = needle_lower.as_bytes();
+                val.as_bytes()
+                    .windows(nb.len())
+                    .any(|w| w.eq_ignore_ascii_case(nb))
+            } else {
+                val.to_lowercase().contains(needle_lower)
+            }
+        }
         None => needle_lower == "null",
     }
 }
@@ -4279,7 +4358,7 @@ pub(crate) fn collect_grid_search_matches(
     visible_cols: &[usize],
     query: &str,
 ) -> Vec<(usize, usize)> {
-    let needle = query.trim().to_ascii_lowercase();
+    let needle = query.trim().to_lowercase();
     if needle.is_empty() {
         return Vec::new();
     }
@@ -4306,6 +4385,9 @@ pub(crate) fn current_timestamp_for_timezone(timezone: &str) -> String {
 fn is_auto_generated_pk(col: &ColumnDef) -> bool {
     if !col.is_pk {
         return false;
+    }
+    if col.is_auto_increment {
+        return true;
     }
     let dt = col.data_type.trim().to_ascii_lowercase();
     if dt.contains("serial") {
@@ -4598,7 +4680,13 @@ pub(crate) fn format_rows_as_update_sql(
             })
             .collect::<Vec<_>>()
             .join(" AND ");
-        out.push(format!("UPDATE {q_tbl} SET {set_clause} WHERE {where_clause};"));
+        if driver == DbDriver::Clickhouse {
+            out.push(format!(
+                "ALTER TABLE {q_tbl} UPDATE {set_clause} WHERE {where_clause};"
+            ));
+        } else {
+            out.push(format!("UPDATE {q_tbl} SET {set_clause} WHERE {where_clause};"));
+        }
     }
     out.join("\n")
 }
@@ -4799,6 +4887,7 @@ mod tests {
             name: "document".into(),
             data_type: "JSON".into(),
             is_pk: false,
+            is_auto_increment: false,
             fk_table: None,
             fk_column: None,
             nullable: true,
@@ -4827,6 +4916,7 @@ mod tests {
             name: name.into(),
             data_type: data_type.into(),
             is_pk: name == "id",
+            is_auto_increment: false,
             fk_table: None,
             fk_column: None,
             nullable: true,
@@ -4912,6 +5002,7 @@ mod tests {
             name: name.into(),
             data_type: data_type.into(),
             is_pk,
+            is_auto_increment: false,
             fk_table: None,
             fk_column: None,
             nullable: !is_pk,
@@ -4988,6 +5079,28 @@ mod tests {
         assert_eq!(
             mssql_insert,
             "INSERT INTO [dbo].[flags] ([id], [enabled]) VALUES (99, 1);"
+        );
+
+        // Auto-increment PK metadata (MySQL AUTO_INCREMENT / SQLite INTEGER PK / PG IDENTITY)
+        let mut auto_pk = col("id", "bigint", true, None);
+        auto_pk.is_auto_increment = true;
+        let auto_cols = vec![auto_pk, col("name", "varchar(64)", false, None)];
+        let (_, auto_map) = build_duplicated_row(&auto_cols, &[Some("7".into()), Some("Bob".into())]);
+        assert!(!auto_map.contains_key("id"));
+        assert_eq!(auto_map.get("name"), Some(&Some("Bob".into())));
+
+        // ClickHouse Nullable(Bool) & ALTER TABLE ... UPDATE syntax
+        assert!(is_bool_type("Nullable(Bool)"));
+        let ch_update = format_rows_as_update_sql(
+            DbDriver::Clickhouse,
+            "analytics",
+            "users",
+            &auto_cols,
+            &[&vec![Some("7".into()), Some("Bob".into())]],
+        );
+        assert_eq!(
+            ch_update,
+            "ALTER TABLE `analytics`.`users` UPDATE `name` = 'Bob' WHERE `id` = 7;"
         );
     }
 

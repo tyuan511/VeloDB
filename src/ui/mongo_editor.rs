@@ -308,46 +308,54 @@ impl VeloDbApp {
         let payload = json!({ "op": "drop_collection", "collection": collection }).to_string();
         let session = self.session_generation;
         let rt = self.rt.clone();
-        cx.spawn(async move |this, cx| {
-            let res = rt
-                .spawn(async move { adapter.execute_sql(&payload, false).await })
-                .await;
-            let _ = this.update(cx, |app, cx| {
-                if app.session_generation != session {
-                    return;
-                }
-                match res {
-                    Ok(Ok(_)) => {
-                        app.data.tabs.retain(|t| {
-                            t.table_state
-                                .as_ref()
-                                .map(|ts| ts.table != collection)
-                                .unwrap_or(true)
-                        });
-                        if !app
-                            .data
-                            .tabs
-                            .iter()
-                            .any(|t| t.id == app.data.active_tab_id)
-                        {
-                            app.data.active_tab_id = app
+        let this = cx.weak_entity();
+        self.window_cx
+            .spawn(async move |cx| {
+                let res = rt
+                    .spawn(async move { adapter.execute_sql(&payload, false).await })
+                    .await;
+                let _ = this.update_in(cx, |app, window, cx| {
+                    if app.session_generation != session {
+                        return;
+                    }
+                    match res {
+                        Ok(Ok(_)) => {
+                            let prev_active = app.data.active_tab_id.clone();
+                            app.data.tabs.retain(|t| {
+                                t.table_state
+                                    .as_ref()
+                                    .map(|ts| ts.table != collection)
+                                    .unwrap_or(true)
+                            });
+                            app.purge_closed_table_tabs("", &collection);
+                            app.sync_after_tab_close();
+                            if !app
                                 .data
                                 .tabs
-                                .first()
-                                .map(|t| t.id.clone())
-                                .unwrap_or_default();
+                                .iter()
+                                .any(|t| t.id == app.data.active_tab_id)
+                            {
+                                app.data.active_tab_id = app
+                                    .data
+                                    .tabs
+                                    .first()
+                                    .map(|t| t.id.clone())
+                                    .unwrap_or_default();
+                            }
+                            if app.data.active_tab_id != prev_active {
+                                app.sync_inputs_for_active_tab(window, cx);
+                            }
+                            app.show_toast(format!("✓ 已删除集合 {collection}"), cx);
+                            let sch = app.data.current_schema.clone();
+                            app.refresh_schema(sch, cx);
                         }
-                        app.show_toast(format!("✓ 已删除集合 {collection}"), cx);
-                        let sch = app.data.current_schema.clone();
-                        app.refresh_schema(sch, cx);
+                        Ok(Err(e)) => app.show_toast(format!("删除集合失败：{e}"), cx),
+                        Err(e) => app.show_toast(format!("删除集合失败：{e}"), cx),
                     }
-                    Ok(Err(e)) => app.show_toast(format!("删除集合失败：{e}"), cx),
-                    Err(e) => app.show_toast(format!("删除集合失败：{e}"), cx),
-                }
-                cx.notify();
-            });
-        })
-        .detach();
+                    cx.notify();
+                });
+            })
+            .detach();
     }
 
     pub fn delete_mongo_doc(

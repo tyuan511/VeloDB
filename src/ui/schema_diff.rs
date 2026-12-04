@@ -296,9 +296,57 @@ pub(super) fn compute_schema_diff(
         }
     }
 
-    // 3. Indexes diff (skip primary key constraint indexes like PRIMARY or *_pkey)
+    // 3. Indexes diff (skip primary key and SQLite autoindex constraint indexes)
     let is_pk_index = |name: &str| -> bool {
-        name.eq_ignore_ascii_case("PRIMARY") || name.to_ascii_lowercase().ends_with("_pkey")
+        let lower = name.to_ascii_lowercase();
+        lower == "primary"
+            || lower.ends_with("_pkey")
+            || lower.starts_with("sqlite_autoindex_")
+    };
+    let quote_index_cols = |cols_raw: &str| -> Option<String> {
+        let trimmed = cols_raw.trim();
+        if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("(expression)") {
+            return None;
+        }
+        let quoted: Vec<String> = trimmed
+            .split(',')
+            .filter_map(|part| {
+                let p = part.trim();
+                if p.is_empty() {
+                    return None;
+                }
+                // Preserve optional ASC/DESC modifier while quoting the column identifier.
+                let mut tokens = p.rsplitn(2, char::is_whitespace);
+                let last = tokens.next().unwrap_or("");
+                let (col_part, dir_suffix) = if (last.eq_ignore_ascii_case("ASC")
+                    || last.eq_ignore_ascii_case("DESC"))
+                    && tokens.clone().next().is_some()
+                {
+                    (tokens.next().unwrap_or(p).trim(), Some(last.to_ascii_uppercase()))
+                } else {
+                    (p, None)
+                };
+                if col_part.contains('(') || col_part.contains(')') {
+                    return None;
+                }
+                let unquoted = col_part
+                    .trim_matches(|ch| matches!(ch, '"' | '`' | '[' | ']'))
+                    .replace("\"\"", "\"")
+                    .replace("``", "`")
+                    .replace("]]", "]");
+                let mut q = driver.quote_ident(&unquoted);
+                if let Some(dir) = dir_suffix {
+                    q.push(' ');
+                    q.push_str(&dir);
+                }
+                Some(q)
+            })
+            .collect();
+        if quoted.is_empty() {
+            None
+        } else {
+            Some(quoted.join(", "))
+        }
     };
     let src_idx: BTreeMap<String, &IndexDef> = source
         .indexes
@@ -336,10 +384,14 @@ pub(super) fn compute_schema_diff(
                     name: idx.name.clone(),
                     detail: format!("{uniq}({})", idx.columns),
                 });
-                sql_lines.push(format!(
-                    "CREATE {uniq}INDEX {q_idx} ON {q_tbl} ({});",
-                    idx.columns
-                ));
+                if let Some(q_cols) = quote_index_cols(&idx.columns) {
+                    sql_lines.push(format!("CREATE {uniq}INDEX {q_idx} ON {q_tbl} ({q_cols});"));
+                } else {
+                    sql_lines.push(format!(
+                        "-- 手动处理表达式索引：{q_idx} ON {q_tbl} ({})",
+                        idx.columns
+                    ));
+                }
             }
             Some(dst) => {
                 let norm_cols = |s: &str| {
@@ -364,11 +416,17 @@ pub(super) fn compute_schema_diff(
                             dst.columns, idx.columns
                         ),
                     });
-                    sql_lines.push(drop_index_sql(&idx.name));
-                    sql_lines.push(format!(
-                        "CREATE {uniq}INDEX {q_idx} ON {q_tbl} ({});",
-                        idx.columns
-                    ));
+                    sql_lines.push(drop_index_sql(&dst.name));
+                    if let Some(q_cols) = quote_index_cols(&idx.columns) {
+                        sql_lines.push(format!(
+                            "CREATE {uniq}INDEX {q_idx} ON {q_tbl} ({q_cols});"
+                        ));
+                    } else {
+                        sql_lines.push(format!(
+                            "-- 手动处理表达式索引：{q_idx} ON {q_tbl} ({})",
+                            idx.columns
+                        ));
+                    }
                 }
             }
         }
@@ -1582,6 +1640,7 @@ mod tests {
             name: name.into(),
             data_type: data_type.into(),
             is_pk: name == "id",
+            is_auto_increment: false,
             fk_table: None,
             fk_column: None,
             nullable,
@@ -1746,6 +1805,7 @@ mod tests {
             name: "id".into(),
             data_type: "int".into(),
             is_pk: true,
+            is_auto_increment: false,
             fk_table: None,
             fk_column: None,
             nullable: false,
@@ -1789,6 +1849,27 @@ mod tests {
         assert!(
             pg_sql.contains("DROP INDEX \"analytics\".\"idx_orders_code\";"),
             "unexpected pg drop index sql: {pg_sql}"
+        );
+
+        // Changed index with differing case must drop target name (`dst.name`) and quote columns.
+        let mut pg_src_changed = src.clone();
+        pg_src_changed.schema = "analytics".into();
+        pg_src_changed.indexes = vec![crate::adapter::IndexDef {
+            name: "Idx_Orders_Code".into(),
+            columns: "userId, createdAt".into(),
+            method: "btree".into(),
+            is_unique: true,
+            size: String::new(),
+            scans: String::new(),
+        }];
+        let (_, changed_sql) = compute_schema_diff(&pg_src_changed, &pg_dst, DbDriver::Postgres);
+        assert!(
+            changed_sql.contains("DROP INDEX \"analytics\".\"idx_orders_code\";"),
+            "must drop target index name: {changed_sql}"
+        );
+        assert!(
+            changed_sql.contains("CREATE UNIQUE INDEX \"Idx_Orders_Code\" ON \"analytics\".\"orders\" (\"userId\", \"createdAt\");"),
+            "must quote index columns: {changed_sql}"
         );
     }
 }

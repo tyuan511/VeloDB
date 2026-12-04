@@ -608,7 +608,7 @@ impl DatabaseAdapter for MySqlAdapter {
         // Columns
         let col_rows: Vec<Row> = conn
             .exec(
-                "SELECT COLUMN_NAME, COLUMN_TYPE, IS_NULLABLE, COLUMN_DEFAULT, COLUMN_KEY, COLUMN_COMMENT \
+                "SELECT COLUMN_NAME, COLUMN_TYPE, IS_NULLABLE, COLUMN_DEFAULT, COLUMN_KEY, COLUMN_COMMENT, EXTRA \
                  FROM information_schema.COLUMNS \
                  WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? \
                  ORDER BY ORDINAL_POSITION",
@@ -626,6 +626,9 @@ impl DatabaseAdapter for MySqlAdapter {
                 let default_expr = row_str(r, 3);
                 let is_pk = row_str(r, 4).as_deref() == Some("PRI");
                 let comment = row_str(r, 5).filter(|s| !s.is_empty());
+                let is_auto_increment = row_str(r, 6)
+                    .as_deref()
+                    .is_some_and(|e| e.to_ascii_lowercase().contains("auto_increment"));
                 let enum_values = parse_mysql_enum_values(&data_type);
                 let (fk_table, fk_column) = fk_map
                     .get(&name)
@@ -635,6 +638,7 @@ impl DatabaseAdapter for MySqlAdapter {
                     name,
                     data_type,
                     is_pk,
+                    is_auto_increment,
                     fk_table,
                     fk_column,
                     nullable,
@@ -836,7 +840,7 @@ impl DatabaseAdapter for MySqlAdapter {
 
     async fn explain_sql(&self, sql: &str) -> AdapterResult<ExplainPlan> {
         let mut conn = self.get_conn().await?;
-        let trimmed = sql.trim().trim_end_matches(';');
+        let trimmed = super::strip_explain_prefix(sql);
         let explain_q = format!("EXPLAIN FORMAT=JSON {trimmed}");
         let row: Option<Row> = if self.config.read_only {
             let mut opts = TxOpts::default();
@@ -1058,7 +1062,11 @@ impl DatabaseAdapter for MySqlAdapter {
         if self.config.read_only {
             return Err(AdapterError::ReadOnlyViolation);
         }
-        self.kill_session_unchecked(pid, terminate).await
+        let pid_u64 = u64::from(pid as u32);
+        if pid_u64 == 0 {
+            return Err(AdapterError::Query("无效的 MySQL 会话 ID".into()));
+        }
+        self.kill_session_unchecked(pid_u64, terminate).await
     }
 
     async fn cancel_active_queries(&self) -> AdapterResult<usize> {
@@ -1069,7 +1077,7 @@ impl DatabaseAdapter for MySqlAdapter {
             .unwrap_or_default();
         let mut count = 0usize;
         for id in ids {
-            if self.kill_session_unchecked(id as i32, false).await.is_ok() {
+            if self.kill_session_unchecked(u64::from(id), false).await.is_ok() {
                 count += 1;
             }
         }
@@ -1078,7 +1086,7 @@ impl DatabaseAdapter for MySqlAdapter {
 }
 
 impl MySqlAdapter {
-    async fn kill_session_unchecked(&self, pid: i32, terminate: bool) -> AdapterResult<bool> {
+    async fn kill_session_unchecked(&self, pid: u64, terminate: bool) -> AdapterResult<bool> {
         let mut conn = self.get_conn().await?;
         let stmt = if terminate {
             format!("KILL {pid}")

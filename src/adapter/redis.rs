@@ -87,6 +87,9 @@ impl RedisAdapter {
         let target = offset.saturating_add(limit);
         let mut cursor: u64 = 0;
         let mut matched: Vec<Vec<u8>> = Vec::new();
+        let mut seen: std::collections::HashSet<Vec<u8>> = std::collections::HashSet::new();
+        const MAX_SCAN_ITERS: usize = 200;
+        let mut iters = 0usize;
 
         loop {
             let mut cmd = redis_rs::cmd("SCAN");
@@ -105,9 +108,14 @@ impl RedisAdapter {
                 .query_async(&mut conn)
                 .await
                 .map_err(|e| AdapterError::Query(format!("SCAN 失败: {e}")))?;
-            matched.extend(batch);
+            for k in batch {
+                if seen.insert(k.clone()) {
+                    matched.push(k);
+                }
+            }
             cursor = next_cursor;
-            if cursor == 0 || matched.len() >= target {
+            iters += 1;
+            if cursor == 0 || matched.len() >= target || iters >= MAX_SCAN_ITERS {
                 break;
             }
         }
@@ -224,6 +232,14 @@ impl RedisAdapter {
         }
         if matches!(name.as_str(), "SHUTDOWN" | "DEBUG" | "SLAVEOF" | "REPLICAOF") {
             return Err(AdapterError::Query(format!("已阻止危险管理命令 {name}")));
+        }
+        if matches!(
+            name.as_str(),
+            "MULTI" | "EXEC" | "DISCARD" | "WATCH" | "UNWATCH"
+        ) {
+            return Err(AdapterError::Query(format!(
+                "共享连接不支持裸 {name}，请使用 JSON 事务格式 {{\"commands\":[...]}}"
+            )));
         }
         Ok((name, args))
     }
@@ -396,6 +412,7 @@ impl DatabaseAdapter for RedisAdapter {
             name: name.to_string(),
             data_type: data_type.to_string(),
             is_pk,
+            is_auto_increment: false,
             fk_table: None,
             fk_column: None,
             nullable: false,
@@ -427,7 +444,15 @@ impl DatabaseAdapter for RedisAdapter {
         let start = Instant::now();
         let where_map = match query.where_clause.as_deref().map(str::trim) {
             None | Some("") => Map::new(),
-            Some(raw) if raw.starts_with('{') => parse_where_json(Some(raw))?,
+            Some(raw) if raw.starts_with('{') => match parse_where_json(Some(raw)) {
+                Ok(m) => m,
+                // Fall back to treating `{hash_tag}:*` cluster patterns as SCAN MATCH.
+                Err(_) => {
+                    let mut m = Map::new();
+                    m.insert("match".to_string(), Value::String(raw.to_string()));
+                    m
+                }
+            },
             Some(pattern) => {
                 let mut m = Map::new();
                 m.insert("match".to_string(), Value::String(pattern.to_string()));
@@ -471,28 +496,32 @@ impl DatabaseAdapter for RedisAdapter {
                     .into(),
             ));
         }
-        if !trimmed.starts_with('{') {
+        let effective_json = strip_redis_leading_comments(trimmed);
+        if !effective_json.starts_with('{') {
             let cli_cmds = parse_redis_cli_commands(trimmed)
                 .map_err(|e| AdapterError::Query(format!("Redis 命令解析失败：{e}")))?;
+            // Pre-validate every command before executing any of them so a blocked or
+            // read-only command on a later line never leaves partial mutations behind.
+            let mut validated = Vec::with_capacity(cli_cmds.len());
+            for argv in &cli_cmds {
+                validated.push(self.validate_and_parse_command(argv, read_only_override)?);
+            }
             if cli_cmds.len() == 1 {
                 return self.run_command(&cli_cmds[0], read_only_override, start).await;
             }
-            let mut rows = Vec::with_capacity(cli_cmds.len());
-            for argv in &cli_cmds {
-                let single = self
-                    .run_command(argv, read_only_override, Instant::now())
-                    .await?;
-                let cmd_str = argv
-                    .iter()
-                    .map(|v| v.as_str().map(str::to_string).unwrap_or_else(|| v.to_string()))
-                    .collect::<Vec<_>>()
-                    .join(" ");
-                let res_str = single
-                    .rows
-                    .first()
-                    .and_then(|r| r.first())
-                    .and_then(|c| c.clone())
-                    .unwrap_or_else(|| single.message.clone());
+            let mut conn = self.get_conn().await?;
+            let mut rows = Vec::with_capacity(validated.len());
+            for (name, args) in &validated {
+                let mut cmd = redis_rs::cmd(name);
+                for arg in &args[1..] {
+                    cmd.arg(arg);
+                }
+                let val: redis_rs::Value = cmd
+                    .query_async(&mut conn)
+                    .await
+                    .map_err(|e| AdapterError::Query(format!("命令 {name} 执行失败: {e}")))?;
+                let cmd_str = args.join(" ");
+                let res_str = redis_value_to_json(&val).to_string();
                 rows.push(vec![Some(cmd_str), Some(res_str)]);
             }
             let count = rows.len() as u64;
@@ -506,7 +535,7 @@ impl DatabaseAdapter for RedisAdapter {
                 message: format!("✓ 已依次执行 {count} 条 Redis 命令 ({elapsed_ms:.1} ms)"),
             });
         }
-        let val: Value = serde_json::from_str(trimmed)
+        let val: Value = serde_json::from_str(effective_json)
             .map_err(|e| AdapterError::Query(format!("JSON 解析失败：{e}")))?;
         if let Some(cmd) = val.get("command").and_then(Value::as_array) {
             return self.run_command(cmd, read_only_override, start).await;
@@ -578,9 +607,14 @@ impl DatabaseAdapter for RedisAdapter {
         Ok(metrics)
     }
 
-    async fn cancel_session(&self, pid: i32, _: bool) -> AdapterResult<bool> {
+    async fn cancel_session(&self, pid: i32, terminate: bool) -> AdapterResult<bool> {
         if self.config.read_only {
             return Err(AdapterError::ReadOnlyViolation);
+        }
+        if !terminate {
+            return Err(AdapterError::Query(
+                "Redis / Valkey 仅支持断开客户端连接，请使用“断开”操作".into(),
+            ));
         }
         let real_id: u64 = self
             .client_id_map
@@ -725,6 +759,21 @@ fn parse_redis_metrics(
     )
 }
 
+fn strip_redis_leading_comments(input: &str) -> &str {
+    let mut rest = input;
+    loop {
+        let trimmed = rest.trim_start();
+        if trimmed.starts_with('#') || trimmed.starts_with("--") {
+            match trimmed.find('\n') {
+                Some(nl) => rest = &trimmed[nl + 1..],
+                None => return "",
+            }
+        } else {
+            return trimmed;
+        }
+    }
+}
+
 pub fn parse_redis_cli_commands(input: &str) -> Result<Vec<Vec<Value>>, String> {
     let mut commands = Vec::new();
     for (line_no, raw_line) in input.lines().enumerate() {
@@ -739,15 +788,17 @@ pub fn parse_redis_cli_commands(input: &str) -> Result<Vec<Vec<Value>>, String> 
         let mut chars = line.chars().peekable();
         while let Some(ch) = chars.next() {
             if let Some(q) = quote {
-                if ch == '\\' && q == '"' {
+                if ch == '\\' {
                     if let Some(next) = chars.next() {
-                        match next {
-                            'n' => cur.push('\n'),
-                            'r' => cur.push('\r'),
-                            't' => cur.push('\t'),
-                            '"' => cur.push('"'),
-                            '\\' => cur.push('\\'),
-                            other => {
+                        match (q, next) {
+                            ('"', 'n') => cur.push('\n'),
+                            ('"', 'r') => cur.push('\r'),
+                            ('"', 't') => cur.push('\t'),
+                            ('"', '"') => cur.push('"'),
+                            ('"', '\\') => cur.push('\\'),
+                            ('\'', '\'') => cur.push('\''),
+                            ('\'', '\\') => cur.push('\\'),
+                            (_, other) => {
                                 cur.push('\\');
                                 cur.push(other);
                             }
@@ -760,7 +811,7 @@ pub fn parse_redis_cli_commands(input: &str) -> Result<Vec<Vec<Value>>, String> 
                 } else {
                     cur.push(ch);
                 }
-            } else if ch == '"' || ch == '\'' {
+            } else if !in_token && (ch == '"' || ch == '\'') {
                 quote = Some(ch);
                 in_token = true;
             } else if ch.is_whitespace() {
@@ -839,5 +890,16 @@ mod tests {
             vec![json!("HSET"), json!("user:2"), json!("name"), json!("Alice Bob")]
         );
         assert!(parse_redis_cli_commands("SET a \"unterminated").is_err());
+
+        // Single-quoted escapes and mid-token apostrophes in unquoted keys/values
+        let edge_cmds = parse_redis_cli_commands("SET user:o'brien 'it\\'s ok'").expect("edge cli");
+        assert_eq!(
+            edge_cmds[0],
+            vec![json!("SET"), json!("user:o'brien"), json!("it's ok")]
+        );
+        assert_eq!(
+            strip_redis_leading_comments("# fetch\n-- note\n{\"command\":[\"GET\",\"k\"]}"),
+            r#"{"command":["GET","k"]}"#
+        );
     }
 }

@@ -377,67 +377,92 @@ impl VeloDbApp {
                                                 .flex()
                                                 .items_center()
                                                 .gap(px(5.0))
-                                                .child(
-                                                    div()
-                                                        .id(("cancel-pid", i))
-                                                        .h(px(22.0))
-                                                        .px(px(7.0))
-                                                        .rounded(px(5.0))
-                                                        .bg(t.amber_soft)
-                                                        .text_color(t.amber)
-                                                        .text_size(t.fs_xs())
-                                                        .flex()
-                                                        .items_center()
-                                                        .justify_center()
-                                                        .cursor_pointer()
-                                                        .hover(|s| s.opacity(0.85))
-                                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                                            this.data.monitor_armed_terminate_pid = None;
-                                                            this.cancel_session(pid, false, cx);
-                                                        }))
-                                                        .child("取消"),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .id(("term-pid", i))
-                                                        .h(px(22.0))
-                                                        .px(px(7.0))
-                                                        .rounded(px(5.0))
-                                                        .bg(if is_armed { t.red } else { t.red_soft })
-                                                        .text_color(if is_armed {
-                                                            gpui::white()
-                                                        } else {
-                                                            t.red
-                                                        })
-                                                        .text_size(t.fs_xs())
-                                                        .flex()
-                                                        .items_center()
-                                                        .justify_center()
-                                                        .cursor_pointer()
-                                                        .hover(|s| s.opacity(0.9))
-                                                        .on_mouse_down(
-                                                            gpui::MouseButton::Left,
-                                                            |_, _, cx| cx.stop_propagation(),
-                                                        )
-                                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                                            if this.data.monitor_armed_terminate_pid
-                                                                == Some(pid)
-                                                            {
-                                                                this.data.monitor_armed_terminate_pid =
-                                                                    None;
-                                                                this.cancel_session(pid, true, cx);
+                                                .when(!redis, |d| {
+                                                    d.child(
+                                                        div()
+                                                            .id(("cancel-pid", i))
+                                                            .h(px(22.0))
+                                                            .px(px(7.0))
+                                                            .rounded(px(5.0))
+                                                            .bg(t.amber_soft)
+                                                            .text_color(t.amber)
+                                                            .text_size(t.fs_xs())
+                                                            .flex()
+                                                            .items_center()
+                                                            .justify_center()
+                                                            .cursor_pointer()
+                                                            .hover(|s| s.opacity(0.85))
+                                                            .on_click(cx.listener(
+                                                                move |this, _, _, cx| {
+                                                                    this.data.monitor_armed_terminate_pid =
+                                                                        None;
+                                                                    this.cancel_session(
+                                                                        pid, false, cx,
+                                                                    );
+                                                                },
+                                                            ))
+                                                            .child("取消"),
+                                                    )
+                                                })
+                                                .when(!ch, |d| {
+                                                    d.child(
+                                                        div()
+                                                            .id(("term-pid", i))
+                                                            .h(px(22.0))
+                                                            .px(px(7.0))
+                                                            .rounded(px(5.0))
+                                                            .bg(if is_armed {
+                                                                t.red
                                                             } else {
-                                                                this.data.monitor_armed_terminate_pid =
-                                                                    Some(pid);
-                                                                this.show_toast(
-                                                                    format!("再次点击以强制断开会话 PID {pid}"),
-                                                                    cx,
-                                                                );
-                                                                cx.notify();
-                                                            }
-                                                        }))
-                                                        .child(if is_armed { "确认断开" } else { "断开" }),
-                                                )
+                                                                t.red_soft
+                                                            })
+                                                            .text_color(if is_armed {
+                                                                gpui::white()
+                                                            } else {
+                                                                t.red
+                                                            })
+                                                            .text_size(t.fs_xs())
+                                                            .flex()
+                                                            .items_center()
+                                                            .justify_center()
+                                                            .cursor_pointer()
+                                                            .hover(|s| s.opacity(0.9))
+                                                            .on_mouse_down(
+                                                                gpui::MouseButton::Left,
+                                                                |_, _, cx| cx.stop_propagation(),
+                                                            )
+                                                            .on_click(cx.listener(
+                                                                move |this, _, _, cx| {
+                                                                    if this
+                                                                        .data
+                                                                        .monitor_armed_terminate_pid
+                                                                        == Some(pid)
+                                                                    {
+                                                                        this.data.monitor_armed_terminate_pid =
+                                                                            None;
+                                                                        this.cancel_session(
+                                                                            pid, true, cx,
+                                                                        );
+                                                                    } else {
+                                                                        this.data.monitor_armed_terminate_pid =
+                                                                            Some(pid);
+                                                                        this.show_toast(
+                                                                            format!(
+                                                                                "再次点击以强制断开会话 PID {pid}"
+                                                                            ),
+                                                                            cx,
+                                                                        );
+                                                                        cx.notify();
+                                                                    }
+                                                                },
+                                                            ))
+                                                            .child(if is_armed {
+                                                                "确认断开"
+                                                            } else {
+                                                                "断开"
+                                                            }),
+                                                    )
+                                                })
                                                 .into_any_element()
                                         })
                                 }),

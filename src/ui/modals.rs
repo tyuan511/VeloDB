@@ -289,7 +289,11 @@ impl VeloDbApp {
                 }
             }
         }
-        if self.data.is_connected && self.data.schemas.len() > 1 {
+        let has_schema_picker = self.data.is_connected
+            && !self.active_driver().is_mysql_family()
+            && !self.active_driver().uses_json()
+            && self.data.schemas.len() > 1;
+        if has_schema_picker {
             for sch in &self.data.schemas {
                 if sch == &self.data.current_schema {
                     continue;
@@ -315,16 +319,16 @@ impl VeloDbApp {
             if active_conn_id == Some(conn.id.as_str()) {
                 continue;
             }
+            let host_display = conn.display_host();
             let label = format!(
-                "切换连接：{} ({} · {}:{})",
+                "切换连接：{} ({} · {})",
                 conn.name,
                 conn.driver.display_name(),
-                conn.host,
-                conn.port
+                host_display,
             );
             if q_lower.is_empty()
                 || label.to_lowercase().contains(&q_lower)
-                || matches_search_query(&conn.host, &conn.name, &q)
+                || matches_search_query(&host_display, &conn.name, &q)
             {
                 let conn_c = conn.clone();
                 items.push((
@@ -3048,7 +3052,7 @@ impl VeloDbApp {
             return div().into_any_element();
         };
         let driver = self.active_driver();
-        let backslash_escapes = driver.is_mysql_family();
+        let backslash_escapes = driver.uses_backslash_escapes();
         let bindings: Vec<(String, String, bool)> = state
             .fields
             .iter()

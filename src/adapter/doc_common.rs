@@ -12,6 +12,7 @@ pub(crate) fn json_document_structure(schema: &str, table: &str) -> TableStructu
             name: "document".to_string(),
             data_type: "JSON".to_string(),
             is_pk: false,
+            is_auto_increment: false,
             fk_table: None,
             fk_column: None,
             nullable: true,

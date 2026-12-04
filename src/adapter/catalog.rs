@@ -91,6 +91,9 @@ impl DbDriver {
     pub fn is_mysql_family(self) -> bool {
         matches!(self, Self::Mysql | Self::Mariadb)
     }
+    pub fn uses_backslash_escapes(self) -> bool {
+        self.is_mysql_family() || self == Self::Clickhouse
+    }
     pub fn is_postgres(self) -> bool {
         matches!(self, Self::Postgres | Self::Supabase | Self::Cockroachdb)
     }
@@ -172,7 +175,7 @@ impl DbDriver {
         }
     }
     pub fn sql_literal(self, value: &Option<String>) -> String {
-        if self.is_mysql_family() {
+        if self.uses_backslash_escapes() {
             super::mysql::sql_literal(value)
         } else {
             super::postgres::sql_literal(value)

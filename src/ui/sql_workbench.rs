@@ -8,7 +8,7 @@ use crate::ui::data_grid::{
 use crate::ui::icons::hgi;
 use crate::ui::sidebar::{build_sidebar_tooltip, SIDEBAR_TOOLTIP_DELAY};
 use crate::ui::state::{
-    ActiveModal, ColResizeState, ColResizeTarget, DrawerTab, SqlResultTab, SqlTabState,
+    ColResizeState, ColResizeTarget, DrawerTab, SqlResultTab, SqlTabState,
 };
 use crate::ui::theme::VeloTheme;
 use gpui::{
@@ -26,11 +26,7 @@ pub(super) fn format_markdown_table(
     if columns.is_empty() {
         return String::new();
     }
-    let esc = |s: &str| {
-        s.replace('|', "\\|")
-            .replace('\r', "")
-            .replace('\n', "<br>")
-    };
+    let esc = crate::adapter::escape_markdown_cell;
     let mut lines = Vec::with_capacity(rows.len() + 2);
     lines.push(format!(
         "| {} |",
@@ -166,6 +162,10 @@ fn parse_dollar_tag(bytes: &[u8], idx: usize) -> Option<(usize, Vec<u8>)> {
         return None;
     }
     let mut j = idx + 1;
+    // PostgreSQL dollar-quote tags cannot start with an ASCII digit (e.g. `$1$` is invalid).
+    if bytes.get(j).is_some_and(|b| b.is_ascii_digit()) {
+        return None;
+    }
     while j < bytes.len() {
         let b = bytes[j];
         if b == b'$' {
@@ -341,9 +341,12 @@ pub fn detect_dangerous_sql(statements: &[String], uses_json: bool) -> Vec<Strin
                     let mut check_redis_cmd = |arr: &[serde_json::Value]| {
                         if let Some(cmd) = arr.first().and_then(|v| v.as_str()) {
                             let upper = cmd.to_ascii_uppercase();
-                            if matches!(upper.as_str(), "FLUSHDB" | "FLUSHALL" | "SHUTDOWN") {
+                            if matches!(
+                                upper.as_str(),
+                                "FLUSHDB" | "FLUSHALL" | "SHUTDOWN" | "SWAPDB" | "EVAL" | "EVALSHA"
+                            ) {
                                 push_unique(format!(
-                                    "包含高危 Redis 命令 {upper}（将清空大量数据或停服）"
+                                    "包含高危 Redis 命令 {upper}（可能清空/替换数据、执行脚本或停服）"
                                 ));
                             }
                         }
@@ -356,6 +359,22 @@ pub fn detect_dangerous_sql(statements: &[String], uses_json: bool) -> Vec<Strin
                             if let Some(arr) = item.as_array() {
                                 check_redis_cmd(arr);
                             }
+                        }
+                    }
+                    let pipeline_stages = val
+                        .get("aggregate")
+                        .or_else(|| val.get("pipeline"))
+                        .and_then(|p| p.as_array());
+                    if let Some(stages) = pipeline_stages {
+                        if stages.iter().any(|stage| {
+                            stage.as_object().is_some_and(|obj| {
+                                obj.contains_key("$out") || obj.contains_key("$merge")
+                            })
+                        }) {
+                            push_unique(
+                                "聚合管道包含 $out / $merge 写阶段（可能覆盖目标集合数据）"
+                                    .to_string(),
+                            );
                         }
                     }
                     if val.get("drop").is_some()
@@ -375,9 +394,12 @@ pub fn detect_dangerous_sql(statements: &[String], uses_json: bool) -> Vec<Strin
                 for argv in cmds {
                     if let Some(first) = argv.first().and_then(|v| v.as_str()) {
                         let upper = first.to_ascii_uppercase();
-                        if matches!(upper.as_str(), "FLUSHDB" | "FLUSHALL" | "SHUTDOWN") {
+                        if matches!(
+                            upper.as_str(),
+                            "FLUSHDB" | "FLUSHALL" | "SHUTDOWN" | "SWAPDB" | "EVAL" | "EVALSHA"
+                        ) {
                             push_unique(format!(
-                                "包含高危 Redis 命令 {upper}（将清空大量数据或停服）"
+                                "包含高危 Redis 命令 {upper}（可能清空/替换数据、执行脚本或停服）"
                             ));
                         }
                     }
@@ -394,9 +416,12 @@ pub fn detect_dangerous_sql(statements: &[String], uses_json: bool) -> Vec<Strin
                         .unwrap_or("")
                         .trim_matches(|c| c == '"' || c == '\'')
                         .to_ascii_uppercase();
-                    if matches!(first.as_str(), "FLUSHDB" | "FLUSHALL" | "SHUTDOWN") {
+                    if matches!(
+                        first.as_str(),
+                        "FLUSHDB" | "FLUSHALL" | "SHUTDOWN" | "SWAPDB" | "EVAL" | "EVALSHA"
+                    ) {
                         push_unique(format!(
-                            "包含高危 Redis 命令 {first}（将清空大量数据或停服）"
+                            "包含高危 Redis 命令 {first}（可能清空/替换数据、执行脚本或停服）"
                         ));
                     }
                 }
@@ -656,13 +681,23 @@ fn scan_sql_parameter_spans(
 ) -> Vec<(usize, usize, String, String)> {
     let bytes = sql.as_bytes();
     let mut spans = Vec::new();
-    let mut bracket_depth = 0usize;
+    // Each entry tracks whether the current `[` opened a subscript/slice (e.g. `arr[:n]`)
+    // rather than an array literal (e.g. `ARRAY[:a, :b]` or `IN [:a, :b]`).
+    let mut bracket_is_slice: Vec<bool> = Vec::new();
     let mut i = 0usize;
     while i < bytes.len() {
         let b = bytes[i];
         // Line comment --
         if b == b'-' && bytes.get(i + 1) == Some(&b'-') {
             i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        // MySQL/MariaDB `# ...` line comment
+        if backslash_escapes && b == b'#' {
+            i += 1;
             while i < bytes.len() && bytes[i] != b'\n' {
                 i += 1;
             }
@@ -711,15 +746,26 @@ fn scan_sql_parameter_spans(
             }
             continue;
         }
-        // Track [...] depth so PostgreSQL array slices like arr[:n] or arr[1 : n]
-        // are not mistaken for named colon parameters.
+        // Distinguish PostgreSQL array subscripts (`arr[:n]`, `arr[1 : m]`) from array literals
+        // (`ARRAY[:a, :b]`, ClickHouse `IN [:a, :b]`).
         if b == b'[' {
-            bracket_depth += 1;
+            let is_slice = if i > 0 && (bytes[i - 1] == b')' || bytes[i - 1] == b']') {
+                true
+            } else if i > 0 && (bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_') {
+                let mut ws = i;
+                while ws > 0 && (bytes[ws - 1].is_ascii_alphanumeric() || bytes[ws - 1] == b'_') {
+                    ws -= 1;
+                }
+                !&sql[ws..i].eq_ignore_ascii_case("ARRAY")
+            } else {
+                false
+            };
+            bracket_is_slice.push(is_slice);
             i += 1;
             continue;
         }
         if b == b']' {
-            bracket_depth = bracket_depth.saturating_sub(1);
+            bracket_is_slice.pop();
             i += 1;
             continue;
         }
@@ -727,12 +773,17 @@ fn scan_sql_parameter_spans(
         if b == b'$' {
             if let Some((after_tag, tag)) = parse_dollar_tag(bytes, i) {
                 i = after_tag;
+                let mut closed = false;
                 while i + tag.len() <= bytes.len() {
                     if &bytes[i..i + tag.len()] == tag.as_slice() {
                         i += tag.len();
+                        closed = true;
                         break;
                     }
                     i += 1;
+                }
+                if !closed {
+                    i = bytes.len();
                 }
                 continue;
             }
@@ -753,7 +804,7 @@ fn scan_sql_parameter_spans(
             i += 1;
             continue;
         }
-        // Mustache parameter {{name}}
+        // Mustache parameter {{name}} (normalize inner whitespace so `{{ status }}` and `{{status}}` share one key)
         if b == b'{' && bytes.get(i + 1) == Some(&b'{') {
             if let Some(rel_end) = sql[i + 2..].find("}}") {
                 let inner = sql[i + 2..i + 2 + rel_end].trim();
@@ -763,7 +814,8 @@ fn scan_sql_parameter_spans(
                         .all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'.')
                 {
                     let end = i + 2 + rel_end + 2;
-                    spans.push((i, end, sql[i..end].to_string(), inner.to_string()));
+                    let canonical_token = format!("{{{{{inner}}}}}");
+                    spans.push((i, end, canonical_token, inner.to_string()));
                     i = end;
                     continue;
                 }
@@ -777,7 +829,7 @@ fn scan_sql_parameter_spans(
                 i += 2;
                 continue;
             }
-            if bracket_depth > 0 {
+            if bracket_is_slice.last().copied().unwrap_or(false) {
                 i += 1;
                 continue;
             }
@@ -821,15 +873,32 @@ fn format_sql_param_value(raw: &str, as_raw: bool, driver: crate::adapter::DbDri
     if trimmed.eq_ignore_ascii_case("null") {
         return "NULL".to_string();
     }
-    // Preserve leading-zero numeric codes (like zip/phone/order codes) as strings.
-    let unsigned = trimmed.strip_prefix('-').unwrap_or(trimmed);
-    let has_leading_zero = unsigned.len() > 1
-        && unsigned.starts_with('0')
-        && !unsigned.starts_with("0.");
-    if !trimmed.is_empty()
-        && !has_leading_zero
-        && trimmed.parse::<f64>().is_ok_and(f64::is_finite)
-    {
+    // Preserve leading-zero numeric codes and `+`-prefixed strings (phone/country codes) as strings.
+    let is_plain_decimal = |s: &str| -> bool {
+        let unsigned = s.strip_prefix('-').unwrap_or(s);
+        if unsigned.is_empty() {
+            return false;
+        }
+        let mut parts = unsigned.split('.');
+        let int_part = parts.next().unwrap_or("");
+        let frac_part = parts.next();
+        if parts.next().is_some() || int_part.is_empty() {
+            return false;
+        }
+        if !int_part.bytes().all(|b| b.is_ascii_digit()) {
+            return false;
+        }
+        if int_part.len() > 1 && int_part.starts_with('0') {
+            return false;
+        }
+        if let Some(frac) = frac_part {
+            if frac.is_empty() || !frac.bytes().all(|b| b.is_ascii_digit()) {
+                return false;
+            }
+        }
+        true
+    };
+    if is_plain_decimal(trimmed) {
         return trimmed.to_string();
     }
     driver.sql_literal(&Some(raw.to_string()))
@@ -869,13 +938,86 @@ pub(crate) fn substitute_sql_parameters(
         .collect()
 }
 
+#[derive(Clone, Copy)]
+enum SqlSortKey<'a> {
+    Int(i128, &'a str),
+    Float(f64, &'a str),
+    Text(&'a str),
+}
+
+impl<'a> SqlSortKey<'a> {
+    fn parse(raw: &'a str) -> Self {
+        let trimmed = raw.trim();
+        if let Ok(n) = trimmed.parse::<i128>() {
+            return Self::Int(n, raw);
+        }
+        if let Ok(f) = trimmed.parse::<f64>() {
+            if f.is_finite() {
+                return Self::Float(f, raw);
+            }
+        }
+        Self::Text(raw)
+    }
+
+    fn cmp_total(&self, other: &Self) -> std::cmp::Ordering {
+        use std::cmp::Ordering;
+        match (*self, *other) {
+            (Self::Int(a, ra), Self::Int(b, rb)) => a.cmp(&b).then_with(|| ra.cmp(rb)),
+            (Self::Float(a, ra), Self::Float(b, rb)) => a.total_cmp(&b).then_with(|| ra.cmp(rb)),
+            (Self::Int(a, ra), Self::Float(b, rb)) => {
+                // Compare exact integer against finite float without violating transitivity.
+                let ord = if b.is_nan() || b >= 170141183460469231731687303715884105728.0 {
+                    Ordering::Less
+                } else if b < -170141183460469231731687303715884105728.0 {
+                    Ordering::Greater
+                } else {
+                    let b_trunc = b.trunc() as i128;
+                    match a.cmp(&b_trunc) {
+                        Ordering::Equal => {
+                            let frac = b.fract();
+                            if frac > 0.0 {
+                                Ordering::Less
+                            } else if frac < 0.0 {
+                                Ordering::Greater
+                            } else {
+                                Ordering::Equal
+                            }
+                        }
+                        non_eq => non_eq,
+                    }
+                };
+                ord.then_with(|| ra.cmp(rb))
+            }
+            (Self::Float(_, _), Self::Int(_, _)) => other.cmp_total(self).reverse(),
+            (Self::Int(_, _) | Self::Float(_, _), Self::Text(_)) => Ordering::Less,
+            (Self::Text(_), Self::Int(_, _) | Self::Float(_, _)) => Ordering::Greater,
+            (Self::Text(ra), Self::Text(rb)) => {
+                // Allocation-free ASCII case-insensitive comparison with exact tie-breaker.
+                let mut ca = ra.chars().flat_map(char::to_lowercase);
+                let mut cb = rb.chars().flat_map(char::to_lowercase);
+                loop {
+                    match (ca.next(), cb.next()) {
+                        (Some(xa), Some(xb)) => match xa.cmp(&xb) {
+                            Ordering::Equal => continue,
+                            non_eq => return non_eq,
+                        },
+                        (None, None) => return ra.cmp(rb),
+                        (None, Some(_)) => return Ordering::Less,
+                        (Some(_), None) => return Ordering::Greater,
+                    }
+                }
+            }
+        }
+    }
+}
+
 pub(crate) fn compute_sql_result_row_order(
     rows: &[Vec<Option<String>>],
     sort_col: Option<usize>,
     sort_asc: bool,
     search_query: &str,
 ) -> Vec<usize> {
-    let needle = search_query.trim().to_ascii_lowercase();
+    let needle = search_query.trim().to_lowercase();
     let mut indices: Vec<usize> = if needle.is_empty() {
         (0..rows.len()).collect()
     } else {
@@ -890,22 +1032,20 @@ pub(crate) fn compute_sql_result_row_order(
             .collect()
     };
     if let Some(ci) = sort_col {
-        indices.sort_by(|&a, &b| {
-            let va = rows[a].get(ci).and_then(|v| v.as_deref());
-            let vb = rows[b].get(ci).and_then(|v| v.as_deref());
-            match (va, vb) {
-                (None, None) => std::cmp::Ordering::Equal,
-                (None, Some(_)) => std::cmp::Ordering::Greater,
-                (Some(_), None) => std::cmp::Ordering::Less,
-                (Some(sa), Some(sb)) => {
-                    let ord = match (sa.trim().parse::<f64>(), sb.trim().parse::<f64>()) {
-                        (Ok(na), Ok(nb)) if na.is_finite() && nb.is_finite() => {
-                            na.partial_cmp(&nb).unwrap_or(std::cmp::Ordering::Equal)
-                        }
-                        _ => sa.to_ascii_lowercase().cmp(&sb.to_ascii_lowercase()),
-                    };
-                    if sort_asc { ord } else { ord.reverse() }
-                }
+        // Pre-parse sort keys once per row (O(N)) and use a strict total order comparator
+        // so Rust's driftsort can never panic on mixed numeric/text columns.
+        let keys: Vec<Option<SqlSortKey<'_>>> = rows
+            .iter()
+            .map(|r| r.get(ci).and_then(|v| v.as_deref()).map(SqlSortKey::parse))
+            .collect();
+        indices.sort_by(|&a, &b| match (keys[a], keys[b]) {
+            (None, None) => a.cmp(&b),
+            (None, Some(_)) => std::cmp::Ordering::Greater,
+            (Some(_), None) => std::cmp::Ordering::Less,
+            (Some(ka), Some(kb)) => {
+                let ord = ka.cmp_total(&kb);
+                let ordered = if sort_asc { ord } else { ord.reverse() };
+                ordered.then_with(|| a.cmp(&b))
             }
         });
     }
@@ -918,7 +1058,13 @@ impl VeloDbApp {
         if self.active_driver().uses_json() {
             let text = editor.read(cx).text().to_string();
             let trimmed = text.trim();
-            if !trimmed.is_empty() && !trimmed.starts_with('{') && !trimmed.starts_with('[') {
+            if matches!(
+                self.active_driver(),
+                crate::adapter::DbDriver::Redis | crate::adapter::DbDriver::Valkey
+            ) && !trimmed.is_empty()
+                && !trimmed.starts_with('{')
+                && !trimmed.starts_with('[')
+            {
                 self.show_toast("纯文本 Redis CLI 命令无需 JSON 格式化", cx);
                 return;
             }
@@ -1125,6 +1271,7 @@ impl VeloDbApp {
         &self,
         ss: &SqlTabState,
         res: &crate::adapter::QueryResult,
+        vis_i: usize,
         ri: usize,
         row: &[Option<String>],
         visible: VisibleColumns<'_>,
@@ -1146,7 +1293,7 @@ impl VeloDbApp {
             .justify_center()
             .text_size(t.fs_sm())
             .text_color(t.text_3)
-            .child((ri + 1).to_string())
+            .child((vis_i + 1).to_string())
             .into_any_element()];
 
         if visible.leading_space > px(0.0) {
@@ -1250,7 +1397,7 @@ impl VeloDbApp {
             .items_center()
             .bg(if is_sel_row {
                 t.row_selected
-            } else if ri % 2 == 1 {
+            } else if vis_i % 2 == 1 {
                 t.zebra_row
             } else {
                 gpui::transparent_black()
@@ -1416,12 +1563,15 @@ impl VeloDbApp {
                                 };
                                 let visible = columns.visible(&ss.horizontal_scroll, window);
                                 range
-                                    .filter_map(|vis_i| order_for_list.get(vis_i).copied())
-                                    .filter(|&ri| ri < res.rows.len())
-                                    .map(|ri| {
+                                    .filter_map(|vis_i| {
+                                        order_for_list.get(vis_i).copied().map(|ri| (vis_i, ri))
+                                    })
+                                    .filter(|&(_, ri)| ri < res.rows.len())
+                                    .map(|(vis_i, ri)| {
                                         this.render_sql_row(
                                             ss,
                                             res,
+                                            vis_i,
                                             ri,
                                             &res.rows[ri],
                                             visible,
@@ -2295,11 +2445,7 @@ impl VeloDbApp {
                                     .gap(px(5.0))
                                     .cursor_pointer()
                                     .on_click(cx.listener(|this, _, window, cx| {
-                                        this.data.active_modal = ActiveModal::SnippetsManager;
-                                        this.snippet_search_input
-                                            .focus_handle(cx)
-                                            .focus(window, cx);
-                                        cx.notify();
+                                        this.open_snippets_modal(window, cx);
                                     }))
                                     .child(hgi("code", 13.0, t.text_2))
                                     .child("代码片段")
@@ -2320,7 +2466,7 @@ impl VeloDbApp {
                                     .gap(px(5.0))
                                     .cursor_pointer()
                                     .on_click(cx.listener(|this, _, window, cx| {
-                                        this.data.active_modal = ActiveModal::SnippetsManager;
+                                        this.open_snippets_modal(window, cx);
                                         this.snippet_name_input
                                             .focus_handle(cx)
                                             .focus(window, cx);
@@ -2506,25 +2652,39 @@ impl VeloDbApp {
                                                 .cursor_pointer()
                                                 .hover(|s| s.bg(t.surface_3).text_color(t.text_1))
                                                 .on_click(cx.listener(|this, _, _, cx| {
-                                                    if let Some(res) = this
+                                                    if let Some(ss) = this
                                                         .active_tab()
                                                         .and_then(|t| t.sql_state.as_ref())
-                                                        .and_then(|ss| ss.active_result())
                                                     {
-                                                        let md = format_markdown_table(
-                                                            &res.columns,
-                                                            &res.rows,
-                                                        );
-                                                        cx.write_to_clipboard(
-                                                            gpui::ClipboardItem::new_string(md),
-                                                        );
-                                                        this.show_toast(
-                                                            format!(
-                                                                "已复制 Markdown 表格（{} 行）",
-                                                                res.rows.len()
-                                                            ),
-                                                            cx,
-                                                        );
+                                                        if let Some(res) = ss.active_result() {
+                                                            let order = compute_sql_result_row_order(
+                                                                &res.rows,
+                                                                ss.sort_col_idx,
+                                                                ss.sort_asc,
+                                                                &ss.result_search_query,
+                                                            );
+                                                            let ordered_rows: Vec<Vec<Option<String>>> =
+                                                                order
+                                                                    .into_iter()
+                                                                    .filter_map(|ri| {
+                                                                        res.rows.get(ri).cloned()
+                                                                    })
+                                                                    .collect();
+                                                            let md = format_markdown_table(
+                                                                &res.columns,
+                                                                &ordered_rows,
+                                                            );
+                                                            cx.write_to_clipboard(
+                                                                gpui::ClipboardItem::new_string(md),
+                                                            );
+                                                            this.show_toast(
+                                                                format!(
+                                                                    "已复制 Markdown 表格（{} 行）",
+                                                                    ordered_rows.len()
+                                                                ),
+                                                                cx,
+                                                            );
+                                                        }
                                                     }
                                                 }))
                                                 .child(hgi("copy", 11.0, t.text_2))
@@ -2805,5 +2965,77 @@ SELECT 42
             super::compute_sql_result_row_order(&rows, None, true, "alp"),
             vec![2]
         );
+
+        // Regression: mixed numeric/text column must define a strict total order (no driftsort panic)
+        // and preserve 64-bit integer precision beyond f64's 2^53 mantissa.
+        let mut mixed = Vec::new();
+        for _ in 0..40 {
+            mixed.push(vec![Some("10".into())]);
+            mixed.push(vec![Some("2".into())]);
+            mixed.push(vec![Some("1a".into())]);
+            mixed.push(vec![None]);
+        }
+        mixed.push(vec![Some("9007199254740993".into())]);
+        mixed.push(vec![Some("9007199254740992".into())]);
+        let asc = super::compute_sql_result_row_order(&mixed, Some(0), true, "");
+        assert_eq!(asc.len(), mixed.len());
+        let vals: Vec<Option<&str>> = asc.iter().map(|&i| mixed[i][0].as_deref()).collect();
+        let pos_992 = vals.iter().position(|v| *v == Some("9007199254740992")).unwrap();
+        let pos_993 = vals.iter().position(|v| *v == Some("9007199254740993")).unwrap();
+        assert!(pos_992 < pos_993);
+        assert_eq!(vals.last().copied().flatten(), None);
+    }
+
+    #[test]
+    fn parameter_scan_handles_array_literals_clickhouse_escapes_phones_and_comments() {
+        // PostgreSQL ARRAY[:t1, :t2] and ClickHouse IN [:a, :b] must extract params,
+        // while arr[:n] slices remain ignored.
+        let pg_params = super::extract_sql_parameters(
+            &["SELECT arr[:n] FROM t WHERE tags && ARRAY[:t1, :t2] AND status = {{ status }} AND s2 = {{status}}".into()],
+            false,
+        );
+        assert_eq!(
+            pg_params,
+            vec![
+                (":t1".into(), "t1".into()),
+                (":t2".into(), "t2".into()),
+                ("{{status}}".into(), "status".into()),
+            ]
+        );
+
+        // ClickHouse backslash escaping in parameter substitution prevents quote breakout.
+        let ch_bound = super::substitute_sql_parameters(
+            &["SELECT * FROM t WHERE id IN [:a, :b] AND path = :p".into()],
+            &[
+                (":a".into(), "1".into(), false),
+                (":b".into(), "+8613800138000".into(), false),
+                (":p".into(), r"C:\logs\".into(), false),
+            ],
+            crate::adapter::DbDriver::Clickhouse,
+            true,
+        );
+        assert_eq!(
+            ch_bound[0],
+            r"SELECT * FROM t WHERE id IN [1, '+8613800138000'] AND path = 'C:\\logs\\'"
+        );
+
+        // Unclosed dollar tag & MySQL `#` comment must not leak false parameters; `$1$` is not a dollar tag.
+        assert!(super::extract_sql_parameters(&["SELECT $longtag$:hidden".into()], false).is_empty());
+        assert!(super::extract_sql_parameters(&["# filter :commented\nSELECT 1".into()], true).is_empty());
+
+        // Safe Mode catches MongoDB $out / $merge write pipelines and Redis SWAPDB / EVAL.
+        assert!(!detect_dangerous_sql(
+            &[r#"{"collection":"tmp","aggregate":[{"$out":"prod_users"}]}"#.into()],
+            true
+        )
+        .is_empty());
+        assert!(!detect_dangerous_sql(&["SWAPDB 0 1".into()], true).is_empty());
+
+        // Markdown escaping preserves `\|` without splitting GFM columns.
+        let md = super::format_markdown_table(
+            &["expr".into()],
+            &[vec![Some(r"a\|b".into())]],
+        );
+        assert!(md.contains(r"| a\\\|b |"), "unexpected markdown: {md}");
     }
 }

@@ -16,15 +16,29 @@ description: VeloDB 标准发版流程：根据上一个 tag 以来的提交生�
    ```
 3. 与用户确认或按语义化版本确定本次目标版本 `X.Y.Z`（Tag 为 `vX.Y.Z`）。
 
-## 2. 生成 Release Note
-在 `docs/release-note/vX.Y.Z.md` 创建本版本的发行说明（中文为主，结构清晰）：
-- 标题：`# VeloDB vX.Y.Z` + 发布日期
-- 建议分组：
-  - `## ✨ 新功能`
-  - `## 🎨 界面与交互优化`
-  - `## 🐛 问题修复`
-  - `## 🔐 安全与稳定性`（如涉及凭据、权限、并发保护）
-- 只写有实际代码/提交支撑的内容，不编造未验证的项。
+## 2. 生成双语 Release Note
+同时创建英文默认版与中文版发行说明：
+1. **英文默认版**：`docs/release-note/vX.Y.Z.md`（会被 CI 直接作为 GitHub Release 正文）
+   - 标题与语言切换栏（中文链接必须使用仓库完整 blob URL，确保在 GitHub Releases 页面点击不 404）：
+     ```markdown
+     # VeloDB vX.Y.Z
+
+     **English** · [简体中文](https://github.com/tyuan511/VeloDB/blob/main/docs/release-note/vX.Y.Z.zh-CN.md)
+
+     Release Date: YYYY-MM-DD
+     ```
+   - 建议分组：`## ✨ New Features`、`## ⚡ Performance`、`## 🎨 UI & UX Improvements`、`## 🐛 Bug Fixes`、`## 🔐 Security & Stability`
+2. **中文版**：`docs/release-note/vX.Y.Z.zh-CN.md`
+   - 标题与语言切换栏：
+     ```markdown
+     # VeloDB vX.Y.Z
+
+     [English](vX.Y.Z.md) · **简体中文** · [GitHub Release](https://github.com/tyuan511/VeloDB/releases/tag/vX.Y.Z)
+
+     发布日期：YYYY-MM-DD
+     ```
+   - 建议分组：`## ✨ 新功能`、`## ⚡ 性能优化`、`## 🎨 界面与交互优化`、`## 🐛 问题修复`、`## 🔐 安全与稳定性`
+- 只写有实际代码/提交支撑的内容，不编造未验证的项，确保中英文内容一一对应。
 
 ## 3. 同步版本号
 同步修改以下 3 个文件中的版本号为 `X.Y.Z`：
@@ -40,7 +54,7 @@ cargo test --locked && cargo check --bins --locked
 
 ## 5. 提交、打 Tag 并推送
 ```bash
-git add Cargo.toml Cargo.lock macos/Info.plist docs/release-note/vX.Y.Z.md
+git add Cargo.toml Cargo.lock macos/Info.plist docs/release-note/vX.Y.Z.md docs/release-note/vX.Y.Z.zh-CN.md
 git commit -m "release: publish VeloDB vX.Y.Z"
 git tag -a vX.Y.Z -m "Release VeloDB vX.Y.Z"
 git push origin main vX.Y.Z

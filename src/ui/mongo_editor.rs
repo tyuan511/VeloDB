@@ -1,3 +1,5 @@
+use crate::i18n::tr;
+use crate::tf;
 use crate::ui::app::VeloDbApp;
 use crate::ui::code_editor::{
     new_code_editor_state, render_code_editor_box, sync_json_editor, CodeEditorBoxOptions,
@@ -21,7 +23,13 @@ impl VeloDbApp {
         cx: &mut Context<Self>,
     ) {
         if self.data.active_conn.as_ref().is_some_and(|c| c.read_only) {
-            self.show_toast("当前连接为只读模式，无法新增文档", cx);
+            self.show_toast(
+                tr(
+                    "当前连接为只读模式，无法新增文档",
+                    "Cannot insert document in read-only mode",
+                ),
+                cx,
+            );
             return;
         }
         let template = "{\n  \"name\": \"\",\n  \"createdAt\": \"2026-01-01T00:00:00Z\"\n}".to_string();
@@ -58,7 +66,13 @@ impl VeloDbApp {
         cx: &mut Context<Self>,
     ) {
         if self.data.active_conn.as_ref().is_some_and(|c| c.read_only) {
-            self.show_toast("当前连接为只读模式，无法编辑文档", cx);
+            self.show_toast(
+                tr(
+                    "当前连接为只读模式，无法编辑文档",
+                    "Cannot edit document in read-only mode",
+                ),
+                cx,
+            );
             return;
         }
         let Some(adapter) = self.data.adapter.clone() else {
@@ -128,12 +142,18 @@ impl VeloDbApp {
                             editor.focus_handle(cx).focus(window, cx);
                         }
                         Ok(Err(e)) => {
-                            st.error = Some(format!("拉取原始文档失败（已回退为预览内容）：{e}"));
+                            st.error = Some(tf!(
+                                "拉取原始文档失败（已回退为预览内容）：{e}",
+                                "Failed to fetch raw document (fell back to preview): {e}"
+                            ));
                             editor.update(cx, |e, cx| e.set_value(fallback_json, window, cx));
                             sync_json_editor(&editor, true, cx);
                         }
                         Err(e) => {
-                            st.error = Some(format!("拉取原始文档失败：{e}"));
+                            st.error = Some(tf!(
+                                "拉取原始文档失败：{e}",
+                                "Failed to fetch raw document: {e}"
+                            ));
                             editor.update(cx, |e, cx| e.set_value(fallback_json, window, cx));
                             sync_json_editor(&editor, true, cx);
                         }
@@ -152,7 +172,13 @@ impl VeloDbApp {
         cx: &mut Context<Self>,
     ) {
         if self.data.active_conn.as_ref().is_some_and(|c| c.read_only) {
-            self.show_toast("当前连接为只读模式，无法克隆文档", cx);
+            self.show_toast(
+                tr(
+                    "当前连接为只读模式，无法克隆文档",
+                    "Cannot duplicate document in read-only mode",
+                ),
+                cx,
+            );
             return;
         }
         let Some(adapter) = self.data.adapter.clone() else {
@@ -221,8 +247,18 @@ impl VeloDbApp {
                             sync_json_editor(&editor, true, cx);
                             editor.focus_handle(cx).focus(window, cx);
                         }
-                        Ok(Err(e)) => st.error = Some(format!("读取原文档失败：{e}")),
-                        Err(e) => st.error = Some(format!("读取原文档失败：{e}")),
+                        Ok(Err(e)) => {
+                            st.error = Some(tf!(
+                                "读取原文档失败：{e}",
+                                "Failed to read source document: {e}"
+                            ))
+                        }
+                        Err(e) => {
+                            st.error = Some(tf!(
+                                "读取原文档失败：{e}",
+                                "Failed to read source document: {e}"
+                            ))
+                        }
                     }
                     cx.notify();
                 });
@@ -236,7 +272,13 @@ impl VeloDbApp {
         cx: &mut Context<Self>,
     ) {
         if self.data.active_conn.as_ref().is_some_and(|c| c.read_only) {
-            self.show_toast("当前连接为只读模式，无法新建集合", cx);
+            self.show_toast(
+                tr(
+                    "当前连接为只读模式，无法新建集合",
+                    "Cannot create collection in read-only mode",
+                ),
+                cx,
+            );
             return;
         }
         self.create_db_input
@@ -253,13 +295,16 @@ impl VeloDbApp {
     ) {
         let name = self.create_db_input.read(cx).value().trim().to_string();
         if name.is_empty() {
-            self.show_toast("请输入集合名称", cx);
+            self.show_toast(tr("请输入集合名称", "Enter a collection name"), cx);
             return;
         }
         let Some(adapter) = self.data.adapter.clone() else {
             return;
         };
         let payload = json!({ "op": "create_collection", "collection": name }).to_string();
+        let log_ctx = self.execution_log_context();
+        let payload_log = payload.clone();
+        let started = std::time::Instant::now();
         let session = self.session_generation;
         let rt = self.rt.clone();
         self.data.active_modal = ActiveModal::None;
@@ -268,18 +313,64 @@ impl VeloDbApp {
             let res = rt
                 .spawn(async move { adapter.execute_sql(&payload, false).await })
                 .await;
+            let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
             let _ = this.update(cx, |app, cx| {
                 if app.session_generation != session {
                     return;
                 }
                 match res {
-                    Ok(Ok(_)) => {
-                        app.show_toast(format!("✓ 已创建集合 {name}"), cx);
+                    Ok(Ok(qres)) => {
+                        app.data.execution_logs = crate::config::append_execution_log(
+                            log_ctx.build_entry(
+                                crate::config::ExecutionLogSource::MongoEditor,
+                                payload_log,
+                                elapsed_ms,
+                                None,
+                                Some(qres.affected_rows),
+                                None,
+                            ),
+                        );
+                        app.show_toast(
+                            tf!("✓ 已创建集合 {name}", "✓ Created collection {name}"),
+                            cx,
+                        );
                         let sch = app.data.current_schema.clone();
                         app.refresh_schema(sch, cx);
                     }
-                    Ok(Err(e)) => app.show_toast(format!("创建集合失败：{e}"), cx),
-                    Err(e) => app.show_toast(format!("创建集合失败：{e}"), cx),
+                    Ok(Err(e)) => {
+                        let msg = e.to_string();
+                        app.data.execution_logs = crate::config::append_execution_log(
+                            log_ctx.build_entry(
+                                crate::config::ExecutionLogSource::MongoEditor,
+                                payload_log,
+                                elapsed_ms,
+                                None,
+                                None,
+                                Some(msg.clone()),
+                            ),
+                        );
+                        app.show_toast(
+                            tf!("创建集合失败：{msg}", "Failed to create collection: {msg}"),
+                            cx,
+                        );
+                    }
+                    Err(e) => {
+                        let msg = e.to_string();
+                        app.data.execution_logs = crate::config::append_execution_log(
+                            log_ctx.build_entry(
+                                crate::config::ExecutionLogSource::MongoEditor,
+                                payload_log,
+                                elapsed_ms,
+                                None,
+                                None,
+                                Some(msg.clone()),
+                            ),
+                        );
+                        app.show_toast(
+                            tf!("创建集合失败：{msg}", "Failed to create collection: {msg}"),
+                            cx,
+                        );
+                    }
                 }
                 cx.notify();
             });
@@ -289,13 +380,22 @@ impl VeloDbApp {
 
     pub fn drop_mongo_collection(&mut self, collection: String, cx: &mut Context<Self>) {
         if self.data.active_conn.as_ref().is_some_and(|c| c.read_only) {
-            self.show_toast("当前连接为只读模式，无法删除集合", cx);
+            self.show_toast(
+                tr(
+                    "当前连接为只读模式，无法删除集合",
+                    "Cannot drop collection in read-only mode",
+                ),
+                cx,
+            );
             return;
         }
         let Some(adapter) = self.data.adapter.clone() else {
             return;
         };
         let payload = json!({ "op": "drop_collection", "collection": collection }).to_string();
+        let log_ctx = self.execution_log_context();
+        let payload_log = payload.clone();
+        let started = std::time::Instant::now();
         let session = self.session_generation;
         let rt = self.rt.clone();
         let this = cx.weak_entity();
@@ -304,12 +404,23 @@ impl VeloDbApp {
                 let res = rt
                     .spawn(async move { adapter.execute_sql(&payload, false).await })
                     .await;
+                let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
                 let _ = this.update_in(cx, |app, window, cx| {
                     if app.session_generation != session {
                         return;
                     }
                     match res {
-                        Ok(Ok(_)) => {
+                        Ok(Ok(qres)) => {
+                            app.data.execution_logs = crate::config::append_execution_log(
+                                log_ctx.build_entry(
+                                    crate::config::ExecutionLogSource::MongoEditor,
+                                    payload_log,
+                                    elapsed_ms,
+                                    None,
+                                    Some(qres.affected_rows),
+                                    None,
+                                ),
+                            );
                             let prev_active = app.data.active_tab_id.clone();
                             app.data.tabs.retain(|t| {
                                 t.table_state
@@ -335,12 +446,50 @@ impl VeloDbApp {
                             if app.data.active_tab_id != prev_active {
                                 app.sync_inputs_for_active_tab(window, cx);
                             }
-                            app.show_toast(format!("✓ 已删除集合 {collection}"), cx);
+                            app.show_toast(
+                                tf!(
+                                    "✓ 已删除集合 {collection}",
+                                    "✓ Dropped collection {collection}"
+                                ),
+                                cx,
+                            );
                             let sch = app.data.current_schema.clone();
                             app.refresh_schema(sch, cx);
                         }
-                        Ok(Err(e)) => app.show_toast(format!("删除集合失败：{e}"), cx),
-                        Err(e) => app.show_toast(format!("删除集合失败：{e}"), cx),
+                        Ok(Err(e)) => {
+                            let msg = e.to_string();
+                            app.data.execution_logs = crate::config::append_execution_log(
+                                log_ctx.build_entry(
+                                    crate::config::ExecutionLogSource::MongoEditor,
+                                    payload_log,
+                                    elapsed_ms,
+                                    None,
+                                    None,
+                                    Some(msg.clone()),
+                                ),
+                            );
+                            app.show_toast(
+                                tf!("删除集合失败：{msg}", "Failed to drop collection: {msg}"),
+                                cx,
+                            );
+                        }
+                        Err(e) => {
+                            let msg = e.to_string();
+                            app.data.execution_logs = crate::config::append_execution_log(
+                                log_ctx.build_entry(
+                                    crate::config::ExecutionLogSource::MongoEditor,
+                                    payload_log,
+                                    elapsed_ms,
+                                    None,
+                                    None,
+                                    Some(msg.clone()),
+                                ),
+                            );
+                            app.show_toast(
+                                tf!("删除集合失败：{msg}", "Failed to drop collection: {msg}"),
+                                cx,
+                            );
+                        }
                     }
                     cx.notify();
                 });
@@ -355,7 +504,13 @@ impl VeloDbApp {
         cx: &mut Context<Self>,
     ) {
         if self.data.active_conn.as_ref().is_some_and(|c| c.read_only) {
-            self.show_toast("当前连接为只读模式，无法删除文档", cx);
+            self.show_toast(
+                tr(
+                    "当前连接为只读模式，无法删除文档",
+                    "Cannot delete document in read-only mode",
+                ),
+                cx,
+            );
             return;
         }
         let Some(adapter) = self.data.adapter.clone() else {
@@ -367,25 +522,68 @@ impl VeloDbApp {
             "id": doc_id,
         })
         .to_string();
+        let log_ctx = self.execution_log_context();
+        let payload_log = payload.clone();
+        let started = std::time::Instant::now();
         let session = self.session_generation;
         let rt = self.rt.clone();
         cx.spawn(async move |this, cx| {
             let res = rt
                 .spawn(async move { adapter.execute_sql(&payload, false).await })
                 .await;
+            let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
             let _ = this.update(cx, |app, cx| {
                 if app.session_generation != session {
                     return;
                 }
                 match res {
-                    Ok(Ok(_)) => {
+                    Ok(Ok(qres)) => {
+                        app.data.execution_logs = crate::config::append_execution_log(
+                            log_ctx.build_entry(
+                                crate::config::ExecutionLogSource::MongoEditor,
+                                payload_log,
+                                elapsed_ms,
+                                None,
+                                Some(qres.affected_rows),
+                                None,
+                            ),
+                        );
                         app.data.active_modal = ActiveModal::None;
                         app.mongo_doc_state = None;
                         app.reload_active_table(cx);
-                        app.show_toast(format!("已删除文档 {doc_id}"), cx);
+                        app.show_toast(
+                            tf!("已删除文档 {doc_id}", "Deleted document {doc_id}"),
+                            cx,
+                        );
                     }
-                    Ok(Err(e)) => app.show_toast(format!("删除失败：{e}"), cx),
-                    Err(e) => app.show_toast(format!("删除失败：{e}"), cx),
+                    Ok(Err(e)) => {
+                        let msg = e.to_string();
+                        app.data.execution_logs = crate::config::append_execution_log(
+                            log_ctx.build_entry(
+                                crate::config::ExecutionLogSource::MongoEditor,
+                                payload_log,
+                                elapsed_ms,
+                                None,
+                                None,
+                                Some(msg.clone()),
+                            ),
+                        );
+                        app.show_toast(tf!("删除失败：{msg}", "Delete failed: {msg}"), cx);
+                    }
+                    Err(e) => {
+                        let msg = e.to_string();
+                        app.data.execution_logs = crate::config::append_execution_log(
+                            log_ctx.build_entry(
+                                crate::config::ExecutionLogSource::MongoEditor,
+                                payload_log,
+                                elapsed_ms,
+                                None,
+                                None,
+                                Some(msg.clone()),
+                            ),
+                        );
+                        app.show_toast(tf!("删除失败：{msg}", "Delete failed: {msg}"), cx);
+                    }
                 }
                 cx.notify();
             });
@@ -395,7 +593,13 @@ impl VeloDbApp {
 
     fn save_mongo_doc(&mut self, cx: &mut Context<Self>) {
         if self.data.active_conn.as_ref().is_some_and(|c| c.read_only) {
-            self.show_toast("当前连接为只读模式，无法保存文档", cx);
+            self.show_toast(
+                tr(
+                    "当前连接为只读模式，无法保存文档",
+                    "Cannot save document in read-only mode",
+                ),
+                cx,
+            );
             return;
         }
         let Some(adapter) = self.data.adapter.clone() else {
@@ -418,14 +622,20 @@ impl VeloDbApp {
             Ok(v @ Value::Object(_)) => v,
             Ok(_) => {
                 if let Some(st) = self.mongo_doc_state.as_mut() {
-                    st.error = Some("文档必须是一个合法的 JSON 对象 {...}".into());
+                    st.error = Some(
+                        tr(
+                            "文档必须是一个合法的 JSON 对象 {...}",
+                            "Document must be a valid JSON object {...}",
+                        )
+                        .into(),
+                    );
                 }
                 cx.notify();
                 return;
             }
             Err(e) => {
                 if let Some(st) = self.mongo_doc_state.as_mut() {
-                    st.error = Some(format!("JSON 解析失败：{e}"));
+                    st.error = Some(tf!("JSON 解析失败：{e}", "Failed to parse JSON: {e}"));
                 }
                 cx.notify();
                 return;
@@ -455,12 +665,16 @@ impl VeloDbApp {
         }
         cx.notify();
 
+        let log_ctx = self.execution_log_context();
+        let payload_log = payload.clone();
+        let started = std::time::Instant::now();
         let session = self.session_generation;
         let rt = self.rt.clone();
         cx.spawn(async move |this, cx| {
             let res = rt
                 .spawn(async move { adapter.execute_sql(&payload, false).await })
                 .await;
+            let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
             let _ = this.update(cx, |app, cx| {
                 if app.session_generation != session {
                     return;
@@ -469,27 +683,59 @@ impl VeloDbApp {
                     st.busy = false;
                 }
                 match res {
-                    Ok(Ok(_)) => {
+                    Ok(Ok(qres)) => {
+                        app.data.execution_logs = crate::config::append_execution_log(
+                            log_ctx.build_entry(
+                                crate::config::ExecutionLogSource::MongoEditor,
+                                payload_log,
+                                elapsed_ms,
+                                None,
+                                Some(qres.affected_rows),
+                                None,
+                            ),
+                        );
                         app.data.active_modal = ActiveModal::None;
                         app.mongo_doc_state = None;
                         app.reload_active_table(cx);
                         app.show_toast(
                             if doc_id.is_some() {
-                                "MongoDB 文档已更新"
+                                tr("MongoDB 文档已更新", "MongoDB document updated")
                             } else {
-                                "MongoDB 文档已插入"
+                                tr("MongoDB 文档已插入", "MongoDB document inserted")
                             },
                             cx,
                         );
                     }
                     Ok(Err(e)) => {
+                        let msg = e.to_string();
+                        app.data.execution_logs = crate::config::append_execution_log(
+                            log_ctx.build_entry(
+                                crate::config::ExecutionLogSource::MongoEditor,
+                                payload_log,
+                                elapsed_ms,
+                                None,
+                                None,
+                                Some(msg.clone()),
+                            ),
+                        );
                         if let Some(st) = app.mongo_doc_state.as_mut() {
-                            st.error = Some(format!("保存失败：{e}"));
+                            st.error = Some(tf!("保存失败：{msg}", "Save failed: {msg}"));
                         }
                     }
                     Err(e) => {
+                        let msg = e.to_string();
+                        app.data.execution_logs = crate::config::append_execution_log(
+                            log_ctx.build_entry(
+                                crate::config::ExecutionLogSource::MongoEditor,
+                                payload_log,
+                                elapsed_ms,
+                                None,
+                                None,
+                                Some(msg.clone()),
+                            ),
+                        );
                         if let Some(st) = app.mongo_doc_state.as_mut() {
-                            st.error = Some(format!("保存失败：{e}"));
+                            st.error = Some(tf!("保存失败：{msg}", "Save failed: {msg}"));
                         }
                     }
                 }
@@ -526,9 +772,18 @@ impl VeloDbApp {
                     .justify_between()
                     .text_size(t.fs_xs())
                     .text_color(t.text_3)
-                    .child(match &st.doc_id {
-                        Some(id) => format!("集合：{} · _id: {}", st.collection, id),
-                        None => format!("集合：{} · 插入新文档（未指定 _id 将自动生成 ObjectId）", st.collection),
+                    .child({
+                        let coll_name = &st.collection;
+                        match &st.doc_id {
+                            Some(id) => tf!(
+                                "集合：{coll_name} · _id: {id}",
+                                "Collection: {coll_name} · _id: {id}"
+                            ),
+                            None => tf!(
+                                "集合：{coll_name} · 插入新文档（未指定 _id 将自动生成 ObjectId）",
+                                "Collection: {coll_name} · Insert document (auto-generates ObjectId if _id omitted)"
+                            ),
+                        }
                     })
                     .child(
                         div()
@@ -553,12 +808,15 @@ impl VeloDbApp {
                                                 st.error = None;
                                             }
                                         }
-                                        Err(e) => st.error = Some(format!("JSON 格式错误：{e}")),
+                                        Err(e) => {
+                                            st.error =
+                                                Some(tf!("JSON 格式错误：{e}", "Invalid JSON: {e}"))
+                                        }
                                     }
                                     cx.notify();
                                 }
                             }))
-                            .child("格式化 JSON"),
+                            .child(tr("格式化 JSON", "Format JSON")),
                     ),
             )
             .child(if loading {
@@ -571,7 +829,7 @@ impl VeloDbApp {
                     .p(px(14.0))
                     .text_size(t.fs_sm())
                     .text_color(t.text_3)
-                    .child("正在拉取完整原始文档…")
+                    .child(tr("正在拉取完整原始文档…", "Fetching full document…"))
                     .into_any_element()
             } else {
                 render_code_editor_box(
@@ -604,7 +862,12 @@ impl VeloDbApp {
             .justify_between()
             .child(div().when_some(doc_id_del, |d, id| {
                 d.child(
-                    dialog_button("mongo-del-doc-btn", "删除此文档", false, t)
+                    dialog_button(
+                        "mongo-del-doc-btn",
+                        tr("删除此文档", "Delete Document"),
+                        false,
+                        t,
+                    )
                         .when(disabled, |b| b.opacity(0.45).cursor_default())
                         .on_click(cx.listener(move |this, _, _, cx| {
                             if !disabled {
@@ -618,25 +881,25 @@ impl VeloDbApp {
                     .flex()
                     .gap(px(8.0))
                     .child(
-                        dialog_button("mongo-cancel-btn", "取消", false, t).on_click(cx.listener(
-                            |this, _, _, cx| {
+                        dialog_button("mongo-cancel-btn", tr("取消", "Cancel"), false, t).on_click(
+                            cx.listener(|this, _, _, cx| {
                                 this.data.active_modal = ActiveModal::None;
                                 this.mongo_doc_state = None;
                                 cx.notify();
-                            },
-                        )),
+                            }),
+                        ),
                     )
                     .child(
                         dialog_button(
                             "mongo-save-btn",
                             if loading {
-                                "读取中…"
+                                tr("读取中…", "Loading…")
                             } else if busy {
-                                "保存中…"
+                                tr("保存中…", "Saving…")
                             } else if is_edit {
-                                "保存文档"
+                                tr("保存文档", "Save")
                             } else {
-                                "插入文档"
+                                tr("插入文档", "Insert")
                             },
                             true,
                             t,
@@ -655,9 +918,9 @@ impl VeloDbApp {
             "mongo-doc-modal",
             640.0,
             if is_edit {
-                "编辑 MongoDB 文档".into()
+                tr("编辑 MongoDB 文档", "Edit MongoDB Document").into()
             } else {
-                "新增 MongoDB 文档".into()
+                tr("新增 MongoDB 文档", "Insert MongoDB Document").into()
             },
             body,
             Some(footer),

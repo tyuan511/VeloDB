@@ -3,6 +3,8 @@ use super::doc_common::{
     parse_where_json, require_driver_uri, single_group_objects,
 };
 use super::*;
+use crate::i18n::tr;
+use crate::tf;
 use reqwest::Client;
 use serde_json::{json, Map, Value};
 use std::time::{Duration, Instant};
@@ -19,8 +21,12 @@ pub struct SearchAdapter {
 impl SearchAdapter {
     pub fn new(config: ConnectionConfig) -> AdapterResult<Self> {
         let raw_uri = require_driver_uri(&config)?;
-        let parsed = url::Url::parse(raw_uri)
-            .map_err(|e| AdapterError::InvalidConfig(format!("无效搜索服务 URI: {e}")))?;
+        let parsed = url::Url::parse(raw_uri).map_err(|e| {
+            AdapterError::InvalidConfig(tf!(
+                "无效搜索服务 URI: {e}",
+                "Invalid search service URI: {e}"
+            ))
+        })?;
         let http_scheme = if parsed.scheme().to_ascii_lowercase().ends_with("+http")
             || parsed.scheme().eq_ignore_ascii_case("http")
         {
@@ -28,9 +34,11 @@ impl SearchAdapter {
         } else {
             "https"
         };
-        let host = parsed
-            .host_str()
-            .ok_or_else(|| AdapterError::InvalidConfig("连接 URI 缺少主机地址".into()))?;
+        let host = parsed.host_str().ok_or_else(|| {
+            AdapterError::InvalidConfig(
+                tr("连接 URI 缺少主机地址", "Connection URI is missing a host").into(),
+            )
+        })?;
         let port = parsed.port().unwrap_or(9200);
         let path = parsed.path().trim_end_matches('/');
         let base_url = format!("{http_scheme}://{host}:{port}{path}");
@@ -42,7 +50,12 @@ impl SearchAdapter {
             .pool_idle_timeout(Duration::from_secs(60))
             .redirect(reqwest::redirect::Policy::none())
             .build()
-            .map_err(|e| AdapterError::Connection(format!("HTTP 客户端初始化失败: {e}")))?;
+            .map_err(|e| {
+                AdapterError::Connection(tf!(
+                    "HTTP 客户端初始化失败: {e}",
+                    "Failed to initialize HTTP client: {e}"
+                ))
+            })?;
 
         Ok(Self {
             config,
@@ -69,20 +82,21 @@ impl SearchAdapter {
                 .header(reqwest::header::CONTENT_TYPE, "application/json")
                 .body(json_body.to_string());
         }
-        let resp = req
-            .send()
-            .await
-            .map_err(|e| AdapterError::Connection(format!("连接搜索服务失败: {e}")))?;
+        let resp = req.send().await.map_err(|e| {
+            AdapterError::Connection(tf!(
+                "连接搜索服务失败: {e}",
+                "Failed to connect to search service: {e}"
+            ))
+        })?;
         let status = resp.status();
-        let text = resp
-            .text()
-            .await
-            .map_err(|e| AdapterError::Query(format!("读取响应失败: {e}")))?;
+        let text = resp.text().await.map_err(|e| {
+            AdapterError::Query(tf!("读取响应失败: {e}", "Failed to read response: {e}"))
+        })?;
         if !status.is_success() {
             return Err(AdapterError::Query(format!("HTTP {status}: {text}")));
         }
         serde_json::from_str(&text)
-            .map_err(|e| AdapterError::Query(format!("解析 JSON 失败: {e}")))
+            .map_err(|e| AdapterError::Query(tf!("解析 JSON 失败: {e}", "Failed to parse JSON: {e}")))
     }
 
     async fn search_hits(
@@ -100,7 +114,9 @@ impl SearchAdapter {
             || index == "."
             || index == ".."
         {
-            return Err(AdapterError::Query("无效索引名".into()));
+            return Err(AdapterError::Query(
+                tr("无效索引名", "Invalid index name").into(),
+            ));
         }
         let query = if where_map.is_empty() {
             json!({ "match_all": {} })
@@ -223,7 +239,11 @@ impl DatabaseAdapter for SearchAdapter {
         let where_map = parse_where_json(query.where_clause.as_deref())?;
         if query.sort_col.as_deref() == Some("document") {
             return Err(AdapterError::Query(
-                "请在 JSON 查询中指定具体排序字段".into(),
+                tr(
+                    "请在 JSON 查询中指定具体排序字段",
+                    "Please specify a concrete sort field in the JSON query",
+                )
+                .into(),
             ));
         }
         let docs = self
@@ -264,18 +284,38 @@ impl DatabaseAdapter for SearchAdapter {
     }
 
     async fn explain_sql(&self, _: &str) -> AdapterResult<ExplainPlan> {
-        Err(AdapterError::Query("搜索索引不支持 SQL EXPLAIN".into()))
+        Err(AdapterError::Query(
+            tr(
+                "搜索索引不支持 SQL EXPLAIN",
+                "Search indexes do not support SQL EXPLAIN",
+            )
+            .into(),
+        ))
     }
 
     async fn commit_staged_changes(&self, _: &[StagedChange]) -> AdapterResult<u64> {
-        Err(AdapterError::Query("此驱动的网格为只读".into()))
+        Err(AdapterError::Query(
+            tr("此驱动的网格为只读", "Data grid is read-only for this driver").into(),
+        ))
     }
 
     async fn get_server_metrics(&self) -> AdapterResult<ServerMetrics> {
-        Err(AdapterError::Query("此驱动未提供会话监控".into()))
+        Err(AdapterError::Query(
+            tr(
+                "此驱动未提供会话监控",
+                "Session monitoring is not available for this driver",
+            )
+            .into(),
+        ))
     }
 
     async fn cancel_session(&self, _: i32, _: bool) -> AdapterResult<bool> {
-        Err(AdapterError::Query("此驱动未提供会话管理".into()))
+        Err(AdapterError::Query(
+            tr(
+                "此驱动未提供会话管理",
+                "Session management is not available for this driver",
+            )
+            .into(),
+        ))
     }
 }

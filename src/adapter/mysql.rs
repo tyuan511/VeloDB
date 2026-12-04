@@ -1,4 +1,6 @@
 use super::*;
+use crate::i18n::tr;
+use crate::tf;
 use mysql_async::prelude::*;
 use mysql_async::{OptsBuilder, Pool, PoolConstraints, PoolOpts, Row, SslOpts, TxOpts, Value};
 use std::collections::{BTreeMap, HashMap};
@@ -8,6 +10,7 @@ pub struct MySqlAdapter {
     config: ConnectionConfig,
     pool: Pool,
     active_conn_ids: Arc<std::sync::Mutex<Vec<u32>>>,
+    fallback_key_cache: std::sync::Mutex<HashMap<(String, String), Vec<String>>>,
 }
 
 struct MySqlCancelGuard {
@@ -73,7 +76,53 @@ impl MySqlAdapter {
             config,
             pool,
             active_conn_ids: Arc::new(std::sync::Mutex::new(Vec::new())),
+            fallback_key_cache: std::sync::Mutex::new(HashMap::new()),
         })
+    }
+
+    async fn resolve_fallback_order_keys(
+        &self,
+        conn: &mut mysql_async::Conn,
+        schema: &str,
+        table: &str,
+    ) -> Vec<String> {
+        let key = (schema.to_string(), table.to_string());
+        if let Ok(cache) = self.fallback_key_cache.lock() {
+            if let Some(cached) = cache.get(&key) {
+                return cached.clone();
+            }
+        }
+        let rows: Vec<Row> = conn
+            .exec(
+                "SELECT s.COLUMN_NAME \
+                 FROM information_schema.STATISTICS s \
+                 JOIN ( \
+                     SELECT s2.INDEX_NAME \
+                     FROM information_schema.STATISTICS s2 \
+                     JOIN information_schema.COLUMNS c2 \
+                       ON c2.TABLE_SCHEMA = s2.TABLE_SCHEMA \
+                      AND c2.TABLE_NAME = s2.TABLE_NAME \
+                      AND c2.COLUMN_NAME = s2.COLUMN_NAME \
+                     WHERE s2.TABLE_SCHEMA = ? AND s2.TABLE_NAME = ? AND s2.NON_UNIQUE = 0 \
+                     GROUP BY s2.INDEX_NAME \
+                     HAVING SUM(CASE WHEN c2.IS_NULLABLE = 'YES' THEN 1 ELSE 0 END) = 0 \
+                     ORDER BY COUNT(*) ASC, s2.INDEX_NAME ASC \
+                     LIMIT 1 \
+                 ) best ON best.INDEX_NAME = s.INDEX_NAME \
+                 WHERE s.TABLE_SCHEMA = ? AND s.TABLE_NAME = ? AND s.NON_UNIQUE = 0 \
+                 ORDER BY s.SEQ_IN_INDEX",
+                (schema, table, schema, table),
+            )
+            .await
+            .unwrap_or_default();
+        let cols: Vec<String> = rows.iter().filter_map(|r| row_str(r, 0)).collect();
+        if let Ok(mut cache) = self.fallback_key_cache.lock() {
+            if cache.len() >= 256 {
+                cache.clear();
+            }
+            cache.insert(key, cols.clone());
+        }
+        cols
     }
 
     async fn read_schemas(&self, conn: &mut mysql_async::Conn) -> AdapterResult<Vec<String>> {
@@ -286,9 +335,18 @@ async fn collect_query_result<P: Protocol>(
 
     let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
     let message = if !columns.is_empty() {
-        format!("返回 {} 行，耗时 {:.1}ms", rows.len(), elapsed_ms)
+        tf!(
+            "返回 {} 行，耗时 {:.1}ms",
+            "Returned {} rows ({:.1} ms)",
+            rows.len(),
+            elapsed_ms
+        )
     } else {
-        format!("执行成功，影响 {affected_rows} 行，耗时 {:.1}ms", elapsed_ms)
+        tf!(
+            "执行成功，影响 {affected_rows} 行，耗时 {:.1}ms",
+            "Executed, {affected_rows} rows affected ({:.1} ms)",
+            elapsed_ms
+        )
     };
 
     Ok(QueryResult {
@@ -846,9 +904,21 @@ impl DatabaseAdapter for MySqlAdapter {
                 sql.push_str(&format!(" WHERE {wt}"));
             }
         }
-        if let Some(ref sc) = query.sort_col {
-            let dir = if query.sort_asc { "ASC" } else { "DESC" };
-            sql.push_str(&format!(" ORDER BY {} {dir}", quote_ident(sc)));
+        let fallback_keys = if columns.iter().any(|c| c.is_pk) {
+            Vec::new()
+        } else {
+            self.resolve_fallback_order_keys(&mut conn, &query.schema, &query.table)
+                .await
+        };
+        let order_terms = build_stable_order_terms(
+            self.config.driver,
+            query.sort_col.as_deref(),
+            query.sort_asc,
+            columns,
+            &fallback_keys,
+        );
+        if !order_terms.is_empty() {
+            sql.push_str(&format!(" ORDER BY {}", order_terms.join(", ")));
         }
         sql.push_str(&format!(
             " LIMIT {} OFFSET {}",
@@ -1161,7 +1231,9 @@ impl DatabaseAdapter for MySqlAdapter {
         }
         let pid_u64 = u64::from(pid as u32);
         if pid_u64 == 0 {
-            return Err(AdapterError::Query("无效的 MySQL 会话 ID".into()));
+            return Err(AdapterError::Query(
+                tr("无效的 MySQL 会话 ID", "Invalid MySQL session ID").into(),
+            ));
         }
         self.kill_session_unchecked(pid_u64, terminate).await
     }

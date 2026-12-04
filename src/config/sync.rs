@@ -1,5 +1,7 @@
 use crate::adapter::ConnectionConfig;
 use crate::config::{config_dir, AppSettings, SqlSnippet};
+use crate::i18n::tr;
+use crate::tf;
 use anyhow::{anyhow, bail, Context, Result};
 use base64::Engine as _;
 use chrono::{DateTime, Utc};
@@ -33,7 +35,7 @@ impl Default for SyncProvider {
 impl SyncProvider {
     pub fn display_name(&self) -> &'static str {
         match self {
-            Self::S3 => "S3 兼容存储",
+            Self::S3 => tr("S3 兼容存储", "S3-Compatible Storage"),
             Self::WebDav => "WebDAV",
         }
     }
@@ -55,8 +57,8 @@ impl Default for SyncPullStrategy {
 impl SyncPullStrategy {
     pub fn display_name(&self) -> &'static str {
         match self {
-            Self::Merge => "合并主机（保留本地独有）",
-            Self::Overwrite => "完全覆盖本地",
+            Self::Merge => tr("合并主机（保留本地独有）", "Merge hosts (keep local-only)"),
+            Self::Overwrite => tr("完全覆盖本地", "Overwrite local completely"),
         }
     }
 }
@@ -348,7 +350,7 @@ pub async fn pull_snapshot(cfg: &SyncConfig) -> Result<Option<SyncSnapshot>> {
         None => Ok(None),
         Some(bytes) => {
             let snap: SyncSnapshot = serde_json::from_slice(&bytes)
-                .context("远端配置文件格式无效（无法解析 JSON 快照）")?;
+                .context(tr("远端配置文件格式无效（无法解析 JSON 快照）", "Invalid remote config format (failed to parse JSON snapshot)"))?;
             Ok(Some(snap))
         }
     }
@@ -370,11 +372,11 @@ fn normalize_object_key(key: &str) -> String {
 pub(crate) fn build_s3_object_url(cfg: &S3SyncConfig) -> Result<(Url, String)> {
     let endpoint_str = cfg.endpoint.trim();
     if endpoint_str.is_empty() {
-        bail!("S3 Endpoint 不能为空");
+        bail!(tr("S3 Endpoint 不能为空", "S3 Endpoint cannot be empty"));
     }
     let bucket = cfg.bucket.trim();
     if bucket.is_empty() {
-        bail!("S3 Bucket 不能为空");
+        bail!(tr("S3 Bucket 不能为空", "S3 Bucket cannot be empty"));
     }
 
     let endpoint_with_scheme = if endpoint_str.starts_with("http://") || endpoint_str.starts_with("https://") {
@@ -384,7 +386,7 @@ pub(crate) fn build_s3_object_url(cfg: &S3SyncConfig) -> Result<(Url, String)> {
     };
 
     let mut url = Url::parse(&endpoint_with_scheme)
-        .with_context(|| format!("无效的 S3 Endpoint URL: {endpoint_str}"))?;
+        .with_context(|| tf!("无效的 S3 Endpoint URL: {endpoint_str}", "Invalid S3 Endpoint URL: {endpoint_str}"))?;
 
     let key = normalize_object_key(&cfg.object_key);
     let encoded_key = encode_s3_path(&key);
@@ -401,11 +403,11 @@ pub(crate) fn build_s3_object_url(cfg: &S3SyncConfig) -> Result<(Url, String)> {
     } else {
         let host = url
             .host_str()
-            .ok_or_else(|| anyhow!("S3 Endpoint 缺少主机名"))?
+            .ok_or_else(|| anyhow!(tr("S3 Endpoint 缺少主机名", "S3 Endpoint is missing a hostname")))?
             .to_string();
         let new_host = format!("{bucket}.{host}");
         url.set_host(Some(&new_host))
-            .map_err(|e| anyhow!("构造 Virtual-Hosted S3 域名失败: {e}"))?;
+            .map_err(|e| anyhow!(tf!("构造 Virtual-Hosted S3 域名失败: {e}", "Failed to build virtual-hosted S3 domain: {e}")))?;
         let base_path = url.path().trim_end_matches('/');
         let full_path = if base_path.is_empty() {
             format!("/{encoded_key}")
@@ -453,7 +455,7 @@ fn hmac_sha256(key: &[u8], data: &[u8]) -> Vec<u8> {
 fn host_header_for_url(url: &Url) -> Result<String> {
     let host = url
         .host_str()
-        .ok_or_else(|| anyhow!("URL 缺少主机名"))?;
+        .ok_or_else(|| anyhow!(tr("URL 缺少主机名", "URL is missing a hostname")))?;
     match url.port() {
         Some(port) => Ok(format!("{host}:{port}")),
         None => Ok(host.to_string()),
@@ -471,7 +473,7 @@ pub(crate) fn sign_s3_headers(
     let access_key = cfg.access_key_id.trim();
     let secret_key = cfg.secret_access_key.trim();
     if access_key.is_empty() || secret_key.is_empty() {
-        bail!("S3 Access Key ID 和 Secret Access Key 不能为空");
+        bail!(tr("S3 Access Key ID 和 Secret Access Key 不能为空", "S3 Access Key ID and Secret Access Key cannot be empty"));
     }
     let region = if cfg.region.trim().is_empty() {
         "us-east-1"
@@ -564,22 +566,26 @@ async fn s3_test_connection(cfg: &S3SyncConfig) -> Result<SyncTestResult> {
         .headers(headers)
         .send()
         .await
-        .context("无法连接到 S3 服务器")?;
+        .context(tr("无法连接到 S3 服务器", "Failed to connect to S3 server"))?;
 
     match resp.status() {
         s if s.is_success() => Ok(SyncTestResult {
-            message: "S3 连接成功（远端已存在同步配置）".to_string(),
+            message: tr("S3 连接成功（远端已存在同步配置）", "S3 connected (remote sync config found)").to_string(),
             remote_exists: true,
         }),
         StatusCode::NOT_FOUND => Ok(SyncTestResult {
-            message: "S3 连接成功（远端尚无配置，可点击上传）".to_string(),
+            message: tr("S3 连接成功（远端尚无配置，可点击上传）", "S3 connected (no remote config yet; click Upload to create)").to_string(),
             remote_exists: false,
         }),
         StatusCode::FORBIDDEN | StatusCode::UNAUTHORIZED => {
-            bail!("S3 鉴权失败 (HTTP {})，请检查 Access Key / Secret Key / Region 与权限", resp.status().as_u16())
+            bail!(tf!(
+                "S3 鉴权失败 (HTTP {})，请检查 Access Key / Secret Key / Region 与权限",
+                "S3 authentication failed (HTTP {}); check Access Key, Secret Key, Region, and permissions",
+                resp.status().as_u16()
+            ))
         }
         other => {
-            bail!("S3 响应异常 (HTTP {})", other.as_u16())
+            bail!(tf!("S3 响应异常 (HTTP {})", "Unexpected S3 response (HTTP {})", other.as_u16()))
         }
     }
 }
@@ -599,13 +605,13 @@ async fn s3_put_object(cfg: &S3SyncConfig, payload: Vec<u8>) -> Result<()> {
         .body(payload)
         .send()
         .await
-        .context("上传配置到 S3 失败")?;
+        .context(tr("上传配置到 S3 失败", "Failed to upload config to S3"))?;
 
     if !resp.status().is_success() {
         let status = resp.status();
         let body = resp.text().await.unwrap_or_default();
         let snippet: String = body.chars().take(200).collect();
-        bail!("S3 上传失败 (HTTP {}): {}", status.as_u16(), snippet);
+        bail!(tf!("S3 上传失败 (HTTP {}): {}", "S3 upload failed (HTTP {}): {}", status.as_u16(), snippet));
     }
     Ok(())
 }
@@ -619,7 +625,7 @@ async fn s3_get_object(cfg: &S3SyncConfig) -> Result<Option<Vec<u8>>> {
         .headers(headers)
         .send()
         .await
-        .context("从 S3 拉取配置失败")?;
+        .context(tr("从 S3 拉取配置失败", "Failed to pull config from S3"))?;
 
     if resp.status() == StatusCode::NOT_FOUND {
         return Ok(None);
@@ -628,9 +634,12 @@ async fn s3_get_object(cfg: &S3SyncConfig) -> Result<Option<Vec<u8>>> {
         let status = resp.status();
         let body = resp.text().await.unwrap_or_default();
         let snippet: String = body.chars().take(200).collect();
-        bail!("S3 拉取失败 (HTTP {}): {}", status.as_u16(), snippet);
+        bail!(tf!("S3 拉取失败 (HTTP {}): {}", "S3 pull failed (HTTP {}): {}", status.as_u16(), snippet));
     }
-    let bytes = resp.bytes().await.context("读取 S3 响应内容失败")?;
+    let bytes = resp
+        .bytes()
+        .await
+        .context(tr("读取 S3 响应内容失败", "Failed to read S3 response body"))?;
     Ok(Some(bytes.to_vec()))
 }
 
@@ -650,7 +659,7 @@ fn normalize_webdav_path(path: &str) -> String {
 pub(crate) fn build_webdav_urls(cfg: &WebDavSyncConfig) -> Result<(Url, Vec<Url>, Url)> {
     let endpoint_str = cfg.endpoint.trim();
     if endpoint_str.is_empty() {
-        bail!("WebDAV 服务器地址不能为空");
+        bail!(tr("WebDAV 服务器地址不能为空", "WebDAV server URL cannot be empty"));
     }
     let endpoint_with_scheme = if endpoint_str.starts_with("http://") || endpoint_str.starts_with("https://") {
         endpoint_str.to_string()
@@ -658,7 +667,7 @@ pub(crate) fn build_webdav_urls(cfg: &WebDavSyncConfig) -> Result<(Url, Vec<Url>
         format!("https://{endpoint_str}")
     };
     let mut base_url = Url::parse(&endpoint_with_scheme)
-        .with_context(|| format!("无效的 WebDAV 地址: {endpoint_str}"))?;
+        .with_context(|| tf!("无效的 WebDAV 地址: {endpoint_str}", "Invalid WebDAV URL: {endpoint_str}"))?;
     if !base_url.path().ends_with('/') {
         let p = format!("{}/", base_url.path());
         base_url.set_path(&p);
@@ -667,7 +676,7 @@ pub(crate) fn build_webdav_urls(cfg: &WebDavSyncConfig) -> Result<(Url, Vec<Url>
     let rel_path = normalize_webdav_path(&cfg.remote_path);
     let segments: Vec<&str> = rel_path.split('/').filter(|s| !s.is_empty()).collect();
     if segments.is_empty() {
-        bail!("WebDAV 远端路径无效");
+        bail!(tr("WebDAV 远端路径无效", "Invalid WebDAV remote path"));
     }
 
     let mut parent_dirs = Vec::new();
@@ -680,7 +689,7 @@ pub(crate) fn build_webdav_urls(cfg: &WebDavSyncConfig) -> Result<(Url, Vec<Url>
             accum.push_str(&encode_uri_segment(seg));
             let dir_url = base_url
                 .join(&format!("{accum}/"))
-                .context("构造 WebDAV 目录 URL 失败")?;
+                .context(tr("构造 WebDAV 目录 URL 失败", "Failed to build WebDAV directory URL"))?;
             parent_dirs.push(dir_url);
         }
     }
@@ -692,7 +701,7 @@ pub(crate) fn build_webdav_urls(cfg: &WebDavSyncConfig) -> Result<(Url, Vec<Url>
         .join("/");
     let file_url = base_url
         .join(&encoded_rel)
-        .context("构造 WebDAV 文件 URL 失败")?;
+        .context(tr("构造 WebDAV 文件 URL 失败", "Failed to build WebDAV file URL"))?;
 
     Ok((base_url, parent_dirs, file_url))
 }
@@ -728,23 +737,27 @@ async fn webdav_test_connection(cfg: &WebDavSyncConfig) -> Result<SyncTestResult
         .headers(probe_headers)
         .send()
         .await
-        .context("无法连接到 WebDAV 服务器")?;
+        .context(tr("无法连接到 WebDAV 服务器", "Failed to connect to WebDAV server"))?;
 
     let status = resp.status();
     if status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN {
-        bail!("WebDAV 认证失败 (HTTP {})，请检查用户名与密码/应用密码", status.as_u16());
+        bail!(tf!(
+            "WebDAV 认证失败 (HTTP {})，请检查用户名与密码/应用密码",
+            "WebDAV authentication failed (HTTP {}); check username and password/app password",
+            status.as_u16()
+        ));
     }
     if !(status.is_success() || status.as_u16() == 207 || status == StatusCode::METHOD_NOT_ALLOWED) {
-        bail!("WebDAV 服务器响应异常 (HTTP {})", status.as_u16());
+        bail!(tf!("WebDAV 服务器响应异常 (HTTP {})", "Unexpected WebDAV server response (HTTP {})", status.as_u16()));
     }
 
     // Check whether the target sync file exists
     let head_resp = client.head(file_url).headers(headers).send().await;
     let remote_exists = matches!(head_resp, Ok(r) if r.status().is_success());
     let message = if remote_exists {
-        "WebDAV 连接成功（远端已存在同步配置）".to_string()
+        tr("WebDAV 连接成功（远端已存在同步配置）", "WebDAV connected (remote sync config found)").to_string()
     } else {
-        "WebDAV 连接成功（远端尚无配置，可点击上传）".to_string()
+        tr("WebDAV 连接成功（远端尚无配置，可点击上传）", "WebDAV connected (no remote config yet; click Upload to create)").to_string()
     };
 
     Ok(SyncTestResult {
@@ -766,11 +779,11 @@ async fn webdav_put_file(cfg: &WebDavSyncConfig, payload: Vec<u8>) -> Result<()>
             .headers(headers.clone())
             .send()
             .await
-            .context("创建 WebDAV 远端目录失败")?;
+            .context(tr("创建 WebDAV 远端目录失败", "Failed to create WebDAV remote directory"))?;
         let status = resp.status();
         // 201 Created, 405 Already Exists, 301/302 Redirect, 409/200 accepted
         if status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN {
-            bail!("WebDAV 权限不足 (HTTP {})", status.as_u16());
+            bail!(tf!("WebDAV 权限不足 (HTTP {})", "Insufficient WebDAV permissions (HTTP {})", status.as_u16()));
         }
     }
 
@@ -786,13 +799,13 @@ async fn webdav_put_file(cfg: &WebDavSyncConfig, payload: Vec<u8>) -> Result<()>
         .body(payload)
         .send()
         .await
-        .context("上传配置到 WebDAV 失败")?;
+        .context(tr("上传配置到 WebDAV 失败", "Failed to upload config to WebDAV"))?;
 
     if !resp.status().is_success() {
         let status = resp.status();
         let body = resp.text().await.unwrap_or_default();
         let snippet: String = body.chars().take(200).collect();
-        bail!("WebDAV 上传失败 (HTTP {}): {}", status.as_u16(), snippet);
+        bail!(tf!("WebDAV 上传失败 (HTTP {}): {}", "WebDAV upload failed (HTTP {}): {}", status.as_u16(), snippet));
     }
     Ok(())
 }
@@ -807,7 +820,7 @@ async fn webdav_get_file(cfg: &WebDavSyncConfig) -> Result<Option<Vec<u8>>> {
         .headers(headers)
         .send()
         .await
-        .context("从 WebDAV 拉取配置失败")?;
+        .context(tr("从 WebDAV 拉取配置失败", "Failed to pull config from WebDAV"))?;
 
     if resp.status() == StatusCode::NOT_FOUND {
         return Ok(None);
@@ -816,10 +829,13 @@ async fn webdav_get_file(cfg: &WebDavSyncConfig) -> Result<Option<Vec<u8>>> {
         let status = resp.status();
         let body = resp.text().await.unwrap_or_default();
         let snippet: String = body.chars().take(200).collect();
-        bail!("WebDAV 拉取失败 (HTTP {}): {}", status.as_u16(), snippet);
+        bail!(tf!("WebDAV 拉取失败 (HTTP {}): {}", "WebDAV pull failed (HTTP {}): {}", status.as_u16(), snippet));
     }
 
-    let bytes = resp.bytes().await.context("读取 WebDAV 响应内容失败")?;
+    let bytes = resp
+        .bytes()
+        .await
+        .context(tr("读取 WebDAV 响应内容失败", "Failed to read WebDAV response body"))?;
     Ok(Some(bytes.to_vec()))
 }
 

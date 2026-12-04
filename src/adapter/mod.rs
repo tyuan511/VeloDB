@@ -14,11 +14,20 @@ pub mod ssh_tunnel;
 
 pub use row_store::{RowBuilder, RowRef, RowStore};
 
+use crate::i18n::tr;
+use crate::tf;
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use thiserror::Error;
+
+fn fmt_new_connection_unavailable(driver: &str) -> String {
+    tf!(
+        "暂不支持新建 {driver} 连接",
+        "Creating new {driver} connections is not supported yet"
+    )
+}
 
 #[derive(Debug, Error)]
 pub enum AdapterError {
@@ -28,7 +37,7 @@ pub enum AdapterError {
     Query(String),
     #[error("Unsupported driver: {0}")]
     UnsupportedDriver(String),
-    #[error("暂不支持新建 {0} 连接")]
+    #[error("{}", fmt_new_connection_unavailable(.0))]
     NewConnectionUnavailable(&'static str),
     #[error("Read-only mode enabled: write/DDL operations are blocked")]
     ReadOnlyViolation,
@@ -39,7 +48,7 @@ pub enum AdapterError {
 pub type AdapterResult<T> = Result<T, AdapterError>;
 
 mod catalog;
-pub use catalog::DbDriver;
+pub use catalog::{category_display_name, DbDriver};
 pub(crate) use catalog::CATEGORIES;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -312,7 +321,10 @@ impl ConnectionConfig {
             .map_err(|e| AdapterError::InvalidConfig(format!("Invalid URI: {e}")))?;
         if driver.is_file_based() { return Self::from_file_uri(driver, &parsed); }
         if driver.uses_uri_form() && parsed.host_str().is_none() {
-            return Err(AdapterError::InvalidConfig("连接 URI 需要主机或项目名".into()));
+            return Err(AdapterError::InvalidConfig(
+                tr("连接 URI 需要主机或项目名", "Connection URI requires a host or project name")
+                    .into(),
+            ));
         }
         let host = parsed.host_str().unwrap_or("localhost").to_string();
         let port = parsed.port().unwrap_or_else(|| driver.default_port());
@@ -377,7 +389,13 @@ impl ConnectionConfig {
             || !uri.username().is_empty() || uri.password().is_some() || uri.port().is_some()
             || uri.fragment().is_some()
         {
-            return Err(AdapterError::InvalidConfig("请输入本地数据库文件的绝对路径".into()));
+            return Err(AdapterError::InvalidConfig(
+                tr(
+                    "请输入本地数据库文件的绝对路径",
+                    "Please enter the absolute path to the local database file",
+                )
+                .into(),
+            ));
         }
         let mut read_only = false;
         for (key, value) in uri.query_pairs() {
@@ -1012,6 +1030,165 @@ pub(crate) fn strip_explain_prefix(sql: &str) -> &str {
     strip_sql_leading_comments(s)
 }
 
+fn same_order_col(driver: DbDriver, a: &str, b: &str) -> bool {
+    if matches!(
+        driver,
+        DbDriver::Mysql | DbDriver::Mariadb | DbDriver::Sqlserver | DbDriver::Sqlite
+    ) {
+        a.eq_ignore_ascii_case(b)
+    } else {
+        a == b
+    }
+}
+
+/// Whether a column's declared type supports standard `ORDER BY` comparison on `driver`.
+pub(crate) fn is_orderable_column_type(driver: DbDriver, data_type: &str) -> bool {
+    let ty = data_type.trim().to_ascii_lowercase();
+    match driver {
+        DbDriver::Postgres | DbDriver::Supabase | DbDriver::Cockroachdb => {
+            !matches!(
+                ty.as_str(),
+                "json"
+                    | "_json"
+                    | "json[]"
+                    | "xml"
+                    | "_xml"
+                    | "xml[]"
+                    | "point"
+                    | "_point"
+                    | "lseg"
+                    | "_lseg"
+                    | "box"
+                    | "_box"
+                    | "path"
+                    | "_path"
+                    | "polygon"
+                    | "_polygon"
+                    | "circle"
+                    | "_circle"
+            )
+        }
+        DbDriver::Mysql | DbDriver::Mariadb => {
+            let base = ty.split('(').next().unwrap_or(&ty).trim();
+            !matches!(
+                base,
+                "geometry"
+                    | "point"
+                    | "linestring"
+                    | "polygon"
+                    | "multipoint"
+                    | "multilinestring"
+                    | "multipolygon"
+                    | "geometrycollection"
+                    | "geomcollection"
+            )
+        }
+        DbDriver::Sqlserver => {
+            let base = ty.split('(').next().unwrap_or(&ty).trim();
+            !matches!(
+                base,
+                "text" | "ntext" | "image" | "xml" | "geography" | "geometry" | "sql_variant"
+            )
+        }
+        DbDriver::Clickhouse => {
+            let mut inner = ty.as_str();
+            loop {
+                if let Some(rest) = inner
+                    .strip_prefix("nullable(")
+                    .and_then(|s| s.strip_suffix(')'))
+                {
+                    inner = rest.trim();
+                } else if let Some(rest) = inner
+                    .strip_prefix("lowcardinality(")
+                    .and_then(|s| s.strip_suffix(')'))
+                {
+                    inner = rest.trim();
+                } else {
+                    break;
+                }
+            }
+            !(inner.starts_with("array(")
+                || inner.starts_with("map(")
+                || inner.starts_with("nested(")
+                || inner.starts_with("object(")
+                || inner.starts_with("aggregatefunction(")
+                || inner.starts_with("simpleaggregatefunction(")
+                || matches!(
+                    inner,
+                    "json" | "point" | "ring" | "polygon" | "multipolygon"
+                ))
+        }
+        _ => true,
+    }
+}
+
+/// Build a deterministic `ORDER BY` term list (without the `ORDER BY` keyword)
+/// so `LIMIT/OFFSET` pagination never repeats or drops rows across pages.
+///
+/// Order of preference for tie-breakers (and default order when `sort_col` is `None`):
+/// 1. Primary key columns from `columns` (`is_pk == true`)
+/// 2. Engine-provided `fallback_keys` (NOT-NULL unique index or physical row locator `ctid`/`_rowid_`)
+/// 3. Remaining orderable columns from `columns` (for views, keyless tables without rowid,
+///    and engines like ClickHouse whose primary/sorting key is non-unique)
+pub(crate) fn build_stable_order_terms<'a>(
+    driver: DbDriver,
+    sort_col: Option<&'a str>,
+    sort_asc: bool,
+    columns: &'a [ColumnDef],
+    fallback_keys: &'a [String],
+) -> Vec<String> {
+    let mut terms = Vec::new();
+    let mut seen: Vec<&'a str> = Vec::new();
+
+    if let Some(sc) = sort_col {
+        let dir = if sort_asc { "ASC" } else { "DESC" };
+        terms.push(format!("{} {dir}", driver.quote_ident(sc)));
+        seen.push(sc);
+    }
+
+    let push_asc = |name: &'a str, terms: &mut Vec<String>, seen: &mut Vec<&'a str>| {
+        if !seen.iter().any(|&s| same_order_col(driver, s, name)) {
+            terms.push(format!("{} ASC", driver.quote_ident(name)));
+            seen.push(name);
+        }
+    };
+
+    let has_pk = columns.iter().any(|c| c.is_pk);
+    if has_pk {
+        for col in columns.iter().filter(|c| c.is_pk) {
+            push_asc(&col.name, &mut terms, &mut seen);
+        }
+    }
+
+    // For SQLite, a non-INTEGER PRIMARY KEY column can still allow NULLs unless declared NOT NULL,
+    // and ClickHouse PRIMARY KEY is a sorting prefix rather than a uniqueness constraint.
+    let pk_is_strictly_unique = has_pk
+        && driver != DbDriver::Clickhouse
+        && (driver != DbDriver::Sqlite
+            || columns
+                .iter()
+                .filter(|c| c.is_pk)
+                .all(|c| !c.nullable || c.data_type.trim().eq_ignore_ascii_case("integer")));
+
+    if !pk_is_strictly_unique && !fallback_keys.is_empty() {
+        for key in fallback_keys {
+            push_asc(key, &mut terms, &mut seen);
+        }
+    }
+
+    let need_all_columns =
+        driver == DbDriver::Clickhouse || (!pk_is_strictly_unique && fallback_keys.is_empty());
+    if need_all_columns {
+        for col in columns {
+            if is_orderable_column_type(driver, &col.data_type) {
+                push_asc(&col.name, &mut terms, &mut seen);
+            }
+        }
+    }
+
+    terms
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1128,5 +1305,71 @@ mod tests {
         )
         .unwrap();
         assert_eq!(pk_b.1, Some("99".into()));
+    }
+
+    fn test_col(name: &str, data_type: &str, is_pk: bool) -> ColumnDef {
+        ColumnDef {
+            name: name.into(),
+            data_type: data_type.into(),
+            is_pk,
+            is_auto_increment: false,
+            fk_table: None,
+            fk_column: None,
+            nullable: !is_pk,
+            default_expr: None,
+            comment: None,
+            enum_values: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn stable_order_terms_cover_pk_tiebreakers_fallbacks_and_unsortable_types() {
+        let pk_cols = vec![
+            test_col("order_id", "int4", true),
+            test_col("item_id", "int4", true),
+            test_col("status", "text", false),
+        ];
+        assert_eq!(
+            build_stable_order_terms(DbDriver::Postgres, None, true, &pk_cols, &[]),
+            vec!["\"order_id\" ASC", "\"item_id\" ASC"]
+        );
+        assert_eq!(
+            build_stable_order_terms(DbDriver::Postgres, Some("status"), false, &pk_cols, &[]),
+            vec!["\"status\" DESC", "\"order_id\" ASC", "\"item_id\" ASC"]
+        );
+        // Case-insensitive deduplication prevents SQL Server duplicate-column errors.
+        assert_eq!(
+            build_stable_order_terms(DbDriver::Sqlserver, Some("ORDER_ID"), false, &pk_cols, &[]),
+            vec!["[ORDER_ID] DESC", "[item_id] ASC"]
+        );
+
+        // Keyless PG table uses ctid fallback even when user sorts by a non-unique column.
+        let view_cols = vec![
+            test_col("status", "text", false),
+            test_col("raw_json", "json", false),
+            test_col("doc_jsonb", "jsonb", false),
+            test_col("loc", "point", false),
+        ];
+        let ctid = vec!["ctid".to_string()];
+        assert_eq!(
+            build_stable_order_terms(DbDriver::Postgres, Some("status"), true, &view_cols, &ctid),
+            vec!["\"status\" ASC", "\"ctid\" ASC"]
+        );
+        // PG view without ctid falls back to orderable columns only (skips json & point, keeps jsonb).
+        assert_eq!(
+            build_stable_order_terms(DbDriver::Postgres, None, true, &view_cols, &[]),
+            vec!["\"status\" ASC", "\"doc_jsonb\" ASC"]
+        );
+
+        // ClickHouse keeps sorting/PK prefix first and appends remaining orderable columns.
+        let ch_cols = vec![
+            test_col("tenant", "String", true),
+            test_col("created_at", "Nullable(DateTime)", false),
+            test_col("tags", "Array(String)", false),
+        ];
+        assert_eq!(
+            build_stable_order_terms(DbDriver::Clickhouse, None, true, &ch_cols, &[]),
+            vec!["`tenant` ASC", "`created_at` ASC"]
+        );
     }
 }

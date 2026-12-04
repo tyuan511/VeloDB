@@ -3,6 +3,8 @@ use super::doc_common::{
     parse_where_json, require_driver_uri, single_group_objects,
 };
 use super::*;
+use crate::i18n::tr;
+use crate::tf;
 use neo4rs::{BoltType, ConfigBuilder, Graph};
 use serde_json::{json, Map, Value};
 use std::time::Instant;
@@ -21,11 +23,14 @@ pub struct Neo4jAdapter {
 impl Neo4jAdapter {
     pub fn new(config: ConnectionConfig) -> AdapterResult<Self> {
         let raw_uri = require_driver_uri(&config)?;
-        let parsed = url::Url::parse(raw_uri)
-            .map_err(|e| AdapterError::InvalidConfig(format!("无效 Neo4j URI: {e}")))?;
-        let host = parsed
-            .host_str()
-            .ok_or_else(|| AdapterError::InvalidConfig("Neo4j URI 缺少主机地址".into()))?;
+        let parsed = url::Url::parse(raw_uri).map_err(|e| {
+            AdapterError::InvalidConfig(tf!("无效 Neo4j URI: {e}", "Invalid Neo4j URI: {e}"))
+        })?;
+        let host = parsed.host_str().ok_or_else(|| {
+            AdapterError::InvalidConfig(
+                tr("Neo4j URI 缺少主机地址", "Neo4j URI is missing a host").into(),
+            )
+        })?;
         let port = parsed.port().unwrap_or(7687);
         let bolt_uri = format!("{}://{host}:{port}", parsed.scheme());
         let username = config.username.clone();
@@ -55,10 +60,18 @@ impl Neo4jAdapter {
                     .db(self.database.as_str())
                     .max_connections(4)
                     .build()
-                    .map_err(|e| AdapterError::Connection(format!("Neo4j 配置错误: {e}")))?;
-                Graph::connect(cfg)
-                    .await
-                    .map_err(|e| AdapterError::Connection(format!("连接 Neo4j 失败: {e}")))
+                    .map_err(|e| {
+                        AdapterError::Connection(tf!(
+                            "Neo4j 配置错误: {e}",
+                            "Invalid Neo4j configuration: {e}"
+                        ))
+                    })?;
+                Graph::connect(cfg).await.map_err(|e| {
+                    AdapterError::Connection(tf!(
+                        "连接 Neo4j 失败: {e}",
+                        "Failed to connect to Neo4j: {e}"
+                    ))
+                })
             })
             .await
     }
@@ -111,16 +124,16 @@ impl Neo4jAdapter {
         for (k, v) in params {
             q = q.param(&k, v);
         }
-        let mut stream = graph
-            .execute(q)
-            .await
-            .map_err(|e| AdapterError::Query(format!("Cypher 执行失败: {e}")))?;
+        let mut stream = graph.execute(q).await.map_err(|e| {
+            AdapterError::Query(tf!(
+                "Cypher 执行失败: {e}",
+                "Cypher execution failed: {e}"
+            ))
+        })?;
         let mut docs = Vec::new();
-        while let Some(row) = stream
-            .next()
-            .await
-            .map_err(|e| AdapterError::Query(format!("读取节点失败: {e}")))?
-        {
+        while let Some(row) = stream.next().await.map_err(|e| {
+            AdapterError::Query(tf!("读取节点失败: {e}", "Failed to read node: {e}"))
+        })? {
             if let Ok(bt) = row.get::<BoltType>("document") {
                 docs.push(bolt_to_json(&bt).to_string());
             }
@@ -298,7 +311,12 @@ impl DatabaseAdapter for Neo4jAdapter {
                 "CALL dbms.components() YIELD name, versions RETURN name, versions[0] AS ver",
             ))
             .await
-            .map_err(|e| AdapterError::Connection(format!("Neo4j 连接测试失败: {e}")))?;
+            .map_err(|e| {
+                AdapterError::Connection(tf!(
+                    "Neo4j 连接测试失败: {e}",
+                    "Neo4j connection test failed: {e}"
+                ))
+            })?;
         let rtt_ms = start.elapsed().as_millis() as u64;
         let ver = if let Ok(Some(row)) = stream.next().await {
             let name = row.get::<String>("name").unwrap_or_else(|_| "Neo4j".into());
@@ -330,7 +348,12 @@ impl DatabaseAdapter for Neo4jAdapter {
         let mut stream = graph
             .execute(neo4rs::query("CALL db.labels() YIELD label RETURN label"))
             .await
-            .map_err(|e| AdapterError::Query(format!("读取节点标签失败: {e}")))?;
+            .map_err(|e| {
+                AdapterError::Query(tf!(
+                    "读取节点标签失败: {e}",
+                    "Failed to list node labels: {e}"
+                ))
+            })?;
         let mut items = Vec::new();
         while let Some(row) = stream
             .next()
@@ -358,7 +381,11 @@ impl DatabaseAdapter for Neo4jAdapter {
         let where_map = parse_where_json(query.where_clause.as_deref())?;
         if query.sort_col.as_deref() == Some("document") {
             return Err(AdapterError::Query(
-                "请在 JSON 查询中指定具体排序字段".into(),
+                tr(
+                    "请在 JSON 查询中指定具体排序字段",
+                    "Please specify a concrete sort field in the JSON query",
+                )
+                .into(),
             ));
         }
         let docs = self
@@ -383,7 +410,13 @@ impl DatabaseAdapter for Neo4jAdapter {
         let start = Instant::now();
         let trimmed = strip_sql_leading_comments(sql).trim();
         if trimmed.is_empty() {
-            return Err(AdapterError::Query("请输入 Cypher 或 JSON 查询".into()));
+            return Err(AdapterError::Query(
+                tr(
+                    "请输入 Cypher 或 JSON 查询",
+                    "Please enter a Cypher or JSON query",
+                )
+                .into(),
+            ));
         }
         if trimmed.starts_with('{') {
             let spec = parse_doc_query_spec(sql)?;
@@ -411,18 +444,27 @@ impl DatabaseAdapter for Neo4jAdapter {
         let mut stream = graph
             .execute(neo4rs::query(trimmed))
             .await
-            .map_err(|e| AdapterError::Query(format!("Cypher 执行失败: {e}")))?;
+            .map_err(|e| {
+                AdapterError::Query(tf!(
+                    "Cypher 执行失败: {e}",
+                    "Cypher execution failed: {e}"
+                ))
+            })?;
 
         let mut columns: Vec<String> = Vec::new();
         let mut rows: Vec<Vec<Option<String>>> = Vec::new();
-        while let Some(row) = stream
-            .next()
-            .await
-            .map_err(|e| AdapterError::Query(format!("读取 Cypher 结果失败: {e}")))?
-        {
-            let map = row
-                .to_strict::<neo4rs::BoltMap>()
-                .map_err(|e| AdapterError::Query(format!("解析 Cypher 行失败: {e}")))?;
+        while let Some(row) = stream.next().await.map_err(|e| {
+            AdapterError::Query(tf!(
+                "读取 Cypher 结果失败: {e}",
+                "Failed to read Cypher result: {e}"
+            ))
+        })? {
+            let map = row.to_strict::<neo4rs::BoltMap>().map_err(|e| {
+                AdapterError::Query(tf!(
+                    "解析 Cypher 行失败: {e}",
+                    "Failed to parse Cypher row: {e}"
+                ))
+            })?;
             if columns.is_empty() {
                 columns = map.value.keys().map(|k| k.value.clone()).collect();
             } else {
@@ -452,7 +494,11 @@ impl DatabaseAdapter for Neo4jAdapter {
             }
         }
         let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
-        let message = format!("Cypher 执行成功，返回 {} 行 ({elapsed_ms:.1} ms)", rows.len());
+        let message = tf!(
+            "Cypher 执行成功，返回 {} 行 ({elapsed_ms:.1} ms)",
+            "Cypher executed, returned {} rows ({elapsed_ms:.1} ms)",
+            rows.len()
+        );
         Ok(QueryResult {
             columns,
             column_types: Vec::new(),
@@ -464,19 +510,39 @@ impl DatabaseAdapter for Neo4jAdapter {
     }
 
     async fn explain_sql(&self, _: &str) -> AdapterResult<ExplainPlan> {
-        Err(AdapterError::Query("Neo4j 不支持 SQL EXPLAIN".into()))
+        Err(AdapterError::Query(
+            tr(
+                "Neo4j 不支持 SQL EXPLAIN",
+                "Neo4j does not support SQL EXPLAIN",
+            )
+            .into(),
+        ))
     }
 
     async fn commit_staged_changes(&self, _: &[StagedChange]) -> AdapterResult<u64> {
-        Err(AdapterError::Query("此驱动的网格为只读".into()))
+        Err(AdapterError::Query(
+            tr("此驱动的网格为只读", "Data grid is read-only for this driver").into(),
+        ))
     }
 
     async fn get_server_metrics(&self) -> AdapterResult<ServerMetrics> {
-        Err(AdapterError::Query("此驱动未提供会话监控".into()))
+        Err(AdapterError::Query(
+            tr(
+                "此驱动未提供会话监控",
+                "Session monitoring is not available for this driver",
+            )
+            .into(),
+        ))
     }
 
     async fn cancel_session(&self, _: i32, _: bool) -> AdapterResult<bool> {
-        Err(AdapterError::Query("此驱动未提供会话管理".into()))
+        Err(AdapterError::Query(
+            tr(
+                "此驱动未提供会话管理",
+                "Session management is not available for this driver",
+            )
+            .into(),
+        ))
     }
 }
 

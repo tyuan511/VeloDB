@@ -1,4 +1,6 @@
 use crate::adapter::{SchemaObject, SchemaObjectType};
+use crate::i18n::{schema_group_label, tr};
+use crate::tf;
 use crate::ui::app::{ConnectionLoadKind, VeloDbApp};
 use crate::ui::icons::hgi;
 use crate::ui::state::{TabKind, TableDangerAction, TableSubview};
@@ -301,6 +303,11 @@ impl VeloDbApp {
             && !(self.data.sidebar_favorites_only && group.is_favorites)
             && self.data.collapsed_groups.contains(&gname);
         let chevron = if is_collapsed { "arrow-right" } else { "arrow-down" };
+        let display_group_name = if group.is_favorites {
+            tr("收藏", "Favorites").to_string()
+        } else {
+            schema_group_label(&group.name).into_owned()
+        };
         div()
             .id(gpui::SharedString::from(format!("sb-grp-{gname}")))
             .w_full()
@@ -336,7 +343,7 @@ impl VeloDbApp {
                     .when(group.is_favorites, |d| {
                         d.child(hgi("star-filled", 11.0, t.amber))
                     })
-                    .child(group.name.clone()),
+                    .child(display_group_name),
             )
             .child(group.count.to_string())
             .into_any_element()
@@ -414,7 +421,7 @@ impl VeloDbApp {
                 if can_open {
                     this.open_table_tab(&schema, &name, None, window, cx);
                 } else {
-                    this.show_toast(format!("对象: {schema}.{name}"), cx);
+                    this.show_toast(tf!("对象: {schema}.{name}", "Object: {schema}.{name}"), cx);
                 }
             }))
             .on_mouse_down(
@@ -468,9 +475,9 @@ impl VeloDbApp {
                     .tooltip(move |window, cx| {
                         build_sidebar_tooltip(
                             if is_fav {
-                                "取消收藏".to_string()
+                                tr("取消收藏", "Remove from Favorites").to_string()
                             } else {
-                                "收藏".to_string()
+                                tr("收藏", "Add to Favorites").to_string()
                             },
                             star_tip_theme,
                             window,
@@ -534,9 +541,9 @@ impl VeloDbApp {
             let empty_msg = if self.data.sidebar_favorites_only
                 && self.data.sidebar_filter.trim().is_empty()
             {
-                "当前暂无收藏的表或对象"
+                tr("当前暂无收藏的表或对象", "No favorited tables or objects yet")
             } else {
-                "没有匹配的数据库对象"
+                tr("没有匹配的数据库对象", "No matching database objects")
             };
             return div()
                 .p(px(16.0))
@@ -602,7 +609,7 @@ impl VeloDbApp {
                     false,
                     Some(load.bar.clone()),
                     Some(load.spinner.clone()),
-                    Some(format!("正在切换至 {target_db}…")),
+                    Some(tf!("正在切换至 {target_db}…", "Switching to {target_db}…")),
                 ),
                 ConnectionLoadKind::SwitchSchema { target_schema } => (
                     None,
@@ -610,7 +617,7 @@ impl VeloDbApp {
                     false,
                     Some(load.bar.clone()),
                     Some(load.spinner.clone()),
-                    Some(format!("正在切换至 {target_schema}…")),
+                    Some(tf!("正在切换至 {target_schema}…", "Switching to {target_schema}…")),
                 ),
                 ConnectionLoadKind::RefreshMetadata => (
                     None,
@@ -661,14 +668,14 @@ impl VeloDbApp {
                                 } else if has_selected_db {
                                     format!("db: {}", self.data.current_db)
                                 } else {
-                                    "请选择数据库".to_string()
+                                    tr("请选择数据库", "Select database").to_string()
                                 };
                                 let db_tip = if let Some(target_db) = switching_db.as_ref() {
-                                    format!("正在切换至 {target_db}…")
+                                    tf!("正在切换至 {target_db}…", "Switching to {target_db}…")
                                 } else if has_selected_db {
                                     self.data.current_db.clone()
                                 } else {
-                                    "请选择数据库".to_string()
+                                    tr("请选择数据库", "Select database").to_string()
                                 };
                                 let db_spinner =
                                     is_switching_db.then(|| sidebar_spinner.clone()).flatten();
@@ -769,7 +776,7 @@ impl VeloDbApp {
                                             .flex_shrink_0()
                                             .text_size(t.fs_xs())
                                             .text_color(t.accent)
-                                            .child("切换中")
+                                            .child(tr("切换中", "Switching"))
                                             .into_any_element()
                                     } else {
                                         div()
@@ -824,11 +831,11 @@ impl VeloDbApp {
                                             .tooltip(move |window, cx| {
                                                 build_sidebar_tooltip(
                                                     if is_rd {
-                                                        "新增 Redis 键".to_string()
+                                                        tr("新增 Redis 键", "New Redis Key").to_string()
                                                     } else if is_mongo {
-                                                        "新建 MongoDB 集合".to_string()
+                                                        tr("新建 MongoDB 集合", "New MongoDB Collection").to_string()
                                                     } else {
-                                                        "新建数据表".to_string()
+                                                        tr("新建数据表", "New Table").to_string()
                                                     },
                                                     ct_tip_theme,
                                                     window,
@@ -868,8 +875,11 @@ impl VeloDbApp {
                                                 .tooltip_show_delay(SIDEBAR_TOOLTIP_DELAY)
                                                 .tooltip(move |window, cx| {
                                                     build_sidebar_tooltip(
-                                                        "从文件导入为新表 (CSV/JSON/XLSX)"
-                                                            .to_string(),
+                                                        tr(
+                                                            "从文件导入为新表 (CSV/JSON/XLSX)",
+                                                            "Import File as New Table (CSV/JSON/XLSX)",
+                                                        )
+                                                        .to_string(),
                                                         imp_tip_theme,
                                                         window,
                                                         cx,
@@ -942,7 +952,7 @@ impl VeloDbApp {
                             format!("schema: {}", self.data.current_schema)
                         };
                         let sch_tip = if let Some(target_schema) = switching_schema.as_ref() {
-                            format!("正在切换至 {target_schema}…")
+                            tf!("正在切换至 {target_schema}…", "Switching to {target_schema}…")
                         } else {
                             self.data.current_schema.clone()
                         };
@@ -1035,7 +1045,7 @@ impl VeloDbApp {
                                         .flex_shrink_0()
                                         .text_size(t.fs_xs())
                                         .text_color(t.accent)
-                                        .child("切换中")
+                                        .child(tr("切换中", "Switching"))
                                         .into_any_element()
                                 } else {
                                     div()
@@ -1133,9 +1143,9 @@ impl VeloDbApp {
                                     .tooltip(move |window, cx| {
                                         build_sidebar_tooltip(
                                             if fav_only {
-                                                "显示全部对象".to_string()
+                                                tr("显示全部对象", "Show All Objects").to_string()
                                             } else {
-                                                "仅显示收藏".to_string()
+                                                tr("仅显示收藏", "Favorites Only").to_string()
                                             },
                                             fav_tip_theme,
                                             window,
@@ -1213,14 +1223,14 @@ impl VeloDbApp {
                                                 .text_size(t.fs_md())
                                                 .font_weight(gpui::FontWeight::MEDIUM)
                                                 .text_color(t.text_2)
-                                                .child("尚未选择数据库"),
+                                                .child(tr("尚未选择数据库", "No Database Selected")),
                                         )
                                         .child(
                                             div()
                                                 .text_size(t.fs_sm())
                                                 .text_color(t.text_3)
                                                 .text_center()
-                                                .child("请先选择一个数据库以浏览数据表与对象"),
+                                                .child(tr("请先选择一个数据库以浏览数据表与对象", "Select a database first to browse tables and objects")),
                                         )
                                         .when(!self.data.databases.is_empty(), |d| {
                                             d.child(
@@ -1256,7 +1266,7 @@ impl VeloDbApp {
                                                             .focus(window, cx);
                                                         cx.notify();
                                                     }))
-                                                    .child("选择数据库"),
+                                                    .child(tr("选择数据库", "Select Database")),
                                             )
                                         }),
                                 )
@@ -1272,7 +1282,7 @@ impl VeloDbApp {
                                             .text_center()
                                             .text_size(t.fs_sm())
                                             .text_color(t.text_3)
-                                            .child("当前数据库暂无对象"),
+                                            .child(tr("当前数据库暂无对象", "No objects in this database")),
                                     )
                                 },
                             ),
@@ -1395,7 +1405,7 @@ impl VeloDbApp {
                                                 .text_center()
                                                 .text_size(t.fs_sm())
                                                 .text_color(t.text_3)
-                                                .child("暂无可选数据库"),
+                                                .child(tr("暂无可选数据库", "No databases available")),
                                         )
                                     })
                                     .when(total_dbs > 0 && filtered_dbs.is_empty(), |d| {
@@ -1406,7 +1416,7 @@ impl VeloDbApp {
                                                 .text_center()
                                                 .text_size(t.fs_sm())
                                                 .text_color(t.text_3)
-                                                .child("没有匹配的数据库"),
+                                                .child(tr("没有匹配的数据库", "No matching databases")),
                                         )
                                     })
                                     .children(filtered_dbs.into_iter().enumerate().map(
@@ -1498,7 +1508,7 @@ impl VeloDbApp {
                                                         div()
                                                             .text_size(t.fs_xs())
                                                             .flex_shrink_0()
-                                                            .child("当前"),
+                                                            .child(tr("当前", "Current")),
                                                     )
                                                 })
                                         },
@@ -1538,7 +1548,7 @@ impl VeloDbApp {
                                                         }),
                                                     )
                                                     .child(hgi("plus", 12.0, t.accent))
-                                                    .child("新建数据库…"),
+                                                    .child(tr("新建数据库…", "New Database…")),
                                             )
                                         })
                                         .child(
@@ -1566,7 +1576,7 @@ impl VeloDbApp {
                                                     }),
                                                 )
                                                 .child(hgi("download", 12.0, t.text_2))
-                                                .child("备份导出 (.sql)…"),
+                                                .child(tr("备份导出 (.sql)…", "Export Dump (.sql)…")),
                                         )
                                         .child(
                                             div()
@@ -1593,7 +1603,7 @@ impl VeloDbApp {
                                                     }),
                                                 )
                                                 .child(hgi("upload", 12.0, t.text_2))
-                                                .child("导入 SQL 脚本…"),
+                                                .child(tr("导入 SQL 脚本…", "Import SQL Script…")),
                                         ),
                                 )
                             }),
@@ -1671,7 +1681,7 @@ impl VeloDbApp {
                                                 .text_center()
                                                 .text_size(t.fs_sm())
                                                 .text_color(t.text_3)
-                                                .child("没有匹配的 Schema"),
+                                                .child(tr("没有匹配的 Schema", "No matching schemas")),
                                         )
                                     })
                                     .children(filtered_schemas.into_iter().enumerate().map(
@@ -1742,7 +1752,7 @@ impl VeloDbApp {
                                                         div()
                                                             .text_size(t.fs_xs())
                                                             .flex_shrink_0()
-                                                            .child("当前"),
+                                                            .child(tr("当前", "Current")),
                                                     )
                                                 })
                                         },
@@ -1802,7 +1812,12 @@ impl VeloDbApp {
                 let ctx_tab_id = tab.id.clone();
                 let close_id = tab.id.clone();
                 let drag_over_tab_id = tab.id.clone();
-                let tip_title = tab.title.clone();
+                let display_title = match tab.kind {
+                    TabKind::Monitor => tr("服务监控", "Server Monitor").to_string(),
+                    TabKind::ErDiagram => tr("ER 关系图", "ER Diagram").to_string(),
+                    _ => tab.title.clone(),
+                };
+                let tip_title = display_title.clone();
                 let tip_theme = *t;
                 let ico = match tab.kind {
                     TabKind::Table => "table",
@@ -1814,7 +1829,7 @@ impl VeloDbApp {
                 let drag_payload = DraggedTab {
                     tab_id: tab.id.clone(),
                     from_idx: idx,
-                    title: tab.title.clone(),
+                    title: display_title.clone(),
                     icon: ico,
                     theme: *t,
                 };
@@ -1928,7 +1943,7 @@ impl VeloDbApp {
                         div()
                             .min_w_0()
                             .truncate()
-                            .child(tab.title.clone()),
+                            .child(display_title),
                     )
                     .child(
                         div()
@@ -1952,6 +1967,7 @@ impl VeloDbApp {
             .collect();
 
         let empty_accent = t.accent;
+        let new_sql_tip_theme = *t;
         div()
             .h(px(38.0))
             .w_full()
@@ -1996,6 +2012,36 @@ impl VeloDbApp {
                                 })),
                         )
                     }),
+            )
+            .child(
+                div()
+                    .id("new-sql-tab-btn")
+                    .h(t.control_h())
+                    .flex_shrink_0()
+                    .px(px(8.0))
+                    .rounded(px(6.0))
+                    .flex()
+                    .items_center()
+                    .gap(px(4.0))
+                    .text_size(t.fs_sm())
+                    .font_weight(gpui::FontWeight::MEDIUM)
+                    .text_color(t.text_2)
+                    .cursor_pointer()
+                    .hover(|s| s.bg(t.surface_2).text_color(t.text_1))
+                    .tooltip_show_delay(SIDEBAR_TOOLTIP_DELAY)
+                    .tooltip(move |window, cx| {
+                        build_sidebar_tooltip(
+                            tr("新建 SQL 查询 (⌘T)", "New SQL Query (⌘T)").to_string(),
+                            new_sql_tip_theme,
+                            window,
+                            cx,
+                        )
+                    })
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.add_sql_tab(window, cx);
+                    }))
+                    .child(hgi("plus", 13.0, t.text_2))
+                    .child(tr("新建 SQL", "New SQL")),
             )
             .into_any_element()
     }
@@ -2120,7 +2166,7 @@ impl VeloDbApp {
                     "sb-ctx-open-data",
                     "table",
                     t.text_2,
-                    "打开表数据",
+                    tr("打开表数据", "Open Table Data"),
                     false,
                     false,
                     Box::new(cx.listener(move |this, _, window, cx| {
@@ -2139,7 +2185,7 @@ impl VeloDbApp {
                     "sb-ctx-open-new-tab",
                     "plus",
                     t.text_2,
-                    "在新标签页打开",
+                    tr("在新标签页打开", "Open in New Tab"),
                     false,
                     false,
                     Box::new(cx.listener(move |this, _, window, cx| {
@@ -2151,7 +2197,7 @@ impl VeloDbApp {
                     "sb-ctx-open-struct",
                     "columns",
                     t.text_2,
-                    "查看表结构",
+                    tr("查看表结构", "View Structure"),
                     false,
                     false,
                     Box::new(cx.listener(move |this, _, window, cx| {
@@ -2173,7 +2219,7 @@ impl VeloDbApp {
                         "sb-ctx-open-ddl",
                         "file-code",
                         t.text_2,
-                        "查看建表语句 (DDL)",
+                        tr("查看建表语句 (DDL)", "View DDL"),
                         false,
                         false,
                         Box::new(cx.listener(move |this, _, window, cx| {
@@ -2185,7 +2231,7 @@ impl VeloDbApp {
                         "sb-ctx-schema-diff",
                         "columns",
                         t.accent,
-                        "对比表结构 (Schema Diff)…",
+                        tr("对比表结构 (Schema Diff)…", "Schema Diff…"),
                         false,
                         false,
                         Box::new(cx.listener(move |this, _, window, cx| {
@@ -2203,7 +2249,11 @@ impl VeloDbApp {
                 "sb-ctx-toggle-fav",
                 if is_fav { "star-filled" } else { "star" },
                 if is_fav { t.amber } else { t.text_2 },
-                if is_fav { "取消收藏" } else { "收藏" },
+                if is_fav {
+                    tr("取消收藏", "Remove from Favorites")
+                } else {
+                    tr("收藏", "Add to Favorites")
+                },
                 false,
                 false,
                 Box::new(cx.listener(move |this, _, _, cx| {
@@ -2217,7 +2267,11 @@ impl VeloDbApp {
                         "sb-ctx-select-sql",
                         "play",
                         t.text_2,
-                        if self.active_driver().uses_json() { "新建 JSON 查询" } else { "新建 SELECT 查询" },
+                        if self.active_driver().uses_json() {
+                            tr("新建 JSON 查询", "New JSON Query")
+                        } else {
+                            tr("新建 SELECT 查询", "New SELECT Query")
+                        },
                         false,
                         false,
                         Box::new(cx.listener(move |this, _, window, cx| {
@@ -2229,7 +2283,7 @@ impl VeloDbApp {
                         "sb-ctx-count-sql",
                         "activity",
                         t.text_2,
-                        "统计总行数 (COUNT)",
+                        tr("统计总行数 (COUNT)", "Count Rows (COUNT)"),
                         false,
                         false,
                         Box::new(cx.listener(move |this, _, window, cx| {
@@ -2242,7 +2296,7 @@ impl VeloDbApp {
                             "sb-ctx-insert-tpl",
                             "code",
                             t.text_2,
-                            "生成 INSERT 模板",
+                            tr("生成 INSERT 模板", "Generate INSERT Template"),
                             false,
                             false,
                             Box::new(cx.listener(move |this, _, window, cx| {
@@ -2260,7 +2314,7 @@ impl VeloDbApp {
                             "sb-ctx-update-tpl",
                             "code",
                             t.text_2,
-                            "生成 UPDATE 模板",
+                            tr("生成 UPDATE 模板", "Generate UPDATE Template"),
                             false,
                             false,
                             Box::new(cx.listener(move |this, _, window, cx| {
@@ -2278,7 +2332,7 @@ impl VeloDbApp {
                             "sb-ctx-clone-sql",
                             "copy",
                             t.text_2,
-                            "生成克隆表 SQL…",
+                            tr("生成克隆表 SQL…", "Generate Clone Table SQL…"),
                             false,
                             false,
                             Box::new(cx.listener(move |this, _, window, cx| {
@@ -2293,26 +2347,26 @@ impl VeloDbApp {
                 "sb-ctx-copy-name",
                 "copy",
                 t.text_2,
-                "复制名称",
+                tr("复制名称", "Copy Name"),
                 false,
                 false,
                 Box::new(cx.listener(move |this, _, _, cx| {
                     this.data.sidebar_ctx_menu.open = false;
                     cx.write_to_clipboard(gpui::ClipboardItem::new_string(n_copy.clone()));
-                    this.show_toast(format!("已复制: {n_copy}"), cx);
+                    this.show_toast(tf!("已复制: {n_copy}", "Copied: {n_copy}"), cx);
                 })),
             ))
             .child(menu_item(
                 "sb-ctx-copy-full",
                 "copy",
                 t.text_2,
-                "复制完整名 (schema.table)",
+                tr("复制完整名 (schema.table)", "Copy Full Name (schema.table)"),
                 false,
                 false,
                 Box::new(cx.listener(move |this, _, _, cx| {
                     this.data.sidebar_ctx_menu.open = false;
                     cx.write_to_clipboard(gpui::ClipboardItem::new_string(full_name.clone()));
-                    this.show_toast(format!("已复制: {full_name}"), cx);
+                    this.show_toast(tf!("已复制: {full_name}", "Copied: {full_name}"), cx);
                 })),
             ))
             .when(can_open, |d| {
@@ -2320,7 +2374,7 @@ impl VeloDbApp {
                     "sb-ctx-copy-ddl",
                     "code",
                     t.text_2,
-                    "复制 DDL",
+                    tr("复制 DDL", "Copy DDL"),
                     false,
                     false,
                     Box::new(cx.listener(move |this, _, _, cx| {
@@ -2332,7 +2386,7 @@ impl VeloDbApp {
                     "sb-ctx-export",
                     "download",
                     t.text_2,
-                    "导出表数据...",
+                    tr("导出表数据...", "Export Table Data…"),
                     false,
                     false,
                     Box::new(cx.listener(move |this, _, window, cx| {
@@ -2345,7 +2399,7 @@ impl VeloDbApp {
                         "sb-ctx-import",
                         "upload",
                         t.text_2,
-                        "导入数据到此表...",
+                        tr("导入数据到此表...", "Import Data into Table…"),
                         false,
                         read_only,
                         Box::new(cx.listener(move |this, _, window, cx| {
@@ -2357,7 +2411,7 @@ impl VeloDbApp {
                         "sb-ctx-dump-table",
                         "database",
                         t.text_2,
-                        "备份此表 (.sql)...",
+                        tr("备份此表 (.sql)...", "Dump Table (.sql)…"),
                         false,
                         false,
                         Box::new(cx.listener(move |this, _, window, cx| {
@@ -2376,7 +2430,7 @@ impl VeloDbApp {
                             "sb-ctx-mongo-drop-coll",
                             "trash",
                             t.red,
-                            "删除集合 (drop)",
+                            tr("删除集合 (drop)", "Drop Collection"),
                             true,
                             read_only,
                             Box::new(cx.listener(move |this, _, _, cx| {
@@ -2396,7 +2450,7 @@ impl VeloDbApp {
                         "sb-ctx-rename",
                         "edit",
                         t.text_2,
-                        "重命名表...",
+                        tr("重命名表...", "Rename Table…"),
                         false,
                         read_only,
                         Box::new(cx.listener(move |this, _, window, cx| {
@@ -2408,7 +2462,7 @@ impl VeloDbApp {
                         "sb-ctx-truncate",
                         "alert",
                         t.red,
-                        "清空表数据...",
+                        tr("清空表数据...", "Truncate Table…"),
                         true,
                         read_only,
                         Box::new(cx.listener(move |this, _, _, cx| {
@@ -2425,7 +2479,7 @@ impl VeloDbApp {
                         "sb-ctx-drop",
                         "trash",
                         t.red,
-                        "删除表 (DROP TABLE)...",
+                        tr("删除表 (DROP TABLE)...", "Drop Table (DROP TABLE)…"),
                         true,
                         read_only,
                         Box::new(cx.listener(move |this, _, _, cx| {
@@ -2444,7 +2498,7 @@ impl VeloDbApp {
                 "sb-ctx-refresh",
                 "refresh",
                 t.text_2,
-                "刷新对象列表",
+                tr("刷新对象列表", "Refresh Objects"),
                 false,
                 false,
                 Box::new(cx.listener(|this, _, _, cx| {
@@ -2520,7 +2574,7 @@ impl VeloDbApp {
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .child(menu_item(
                 "tab-ctx-close",
-                "关闭标签页 (⌘W)",
+                tr("关闭标签页 (⌘W)", "Close Tab (⌘W)"),
                 false,
                 Box::new(cx.listener(move |this, _, window, cx| {
                     this.data.tab_ctx_menu.open = false;
@@ -2529,7 +2583,7 @@ impl VeloDbApp {
             ))
             .child(menu_item(
                 "tab-ctx-close-others",
-                "关闭其他标签页",
+                tr("关闭其他标签页", "Close Other Tabs"),
                 false,
                 Box::new(cx.listener(move |this, _, window, cx| {
                     this.data.tab_ctx_menu.open = false;
@@ -2538,7 +2592,7 @@ impl VeloDbApp {
             ))
             .child(menu_item(
                 "tab-ctx-close-right",
-                "关闭右侧标签页",
+                tr("关闭右侧标签页", "Close Tabs to Right"),
                 false,
                 Box::new(cx.listener(move |this, _, window, cx| {
                     this.data.tab_ctx_menu.open = false;
@@ -2548,7 +2602,7 @@ impl VeloDbApp {
             .child(div().h(px(1.0)).bg(t.border).my(px(4.0)))
             .child(menu_item(
                 "tab-ctx-close-all",
-                "关闭全部标签页",
+                tr("关闭全部标签页", "Close All Tabs"),
                 true,
                 Box::new(cx.listener(move |this, _, window, cx| {
                     this.data.tab_ctx_menu.open = false;

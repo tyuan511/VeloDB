@@ -21,6 +21,24 @@ pub(crate) const CATEGORIES: &[&str] = &[
     "宽列",
 ];
 
+fn category_english_name(category: &'static str) -> &'static str {
+    match category {
+        "关系型" => "Relational",
+        "嵌入式" => "Embedded",
+        "分析与数仓" => "Analytics & OLAP",
+        "文档" => "Document",
+        "键值" => "Key-Value",
+        "搜索" => "Search",
+        "图数据库" => "Graph",
+        "宽列" => "Wide-Column",
+        other => other,
+    }
+}
+
+pub fn category_display_name(category: &'static str) -> &'static str {
+    crate::i18n::tr(category, category_english_name(category))
+}
+
 macro_rules! drivers {
     ($($id:ident => ($name:literal, $category:literal, $aliases:literal, $example:literal, $port:literal, $db:literal, $user:literal)),+ $(,)?) => {
         #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -42,7 +60,7 @@ macro_rules! drivers {
 drivers! {
     Postgres => ("PostgreSQL", "关系型", "pg postgres postgresql", "postgresql://user@localhost:5432/postgres", 5432, "postgres", "postgres"),
     Mysql => ("MySQL", "关系型", "mysql", "mysql://root@localhost:3306/shop", 3306, "", "root"),
-    Sqlite => ("SQLite", "嵌入式", "sqlite3 文件 本地", "sqlite:///path/to/app.db", 0, "main", ""),
+    Sqlite => ("SQLite", "嵌入式", "sqlite3 file local 文件 本地", "sqlite:///path/to/app.db", 0, "main", ""),
     Mariadb => ("MariaDB", "关系型", "maria mysql", "mariadb://root@localhost:3306/shop", 3306, "", "root"),
     Supabase => ("Supabase", "关系型", "postgres postgresql supabase", "supabase://postgres@db.project.supabase.co:5432/postgres?sslmode=require", 5432, "postgres", "postgres"),
     Cockroachdb => ("CockroachDB", "关系型", "cockroach crdb", "cockroachdb://user@localhost:26257/defaultdb?sslmode=require", 26257, "defaultdb", "root"),
@@ -161,7 +179,8 @@ impl DbDriver {
     }
     pub fn matches_search(self, search: &str) -> bool {
         let p = self.profile();
-        let text = format!("{} {} {}", p.name, p.category, p.aliases).to_lowercase();
+        let cat_en = category_english_name(p.category);
+        let text = format!("{} {} {} {}", p.name, p.category, cat_en, p.aliases).to_lowercase();
         search
             .split_whitespace()
             .all(|word| text.contains(&word.to_lowercase()))

@@ -176,6 +176,15 @@ impl VeloTheme {
     pub fn sql_row_h(&self) -> Pixels {
         px(30.0 + self.scale_extra() * 1.5)
     }
+
+    /// Solid emerald fill suitable for primary green action buttons with white text.
+    pub fn green_solid(&self) -> Hsla {
+        if self.is_dark {
+            rgb(0x059669).into()
+        } else {
+            self.green
+        }
+    }
 }
 
 pub fn parse_hex(hex: &str) -> Option<Hsla> {

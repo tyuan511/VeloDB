@@ -1,6 +1,6 @@
 [package]
 name = "velodb"
-version = "0.8.0"
+version = "0.9.0"
 edition = "2021"
 default-run = "velodb"
 description = "Native cross-platform database GUI & SQL client built with Rust and GPUI — 15 pure-Rust drivers & built-in MCP server"
@@ -19,6 +19,10 @@ path = "src/main.rs"
 [[bin]]
 name = "velodb-mcp"
 path = "src/bin/velodb_mcp.rs"
+
+[[bench]]
+name = "velodb_bench"
+harness = false
 
 [dependencies]
 gpui = { package = "gpui-fast", version = "0.1.19" }
@@ -50,6 +54,7 @@ url = "2"
 roxmltree = "0.21"
 plist = { version = "1.10", default-features = false }
 dirs = "5"
+sys-locale = "0.3"
 chrono = { version = "0.4", features = ["serde"] }
 uuid = { version = "1", features = ["v4", "serde"] }
 sqlformat = "0.3"
@@ -72,9 +77,21 @@ rust_xlsxwriter = "0.105"
 # Touch Bar observers when a window closes.
 accesskit_macos = { git = "https://github.com/sheprd-labs/accesskit", rev = "d7919c53f9a9667486ba61e946c44be57c3dabe7" }
 
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+opt-level = 1
+debug = false
+
 [profile.release]
 opt-level = "z"
 lto = "fat"
 codegen-units = 1
 strip = true
 panic = "abort"
+
+[profile.bench]
+opt-level = 3
+lto = false
+codegen-units = 16

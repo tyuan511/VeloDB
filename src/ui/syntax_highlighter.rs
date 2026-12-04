@@ -1,4 +1,4 @@
-use gpui::{Context, HighlightStyle, SharedString, Window};
+use gpui::{Context, HighlightStyle, SharedString, StyledText, Window};
 use gpui_base::input::{
     EditorState, FoldRange, HighlightStyleResolver, InputEdit, InputHighlighter,
     InputHighlighterFactory,
@@ -100,9 +100,6 @@ impl FastCodeHighlighter {
     }
 
     fn retokenize(&mut self, text: &Rope, compute_folds: bool) {
-        /// Skip full synchronous lexing above 2 MiB so huge pasted dumps/JSON
-        /// blobs never stall the UI thread on keystrokes.
-        const MAX_HIGHLIGHT_BYTES: usize = 2 * 1024 * 1024;
         self.tokens.clear();
         self.folds.clear();
         if text.len() > MAX_HIGHLIGHT_BYTES {
@@ -205,6 +202,9 @@ impl InputHighlighter for FastCodeHighlighter {
     }
 }
 
+/// Maximum input length for synchronous SQL highlighting.
+const MAX_HIGHLIGHT_BYTES: usize = 2 * 1024 * 1024;
+
 /// Shared factory installed on every `EditorState` in VeloDB.
 pub fn fast_highlighter_factory() -> InputHighlighterFactory {
     Rc::new(|lang: &str| {
@@ -222,6 +222,48 @@ pub fn fast_highlighter_factory() -> InputHighlighterFactory {
             None
         }
     })
+}
+
+/// Compute sorted, non-overlapping highlight runs for a SQL string.
+pub fn sql_highlight_runs(
+    sql: &str,
+    resolver: &dyn HighlightStyleResolver,
+) -> Vec<(Range<usize>, HighlightStyle)> {
+    if sql.is_empty() || sql.len() > MAX_HIGHLIGHT_BYTES {
+        return Vec::new();
+    }
+    let mut tokens = Vec::new();
+    tokenize_sql(sql.as_bytes(), &mut tokens, None);
+    let mut runs = Vec::with_capacity(tokens.len());
+    let mut last_end = 0usize;
+    for tok in tokens {
+        let start = tok.start as usize;
+        let end = tok.end as usize;
+        if start >= end
+            || end > sql.len()
+            || start < last_end
+            || !sql.is_char_boundary(start)
+            || !sql.is_char_boundary(end)
+        {
+            continue;
+        }
+        let Some(style) = resolver.style(tok.kind.style_name()) else {
+            continue;
+        };
+        runs.push((start..end, style));
+        last_end = end;
+    }
+    runs
+}
+
+/// Build a syntax-highlighted `StyledText` element for read-only SQL previews.
+pub fn highlight_sql_styled_text(
+    sql: impl Into<SharedString>,
+    resolver: &dyn HighlightStyleResolver,
+) -> StyledText {
+    let sql = sql.into();
+    let runs = sql_highlight_runs(sql.as_ref(), resolver);
+    StyledText::new(sql).with_highlights(runs)
 }
 
 #[inline]
@@ -1233,5 +1275,27 @@ mod tests {
             "expected inner CASE..END fold (2..4), got {:?}",
             h.folds
         );
+    }
+
+    #[test]
+    fn sql_highlight_runs_produces_valid_sorted_char_boundary_runs() {
+        let sql = "START TRANSACTION;\nUPDATE `velodb_demo`.`customers` SET `email` = '测试@example.com' WHERE `id` = '4';\nCOMMIT;";
+        let runs = sql_highlight_runs(sql, &TestResolver);
+        assert!(!runs.is_empty());
+        let mut prev_end = 0;
+        for (range, _) in &runs {
+            assert!(range.start >= prev_end, "runs must be sorted and non-overlapping");
+            assert!(range.start < range.end);
+            assert!(sql.is_char_boundary(range.start));
+            assert!(sql.is_char_boundary(range.end));
+            prev_end = range.end;
+        }
+        let highlighted_slices: Vec<&str> = runs.iter().map(|(r, _)| &sql[r.clone()]).collect();
+        assert!(highlighted_slices.contains(&"START"));
+        assert!(highlighted_slices.contains(&"TRANSACTION"));
+        assert!(highlighted_slices.contains(&"UPDATE"));
+        assert!(highlighted_slices.contains(&"`velodb_demo`"));
+        assert!(highlighted_slices.contains(&"'测试@example.com'"));
+        assert!(highlighted_slices.contains(&"COMMIT"));
     }
 }

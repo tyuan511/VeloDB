@@ -1,4 +1,6 @@
 use super::*;
+use crate::i18n::tr;
+use crate::tf;
 use serde_json::{Map, Value};
 use std::collections::BTreeMap;
 
@@ -62,10 +64,14 @@ pub(crate) struct DocQuerySpec {
 
 pub(crate) fn parse_doc_query_spec(text: &str) -> AdapterResult<DocQuerySpec> {
     let spec: Value = serde_json::from_str(text)
-        .map_err(|e| AdapterError::Query(format!("JSON 解析失败：{e}")))?;
+        .map_err(|e| AdapterError::Query(tf!("JSON 解析失败：{e}", "Failed to parse JSON: {e}")))?;
     let obj = spec.as_object().ok_or_else(|| {
         AdapterError::Query(
-            r#"需要 JSON 对象，例如 {"collection":"items","limit":100}"#.to_string(),
+            tr(
+                r#"需要 JSON 对象，例如 {"collection":"items","limit":100}"#,
+                r#"JSON object required, e.g. {"collection":"items","limit":100}"#,
+            )
+            .to_string(),
         )
     })?;
     const ALLOWED: &[&str] = &[
@@ -79,7 +85,11 @@ pub(crate) fn parse_doc_query_spec(text: &str) -> AdapterResult<DocQuerySpec> {
     for key in obj.keys() {
         if !ALLOWED.contains(&key.as_str()) {
             return Err(AdapterError::Query(
-                "查询可用字段为 collection、filter、limit、offset、sort、descending".to_string(),
+                tr(
+                    "查询可用字段为 collection、filter、limit、offset、sort、descending",
+                    "Allowed query fields: collection, filter, limit, offset, sort, descending",
+                )
+                .to_string(),
             ));
         }
     }
@@ -87,12 +97,18 @@ pub(crate) fn parse_doc_query_spec(text: &str) -> AdapterResult<DocQuerySpec> {
         .get("collection")
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
-        .ok_or_else(|| AdapterError::Query("缺少 collection 字段".to_string()))?
+        .ok_or_else(|| {
+            AdapterError::Query(tr("缺少 collection 字段", "Missing 'collection' field").to_string())
+        })?
         .to_string();
     let filter = match obj.get("filter") {
         None | Some(Value::Null) => Map::new(),
         Some(Value::Object(map)) => map.clone(),
-        Some(_) => return Err(AdapterError::Query("filter 字段需要 JSON 对象".to_string())),
+        Some(_) => {
+            return Err(AdapterError::Query(
+                tr("filter 字段需要 JSON 对象", "'filter' field must be a JSON object").to_string(),
+            ))
+        }
     };
     let limit = obj
         .get("limit")
@@ -107,7 +123,11 @@ pub(crate) fn parse_doc_query_spec(text: &str) -> AdapterResult<DocQuerySpec> {
         .map(ToOwned::to_owned);
     if sort_col.as_deref() == Some("document") {
         return Err(AdapterError::Query(
-            "请在 JSON 查询中指定具体排序字段".to_string(),
+            tr(
+                "请在 JSON 查询中指定具体排序字段",
+                "Please specify a concrete sort field in the JSON query",
+            )
+            .to_string(),
         ));
     }
     let sort_asc = !obj
@@ -128,11 +148,17 @@ pub(crate) fn parse_where_json(where_clause: Option<&str>) -> AdapterResult<Map<
     let Some(raw) = where_clause.map(str::trim).filter(|s| !s.is_empty()) else {
         return Ok(Map::new());
     };
-    let val: Value = serde_json::from_str(raw)
-        .map_err(|e| AdapterError::Query(format!("筛选条件需要 JSON 对象：{e}")))?;
-    val.as_object()
-        .cloned()
-        .ok_or_else(|| AdapterError::Query("筛选条件需要 JSON 对象".to_string()))
+    let val: Value = serde_json::from_str(raw).map_err(|e| {
+        AdapterError::Query(tf!(
+            "筛选条件需要 JSON 对象：{e}",
+            "Filter must be a JSON object: {e}"
+        ))
+    })?;
+    val.as_object().cloned().ok_or_else(|| {
+        AdapterError::Query(
+            tr("筛选条件需要 JSON 对象", "Filter must be a JSON object").to_string(),
+        )
+    })
 }
 
 pub(crate) fn build_doc_page(
@@ -172,7 +198,10 @@ pub(crate) fn build_doc_query_result(docs: Vec<String>, elapsed_ms: f64) -> Quer
         rows,
         affected_rows: count,
         elapsed_ms,
-        message: format!("✓ 返回 {count} 条记录 ({elapsed_ms:.1} ms)"),
+        message: tf!(
+            "✓ 返回 {count} 条记录 ({elapsed_ms:.1} ms)",
+            "✓ Returned {count} records ({elapsed_ms:.1} ms)"
+        ),
     }
 }
 
@@ -278,5 +307,9 @@ pub(crate) fn require_driver_uri(config: &ConnectionConfig) -> AdapterResult<&st
         .driver_uri
         .as_deref()
         .filter(|u| !u.trim().is_empty())
-        .ok_or_else(|| AdapterError::InvalidConfig("请输入连接 URI".into()))
+        .ok_or_else(|| {
+            AdapterError::InvalidConfig(
+                tr("请输入连接 URI", "Please enter a connection URI").into(),
+            )
+        })
 }

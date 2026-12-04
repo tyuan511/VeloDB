@@ -1,29 +1,19 @@
 use crate::adapter::{ConnectionConfig, DbDriver};
+use crate::i18n::{display_env_label, tr};
+use crate::tf;
 use crate::ui::app::VeloDbApp;
-use crate::ui::icons::{db_driver_icon, hgi};
+use crate::ui::icons::{app_icon, db_driver_icon, hgi};
 use crate::ui::sidebar::{build_sidebar_tooltip, matches_search_query, SIDEBAR_TOOLTIP_DELAY};
 use crate::ui::state::{ActiveModal, LauncherGroupFilter, LauncherViewMode, SettingsCategory};
 use crate::ui::theme::{parse_hex, with_alpha, VeloTheme};
 use gpui::{
-    div, img, prelude::*, px, Anchor, AnyElement, Context, Image, ImageFormat, InteractiveElement,
-    ParentElement, SharedString, Styled, Window,
+    div, img, prelude::*, px, Anchor, AnyElement, Context, InteractiveElement, ParentElement,
+    SharedString, Styled, Window,
 };
 use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::input::Input;
 use gpui_component::menu::{DropdownMenu, PopupMenuItem};
 use gpui_component::scroll::ScrollableElement;
-use std::sync::{Arc, OnceLock};
-
-fn app_icon() -> Arc<Image> {
-    static ICON: OnceLock<Arc<Image>> = OnceLock::new();
-    ICON.get_or_init(|| {
-        Arc::new(Image::from_bytes(
-            ImageFormat::Png,
-            include_bytes!("../../assets/app_icon_256.png").to_vec(),
-        ))
-    })
-    .clone()
-}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct LauncherSection {
@@ -50,6 +40,7 @@ pub(crate) fn matches_connection_query(conn: &ConnectionConfig, query: &str) -> 
         conn.host.as_str(),
         conn.database.as_str(),
         conn.label.as_str(),
+        display_env_label(&conn.label),
         driver_name,
         driver_category,
         group_name,
@@ -177,7 +168,7 @@ pub(crate) fn build_launcher_sections(
                 return vec![
                     LauncherSection {
                         key: "__pinned__".to_string(),
-                        title: "星标置顶".to_string(),
+                        title: tr("星标置顶", "Pinned").to_string(),
                         is_pinned: true,
                         is_ungrouped: false,
                         group_name: None,
@@ -185,7 +176,7 @@ pub(crate) fn build_launcher_sections(
                     },
                     LauncherSection {
                         key: "__others__".to_string(),
-                        title: "其他连接".to_string(),
+                        title: tr("其他连接", "Other Connections").to_string(),
                         is_pinned: false,
                         is_ungrouped: true,
                         group_name: None,
@@ -198,7 +189,7 @@ pub(crate) fn build_launcher_sections(
             if !pinned.is_empty() {
                 sections.push(LauncherSection {
                     key: "__pinned__".to_string(),
-                    title: "星标置顶".to_string(),
+                    title: tr("星标置顶", "Pinned").to_string(),
                     is_pinned: true,
                     is_ungrouped: false,
                     group_name: None,
@@ -234,7 +225,7 @@ pub(crate) fn build_launcher_sections(
                 sort_pinned_first(&mut ungrouped, connections);
                 sections.push(LauncherSection {
                     key: "__ungrouped__".to_string(),
-                    title: "未分组".to_string(),
+                    title: tr("未分组", "Ungrouped").to_string(),
                     is_pinned: false,
                     is_ungrouped: true,
                     group_name: None,
@@ -297,7 +288,7 @@ impl VeloDbApp {
                                     .text_size(t.fs_2xl())
                                     .font_weight(gpui::FontWeight::SEMIBOLD)
                                     .text_color(t.text_1)
-                                    .child("连接到数据库"),
+                                    .child(tr("连接到数据库", "Connect to a Database")),
                             )
                             .child(
                                 div()
@@ -306,7 +297,10 @@ impl VeloDbApp {
                                     .text_color(t.text_2)
                                     .text_center()
                                     .max_w(px(390.0))
-                                    .child("尚未添加任何数据库连接。新建连接、从其他客户端导入，或直接粘贴 URI 开始工作。"),
+                                    .child(tr(
+                                        "尚未添加任何数据库连接。新建连接、从其他客户端导入，或直接粘贴 URI 开始工作。",
+                                        "No database connections yet. Create a new connection, import from another client, or paste a URI to get started.",
+                                    )),
                             )
                             // Quick URI Box (onboarding convenience when zero connections)
                             .child(
@@ -356,7 +350,7 @@ impl VeloDbApp {
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 this.connect_quick_uri(cx);
                                             }))
-                                            .child("直连"),
+                                            .child(tr("直连", "Connect")),
                                     ),
                             )
                             // Primary CTA Row
@@ -386,7 +380,7 @@ impl VeloDbApp {
                                                 this.open_new_connection_modal(window, cx);
                                             }))
                                             .child(hgi("plus", 15.0, gpui::white()))
-                                            .child("新建数据库连接"),
+                                            .child(tr("新建数据库连接", "New Connection")),
                                     )
                                     .child(self.import_menu("launcher-import-conn-btn", t, cx)),
                             )
@@ -424,13 +418,16 @@ impl VeloDbApp {
                                                     .font_weight(gpui::FontWeight::SEMIBOLD)
                                                     .text_color(t.text_1)
                                                     .child(hgi("plug", 14.0, t.cyan))
-                                                    .child("本地 MCP 服务"),
+                                                    .child(tr("本地 MCP 服务", "Local MCP Server")),
                                             )
                                             .child(
                                                 div()
                                                     .text_size(t.fs_sm())
                                                     .text_color(t.text_3)
-                                                    .child("配置本地只读 MCP 供外部 Agent 调用"),
+                                                    .child(tr(
+                                                        "配置本地只读 MCP 供外部 Agent 调用",
+                                                        "Configure a local read-only MCP server for external AI agents",
+                                                    )),
                                             ),
                                     )
                                     .child(
@@ -460,13 +457,16 @@ impl VeloDbApp {
                                                     .font_weight(gpui::FontWeight::SEMIBOLD)
                                                     .text_color(t.text_1)
                                                     .child(hgi("settings", 14.0, t.text_2))
-                                                    .child("外观与偏好设置"),
+                                                    .child(tr("外观与偏好设置", "Appearance & Preferences")),
                                             )
                                             .child(
                                                 div()
                                                     .text_size(t.fs_sm())
                                                     .text_color(t.text_3)
-                                                    .child("自定义主题、字体、快捷键与云端同步"),
+                                                    .child(tr(
+                                                        "自定义主题、字体、快捷键与云端同步",
+                                                        "Customize themes, fonts, shortcuts, and cloud sync",
+                                                    )),
                                             ),
                                     ),
                             ),
@@ -797,7 +797,7 @@ impl VeloDbApp {
                                     .tooltip_show_delay(SIDEBAR_TOOLTIP_DELAY)
                                     .tooltip(move |window, cx| {
                                         build_sidebar_tooltip(
-                                            "重命名分组".to_string(),
+                                            tr("重命名分组", "Rename Group").to_string(),
                                             rename_tip_theme,
                                             window,
                                             cx,
@@ -828,7 +828,7 @@ impl VeloDbApp {
                                     .tooltip_show_delay(SIDEBAR_TOOLTIP_DELAY)
                                     .tooltip(move |window, cx| {
                                         build_sidebar_tooltip(
-                                            "删除分组（保留连接）".to_string(),
+                                            tr("删除分组（保留连接）", "Delete Group (Keep Connections)").to_string(),
                                             delete_tip_theme,
                                             window,
                                             cx,
@@ -917,7 +917,7 @@ impl VeloDbApp {
                         "launcher-nav-all",
                         "layers",
                         t.text_2,
-                        "全部连接",
+                        tr("全部连接", "All Connections"),
                         total_count,
                         *active_filter == LauncherGroupFilter::All,
                         LauncherGroupFilter::All,
@@ -926,7 +926,7 @@ impl VeloDbApp {
                         "launcher-nav-pinned",
                         if pinned_count > 0 { "star-filled" } else { "star" },
                         if pinned_count > 0 { t.amber } else { t.text_3 },
-                        "星标置顶",
+                        tr("星标置顶", "Pinned"),
                         pinned_count,
                         *active_filter == LauncherGroupFilter::Pinned,
                         LauncherGroupFilter::Pinned,
@@ -935,7 +935,7 @@ impl VeloDbApp {
                         "launcher-nav-recent-quick",
                         "clock",
                         if recent_quick_count > 0 { t.cyan } else { t.text_3 },
-                        "最近连接",
+                        tr("最近连接", "Recent"),
                         recent_quick_count,
                         *active_filter == LauncherGroupFilter::RecentQuick,
                         LauncherGroupFilter::RecentQuick,
@@ -944,7 +944,7 @@ impl VeloDbApp {
                         "launcher-nav-ungrouped",
                         "inbox",
                         t.text_3,
-                        "未分组",
+                        tr("未分组", "Ungrouped"),
                         ungrouped_count,
                         *active_filter == LauncherGroupFilter::Ungrouped,
                         LauncherGroupFilter::Ungrouped,
@@ -965,7 +965,7 @@ impl VeloDbApp {
                             .text_size(t.fs_xs())
                             .font_weight(gpui::FontWeight::SEMIBOLD)
                             .text_color(t.text_3)
-                            .child("连接分组"),
+                            .child(tr("连接分组", "Groups")),
                     )
                     .child(
                         div()
@@ -982,7 +982,7 @@ impl VeloDbApp {
                             .tooltip_show_delay(SIDEBAR_TOOLTIP_DELAY)
                             .tooltip(move |window, cx| {
                                 build_sidebar_tooltip(
-                                    "新建分组".to_string(),
+                                    tr("新建分组", "New Group").to_string(),
                                     new_group_tip_theme,
                                     window,
                                     cx,
@@ -1032,7 +1032,7 @@ impl VeloDbApp {
                                     this.open_new_group_modal(window, cx);
                                 }))
                                 .child(hgi("folder-plus", 13.0, t.text_3))
-                                .child("新建第一个分组"),
+                                .child(tr("新建第一个分组", "Create First Group")),
                         )
                     }),
             )
@@ -1053,25 +1053,44 @@ impl VeloDbApp {
     ) -> AnyElement {
         let (heading, heading_icon, heading_icon_color, current_group) =
             match &self.data.launcher_filter {
-                LauncherGroupFilter::All => ("全部连接".to_string(), "layers", t.accent, None),
-                LauncherGroupFilter::Pinned => {
-                    ("星标置顶".to_string(), "star-filled", t.amber, None)
-                }
-                LauncherGroupFilter::RecentQuick => {
-                    ("最近连接".to_string(), "clock", t.cyan, None)
-                }
-                LauncherGroupFilter::Ungrouped => ("未分组".to_string(), "inbox", t.text_2, None),
+                LauncherGroupFilter::All => (
+                    tr("全部连接", "All Connections").to_string(),
+                    "layers",
+                    t.accent,
+                    None,
+                ),
+                LauncherGroupFilter::Pinned => (
+                    tr("星标置顶", "Pinned").to_string(),
+                    "star-filled",
+                    t.amber,
+                    None,
+                ),
+                LauncherGroupFilter::RecentQuick => (
+                    tr("最近连接", "Recent").to_string(),
+                    "clock",
+                    t.cyan,
+                    None,
+                ),
+                LauncherGroupFilter::Ungrouped => (
+                    tr("未分组", "Ungrouped").to_string(),
+                    "inbox",
+                    t.text_2,
+                    None,
+                ),
                 LauncherGroupFilter::Group(g) => (g.clone(), "folder", t.accent, Some(g.clone())),
             };
 
         let is_filtering = !self.data.launcher_search.trim().is_empty()
             || self.data.launcher_driver_filter.is_some();
         let count_text = if is_filtering {
-            format!("筛选出 {matched_count} / {scope_total}")
+            tf!(
+                "筛选出 {matched_count} / {scope_total}",
+                "{matched_count} / {scope_total} shown"
+            )
         } else if self.data.launcher_filter == LauncherGroupFilter::RecentQuick {
-            format!("{scope_total} 条记录")
+            tf!("{scope_total} 条记录", "{scope_total} entries")
         } else {
-            format!("{scope_total} 个连接")
+            tf!("{scope_total} 个连接", "{scope_total} connections")
         };
 
         let grid_tip_theme = *t;
@@ -1146,7 +1165,7 @@ impl VeloDbApp {
                                                 .tooltip_show_delay(SIDEBAR_TOOLTIP_DELAY)
                                                 .tooltip(move |window, cx| {
                                                     build_sidebar_tooltip(
-                                                        "重命名当前分组".to_string(),
+                                                        tr("重命名当前分组", "Rename Current Group").to_string(),
                                                         rename_tip_theme,
                                                         window,
                                                         cx,
@@ -1180,7 +1199,7 @@ impl VeloDbApp {
                                                     .on_click(cx.listener(|this, _, _, cx| {
                                                         this.clear_recent_quick_connections(cx);
                                                     }))
-                                                    .child("清空记录"),
+                                                    .child(tr("清空记录", "Clear History")),
                                             )
                                         },
                                     ),
@@ -1212,7 +1231,7 @@ impl VeloDbApp {
                                                 this.open_quick_uri_modal(window, cx);
                                             }))
                                             .child(hgi("link-up", 13.0, t.text_2))
-                                            .child("快速直连"),
+                                            .child(tr("快速直连", "Quick Connect")),
                                     )
                                     .child(self.import_menu_sized(
                                         "launcher-import-conn-btn",
@@ -1239,7 +1258,7 @@ impl VeloDbApp {
                                                 this.open_new_connection_modal(window, cx);
                                             }))
                                             .child(hgi("plus", 13.0, gpui::white()))
-                                            .child("新建连接"),
+                                            .child(tr("新建连接", "New Connection")),
                                     ),
                             ),
                     )
@@ -1334,7 +1353,7 @@ impl VeloDbApp {
                                             .tooltip_show_delay(SIDEBAR_TOOLTIP_DELAY)
                                             .tooltip(move |window, cx| {
                                                 build_sidebar_tooltip(
-                                                    "卡片网格视图".to_string(),
+                                                    tr("卡片网格视图", "Grid View").to_string(),
                                                     grid_tip_theme,
                                                     window,
                                                     cx,
@@ -1377,7 +1396,7 @@ impl VeloDbApp {
                                             .tooltip_show_delay(SIDEBAR_TOOLTIP_DELAY)
                                             .tooltip(move |window, cx| {
                                                 build_sidebar_tooltip(
-                                                    "紧凑列表视图".to_string(),
+                                                    tr("紧凑列表视图", "List View").to_string(),
                                                     list_tip_theme,
                                                     window,
                                                     cx,
@@ -1440,7 +1459,7 @@ impl VeloDbApp {
                                             this.data.launcher_driver_filter = None;
                                             cx.notify();
                                         }))
-                                        .child("全部类型"),
+                                        .child(tr("全部类型", "All Drivers")),
                                 )
                                 .children(distinct_drivers.iter().copied().enumerate().map(
                                     |(di, drv)| {
@@ -1543,7 +1562,7 @@ impl VeloDbApp {
                     .text_size(t.fs_xs())
                     .font_weight(gpui::FontWeight::MEDIUM)
                     .text_color(t.text_3)
-                    .child("或选择常用数据库快速新建"),
+                    .child(tr("或选择常用数据库快速新建", "Or pick a popular database to get started")),
             )
             .child(
                 div()
@@ -1623,13 +1642,16 @@ impl VeloDbApp {
                         .text_size(t.fs_lg())
                         .font_weight(gpui::FontWeight::MEDIUM)
                         .text_color(t.text_1)
-                        .child("没有找到匹配的数据库连接"),
+                        .child(tr("没有找到匹配的数据库连接", "No Matching Connections")),
                 )
                 .child(
                     div()
                         .text_size(t.fs_sm())
                         .text_color(t.text_3)
-                        .child("尝试调整搜索关键字或切换其他数据库类型筛选条件。"),
+                        .child(tr(
+                            "尝试调整搜索关键字或切换其他数据库类型筛选条件。",
+                            "Try adjusting your search keywords or driver filter.",
+                        )),
                 )
                 .child(
                     div()
@@ -1649,7 +1671,7 @@ impl VeloDbApp {
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.clear_launcher_filters(window, cx);
                         }))
-                        .child("清除筛选条件"),
+                        .child(tr("清除筛选条件", "Clear Filters")),
                 )
                 .into_any_element();
         }
@@ -1684,7 +1706,7 @@ impl VeloDbApp {
                         .text_size(t.fs_xl())
                         .font_weight(gpui::FontWeight::SEMIBOLD)
                         .text_color(t.text_1)
-                        .child("还没有保存的数据库连接"),
+                        .child(tr("还没有保存的数据库连接", "No Saved Connections Yet")),
                 )
                 .child(
                     div()
@@ -1692,7 +1714,10 @@ impl VeloDbApp {
                         .text_center()
                         .text_size(t.fs_md())
                         .text_color(t.text_2)
-                        .child("新建一个数据库连接、从其他客户端一键导入，或直接粘贴 URI 快速建立会话。"),
+                        .child(tr(
+                            "新建一个数据库连接、从其他客户端一键导入，或直接粘贴 URI 快速建立会话。",
+                            "Create a new connection, import from another client, or paste a URI to start a session.",
+                        )),
                 )
                 .child(
                     div()
@@ -1719,7 +1744,7 @@ impl VeloDbApp {
                                     this.open_new_connection_modal(window, cx);
                                 }))
                                 .child(hgi("plus", 13.0, gpui::white()))
-                                .child("新建数据库连接"),
+                                .child(tr("新建数据库连接", "New Connection")),
                         )
                         .child(
                             div()
@@ -1742,7 +1767,7 @@ impl VeloDbApp {
                                     this.open_quick_uri_modal(window, cx);
                                 }))
                                 .child(hgi("link-up", 13.0, t.text_2))
-                                .child("URI 快速直连"),
+                                .child(tr("URI 快速直连", "Quick URI Connect")),
                         )
                         .child(self.import_menu_sized(
                             "launcher-empty-all-import",
@@ -1778,13 +1803,16 @@ impl VeloDbApp {
                         .text_size(t.fs_lg())
                         .font_weight(gpui::FontWeight::MEDIUM)
                         .text_color(t.text_1)
-                        .child("还没有星标置顶的连接"),
+                        .child(tr("还没有星标置顶的连接", "No Pinned Connections Yet")),
                 )
                 .child(
                     div()
                         .text_size(t.fs_sm())
                         .text_color(t.text_3)
-                        .child("点击任意连接上的星标图标，即可将常用数据库固定到这里。"),
+                        .child(tr(
+                            "点击任意连接上的星标图标，即可将常用数据库固定到这里。",
+                            "Click the star icon on any connection to pin it here.",
+                        )),
                 )
                 .into_any_element(),
             LauncherGroupFilter::RecentQuick => div()
@@ -1812,7 +1840,7 @@ impl VeloDbApp {
                         .text_size(t.fs_lg())
                         .font_weight(gpui::FontWeight::MEDIUM)
                         .text_color(t.text_1)
-                        .child("还没有最近连接记录"),
+                        .child(tr("还没有最近连接记录", "No Recent Connections")),
                 )
                 .child(
                     div()
@@ -1820,7 +1848,10 @@ impl VeloDbApp {
                         .text_center()
                         .text_size(t.fs_sm())
                         .text_color(t.text_3)
-                        .child("最近成功连接的数据库（包括已保存连接与 URI 快速直连）都会按时间展示在这里，方便一键重连或保存。"),
+                        .child(tr(
+                            "最近成功连接的数据库（包括已保存连接与 URI 快速直连）都会按时间展示在这里，方便一键重连或保存。",
+                            "Recently connected databases (both saved and quick URI sessions) appear here for quick reconnect or saving.",
+                        )),
                 )
                 .child(
                     div()
@@ -1844,7 +1875,7 @@ impl VeloDbApp {
                             this.open_quick_uri_modal(window, cx);
                         }))
                         .child(hgi("link-up", 13.0, t.text_2))
-                        .child("打开 URI 快速直连"),
+                        .child(tr("打开 URI 快速直连", "Open Quick URI Connect")),
                 )
                 .into_any_element(),
             LauncherGroupFilter::Ungrouped => div()
@@ -1874,16 +1905,22 @@ impl VeloDbApp {
                         .text_size(t.fs_lg())
                         .font_weight(gpui::FontWeight::MEDIUM)
                         .text_color(t.text_1)
-                        .child("没有未分组的连接"),
+                        .child(tr("没有未分组的连接", "No Ungrouped Connections")),
                 )
                 .child(
                     div()
                         .text_size(t.fs_sm())
                         .text_color(t.text_3)
                         .child(if no_saved_conns {
-                            "尚未添加任何数据库连接，可点击下方快速新建。"
+                            tr(
+                                "尚未添加任何数据库连接，可点击下方快速新建。",
+                                "No database connections yet. Pick one below to create your first.",
+                            )
                         } else {
-                            "你保存的所有数据库连接都已归类到对应分组中。"
+                            tr(
+                                "你保存的所有数据库连接都已归类到对应分组中。",
+                                "All your saved connections are organized into groups.",
+                            )
                         }),
                 )
                 .when(no_saved_conns, |d| {
@@ -1920,7 +1957,7 @@ impl VeloDbApp {
                             .text_size(t.fs_lg())
                             .font_weight(gpui::FontWeight::SEMIBOLD)
                             .text_color(t.text_1)
-                            .child(format!("分组「{grp}」中还没有连接")),
+                            .child(tf!("分组「{grp}」中还没有连接", "No connections in \"{grp}\" yet")),
                     )
                     .child(
                         div()
@@ -1928,7 +1965,10 @@ impl VeloDbApp {
                             .text_center()
                             .text_size(t.fs_sm())
                             .text_color(t.text_3)
-                            .child("可以在这里直接新建连接，或在「全部连接」的卡片菜单中将已有连接移入此分组。"),
+                            .child(tr(
+                                "可以在这里直接新建连接，或在「全部连接」的卡片菜单中将已有连接移入此分组。",
+                                "Create a new connection here, or move an existing one into this group from its menu in All Connections.",
+                            )),
                     )
                     .child(
                         div()
@@ -1954,7 +1994,7 @@ impl VeloDbApp {
                                 );
                             }))
                             .child(hgi("plus", 13.0, gpui::white()))
-                            .child("新建连接到此分组"),
+                            .child(tr("新建连接到此分组", "New Connection in Group")),
                     )
                     .child(self.render_quick_driver_strip(
                         "empty-grp-drv",
@@ -2127,7 +2167,7 @@ impl VeloDbApp {
                                         );
                                     }))
                                     .child(hgi("plus", 11.0, t.text_3))
-                                    .child("添加"),
+                                    .child(tr("添加", "Add")),
                             )
                         }),
                 )
@@ -2229,7 +2269,7 @@ impl VeloDbApp {
                                         .text_size(t.fs_sm())
                                         .font_weight(gpui::FontWeight::SEMIBOLD)
                                         .text_color(t.text_2)
-                                        .child("最近快速连接"),
+                                        .child(tr("最近快速连接", "Recent Quick Connections")),
                                 )
                                 .child(
                                     div()
@@ -2255,7 +2295,7 @@ impl VeloDbApp {
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.clear_recent_quick_connections(cx);
                                 }))
-                                .child("清空"),
+                                .child(tr("清空", "Clear")),
                         ),
                 )
             })
@@ -2319,12 +2359,12 @@ impl VeloDbApp {
                     let groups_sub = all_groups.clone();
 
                     menu.min_w(px(176.0))
-                        .item(PopupMenuItem::new("连接数据库").on_click(move |_, _, cx| {
+                        .item(PopupMenuItem::new(tr("连接数据库", "Connect")).on_click(move |_, _, cx| {
                             let _ = app_connect.update(cx, |app, cx| {
                                 app.connect_with_config(cfg_connect.clone(), cx);
                             });
                         }))
-                        .item(PopupMenuItem::new("在新窗口连接").on_click({
+                        .item(PopupMenuItem::new(tr("在新窗口连接", "Connect in New Window")).on_click({
                             let app_nw = app.clone();
                             let cfg_nw = cfg.clone();
                             move |_, _, cx| {
@@ -2335,9 +2375,9 @@ impl VeloDbApp {
                         }))
                         .item(
                             PopupMenuItem::new(if is_pinned {
-                                "取消星标置顶"
+                                tr("取消星标置顶", "Unpin")
                             } else {
-                                "星标置顶"
+                                tr("星标置顶", "Pin")
                             })
                             .on_click(move |_, _, cx| {
                                 let _ = app_pin.update(cx, |app, cx| {
@@ -2345,11 +2385,11 @@ impl VeloDbApp {
                                 });
                             }),
                         )
-                        .submenu("移动到分组", window, cx, move |mut sub, _, _| {
+                        .submenu(tr("移动到分组", "Move to Group"), window, cx, move |mut sub, _, _| {
                             let app_none = app_move.clone();
                             let id_none = id_move.clone();
                             sub = sub.min_w(px(164.0)).item(
-                                PopupMenuItem::new("未分组")
+                                PopupMenuItem::new(tr("未分组", "Ungrouped"))
                                     .checked(current_group.is_none())
                                     .on_click(move |_, _, cx| {
                                         let _ = app_none.update(cx, |app, cx| {
@@ -2381,7 +2421,7 @@ impl VeloDbApp {
                             }
                             let app_new_g = app_move.clone();
                             sub.separator().item(
-                                PopupMenuItem::new("＋ 新建分组…").on_click(
+                                PopupMenuItem::new(tr("＋ 新建分组…", "+ New Group…")).on_click(
                                     move |_, window, cx| {
                                         let _ = app_new_g.update(cx, |app, cx| {
                                             app.open_new_group_modal(window, cx);
@@ -2391,12 +2431,12 @@ impl VeloDbApp {
                             )
                         })
                         .separator()
-                        .item(PopupMenuItem::new("复制连接 DSN").on_click(move |_, _, cx| {
+                        .item(PopupMenuItem::new(tr("复制连接 DSN", "Copy Connection DSN")).on_click(move |_, _, cx| {
                             let _ = app_copy.update(cx, |app, cx| {
                                 app.copy_recent_quick_dsn(&dsn_copy, cx);
                             });
                         }))
-                        .item(PopupMenuItem::new("编辑连接").on_click(move |_, window, cx| {
+                        .item(PopupMenuItem::new(tr("编辑连接", "Edit Connection")).on_click(move |_, window, cx| {
                             let _ = app_edit.update(cx, |app, cx| {
                                 if let Some(saved) = app
                                     .data
@@ -2410,7 +2450,7 @@ impl VeloDbApp {
                             });
                         }))
                         .separator()
-                        .item(PopupMenuItem::new("移出最近连接").on_click(move |_, _, cx| {
+                        .item(PopupMenuItem::new(tr("移出最近连接", "Remove from Recent")).on_click(move |_, _, cx| {
                             let _ = app_remove.update(cx, |app, cx| {
                                 app.remove_recent_quick_connection(&dsn_remove, cx);
                             });
@@ -2419,12 +2459,12 @@ impl VeloDbApp {
                     let app_save = app.clone();
                     let dsn_save = dsn.clone();
                     menu.min_w(px(176.0))
-                        .item(PopupMenuItem::new("立即连接").on_click(move |_, _, cx| {
+                        .item(PopupMenuItem::new(tr("立即连接", "Connect Now")).on_click(move |_, _, cx| {
                             let _ = app_connect.update(cx, |app, cx| {
                                 app.connect_with_config(cfg_connect.clone(), cx);
                             });
                         }))
-                        .item(PopupMenuItem::new("在新窗口连接").on_click({
+                        .item(PopupMenuItem::new(tr("在新窗口连接", "Connect in New Window")).on_click({
                             let app_nw = app.clone();
                             let cfg_nw = cfg.clone();
                             move |_, _, cx| {
@@ -2433,19 +2473,19 @@ impl VeloDbApp {
                                 });
                             }
                         }))
-                        .item(PopupMenuItem::new("保存连接…").on_click(move |_, window, cx| {
+                        .item(PopupMenuItem::new(tr("保存连接…", "Save Connection…")).on_click(move |_, window, cx| {
                             let _ = app_save.update(cx, |app, cx| {
                                 app.open_save_recent_quick_modal(&dsn_save, window, cx);
                             });
                         }))
                         .separator()
-                        .item(PopupMenuItem::new("复制连接 DSN").on_click(move |_, _, cx| {
+                        .item(PopupMenuItem::new(tr("复制连接 DSN", "Copy Connection DSN")).on_click(move |_, _, cx| {
                             let _ = app_copy.update(cx, |app, cx| {
                                 app.copy_recent_quick_dsn(&dsn_copy, cx);
                             });
                         }))
                         .separator()
-                        .item(PopupMenuItem::new("移出最近连接").on_click(move |_, _, cx| {
+                        .item(PopupMenuItem::new(tr("移出最近连接", "Remove from Recent")).on_click(move |_, _, cx| {
                             let _ = app_remove.update(cx, |app, cx| {
                                 app.remove_recent_quick_connection(&dsn_remove, cx);
                             });
@@ -2549,7 +2589,7 @@ impl VeloDbApp {
                                                         .text_color(t.cyan)
                                                         .text_size(t.fs_xs())
                                                         .font_weight(gpui::FontWeight::SEMIBOLD)
-                                                        .child("未保存"),
+                                                        .child(tr("未保存", "Unsaved")),
                                                 )
                                             })
                                             .when(is_saved, |row| {
@@ -2563,7 +2603,7 @@ impl VeloDbApp {
                                                             .text_color(c_color)
                                                             .text_size(t.fs_xs())
                                                             .font_weight(gpui::FontWeight::SEMIBOLD)
-                                                            .child(label.to_owned()),
+                                                            .child(display_env_label(label).to_owned()),
                                                     )
                                                 })
                                             })
@@ -2598,7 +2638,7 @@ impl VeloDbApp {
                                                         .bg(t.amber_soft)
                                                         .text_color(t.amber)
                                                         .text_size(t.fs_xs())
-                                                        .child("只读"),
+                                                        .child(tr("只读", "Read-only")),
                                                 )
                                             }),
                                     ),
@@ -2633,9 +2673,9 @@ impl VeloDbApp {
                                                 .tooltip(move |window, cx| {
                                                     build_sidebar_tooltip(
                                                         if is_pinned {
-                                                            "取消星标置顶".to_string()
+                                                            tr("取消星标置顶", "Unpin").to_string()
                                                         } else {
-                                                            "星标置顶".to_string()
+                                                            tr("星标置顶", "Pin").to_string()
                                                         },
                                                         pin_tip_theme,
                                                         window,
@@ -2682,7 +2722,7 @@ impl VeloDbApp {
                                                     },
                                                 ))
                                                 .child(hgi("bookmark", 11.0, t.accent))
-                                                .child("保存"),
+                                                .child(tr("保存", "Save")),
                                         )
                                     })
                                     .child(self.recent_quick_action_menu(
@@ -2802,9 +2842,9 @@ impl VeloDbApp {
                     .tooltip(move |window, cx| {
                         build_sidebar_tooltip(
                             if is_pinned {
-                                "取消星标置顶".to_string()
+                                tr("取消星标置顶", "Unpin").to_string()
                             } else {
-                                "星标置顶".to_string()
+                                tr("星标置顶", "Pin").to_string()
                             },
                             pin_tip_theme,
                             window,
@@ -2867,7 +2907,7 @@ impl VeloDbApp {
                                 .text_color(t.cyan)
                                 .text_size(t.fs_xs())
                                 .font_weight(gpui::FontWeight::SEMIBOLD)
-                                .child("未保存"),
+                                .child(tr("未保存", "Unsaved")),
                         )
                     })
                     .when(is_saved, |row| {
@@ -2882,7 +2922,7 @@ impl VeloDbApp {
                                     .text_color(c_color)
                                     .text_size(t.fs_xs())
                                     .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .child(label.to_owned()),
+                                    .child(display_env_label(label).to_owned()),
                             )
                         })
                     }),
@@ -2967,7 +3007,7 @@ impl VeloDbApp {
                                     this.open_save_recent_quick_modal(&dsn_save, window, cx);
                                 }))
                                 .child(hgi("bookmark", 11.0, t.accent))
-                                .child("保存"),
+                                .child(tr("保存", "Save")),
                         )
                     })
                     .child(self.recent_quick_action_menu(
@@ -3024,7 +3064,7 @@ impl VeloDbApp {
                 let groups_sub = all_groups.clone();
 
                 menu.min_w(px(176.0))
-                    .item(PopupMenuItem::new("连接数据库").on_click(move |_, _, cx| {
+                    .item(PopupMenuItem::new(tr("连接数据库", "Connect")).on_click(move |_, _, cx| {
                         let _ = app_connect.update(cx, |app, cx| {
                             if let Some(cfg) = app
                                 .data
@@ -3037,7 +3077,7 @@ impl VeloDbApp {
                             }
                         });
                     }))
-                    .item(PopupMenuItem::new("在新窗口连接").on_click({
+                    .item(PopupMenuItem::new(tr("在新窗口连接", "Connect in New Window")).on_click({
                         let app_nw = app.clone();
                         let id_nw = conn_id.clone();
                         move |_, _, cx| {
@@ -3056,9 +3096,9 @@ impl VeloDbApp {
                     }))
                     .item(
                         PopupMenuItem::new(if is_pinned {
-                            "取消星标置顶"
+                            tr("取消星标置顶", "Unpin")
                         } else {
-                            "星标置顶"
+                            tr("星标置顶", "Pin")
                         })
                         .on_click(move |_, _, cx| {
                             let _ = app_pin.update(cx, |app, cx| {
@@ -3066,11 +3106,11 @@ impl VeloDbApp {
                             });
                         }),
                     )
-                    .submenu("移动到分组", window, cx, move |mut sub, _, _| {
+                    .submenu(tr("移动到分组", "Move to Group"), window, cx, move |mut sub, _, _| {
                         let app_none = app_move.clone();
                         let id_none = id_move.clone();
                         sub = sub.min_w(px(164.0)).item(
-                            PopupMenuItem::new("未分组")
+                            PopupMenuItem::new(tr("未分组", "Ungrouped"))
                                 .checked(current_group_sub.is_none())
                                 .on_click(move |_, _, cx| {
                                     let _ = app_none.update(cx, |app, cx| {
@@ -3102,7 +3142,7 @@ impl VeloDbApp {
                         }
                         let app_new_g = app_move.clone();
                         sub.separator().item(
-                            PopupMenuItem::new("＋ 新建分组…").on_click(move |_, window, cx| {
+                            PopupMenuItem::new(tr("＋ 新建分组…", "+ New Group…")).on_click(move |_, window, cx| {
                                 let _ = app_new_g.update(cx, |app, cx| {
                                     app.open_new_group_modal(window, cx);
                                 });
@@ -3110,12 +3150,12 @@ impl VeloDbApp {
                         )
                     })
                     .separator()
-                    .item(PopupMenuItem::new("复制连接 DSN").on_click(move |_, _, cx| {
+                    .item(PopupMenuItem::new(tr("复制连接 DSN", "Copy Connection DSN")).on_click(move |_, _, cx| {
                         let _ = app_dsn.update(cx, |app, cx| {
                             app.copy_connection_dsn(&id_dsn, cx);
                         });
                     }))
-                    .item(PopupMenuItem::new("编辑连接").on_click(move |_, window, cx| {
+                    .item(PopupMenuItem::new(tr("编辑连接", "Edit Connection")).on_click(move |_, window, cx| {
                         let _ = app_edit.update(cx, |app, cx| {
                             if let Some(cfg) = app
                                 .data
@@ -3128,13 +3168,13 @@ impl VeloDbApp {
                             }
                         });
                     }))
-                    .item(PopupMenuItem::new("复制为新连接").on_click(move |_, _, cx| {
+                    .item(PopupMenuItem::new(tr("复制为新连接", "Duplicate Connection")).on_click(move |_, _, cx| {
                         let _ = app_dup.update(cx, |app, cx| {
                             app.duplicate_connection(&id_dup, cx);
                         });
                     }))
                     .separator()
-                    .item(PopupMenuItem::new("删除连接").on_click(move |_, _, cx| {
+                    .item(PopupMenuItem::new(tr("删除连接", "Delete Connection")).on_click(move |_, _, cx| {
                         let _ = app_del.update(cx, |app, cx| {
                             app.delete_connection(&id_del, cx);
                         });
@@ -3241,7 +3281,7 @@ impl VeloDbApp {
                                                         .text_color(c_color)
                                                         .text_size(t.fs_xs())
                                                         .font_weight(gpui::FontWeight::SEMIBOLD)
-                                                        .child(label.to_owned()),
+                                                        .child(display_env_label(label).to_owned()),
                                                 )
                                             })
                                             .child(
@@ -3275,7 +3315,7 @@ impl VeloDbApp {
                                                         .bg(t.amber_soft)
                                                         .text_color(t.amber)
                                                         .text_size(t.fs_xs())
-                                                        .child("只读"),
+                                                        .child(tr("只读", "Read-only")),
                                                 )
                                             }),
                                     ),
@@ -3309,9 +3349,9 @@ impl VeloDbApp {
                                             .tooltip(move |window, cx| {
                                                 build_sidebar_tooltip(
                                                     if is_pinned {
-                                                        "取消星标置顶".to_string()
+                                                        tr("取消星标置顶", "Unpin").to_string()
                                                     } else {
-                                                        "星标置顶".to_string()
+                                                        tr("星标置顶", "Pin").to_string()
                                                     },
                                                     pin_tip_theme,
                                                     window,
@@ -3443,9 +3483,9 @@ impl VeloDbApp {
                     .tooltip(move |window, cx| {
                         build_sidebar_tooltip(
                             if is_pinned {
-                                "取消星标置顶".to_string()
+                                tr("取消星标置顶", "Unpin").to_string()
                             } else {
-                                "星标置顶".to_string()
+                                tr("星标置顶", "Pin").to_string()
                             },
                             pin_tip_theme,
                             window,
@@ -3500,7 +3540,7 @@ impl VeloDbApp {
                                 .text_color(c_color)
                                 .text_size(t.fs_xs())
                                 .font_weight(gpui::FontWeight::SEMIBOLD)
-                                .child(label.to_owned()),
+                                .child(display_env_label(label).to_owned()),
                         )
                     }),
             )
@@ -3542,7 +3582,7 @@ impl VeloDbApp {
                                 .bg(t.amber_soft)
                                 .text_color(t.amber)
                                 .text_size(t.fs_xs())
-                                .child("只读"),
+                                .child(tr("只读", "Read-only")),
                         )
                     }),
             )
@@ -3604,7 +3644,7 @@ impl VeloDbApp {
                             .tooltip_show_delay(SIDEBAR_TOOLTIP_DELAY)
                             .tooltip(move |window, cx| {
                                 build_sidebar_tooltip(
-                                    "克隆连接".to_string(),
+                                    tr("克隆连接", "Duplicate Connection").to_string(),
                                     edit_tip_theme,
                                     window,
                                     cx,
@@ -3635,7 +3675,7 @@ impl VeloDbApp {
                             .tooltip_show_delay(SIDEBAR_TOOLTIP_DELAY)
                             .tooltip(move |window, cx| {
                                 build_sidebar_tooltip(
-                                    "编辑连接".to_string(),
+                                    tr("编辑连接", "Edit Connection").to_string(),
                                     edit_tip_theme,
                                     window,
                                     cx,

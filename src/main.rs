@@ -1,15 +1,18 @@
 use velodb::ui::{app::open_workspace_window, icons::VeloAssetSource, menus};
 
 fn main() -> anyhow::Result<()> {
+    velodb::bench::record_process_start();
     if let Some(arg1) = std::env::args_os().nth(1) {
         #[cfg(target_os = "macos")]
         if arg1 == "--keychain-helper" {
             return velodb::config::secrets::keychain_helper_main();
         }
         if arg1 == "--mcp-stdio" {
+            velodb::crash::install_panic_hook(false);
             return velodb::mcp::stdio_main();
         }
     }
+    velodb::crash::install_panic_hook(true);
 
     let worker_threads = std::thread::available_parallelism()
         .map(|n| n.get().clamp(2, 4))
@@ -32,7 +35,10 @@ fn main() -> anyhow::Result<()> {
     });
 
     let rt_handle = rt.handle().clone();
+    velodb::bench::record_runtime_init();
     application.run(move |cx| {
+        let initial_settings = velodb::config::load_settings();
+        velodb::i18n::init(&initial_settings.language);
         gpui_component::init(cx);
         let menu_rt = rt_handle.clone();
         let new_win_rt = rt_handle.clone();
@@ -51,7 +57,9 @@ fn main() -> anyhow::Result<()> {
                 }
             },
         );
-        open_workspace_window(cx, rt_handle, None).expect("Failed to open VeloDB main window");
+        let initial_conn = velodb::bench::initial_bench_connection();
+        open_workspace_window(cx, rt_handle, initial_conn)
+            .expect("Failed to open VeloDB main window");
     });
     Ok(())
 }

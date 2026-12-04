@@ -1,5 +1,7 @@
 use chrono::{DateTime, Local, NaiveDateTime, TimeZone, Utc};
 use crate::config::save_settings;
+use crate::i18n::{is_en, tr};
+use crate::tf;
 use crate::ui::app::VeloDbApp;
 use crate::ui::code_editor::{
     apply_json_editor_state, looks_like_json, render_code_editor_box, CodeEditorBoxOptions,
@@ -41,6 +43,29 @@ fn format_relative_time(target: DateTime<Utc>, now: DateTime<Utc>) -> String {
     let diff = now.signed_duration_since(target);
     let secs = diff.num_seconds();
     let abs = secs.unsigned_abs();
+    if is_en() {
+        if abs < 5 {
+            return "just now".into();
+        }
+        let (n, unit) = if abs < 60 {
+            (abs, "s")
+        } else if abs < 3600 {
+            (abs / 60, "m")
+        } else if abs < 86_400 {
+            (abs / 3600, "h")
+        } else if abs < 86_400 * 30 {
+            (abs / 86_400, "d")
+        } else if abs < 86_400 * 365 {
+            (abs / (86_400 * 30), "mo")
+        } else {
+            (abs / (86_400 * 365), "y")
+        };
+        return if secs >= 0 {
+            format!("{n}{unit} ago")
+        } else {
+            format!("in {n}{unit}")
+        };
+    }
     let suffix = if secs >= 0 { "前" } else { "后" };
     if abs < 5 {
         "刚刚".into()
@@ -562,7 +587,10 @@ impl VeloDbApp {
         let val = self.row_form_edit_input.read(cx).value().to_string();
         self.stage_cell_update(sel_r, col_idx, Some(val), cx);
         self.sync_inspector_for_active_cell(window, cx);
-        self.show_toast("行表单字段修改已加入暂存区", cx);
+        self.show_toast(
+            tr("行表单字段修改已加入暂存区", "Field edit staged"),
+            cx,
+        );
         cx.notify();
     }
 
@@ -622,7 +650,7 @@ impl VeloDbApp {
                 if is_null {
                     "NULL"
                 } else {
-                    "输入文本或 JSON 内容..."
+                    tr("输入文本或 JSON 内容...", "Enter text or JSON...")
                 },
                 window,
                 cx,
@@ -795,9 +823,9 @@ impl VeloDbApp {
                         cx.write_to_clipboard(gpui::ClipboardItem::new_string(node_copy_text(
                             source.pointer(&copy_path).expect("tree node exists"),
                         )));
-                        this.show_toast("已复制节点值", cx);
+                        this.show_toast(tr("已复制节点值", "Node value copied"), cx);
                     }))
-                    .child("复制"),
+                    .child(tr("复制", "Copy")),
             )
             .into_any_element()
     }
@@ -837,13 +865,15 @@ impl VeloDbApp {
                     .unwrap_or_else(|| "-".into());
                 let orig = active_tab.cell_value(ts.selected_row, ts.selected_col_idx);
 
+                let row_num = ts.selected_row + 1;
+                let table_name = &ts.table;
                 (
                     col_name,
                     col_type,
                     ts.selected_row,
                     ts.selected_col_idx,
                     !ts.rows.is_empty() && !ts.columns.is_empty() && !conn_read_only,
-                    format!("{} · 第 {} 行", ts.table, ts.selected_row + 1),
+                    tf!("{table_name} · 第 {row_num} 行", "{table_name} · Row {row_num}"),
                     ts.columns.len(),
                     orig,
                 )
@@ -858,8 +888,10 @@ impl VeloDbApp {
                         .columns
                         .get(sel_c)
                         .map(|c| format!("{} (row #{})", c, sel_r + 1))
-                        .unwrap_or_else(|| "未选中单元格".into());
+                        .unwrap_or_else(|| tr("未选中单元格", "No cell selected").into());
                     let orig = active_tab.cell_value(sel_r, sel_c);
+                    let row_num = sel_r + 1;
+                    let title = &active_tab.title;
 
                     (
                         col_name,
@@ -867,18 +899,18 @@ impl VeloDbApp {
                         sel_r,
                         sel_c,
                         false,
-                        format!("{} · 第 {} 行", active_tab.title, sel_r + 1),
+                        tf!("{title} · 第 {row_num} 行", "{title} · Row {row_num}"),
                         res.columns.len(),
                         orig,
                     )
                 } else {
                     (
-                        "暂无查询结果".into(),
+                        tr("暂无查询结果", "No query results").into(),
                         "SQL".into(),
                         0,
                         0,
                         false,
-                        "暂无查询结果".into(),
+                        tr("暂无查询结果", "No query results").into(),
                         0,
                         None,
                     )
@@ -945,7 +977,7 @@ impl VeloDbApp {
                     .justify_between()
                     .text_size(t.fs_sm())
                     .text_color(t.text_3)
-                    .child("当前值为 SQL NULL")
+                    .child(tr("当前值为 SQL NULL", "Value is SQL NULL"))
                     .into_any_element(),
                 InspectorContentState::ValidJson {
                     summary, byte_len, ..
@@ -961,7 +993,7 @@ impl VeloDbApp {
                             .min_w_0()
                             .truncate()
                             .text_color(t.green)
-                            .child(format!("✓ 合法 JSON · {summary}")),
+                            .child(tf!("✓ 合法 JSON · {summary}", "✓ Valid JSON · {summary}")),
                     )
                     .child(
                         div()
@@ -999,7 +1031,10 @@ impl VeloDbApp {
                                 .min_w_0()
                                 .truncate()
                                 .text_color(t.red)
-                                .child(format!("✗ JSON 错误 (L{line}:C{col}): {message}")),
+                                .child(tf!(
+                                    "✗ JSON 错误 (L{line}:C{col}): {message}",
+                                    "✗ JSON Error (L{line}:C{col}): {message}"
+                                )),
                         )
                         .child(
                             div()
@@ -1015,7 +1050,10 @@ impl VeloDbApp {
                     .justify_between()
                     .text_size(t.fs_sm())
                     .text_color(t.text_3)
-                    .child(format!("纯文本 · {chars} 字符 · {lines} 行"))
+                    .child(tf!(
+                        "纯文本 · {chars} 字符 · {lines} 行",
+                        "Plain text · {chars} chars · {lines} lines"
+                    ))
                     .into_any_element(),
             };
 
@@ -1059,7 +1097,10 @@ impl VeloDbApp {
                                 div().px(px(8.0)).py(px(6.0))
                                     .text_size(t.fs_sm())
                                     .text_color(t.text_3)
-                                    .child("仅展示前 800 个节点，请折叠节点或切换到源码查看全部"),
+                                    .child(tr(
+                                        "仅展示前 800 个节点，请折叠节点或切换到源码查看全部",
+                                        "Showing first 800 nodes; collapse nodes or switch to Source to view all",
+                                    )),
                             )
                         })
                         .into_any_element()
@@ -1100,7 +1141,11 @@ impl VeloDbApp {
                             div()
                                 .text_size(t.fs_sm())
                                 .text_color(t.text_3)
-                                .child(if can_stage { "当前单元格" } else { "只读预览" }),
+                                .child(if can_stage {
+                                    tr("当前单元格", "Current Cell")
+                                } else {
+                                    tr("只读预览", "Read-only Preview")
+                                }),
                         )
                         .child(
                             div()
@@ -1128,7 +1173,7 @@ impl VeloDbApp {
                                             .bg(t.amber_soft)
                                             .text_size(t.fs_xs())
                                             .text_color(t.amber)
-                                            .child("已修改"),
+                                            .child(tr("已修改", "Modified")),
                                     )
                                 })
                                 .child(
@@ -1194,7 +1239,7 @@ impl VeloDbApp {
                                                     InspectorViewMode::Editor;
                                                 cx.notify();
                                             }))
-                                            .child("源码"),
+                                            .child(tr("源码", "Source")),
                                     )
                                     .child(
                                         div()
@@ -1224,7 +1269,7 @@ impl VeloDbApp {
                                                     },
                                                 ))
                                             })
-                                            .child("树形"),
+                                            .child(tr("树形", "Tree")),
                                     ),
                             )
                         })
@@ -1242,7 +1287,7 @@ impl VeloDbApp {
                                         d.child(
                                             mini_btn(
                                                 "format-json-btn",
-                                                "格式化",
+                                                tr("格式化", "Format"),
                                                 false,
                                                 format_disabled,
                                             )
@@ -1264,10 +1309,16 @@ impl VeloDbApp {
                                                                 s.set_value(pretty, window, cx);
                                                             });
                                                             this.refresh_inspector_diagnostics(cx);
-                                                            this.show_toast("JSON 已格式化", cx);
+                                                            this.show_toast(
+                                                                tr("JSON 已格式化", "JSON formatted"),
+                                                                cx,
+                                                            );
                                                         }
                                                         Err(_) => this.show_toast(
-                                                            "当前内容不是合法 JSON",
+                                                            tr(
+                                                                "当前内容不是合法 JSON",
+                                                                "Content is not valid JSON",
+                                                            ),
                                                             cx,
                                                         ),
                                                     }
@@ -1277,7 +1328,7 @@ impl VeloDbApp {
                                         .child(
                                             mini_btn(
                                                 "minify-json-btn",
-                                                "压缩",
+                                                tr("压缩", "Minify"),
                                                 false,
                                                 minify_disabled,
                                             )
@@ -1299,10 +1350,16 @@ impl VeloDbApp {
                                                                 s.set_value(compact, window, cx);
                                                             });
                                                             this.refresh_inspector_diagnostics(cx);
-                                                            this.show_toast("JSON 已压缩", cx);
+                                                            this.show_toast(
+                                                                tr("JSON 已压缩", "JSON minified"),
+                                                                cx,
+                                                            );
                                                         }
                                                         Err(_) => this.show_toast(
-                                                            "当前内容不是合法 JSON",
+                                                            tr(
+                                                                "当前内容不是合法 JSON",
+                                                                "Content is not valid JSON",
+                                                            ),
                                                             cx,
                                                         ),
                                                     }
@@ -1316,7 +1373,12 @@ impl VeloDbApp {
                                         && view_mode == InspectorViewMode::Editor,
                                     |d| {
                                         d.child(
-                                            mini_btn("insp-wrap-btn", "换行", soft_wrap, false)
+                                            mini_btn(
+                                                "insp-wrap-btn",
+                                                tr("换行", "Wrap"),
+                                                soft_wrap,
+                                                false,
+                                            )
                                                 .on_click(cx.listener(|this, _, window, cx| {
                                                     this.data.inspector_soft_wrap =
                                                         !this.data.inspector_soft_wrap;
@@ -1336,14 +1398,24 @@ impl VeloDbApp {
                                         && view_mode == InspectorViewMode::Tree,
                                     |d| {
                                         d.child(
-                                            mini_btn("tree-expand-all-btn", "展开", false, false)
+                                            mini_btn(
+                                                "tree-expand-all-btn",
+                                                tr("展开", "Expand"),
+                                                false,
+                                                false,
+                                            )
                                                 .on_click(cx.listener(|this, _, _, cx| {
                                                     this.inspector_tree.reset(false);
                                                     this.notify_inspector(cx);
                                                 })),
                                         )
                                         .child(
-                                            mini_btn("tree-collapse-all-btn", "折叠", false, false)
+                                            mini_btn(
+                                                "tree-collapse-all-btn",
+                                                tr("折叠", "Collapse"),
+                                                false,
+                                                false,
+                                            )
                                                 .on_click(cx.listener(|this, _, _, cx| {
                                                     this.inspector_tree.reset(true);
                                                     this.notify_inspector(cx);
@@ -1351,20 +1423,26 @@ impl VeloDbApp {
                                         )
                                     },
                                 )
-                                .child(mini_btn("copy-insp-btn", "复制", false, false).on_click(
-                                    cx.listener(|this, _, _, cx| {
-                                        let val = if this.data.inspector_is_null {
-                                            "NULL".to_string()
-                                        } else {
-                                            this.inspector_editor_input
-                                                .as_ref()
-                                                .map(|ed| ed.read(cx).text().to_string())
-                                                .unwrap_or_default()
-                                        };
-                                        cx.write_to_clipboard(gpui::ClipboardItem::new_string(val));
-                                        this.show_toast("已复制检视器内容", cx);
-                                    }),
-                                )),
+                                .child(
+                                    mini_btn("copy-insp-btn", tr("复制", "Copy"), false, false)
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            let val = if this.data.inspector_is_null {
+                                                "NULL".to_string()
+                                            } else {
+                                                this.inspector_editor_input
+                                                    .as_ref()
+                                                    .map(|ed| ed.read(cx).text().to_string())
+                                                    .unwrap_or_default()
+                                            };
+                                            cx.write_to_clipboard(gpui::ClipboardItem::new_string(
+                                                val,
+                                            ));
+                                            this.show_toast(
+                                                tr("已复制检视器内容", "Inspector content copied"),
+                                                cx,
+                                            );
+                                        })),
+                                ),
                         ),
                 )
                 .child(main_viewer)
@@ -1394,7 +1472,11 @@ impl VeloDbApp {
                             ("bool", "NULL".into(), None),
                         ]
                     };
-                    let label = if is_bool { "布尔快捷切换" } else { "枚举候选值" };
+                    let label = if is_bool {
+                        tr("布尔快捷切换", "Boolean Quick Set")
+                    } else {
+                        tr("枚举候选值", "Enum Values")
+                    };
                     d.child(
                         div()
                             .flex_shrink_0()
@@ -1447,7 +1529,10 @@ impl VeloDbApp {
                                                         this.sync_inspector_for_active_cell(
                                                             window, cx,
                                                         );
-                                                        this.show_toast("已写入暂存区", cx);
+                                                        this.show_toast(
+                                                            tr("已写入暂存区", "Change staged"),
+                                                            cx,
+                                                        );
                                                     },
                                                 ))
                                                 .child(text)
@@ -1503,7 +1588,7 @@ impl VeloDbApp {
                                                 .gap(px(5.0))
                                                 .text_size(t.fs_xs())
                                                 .text_color(t.text_2)
-                                                .child("时间换算")
+                                                .child(tr("时间换算", "Timestamp"))
                                                 .when_some(
                                                     ts_preview.as_ref().map(|p| p.relative.clone()),
                                                     |d, rel| {
@@ -1547,13 +1632,16 @@ impl VeloDbApp {
                                                                 });
                                                             }
                                                             this.show_toast(
-                                                                "已填入当前时间，点击「应用到暂存区」生效",
+                                                                tr(
+                                                                    "已填入当前时间，点击「应用到暂存区」生效",
+                                                                    "Filled current time; click Stage to apply",
+                                                                ),
                                                                 cx,
                                                             );
                                                             cx.notify();
                                                         },
                                                     ))
-                                                    .child("填入 NOW()"),
+                                                    .child(tr("填入 NOW()", "Fill NOW()")),
                                             )
                                         }),
                                 )
@@ -1599,7 +1687,10 @@ impl VeloDbApp {
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         if this.data.inspector_is_null {
                                             this.stage_cell_update(sel_r, sel_c, None, cx);
-                                            this.show_toast("已设为 NULL 并加入暂存区", cx);
+                                            this.show_toast(
+                                                tr("已设为 NULL 并加入暂存区", "Set to NULL and staged"),
+                                                cx,
+                                            );
                                             return;
                                         }
                                         let val = this
@@ -1618,11 +1709,17 @@ impl VeloDbApp {
                                                         Some(compact),
                                                         cx,
                                                     );
-                                                    this.show_toast("单元格修改已加入暂存区", cx);
+                                                    this.show_toast(
+                                                        tr("单元格修改已加入暂存区", "Cell edit staged"),
+                                                        cx,
+                                                    );
                                                 }
                                                 Err(_) => {
                                                     this.show_toast(
-                                                        "JSON 语法有误，请先修正后再应用",
+                                                        tr(
+                                                            "JSON 语法有误，请先修正后再应用",
+                                                            "Invalid JSON syntax; fix before staging",
+                                                        ),
                                                         cx,
                                                     );
                                                 }
@@ -1638,10 +1735,13 @@ impl VeloDbApp {
                                                 _ => val,
                                             };
                                             this.stage_cell_update(sel_r, sel_c, Some(next), cx);
-                                            this.show_toast("单元格修改已加入暂存区", cx);
+                                            this.show_toast(
+                                                tr("单元格修改已加入暂存区", "Cell edit staged"),
+                                                cx,
+                                            );
                                         }
                                     }))
-                                    .child("应用到暂存区"),
+                                    .child(tr("应用到暂存区", "Stage Change")),
                             )
                             .when(!is_null, |b| {
                                 b.child(
@@ -1663,9 +1763,12 @@ impl VeloDbApp {
                                         .on_click(cx.listener(move |this, _, window, cx| {
                                             this.stage_cell_update(sel_r, sel_c, None, cx);
                                             this.sync_inspector_for_active_cell(window, cx);
-                                            this.show_toast("已设为 NULL 并加入暂存区", cx);
+                                            this.show_toast(
+                                                tr("已设为 NULL 并加入暂存区", "Set to NULL and staged"),
+                                                cx,
+                                            );
                                         }))
-                                        .child("设为 NULL"),
+                                        .child(tr("设为 NULL", "Set NULL")),
                                 )
                             })
                             .when(is_modified, |b| {
@@ -1687,9 +1790,12 @@ impl VeloDbApp {
                                         .hover(|s| s.bg(t.surface_3).text_color(t.text_1))
                                         .on_click(cx.listener(|this, _, window, cx| {
                                             this.sync_inspector_for_active_cell(window, cx);
-                                            this.show_toast("已还原为当前单元格内容", cx);
+                                            this.show_toast(
+                                                tr("已还原为当前单元格内容", "Reverted to cell value"),
+                                                cx,
+                                            );
                                         }))
-                                        .child("还原"),
+                                        .child(tr("还原", "Revert")),
                                 )
                             }),
                     )
@@ -1783,7 +1889,7 @@ impl VeloDbApp {
                                                         .bg(t.amber_soft)
                                                         .text_size(t.fs_xs())
                                                         .text_color(t.amber)
-                                                        .child("已改"),
+                                                        .child(tr("已改", "Mod")),
                                                 )
                                             }),
                                     )
@@ -1846,7 +1952,7 @@ impl VeloDbApp {
                                                             cx.notify();
                                                         },
                                                     ))
-                                                    .child("详情"),
+                                                    .child(tr("详情", "View")),
                                             )
                                             .child(
                                                 div()
@@ -1877,10 +1983,13 @@ impl VeloDbApp {
                                                                     value.to_owned(),
                                                                 ),
                                                             );
-                                                            this.show_toast("已复制字段值", cx);
+                                                            this.show_toast(
+                                                                tr("已复制字段值", "Field value copied"),
+                                                                cx,
+                                                            );
                                                         },
                                                     ))
-                                                    .child("复制"),
+                                                    .child(tr("复制", "Copy")),
                                             )
                                             .when(can_stage, |d| {
                                                 d.child(
@@ -1953,7 +2062,7 @@ impl VeloDbApp {
                                             .on_click(cx.listener(|this, _, window, cx| {
                                                 this.commit_row_form_edit(window, cx);
                                             }))
-                                            .child("暂存"),
+                                            .child(tr("暂存", "Stage")),
                                     )
                                     .child(
                                         div()
@@ -1971,7 +2080,7 @@ impl VeloDbApp {
                                                 this.data.row_form_editing_col = None;
                                                 cx.notify();
                                             }))
-                                            .child("取消"),
+                                            .child(tr("取消", "Cancel")),
                                     )
                                     .into_any_element()
                             } else {
@@ -2063,7 +2172,10 @@ impl VeloDbApp {
                                     div()
                                         .text_size(t.fs_xs())
                                         .text_color(t.text_3)
-                                        .child(format!("{} / {} 列", fields.len(), column_count)),
+                                        .child({
+                                            let shown = fields.len();
+                                            tf!("{shown} / {column_count} 列", "{shown} / {column_count} cols")
+                                        }),
                                 ),
                         )
                         .child(
@@ -2127,7 +2239,7 @@ impl VeloDbApp {
                                                     !this.data.row_form_only_modified;
                                                 cx.notify();
                                             }))
-                                            .child("仅看已修改"),
+                                            .child(tr("仅看已修改", "Modified only")),
                                     )
                                 })
                                 .child(
@@ -2151,7 +2263,7 @@ impl VeloDbApp {
                                                 !this.data.row_form_hide_null;
                                             cx.notify();
                                         }))
-                                        .child("隐藏 NULL"),
+                                        .child(tr("隐藏 NULL", "Hide NULL")),
                                 ),
                         ),
                 )
@@ -2173,7 +2285,7 @@ impl VeloDbApp {
                                     .text_center()
                                     .text_size(t.fs_sm())
                                     .text_color(t.text_3)
-                                    .child("没有匹配的字段"),
+                                    .child(tr("没有匹配的字段", "No matching fields")),
                             )
                         })
                         .children(fields)
@@ -2198,10 +2310,13 @@ impl VeloDbApp {
                                                 .text_size(t.fs_xs())
                                                 .font_weight(gpui::FontWeight::SEMIBOLD)
                                                 .text_color(t.text_2)
-                                                .child(format!(
-                                                    "关联子表记录 (Referenced By · {})",
-                                                    fks.len()
-                                                )),
+                                                .child({
+                                                    let count = fks.len();
+                                                    tf!(
+                                                        "关联子表记录 (Referenced By · {count})",
+                                                        "Referenced By ({count})"
+                                                    )
+                                                }),
                                         )
                                         .children(fks.into_iter().take(10).enumerate().map(
                                             |(fi, fk)| {
@@ -2290,7 +2405,7 @@ impl VeloDbApp {
                                         this.data.drawer_tab = DrawerTab::Cell;
                                         cx.notify();
                                     }))
-                                    .child("单元格检视"),
+                                    .child(tr("单元格检视", "Cell")),
                             )
                             .child(
                                 div()
@@ -2310,7 +2425,7 @@ impl VeloDbApp {
                                         this.data.drawer_tab = DrawerTab::Row;
                                         cx.notify();
                                     }))
-                                    .child("行表单"),
+                                    .child(tr("行表单", "Row Form")),
                             ),
                     )
                     .child(

@@ -1,4 +1,6 @@
 use crate::adapter::postgres::format_sql;
+use crate::i18n::tr;
+use crate::tf;
 use crate::ui::app::VeloDbApp;
 use crate::ui::code_editor::{render_code_editor_box, CodeEditorBoxOptions};
 use crate::ui::icons::hgi;
@@ -581,11 +583,11 @@ impl VeloDbApp {
                         .py(px(7.0))
                         .text_size(t.fs_md())
                         .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .child(div().w(px(180.0)).flex_shrink_0().child("字段名"))
-                        .child(div().w(px(150.0)).flex_shrink_0().child("数据类型"))
-                        .child(div().w(px(80.0)).flex_shrink_0().child("可空"))
-                        .child(div().w(px(180.0)).flex_shrink_0().child("默认值"))
-                        .child(div().flex_1().min_w_0().child("备注"))
+                        .child(div().w(px(180.0)).flex_shrink_0().child(tr("字段名", "Column")))
+                        .child(div().w(px(150.0)).flex_shrink_0().child(tr("数据类型", "Type")))
+                        .child(div().w(px(80.0)).flex_shrink_0().child(tr("可空", "Nullable")))
+                        .child(div().w(px(180.0)).flex_shrink_0().child(tr("默认值", "Default")))
+                        .child(div().flex_1().min_w_0().child(tr("备注", "Comment")))
                         .when(can_alter, |d| d.child(div().w(px(88.0)).flex_shrink_0())),
                 )
                 .child(
@@ -719,7 +721,7 @@ impl VeloDbApp {
                                                             cx,
                                                         );
                                                     }))
-                                                    .child("改"),
+                                                    .child(tr("改", "Edit")),
                                             )
                                             .child(
                                                 div()
@@ -742,7 +744,7 @@ impl VeloDbApp {
                                                             cx,
                                                         );
                                                     }))
-                                                    .child("删"),
+                                                    .child(tr("删", "Del")),
                                             ),
                                     )
                                 })
@@ -767,12 +769,12 @@ impl VeloDbApp {
                         .py(px(7.0))
                         .text_size(t.fs_md())
                         .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .child(div().w(px(210.0)).flex_shrink_0().child("索引名"))
-                        .child(div().w(px(160.0)).flex_shrink_0().child("字段"))
-                        .child(div().w(px(90.0)).flex_shrink_0().child("类型"))
-                        .child(div().w(px(70.0)).flex_shrink_0().child("唯一"))
-                        .child(div().w(px(90.0)).flex_shrink_0().child("体积"))
-                        .child(div().flex_1().min_w_0().child("扫描次数"))
+                        .child(div().w(px(210.0)).flex_shrink_0().child(tr("索引名", "Index")))
+                        .child(div().w(px(160.0)).flex_shrink_0().child(tr("字段", "Columns")))
+                        .child(div().w(px(90.0)).flex_shrink_0().child(tr("类型", "Method")))
+                        .child(div().w(px(70.0)).flex_shrink_0().child(tr("唯一", "Unique")))
+                        .child(div().w(px(90.0)).flex_shrink_0().child(tr("体积", "Size")))
+                        .child(div().flex_1().min_w_0().child(tr("扫描次数", "Scans")))
                         .when(can_alter, |d| d.child(div().w(px(52.0)).flex_shrink_0())),
                 )
                 .child(
@@ -854,7 +856,7 @@ impl VeloDbApp {
                                                                 cx,
                                                             );
                                                         }))
-                                                        .child("删"),
+                                                        .child(tr("删", "Del")),
                                                 )
                                             }),
                                     )
@@ -880,9 +882,9 @@ impl VeloDbApp {
                         .py(px(7.0))
                         .text_size(t.fs_md())
                         .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .child(div().w(px(210.0)).flex_shrink_0().child("约束名"))
-                        .child(div().w(px(130.0)).flex_shrink_0().child("类型"))
-                        .child(div().flex_1().min_w_0().child("定义")),
+                        .child(div().w(px(210.0)).flex_shrink_0().child(tr("约束名", "Constraint")))
+                        .child(div().w(px(130.0)).flex_shrink_0().child(tr("类型", "Type")))
+                        .child(div().flex_1().min_w_0().child(tr("定义", "Definition"))),
                 )
                 .child(
                     div()
@@ -946,9 +948,9 @@ impl VeloDbApp {
                 .p(px(20.0))
                 .text_color(t.text_3)
                 .child(if ts.structure_error.is_some() {
-                    "未能加载表结构"
+                    tr("未能加载表结构", "Failed to load table structure")
                 } else {
-                    "正在加载表结构..."
+                    tr("正在加载表结构...", "Loading table structure…")
                 })
                 .into_any_element(),
         };
@@ -976,15 +978,19 @@ impl VeloDbApp {
                             .bg(t.surface_2)
                             .border_1()
                             .border_color(t.border)
-                            .child(seg_btn("st-cols", "字段".into(), StructTab::Columns))
+                            .child(seg_btn(
+                                "st-cols",
+                                tr("字段", "Columns").into(),
+                                StructTab::Columns,
+                            ))
                             .child(seg_btn(
                                 "st-idxs",
-                                format!("索引 ({idx_count})"),
+                                tf!("索引 ({idx_count})", "Indexes ({idx_count})"),
                                 StructTab::Indexes,
                             ))
                             .child(seg_btn(
                                 "st-cons",
-                                "约束与外键".into(),
+                                tr("约束与外键", "Constraints").into(),
                                 StructTab::Constraints,
                             ))
                             .when(self.active_driver().supports_ddl(), |d| d.child(seg_btn("st-ddl", "DDL".into(), StructTab::Ddl))),
@@ -1024,7 +1030,11 @@ impl VeloDbApp {
                                             cx.notify();
                                         }))
                                         .child(hgi("magic", 12.0, if ddl_formatted { t.accent } else { t.text_2 }))
-                                        .child(if ddl_formatted { "已格式化" } else { "原始 DDL" }),
+                                        .child(if ddl_formatted {
+                                            tr("已格式化", "Formatted")
+                                        } else {
+                                            tr("原始 DDL", "Raw DDL")
+                                        }),
                                 )
                                 .child(
                                     div()
@@ -1054,7 +1064,7 @@ impl VeloDbApp {
                                             }
                                             cx.notify();
                                         }))
-                                        .child("换行"),
+                                        .child(tr("换行", "Wrap")),
                                 )
                                 .child(
                                     div()
@@ -1085,9 +1095,15 @@ impl VeloDbApp {
                                                 return;
                                             }
                                             cx.write_to_clipboard(gpui::ClipboardItem::new_string(ddl));
-                                            this.show_toast("DDL 已复制到剪贴板", cx);
+                                            this.show_toast(
+                                                tr(
+                                                    "DDL 已复制到剪贴板",
+                                                    "DDL copied to clipboard",
+                                                ),
+                                                cx,
+                                            );
                                         }))
-                                        .child("复制 DDL"),
+                                        .child(tr("复制 DDL", "Copy DDL")),
                                 )
                             })
                             .when(s_tab == StructTab::Indexes && can_alter && self.active_driver() != crate::adapter::DbDriver::Clickhouse, |d| {
@@ -1114,7 +1130,7 @@ impl VeloDbApp {
                                             );
                                         }))
                                         .child(hgi("plus", 13.0, gpui::white()))
-                                        .child("新建索引"),
+                                        .child(tr("新建索引", "New Index")),
                                 )
                             })
                             .when(s_tab != StructTab::Indexes, |d| {
@@ -1145,11 +1161,17 @@ impl VeloDbApp {
                                                     "ALTER TABLE {target_full_table} ADD COLUMN new_column VARCHAR(255);"
                                                 );
                                                 this.add_sql_tab_with_sql(draft, window, cx);
-                                                this.show_toast("已在 SQL 标签页打开 ALTER TABLE 草稿", cx);
+                                                this.show_toast(
+                                                    tr(
+                                                        "已在 SQL 标签页打开 ALTER TABLE 草稿",
+                                                        "Opened ALTER TABLE draft in SQL tab",
+                                                    ),
+                                                    cx,
+                                                );
                                             }
                                         }))
                                         .child(hgi("plus", 13.0, gpui::white()))
-                                        .child("新增字段"),
+                                        .child(tr("新增字段", "Add Column")),
                                 )
                             }),
                     ),

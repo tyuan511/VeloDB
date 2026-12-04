@@ -1,15 +1,22 @@
 use crate::adapter::{
+    category_display_name,
     mysql::generate_mysql_staged_sql,
     postgres::generate_staged_sql,
     SchemaObjectType, SslMode,
 };
-use crate::config::sync::{save_sync_config, SyncProvider, SyncPullStrategy};
-use crate::config::{save_settings, save_snippets, AppSettings, SqlSnippet};
+use crate::config::{save_settings, save_snippets, ExecutionLogSource, SqlSnippet};
+use crate::i18n::{display_env_label, tr};
+use crate::tf;
 use crate::ui::app::{build_danger_table_sql, build_rename_table_sql, VeloDbApp};
 use crate::ui::checkbox::{checkbox_row, checkbox_size};
-use crate::ui::icons::{db_driver_icon, hgi, macos_icon};
+use crate::ui::icons::{db_driver_icon, hgi};
 use crate::ui::sidebar::{build_sidebar_tooltip, matches_search_query, SIDEBAR_TOOLTIP_DELAY};
-use crate::ui::state::{ActiveModal, SettingsCategory, TableDangerAction};
+use crate::ui::sql_workbench::sql_preview;
+use crate::ui::state::{
+    ActiveModal, ExecutionLogConnFilter, ExecutionLogSourceFilter, SettingsCategory,
+    TableDangerAction,
+};
+use crate::ui::syntax_highlighter::highlight_sql_styled_text;
 use crate::ui::theme::{parse_hex, with_alpha, VeloTheme};
 use gpui::{
     deferred, div, prelude::*, px, AnyElement, Context, InteractiveElement, MouseButton,
@@ -17,6 +24,13 @@ use gpui::{
 };
 use gpui_component::input::Input;
 use gpui_component::scroll::ScrollableElement;
+use gpui_component::ActiveTheme as _;
+
+pub(super) type SelectDropdownOption<L> = (
+    L,
+    bool,
+    Box<dyn Fn(&gpui::MouseDownEvent, &mut gpui::Window, &mut gpui::App)>,
+);
 
 pub(super) fn dialog_button(
     id: impl Into<gpui::ElementId>,
@@ -74,7 +88,7 @@ impl VeloDbApp {
             ActiveModal::PreviewSql => self.modal_preview_sql(t, cx),
             ActiveModal::ExportImport { is_import } => self.modal_export_import(*is_import, t, cx),
             ActiveModal::SnippetsManager => self.modal_snippets(t, cx),
-            ActiveModal::Settings => self.modal_settings(t, cx),
+            ActiveModal::Settings => self.modal_settings(t, window, cx),
             ActiveModal::RenameTable { schema, table } => {
                 self.modal_rename_table(schema, table, t, cx)
             }
@@ -97,18 +111,24 @@ impl VeloDbApp {
                 self.modal_confirm_drop_mongo_collection(collection, t, cx)
             }
             ActiveModal::DatabaseDump => self.modal_database_dump(t, cx),
+            ActiveModal::ExecutionLog => self.modal_execution_log(t, cx),
         };
 
+        let is_settings = self.data.active_modal == ActiveModal::Settings;
         div()
             .id("modal-backdrop")
             .absolute()
             .inset_0()
             .occlude()
-            .bg(gpui::hsla(0.0, 0.0, 0.0, 0.48))
+            .bg(if is_settings {
+                gpui::hsla(0.0, 0.0, 0.0, if t.is_dark { 0.56 } else { 0.34 })
+            } else {
+                gpui::hsla(0.0, 0.0, 0.0, 0.48)
+            })
             .flex()
-            .items_start()
+            .when(is_settings, |d| d.items_center())
+            .when(!is_settings, |d| d.items_start().pt(px(56.0)))
             .justify_center()
-            .pt(px(56.0))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
@@ -221,7 +241,7 @@ impl VeloDbApp {
             if tab.id == self.data.active_tab_id {
                 continue;
             }
-            let label = format!("切换标签页：{}", tab.title);
+            let label = tf!("切换标签页：{}", "Switch Tab: {}", tab.title);
             if !q_lower.is_empty()
                 && !label.to_lowercase().contains(&q_lower)
                 && !matches_search_query("", &tab.title, &q)
@@ -231,7 +251,7 @@ impl VeloDbApp {
             let tid = tab.id.clone();
             items.push((
                 label,
-                "标签",
+                tr("标签", "Tab"),
                 Box::new(move |app, window, cx| app.activate_tab(tid.clone(), window, cx)),
             ));
         }
@@ -242,13 +262,13 @@ impl VeloDbApp {
         for objects in self.data.schema_objects.values() {
             for obj in objects {
                 let kind_label = match obj.object_type {
-                    SchemaObjectType::Table => "数据表",
-                    SchemaObjectType::View => "视图",
-                    SchemaObjectType::MaterializedView => "物化视图",
+                    SchemaObjectType::Table => tr("数据表", "Table"),
+                    SchemaObjectType::View => tr("视图", "View"),
+                    SchemaObjectType::MaterializedView => tr("物化视图", "Materialized View"),
                     _ => continue,
                 };
                 if !matches_search_query(&obj.schema, &obj.name, &q)
-                    && !(q.is_empty() || kind_label.contains(&q))
+                    && !(q.is_empty() || kind_label.to_lowercase().contains(&q_lower))
                 {
                     continue;
                 }
@@ -256,11 +276,15 @@ impl VeloDbApp {
                 let sch = obj.schema.clone();
                 let name = obj.name.clone();
                 let label = if is_fav {
-                    format!("★ {kind_label}：{sch}.{name}")
+                    tf!("★ {kind_label}：{sch}.{name}", "★ {kind_label}: {sch}.{name}")
                 } else {
-                    format!("{kind_label}：{sch}.{name}")
+                    tf!("{kind_label}：{sch}.{name}", "{kind_label}: {sch}.{name}")
                 };
-                let badge = if is_fav { "收藏" } else { "跳转" };
+                let badge = if is_fav {
+                    tr("收藏", "Favorite")
+                } else {
+                    tr("跳转", "Go to")
+                };
                 let entry: (
                     String,
                     &'static str,
@@ -289,7 +313,7 @@ impl VeloDbApp {
                 if db == &self.data.current_db {
                     continue;
                 }
-                let label = format!("切换数据库：{db}");
+                let label = tf!("切换数据库：{db}", "Switch Database: {db}");
                 if q_lower.is_empty()
                     || label.to_lowercase().contains(&q_lower)
                     || matches_search_query("", db, &q)
@@ -297,7 +321,7 @@ impl VeloDbApp {
                     let db_c = db.clone();
                     items.push((
                         label,
-                        "切库",
+                        tr("切库", "Database"),
                         Box::new(move |app, _, cx| app.switch_database(db_c.clone(), cx)),
                     ));
                     db_added += 1;
@@ -316,7 +340,7 @@ impl VeloDbApp {
                 if sch == &self.data.current_schema {
                     continue;
                 }
-                let label = format!("切换 Schema：{sch}");
+                let label = tf!("切换 Schema：{sch}", "Switch Schema: {sch}");
                 if q_lower.is_empty()
                     || label.to_lowercase().contains(&q_lower)
                     || matches_search_query("", sch, &q)
@@ -338,8 +362,9 @@ impl VeloDbApp {
                 continue;
             }
             let host_display = conn.display_host();
-            let label = format!(
+            let label = tf!(
                 "切换连接：{} ({} · {})",
+                "Switch Connection: {} ({} · {})",
                 conn.name,
                 conn.driver.display_name(),
                 host_display,
@@ -351,7 +376,7 @@ impl VeloDbApp {
                 let conn_c = conn.clone();
                 items.push((
                     label,
-                    "连接",
+                    tr("连接", "Connection"),
                     Box::new(move |app, _, cx| app.connect_with_config(conn_c.clone(), cx)),
                 ));
             }
@@ -364,47 +389,47 @@ impl VeloDbApp {
         )> = Vec::new();
         if self.data.is_connected {
             cmd_items.push((
-                "新建 SQL 查询标签页 (⌘T)".into(),
-                "查询",
+                tr("新建 SQL 查询标签页 (⌘T)", "New SQL Query Tab (⌘T)").into(),
+                tr("查询", "Query"),
                 Box::new(|app, window, cx| app.add_sql_tab(window, cx)),
             ));
             if !self.active_driver().uses_json() {
                 cmd_items.push((
-                    "全局跨表数据搜索 (⌘⇧F)".into(),
-                    "搜索",
+                    tr("全局跨表数据搜索 (⌘⇧F)", "Global Cross-Table Data Search (⌘⇧F)").into(),
+                    tr("搜索", "Search"),
                     Box::new(|app, window, cx| app.open_global_search_modal(window, cx)),
                 ));
                 cmd_items.push((
-                    "表结构差异对比 (Schema Diff)…".into(),
-                    "对比",
+                    tr("表结构差异对比 (Schema Diff)…", "Schema Diff…").into(),
+                    tr("对比", "Diff"),
                     Box::new(|app, window, cx| app.open_schema_diff_modal(None, window, cx)),
                 ));
             }
             if self.active_driver().supports_monitor() {
                 cmd_items.push((
-                    "打开实时监控".into(),
-                    "监控",
+                    tr("打开实时监控", "Open Live Monitor").into(),
+                    tr("监控", "Monitor"),
                     Box::new(|app, _, cx| app.open_monitor_tab(cx)),
                 ));
             }
             if !self.active_driver().uses_json() {
                 cmd_items.push((
-                    "打开表关系 ER 图 (Schema Visualizer)".into(),
-                    "关系图",
+                    tr("打开表关系 ER 图 (Schema Visualizer)", "Open ER Diagram (Schema Visualizer)").into(),
+                    tr("关系图", "ER Diagram"),
                     Box::new(|app, window, cx| {
                         app.open_er_diagram_tab(window, cx);
                     }),
                 ));
                 cmd_items.push((
-                    "整库 / 多表 SQL 备份导出 (.sql)…".into(),
-                    "备份",
+                    tr("整库 / 多表 SQL 备份导出 (.sql)…", "Export Database / Tables SQL Dump (.sql)…").into(),
+                    tr("备份", "Dump"),
                     Box::new(|app, window, cx| {
                         app.open_db_dump_modal(super::state::DbDumpMode::Export, window, cx);
                     }),
                 ));
                 cmd_items.push((
-                    "导入执行 .sql 脚本文件…".into(),
-                    "导入",
+                    tr("导入执行 .sql 脚本文件…", "Import & Execute .sql Script…").into(),
+                    tr("导入", "Import"),
                     Box::new(|app, window, cx| {
                         app.open_db_dump_modal(super::state::DbDumpMode::ImportScript, window, cx);
                     }),
@@ -414,37 +439,37 @@ impl VeloDbApp {
                 && !self.data.active_conn.as_ref().is_some_and(|c| c.read_only)
             {
                 cmd_items.push((
-                    "新建数据表…".into(),
-                    "建表",
+                    tr("新建数据表…", "Create Table…").into(),
+                    tr("建表", "DDL"),
                     Box::new(|app, window, cx| app.open_create_table_modal(window, cx)),
                 ));
                 cmd_items.push((
-                    "从文件导入为新表 (CSV / JSON / XLSX)…".into(),
-                    "导入",
+                    tr("从文件导入为新表 (CSV / JSON / XLSX)…", "Import File as New Table (CSV / JSON / XLSX)…").into(),
+                    tr("导入", "Import"),
                     Box::new(|app, window, cx| app.open_import_new_table_modal(window, cx)),
                 ));
                 if self.active_driver().can_switch_database() {
                     cmd_items.push((
-                        "新建数据库…".into(),
-                        "建库",
+                        tr("新建数据库…", "Create Database…").into(),
+                        tr("建库", "DDL"),
                         Box::new(|app, window, cx| app.open_create_database_modal(window, cx)),
                     ));
                 }
             }
             cmd_items.push((
-                "切换侧栏显示 (⌘B)".into(),
-                "布局",
+                tr("切换侧栏显示 (⌘B)", "Toggle Sidebar (⌘B)").into(),
+                tr("布局", "Layout"),
                 Box::new(|app, _, cx| app.toggle_sidebar(cx)),
             ));
             cmd_items.push((
-                "切换右侧检视器 (⌘J)".into(),
-                "布局",
+                tr("切换右侧检视器 (⌘J)", "Toggle Inspector (⌘J)").into(),
+                tr("布局", "Layout"),
                 Box::new(|app, window, cx| app.toggle_inspector(window, cx)),
             ));
             if !self.recently_closed_tabs.is_empty() {
                 cmd_items.push((
-                    "重新打开最近关闭的标签页 (⌘⇧T)".into(),
-                    "标签",
+                    tr("重新打开最近关闭的标签页 (⌘⇧T)", "Reopen Recently Closed Tab (⌘⇧T)").into(),
+                    tr("标签", "Tab"),
                     Box::new(|app, window, cx| app.reopen_last_closed_tab(window, cx)),
                 ));
             }
@@ -456,31 +481,38 @@ impl VeloDbApp {
                         super::state::ExportTarget::SqlResult
                     };
                     cmd_items.push((
-                        "导出当前表 / 查询结果…".into(),
-                        "导出",
+                        tr("导出当前表 / 查询结果…", "Export Current Table / Query Result…").into(),
+                        tr("导出", "Export"),
                         Box::new(move |app, _, cx| app.open_export_modal(target, cx)),
                     ));
                 }
             }
         }
         cmd_items.push((
-            "查看本地 MCP 服务配置".into(),
+            tr("全局执行日志 (⌘⇧H)", "Global Execution Log (⌘⇧H)").into(),
+            tr("日志", "Logs"),
+            Box::new(|app, window, cx| {
+                app.open_execution_log_modal(window, cx);
+            }),
+        ));
+        cmd_items.push((
+            tr("查看本地 MCP 服务配置", "Local MCP Server Settings").into(),
             "MCP",
             Box::new(|app, _, cx| {
                 app.open_mcp_settings(cx);
             }),
         ));
         cmd_items.push((
-            "打开偏好设置 (⌘,)".into(),
-            "设置",
+            tr("打开偏好设置 (⌘,)", "Open Preferences (⌘,)").into(),
+            tr("设置", "Settings"),
             Box::new(|app, _, cx| {
                 app.data.active_modal = ActiveModal::Settings;
                 cx.notify();
             }),
         ));
         cmd_items.push((
-            "云端配置同步 (S3 / WebDAV)".into(),
-            "同步",
+            tr("云端配置同步 (S3 / WebDAV)", "Cloud Sync Settings (S3 / WebDAV)").into(),
+            tr("同步", "Sync"),
             Box::new(|app, _, cx| {
                 app.data.settings_cat = SettingsCategory::Sync;
                 app.data.active_modal = ActiveModal::Settings;
@@ -488,22 +520,34 @@ impl VeloDbApp {
             }),
         ));
         cmd_items.push((
-            "新建数据库连接 (⌘⇧N)…".into(),
-            "连接",
+            tr("新建数据库连接 (⌘⇧N)…", "New Database Connection (⌘⇧N)…").into(),
+            tr("连接", "Connection"),
             Box::new(|app, window, cx| {
                 app.open_new_connection_modal(window, cx);
             }),
         ));
         cmd_items.push((
-            "新建独立工作窗口 (⌘N)".into(),
-            "窗口",
+            tr("新建独立工作窗口 (⌘N)", "New Window (⌘N)").into(),
+            tr("窗口", "Window"),
             Box::new(|app, _, cx| {
                 app.open_new_window(None, cx);
             }),
         ));
         cmd_items.push((
-            "切换浅色 / 深色 / 跟随系统主题".into(),
-            "外观",
+            tr("切换界面语言：English", "Switch Language: 简体中文").into(),
+            tr("语言", "Language"),
+            Box::new(|app, window, cx| {
+                let next = if crate::i18n::is_en() { "zh-CN" } else { "en" };
+                app.apply_language_preference(next, window, cx);
+                app.show_toast(
+                    tr("界面语言已切换为简体中文", "Language switched to English"),
+                    cx,
+                );
+            }),
+        ));
+        cmd_items.push((
+            tr("切换浅色 / 深色 / 跟随系统主题", "Cycle Theme (Light / Dark / System)").into(),
+            tr("外观", "Theme"),
             Box::new(|app, window, cx| {
                 app.data.settings.theme = match app.data.settings.theme.as_str() {
                     "system" => "light",
@@ -513,27 +557,35 @@ impl VeloDbApp {
                 .to_string();
                 app.sync_component_theme(window, cx);
                 save_settings(&app.data.settings);
-                app.show_toast(format!("主题已切换：{}", app.data.settings.theme), cx);
+                let theme_label = match app.data.settings.theme.as_str() {
+                    "light" => tr("浅色", "Light"),
+                    "dark" => tr("深色", "Dark"),
+                    _ => tr("跟随系统", "System"),
+                };
+                app.show_toast(
+                    tf!("主题已切换：{theme_label}", "Theme switched to {theme_label}"),
+                    cx,
+                );
             }),
         ));
         if self.data.is_connected {
             cmd_items.push((
-                "重新连接当前数据库（重建 SSH 隧道）".into(),
-                "视图",
+                tr("重新连接当前数据库（重建 SSH 隧道）", "Reconnect Database (Rebuild SSH Tunnel)").into(),
+                tr("连接", "Connection"),
                 Box::new(|app, _, cx| app.reconnect_active_connection(cx)),
             ));
             cmd_items.push((
-                "断开连接并返回首页".into(),
-                "视图",
+                tr("断开连接并返回首页", "Disconnect and Return to Home").into(),
+                tr("连接", "Connection"),
                 Box::new(|app, _, cx| app.disconnect(cx)),
             ));
         }
 
-        items.extend(
-            cmd_items
-                .into_iter()
-                .filter(|(label, _, _)| q_lower.is_empty() || label.to_lowercase().contains(&q_lower)),
-        );
+        items.extend(cmd_items.into_iter().filter(|(label, tag, _)| {
+            q_lower.is_empty()
+                || label.to_lowercase().contains(&q_lower)
+                || tag.to_lowercase().contains(&q_lower)
+        }));
         items
     }
 
@@ -562,7 +614,10 @@ impl VeloDbApp {
                 div()
                     .text_size(t.fs_md())
                     .text_color(t.text_2)
-                    .child(format!("为表 {schema}.{table} 输入新名称：")),
+                    .child(tf!(
+                        "为表 {schema}.{table} 输入新名称：",
+                        "Enter a new name for {schema}.{table}:"
+                    )),
             )
             .child(
                 div()
@@ -590,7 +645,7 @@ impl VeloDbApp {
                         div()
                             .text_size(t.fs_sm())
                             .text_color(t.text_3)
-                            .child("将执行的 SQL："),
+                            .child(tr("将执行的 SQL：", "SQL to execute:")),
                     )
                     .child(
                         div()
@@ -600,10 +655,13 @@ impl VeloDbApp {
                             .bg(t.surface_2)
                             .border_1()
                             .border_color(t.border)
-                            .font_family(self.data.settings.font_family.clone())
+                            .font_family(cx.theme().mono_font_family.clone())
                             .text_size(t.fs_sm())
                             .text_color(t.text_1)
-                            .child(sql_preview),
+                            .child(highlight_sql_styled_text(
+                                sql_preview,
+                                cx.theme().highlight_theme.as_ref(),
+                            )),
                     ),
             )
             .into_any_element();
@@ -627,7 +685,7 @@ impl VeloDbApp {
                         this.data.active_modal = ActiveModal::None;
                         cx.notify();
                     }))
-                    .child("取消"),
+                    .child(tr("取消", "Cancel")),
             )
             .child(
                 div()
@@ -644,14 +702,14 @@ impl VeloDbApp {
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.confirm_rename_table(window, cx);
                     }))
-                    .child("确认重命名"),
+                    .child(tr("确认重命名", "Rename")),
             )
             .into_any_element();
 
         self.modal_shell(
             "rename-table-modal",
             460.0,
-            format!("重命名表 · {table}"),
+            tf!("重命名表 · {table}", "Rename Table · {table}"),
             body,
             Some(footer),
             t,
@@ -662,7 +720,7 @@ impl VeloDbApp {
     fn modal_create_database(&self, t: &VeloTheme, cx: &mut Context<Self>) -> AnyElement {
         let name = self.create_db_input.read(cx).value().trim().to_string();
         let preview = if name.is_empty() {
-            "-- 请输入数据库名称".to_string()
+            tr("-- 请输入数据库名称", "-- Enter database name").to_string()
         } else {
             format!(
                 "CREATE DATABASE {};",
@@ -678,7 +736,7 @@ impl VeloDbApp {
                 div()
                     .text_size(t.fs_sm())
                     .text_color(t.text_2)
-                    .child("新数据库名称"),
+                    .child(tr("新数据库名称", "New Database Name")),
             )
             .child(
                 div()
@@ -714,7 +772,7 @@ impl VeloDbApp {
             .flex()
             .gap(px(8.0))
             .child(
-                dialog_button("create-db-cancel", "取消", false, t).on_click(
+                dialog_button("create-db-cancel", tr("取消", "Cancel"), false, t).on_click(
                     cx.listener(|this, _, window, cx| {
                         this.data.active_modal = ActiveModal::None;
                         this.focus_handle.focus(window, cx);
@@ -723,7 +781,7 @@ impl VeloDbApp {
                 ),
             )
             .child(
-                dialog_button("create-db-confirm", "创建并切换", true, t).on_click(
+                dialog_button("create-db-confirm", tr("创建并切换", "Create & Switch"), true, t).on_click(
                     cx.listener(|this, _, window, cx| {
                         this.confirm_create_database(window, cx);
                     }),
@@ -734,7 +792,7 @@ impl VeloDbApp {
         self.modal_shell(
             "create-database-modal",
             440.0,
-            "新建数据库".into(),
+            tr("新建数据库", "Create Database").into(),
             body,
             Some(footer),
             t,
@@ -752,14 +810,20 @@ impl VeloDbApp {
     ) -> AnyElement {
         let (title, desc, confirm_label) = match action {
             TableDangerAction::Truncate => (
-                format!("清空表 · {table}"),
-                format!("此操作将永久清空表 {schema}.{table} 中的所有数据行且不可撤销。"),
-                "确认清空",
+                tf!("清空表 · {table}", "Truncate Table · {table}"),
+                tf!(
+                    "此操作将永久清空表 {schema}.{table} 中的所有数据行且不可撤销。",
+                    "This will permanently delete all rows from {schema}.{table}. This action cannot be undone."
+                ),
+                tr("确认清空", "Truncate"),
             ),
             TableDangerAction::Drop => (
-                format!("删除表 · {table}"),
-                format!("此操作将永久删除表 {schema}.{table} 及其全部数据与索引，且不可撤销。"),
-                "确认删除 (DROP TABLE)",
+                tf!("删除表 · {table}", "Drop Table · {table}"),
+                tf!(
+                    "此操作将永久删除表 {schema}.{table} 及其全部数据与索引，且不可撤销。",
+                    "This will permanently drop table {schema}.{table} along with all its data and indexes. This action cannot be undone."
+                ),
+                tr("确认删除 (DROP TABLE)", "Drop Table (DROP TABLE)"),
             ),
         };
         let sql_preview = build_danger_table_sql(self.active_driver(), action, schema, table);
@@ -799,7 +863,7 @@ impl VeloDbApp {
                         div()
                             .text_size(t.fs_sm())
                             .text_color(t.text_3)
-                            .child("将执行的 SQL："),
+                            .child(tr("将执行的 SQL：", "SQL to execute:")),
                     )
                     .child(
                         div()
@@ -809,7 +873,7 @@ impl VeloDbApp {
                             .bg(t.surface_2)
                             .border_1()
                             .border_color(t.border)
-                            .font_family(self.data.settings.font_family.clone())
+                            .font_family(cx.theme().mono_font_family.clone())
                             .text_size(t.fs_sm())
                             .text_color(t.red)
                             .child(sql_preview),
@@ -836,7 +900,7 @@ impl VeloDbApp {
                         this.data.active_modal = ActiveModal::None;
                         cx.notify();
                     }))
-                    .child("取消"),
+                    .child(tr("取消", "Cancel")),
             )
             .child(
                 div()
@@ -931,7 +995,7 @@ impl VeloDbApp {
                                 .text_center()
                                 .text_size(t.fs_md())
                                 .text_color(t.text_3)
-                                .child("没有匹配的命令或数据表"),
+                                .child(tr("没有匹配的命令或数据表", "No matching commands or tables")),
                         )
                     })
                     .children(filtered.into_iter().enumerate().map(|(i, (label, tag, act))| {
@@ -983,7 +1047,7 @@ impl VeloDbApp {
                     .justify_between()
                     .text_size(t.fs_xs())
                     .text_color(t.text_3)
-                    .child("↑↓ 选择 · ⏎ 执行 · Esc 关闭")
+                    .child(tr("↑↓ 选择 · ⏎ 执行 · Esc 关闭", "↑↓ Navigate · ⏎ Run · Esc Close"))
                     .child("⌘K"),
             )
             .into_any_element()
@@ -1008,7 +1072,7 @@ impl VeloDbApp {
                         .text_center()
                         .text_size(t.fs_md())
                         .text_color(t.text_3)
-                        .child("暂无已保存的连接"),
+                        .child(tr("暂无已保存的连接", "No saved connections")),
                 )
             })
             .children(self.data.connections.iter().enumerate().map(|(i, c)| {
@@ -1102,7 +1166,7 @@ impl VeloDbApp {
                                 .bg(with_alpha(c_color, 0.14))
                                 .text_color(c_color)
                                 .text_size(t.fs_xs())
-                                .child(label.to_owned()),
+                                .child(display_env_label(label).to_owned()),
                         )
                     })
                     .child(
@@ -1124,7 +1188,7 @@ impl VeloDbApp {
                                     .tooltip_show_delay(SIDEBAR_TOOLTIP_DELAY)
                                     .tooltip(move |window, cx| {
                                         build_sidebar_tooltip(
-                                            "在新窗口中连接".to_string(),
+                                            tr("在新窗口中连接", "Connect in New Window").to_string(),
                                             nw_tip_theme,
                                             window,
                                             cx,
@@ -1160,7 +1224,7 @@ impl VeloDbApp {
                                     .tooltip_show_delay(SIDEBAR_TOOLTIP_DELAY)
                                     .tooltip(move |window, cx| {
                                         build_sidebar_tooltip(
-                                            "复制连接 DSN".to_string(),
+                                            tr("复制连接 DSN", "Copy Connection DSN").to_string(),
                                             dsn_tip_theme,
                                             window,
                                             cx,
@@ -1186,7 +1250,7 @@ impl VeloDbApp {
                                     .tooltip_show_delay(SIDEBAR_TOOLTIP_DELAY)
                                     .tooltip(move |window, cx| {
                                         build_sidebar_tooltip(
-                                            "克隆连接".to_string(),
+                                            tr("克隆连接", "Duplicate Connection").to_string(),
                                             clone_tip_theme,
                                             window,
                                             cx,
@@ -1212,7 +1276,7 @@ impl VeloDbApp {
                                     .tooltip_show_delay(SIDEBAR_TOOLTIP_DELAY)
                                     .tooltip(move |window, cx| {
                                         build_sidebar_tooltip(
-                                            "编辑连接".to_string(),
+                                            tr("编辑连接", "Edit Connection").to_string(),
                                             edit_tip_theme,
                                             window,
                                             cx,
@@ -1240,7 +1304,7 @@ impl VeloDbApp {
                                     .tooltip_show_delay(SIDEBAR_TOOLTIP_DELAY)
                                     .tooltip(move |window, cx| {
                                         build_sidebar_tooltip(
-                                            "删除连接".to_string(),
+                                            tr("删除连接", "Delete Connection").to_string(),
                                             del_tip_theme,
                                             window,
                                             cx,
@@ -1276,7 +1340,7 @@ impl VeloDbApp {
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.disconnect(cx);
                     }))
-                    .child("断开连接"),
+                    .child(tr("断开连接", "Disconnect")),
             )
             .child(
                 div()
@@ -1285,7 +1349,7 @@ impl VeloDbApp {
                     .gap(px(10.0))
                     .child(self.import_menu("cm-import-btn", t, cx))
                     .child(
-                        dialog_button("cm-new-btn", "新建连接", true, t)
+                        dialog_button("cm-new-btn", tr("新建连接", "New Connection"), true, t)
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.open_new_connection_modal(window, cx);
                             })),
@@ -1296,7 +1360,7 @@ impl VeloDbApp {
         self.modal_shell(
             "conn-manager-modal",
             560.0,
-            "数据库连接管理".into(),
+            tr("数据库连接管理", "Manage Connections").into(),
             body,
             Some(footer),
             t,
@@ -1396,7 +1460,7 @@ impl VeloDbApp {
                                 .bg(t.surface_2)
                                 .text_color(t.text_3)
                                 .text_size(t.fs_xs())
-                                .child("已保存"),
+                                .child(tr("已保存", "Saved")),
                         )
                     })
                     .when(!is_saved, |d| {
@@ -1420,7 +1484,7 @@ impl VeloDbApp {
                                     this.open_save_recent_quick_modal(&dsn_save, window, cx);
                                 }))
                                 .child(hgi("bookmark", 11.0, t.accent))
-                                .child("保存"),
+                                .child(tr("保存", "Save")),
                         )
                     })
                     .child(
@@ -1455,7 +1519,10 @@ impl VeloDbApp {
                 div()
                     .text_size(t.fs_md())
                     .text_color(t.text_2)
-                    .child("粘贴数据库连接 URI 即可直接建立会话，连接成功后会记录在「最近连接」中，随时可保存。"),
+                    .child(tr(
+                        "粘贴数据库连接 URI 即可直接建立会话，连接成功后会记录在「最近连接」中，随时可保存。",
+                        "Paste a database connection URI to connect directly. Successful sessions are recorded in Recent so you can reconnect or save anytime.",
+                    )),
             )
             .child(
                 div()
@@ -1487,7 +1554,10 @@ impl VeloDbApp {
                 div()
                     .text_size(t.fs_sm())
                     .text_color(t.text_3)
-                    .child("支持 postgresql://、mysql://、sqlite:///path/to.db、redis://、mongodb://、clickhouse:// 等协议"),
+                    .child(tr(
+                        "支持 postgresql://、mysql://、sqlite:///path/to.db、redis://、mongodb://、clickhouse:// 等协议",
+                        "Supports postgresql://, mysql://, sqlite:///path/to.db, redis://, mongodb://, clickhouse://, and more",
+                    )),
             )
             .when(has_recent, |d| {
                 d.child(
@@ -1513,7 +1583,10 @@ impl VeloDbApp {
                                         .font_weight(gpui::FontWeight::SEMIBOLD)
                                         .text_color(t.text_3)
                                         .child(hgi("clock", 11.0, t.cyan))
-                                        .child("最近连接（点击重连，未保存可点击保存）"),
+                                        .child(tr(
+                                            "最近连接（点击重连，未保存可点击保存）",
+                                            "Recent (click to reconnect, or save unsaved ones)",
+                                        )),
                                 )
                                 .child(
                                     div()
@@ -1525,7 +1598,7 @@ impl VeloDbApp {
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.clear_recent_quick_connections(cx);
                                         }))
-                                        .child("清空"),
+                                        .child(tr("清空", "Clear")),
                                 ),
                         )
                         .children(recent_rows),
@@ -1538,14 +1611,14 @@ impl VeloDbApp {
             .items_center()
             .gap(px(8.0))
             .child(
-                dialog_button("quick-uri-cancel", "取消", false, t).on_click(cx.listener(
+                dialog_button("quick-uri-cancel", tr("取消", "Cancel"), false, t).on_click(cx.listener(
                     |this, _, _, cx| {
                         this.dismiss_active_modal(cx);
                     },
                 )),
             )
             .child(
-                dialog_button("quick-uri-submit", "立即连接", true, t).on_click(cx.listener(
+                dialog_button("quick-uri-submit", tr("立即连接", "Connect"), true, t).on_click(cx.listener(
                     |this, _, _, cx| {
                         this.connect_quick_uri(cx);
                     },
@@ -1556,7 +1629,7 @@ impl VeloDbApp {
         self.modal_shell(
             "quick-uri-modal",
             520.0,
-            "URI 快速直连".into(),
+            tr("URI 快速直连", "Quick URI Connect").into(),
             body,
             Some(footer),
             t,
@@ -1571,14 +1644,14 @@ impl VeloDbApp {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let title = if let Some(old) = renaming {
-            format!("重命名分组 · {old}")
+            tf!("重命名分组 · {old}", "Rename Group · {old}")
         } else {
-            "新建连接分组".to_string()
+            tr("新建连接分组", "New Connection Group").to_string()
         };
         let confirm_label = if renaming.is_some() {
-            "保存名称"
+            tr("保存名称", "Save Name")
         } else {
-            "创建分组"
+            tr("创建分组", "Create Group")
         };
 
         let body = div()
@@ -1591,7 +1664,7 @@ impl VeloDbApp {
                     .text_size(t.fs_sm())
                     .font_weight(gpui::FontWeight::MEDIUM)
                     .text_color(t.text_2)
-                    .child("分组名称"),
+                    .child(tr("分组名称", "Group Name")),
             )
             .child(
                 div()
@@ -1615,9 +1688,15 @@ impl VeloDbApp {
                     .text_size(t.fs_sm())
                     .text_color(t.text_3)
                     .child(if renaming.is_some() {
-                        "该分组内的所有连接都会自动更新为新分组名称。"
+                        tr(
+                            "该分组内的所有连接都会自动更新为新分组名称。",
+                            "All connections in this group will be updated to the new name.",
+                        )
                     } else {
-                        "可在首页左侧栏切换分组，或在连接卡片菜单中随时移动所属分组。"
+                        tr(
+                            "可在首页左侧栏切换分组，或在连接卡片菜单中随时移动所属分组。",
+                            "Switch groups from the home sidebar, or move connections from their card menu anytime.",
+                        )
                     }),
             )
             .into_any_element();
@@ -1627,7 +1706,7 @@ impl VeloDbApp {
             .items_center()
             .gap(px(8.0))
             .child(
-                dialog_button("group-modal-cancel", "取消", false, t).on_click(cx.listener(
+                dialog_button("group-modal-cancel", tr("取消", "Cancel"), false, t).on_click(cx.listener(
                     |this, _, _, cx| {
                         this.dismiss_active_modal(cx);
                     },
@@ -1661,7 +1740,7 @@ impl VeloDbApp {
             .flex_col()
             .gap(px(12.0));
         if catalog.is_empty() {
-            list = list.child(div().py(px(16.0)).text_color(t.text_2).child("没有匹配的数据库"));
+            list = list.child(div().py(px(16.0)).text_color(t.text_2).child(tr("没有匹配的数据库", "No matching databases")));
         }
         let categories = crate::adapter::CATEGORIES.iter().map(|&category| {
             let drivers = catalog.iter().copied().filter(|d| d.profile().category == category).collect();
@@ -1672,7 +1751,7 @@ impl VeloDbApp {
             let recent = category.is_none();
             list = list.child(div().id(category.unwrap_or("recent-drivers")).flex().flex_col().flex_shrink_0().gap(px(5.0))
                 .when_some(category, |group, title| group.child(
-                    div().text_size(t.fs_sm()).font_weight(gpui::FontWeight::SEMIBOLD).text_color(t.text_2).child(title)
+                    div().text_size(t.fs_sm()).font_weight(gpui::FontWeight::SEMIBOLD).text_color(t.text_2).child(category_display_name(title))
                 ))
                 .child(div().grid().grid_cols(2).gap(px(6.0)).children(drivers.into_iter().map(|drv| {
                         let name = drv.display_name();
@@ -1680,7 +1759,7 @@ impl VeloDbApp {
                             .id(name)
                             .role(gpui::Role::Button)
                             .aria_label(name)
-                            .when(recent, |d| d.aria_description("最近选择"))
+                            .when(recent, |d| d.aria_description(tr("最近选择", "Recent")))
                             .tab_stop(true)
                             .focusable()
                             .min_w_0()
@@ -1735,7 +1814,7 @@ impl VeloDbApp {
                                     .bg(t.accent_soft)
                                     .text_color(t.accent)
                                     .text_size(t.fs_xs())
-                                    .child("最近选择"),
+                                    .child(tr("最近选择", "Recent")),
                             ))
 
                 }))));
@@ -1753,7 +1832,7 @@ impl VeloDbApp {
             .child(list)
             .into_any_element();
 
-        self.modal_shell("new-conn-step1", 560.0, "选择数据库类型".into(), body, None, t, cx)
+        self.modal_shell("new-conn-step1", 560.0, tr("选择数据库类型", "Select Database Type").into(), body, None, t, cx)
     }
 
     fn modal_new_conn(&self, step: u8, t: &VeloTheme, cx: &mut Context<Self>) -> AnyElement {
@@ -1811,9 +1890,13 @@ impl VeloDbApp {
                     }
                     this.data.active_modal = ActiveModal::NewConnection { step: 1 };
                     cx.notify();
-                })).child("更改数据库类型…")))
+                })).child(tr("更改数据库类型…", "Change Database Type…"))))
             .child(field_box(
-                if nc.driver.uses_uri_form() && !nc.driver.is_file_based() { "连接 URI" } else { "快捷粘贴连接 URI（可选）" },
+                if nc.driver.uses_uri_form() && !nc.driver.is_file_based() {
+                    tr("连接 URI", "Connection URI")
+                } else {
+                    tr("快捷粘贴连接 URI（可选）", "Paste Connection URI (Optional)")
+                },
                 Input::new(&ni.uri).appearance(false).px_0().py_0().h(t.control_h()).text_size(t.fs_md()).into_any_element(),
             ))
             .when(nc.driver.uses_uri_form(), |d| d.child(div().text_size(t.fs_sm()).text_color(t.text_2).child(nc.driver.uri_placeholder())))
@@ -1823,11 +1906,11 @@ impl VeloDbApp {
                     .grid_cols(2)
                     .gap(px(10.0))
                     .child(field_box(
-                        "连接名称",
+                        tr("连接名称", "Connection Name"),
                         Input::new(&ni.name).appearance(false).px_0().py_0().h(t.control_h()).text_size(t.fs_md()).into_any_element(),
                     ))
                     .child(field_box(
-                        "环境标签（自定义）",
+                        tr("环境标签（自定义）", "Environment Tag (Custom)"),
                         Input::new(&ni.tag).appearance(false).px_0().py_0().h(t.control_h()).text_size(t.fs_md()).into_any_element(),
                     )),
             )
@@ -1840,7 +1923,7 @@ impl VeloDbApp {
                     .flex_col()
                     .gap(px(6.0))
                     .child(field_box(
-                        "所属分组（可选）",
+                        tr("所属分组（可选）", "Group (Optional)"),
                         Input::new(&ni.group)
                             .appearance(false)
                             .px_0()
@@ -1879,7 +1962,7 @@ impl VeloDbApp {
                                             }
                                             cx.notify();
                                         }))
-                                        .child("未分组")
+                                        .child(tr("未分组", "Ungrouped"))
                                 })
                                 .children(groups.into_iter().enumerate().map(|(gi, grp)| {
                                     let active = current_group == grp;
@@ -1925,7 +2008,10 @@ impl VeloDbApp {
                             .text_size(t.fs_sm())
                             .font_weight(gpui::FontWeight::MEDIUM)
                             .text_color(t.text_2)
-                            .child("连接主色（应用于首页图标与工作台主题色）"),
+                            .child(tr(
+                                "连接主色（应用于首页图标与工作台主题色）",
+                                "Accent Color (applied to home badge & workspace tint)",
+                            )),
                     )
                     .child(
                         div()
@@ -1974,14 +2060,14 @@ impl VeloDbApp {
                     ),
             )
             .when(nc.driver.is_file_based(), |d| d.child(field_box(
-                "数据库文件",
+                tr("数据库文件", "Database File"),
                 div().flex().items_center().gap(px(8.0))
                     .child(div().flex_1().min_w_0().child(Input::new(&ni.path)
                         .appearance(false).px_0().py_0().h(t.control_h()).text_size(t.fs_md())))
                     .child(div().id("choose-sqlite-file").cursor_pointer().text_color(t.accent)
                         .on_click(cx.listener(|_, _, _, cx| {
                             let picker = cx.prompt_for_paths(gpui::PathPromptOptions {
-                                files: true, directories: false, multiple: false, prompt: Some("选择数据库文件".into()),
+                                files: true, directories: false, multiple: false, prompt: Some(tr("选择数据库文件", "Select Database File").into()),
                             });
                             cx.spawn(async move |this, cx| {
                                 if let Ok(Ok(Some(paths))) = picker.await {
@@ -1994,7 +2080,7 @@ impl VeloDbApp {
                                     }
                                 }
                             }).detach();
-                        })).child("选择文件…"))
+                        })).child(tr("选择文件…", "Browse…")))
                     .into_any_element(),
             )))
             .when(!nc.driver.is_file_based() && !nc.driver.uses_uri_form(), |d| d.child(
@@ -2003,23 +2089,23 @@ impl VeloDbApp {
                     .grid_cols(2)
                     .gap(px(10.0))
                     .child(field_box(
-                        "主机地址",
+                        tr("主机地址", "Host"),
                         Input::new(&ni.host).appearance(false).px_0().py_0().h(t.control_h()).text_size(t.fs_md()).into_any_element(),
                     ))
                     .child(field_box(
-                        "端口",
+                        tr("端口", "Port"),
                         Input::new(&ni.port).appearance(false).px_0().py_0().h(t.control_h()).text_size(t.fs_md()).into_any_element(),
                     ))
                     .child(field_box(
-                        "数据库名",
+                        tr("数据库名", "Database"),
                         Input::new(&ni.db).appearance(false).px_0().py_0().h(t.control_h()).text_size(t.fs_md()).into_any_element(),
                     ))
                     .child(field_box(
-                        "用户名",
+                        tr("用户名", "Username"),
                         Input::new(&ni.user).appearance(false).px_0().py_0().h(t.control_h()).text_size(t.fs_md()).into_any_element(),
                     ))
                     .child(field_box(
-                        "密码",
+                        tr("密码", "Password"),
                         Input::new(&ni.pass).appearance(false).px_0().py_0().h(t.control_h()).text_size(t.fs_md()).into_any_element(),
                     ))
                     .child(
@@ -2032,7 +2118,7 @@ impl VeloDbApp {
                                     .text_size(t.fs_sm())
                                     .font_weight(gpui::FontWeight::MEDIUM)
                                     .text_color(t.text_2)
-                                    .child("SSL 模式"),
+                                    .child(tr("SSL 模式", "SSL Mode")),
                             )
                             .child(self.select_dropdown(
                                 "nc-ssl",
@@ -2109,13 +2195,16 @@ impl VeloDbApp {
                                             div()
                                                 .text_size(t.fs_md())
                                                 .font_weight(gpui::FontWeight::SEMIBOLD)
-                                                .child("SSH 跳板机转发 (SSH Tunnel)"),
+                                                .child(tr("SSH 跳板机转发 (SSH Tunnel)", "SSH Tunnel")),
                                         )
                                         .child(
                                             div()
                                                 .text_size(t.fs_sm())
                                                 .text_color(t.text_3)
-                                                .child("通过 Bastion 跳板机加密转发内网数据库端口"),
+                                                .child(tr(
+                                                    "通过 Bastion 跳板机加密转发内网数据库端口",
+                                                    "Forward private database ports securely through a bastion host",
+                                                )),
                                         ),
                                 )
                                 .child(self.toggle_pill(
@@ -2154,7 +2243,7 @@ impl VeloDbApp {
                                                     div()
                                                         .text_size(t.fs_sm())
                                                         .text_color(t.text_2)
-                                                        .child("从 ~/.ssh/config 快速导入"),
+                                                        .child(tr("从 ~/.ssh/config 快速导入", "Import from ~/.ssh/config")),
                                                 )
                                                 .child(
                                                     div()
@@ -2184,8 +2273,9 @@ impl VeloDbApp {
                                                                 };
                                                             cx.notify();
                                                         }))
-                                                        .child(format!(
-                                                            "选择 Host（{host_count} 个） ▾"
+                                                        .child(tf!(
+                                                            "选择 Host（{host_count} 个） ▾",
+                                                            "Select Host ({host_count}) ▾"
                                                         )),
                                                 )
                                                 .when(ssh_cfg_open, |dd| {
@@ -2273,7 +2363,11 @@ impl VeloDbApp {
                                                                                         this.data.new_conn.ssh_auth = "agent".to_string();
                                                                                     }
                                                                                     this.show_toast(
-                                                                                        format!("已导入 SSH Host: {}", entry.alias),
+                                                                                        tf!(
+                                                                                            "已导入 SSH Host: {}",
+                                                                                            "Imported SSH Host: {}",
+                                                                                            entry.alias
+                                                                                        ),
                                                                                         cx,
                                                                                     );
                                                                                     cx.notify();
@@ -2312,7 +2406,7 @@ impl VeloDbApp {
                                                     .text_size(t.fs_sm())
                                                     .font_weight(gpui::FontWeight::MEDIUM)
                                                     .text_color(t.text_2)
-                                                    .child("认证方式"),
+                                                    .child(tr("认证方式", "Auth Method")),
                                             )
                                             .child(
                                                 div()
@@ -2366,7 +2460,7 @@ impl VeloDbApp {
                                                                     cx.notify();
                                                                 }
                                                             }))
-                                                            .child("私钥认证"),
+                                                            .child(tr("私钥认证", "Private Key")),
                                                     )
                                                     .child(
                                                         div()
@@ -2454,7 +2548,7 @@ impl VeloDbApp {
                                                                     cx.notify();
                                                                 }
                                                             }))
-                                                            .child("密码认证"),
+                                                            .child(tr("密码认证", "Password")),
                                                     ),
                                             ),
                                     )
@@ -2464,7 +2558,7 @@ impl VeloDbApp {
                                             .grid_cols(2)
                                             .gap(px(10.0))
                                             .child(field_box(
-                                                "跳板机地址 (SSH Host)",
+                                                tr("跳板机地址 (SSH Host)", "SSH Host"),
                                                 Input::new(&ni.ssh_host)
                                                     .appearance(false)
                                                     .px_0()
@@ -2474,7 +2568,7 @@ impl VeloDbApp {
                                                     .into_any_element(),
                                             ))
                                             .child(field_box(
-                                                "SSH 端口",
+                                                tr("SSH 端口", "SSH Port"),
                                                 Input::new(&ni.ssh_port)
                                                     .appearance(false)
                                                     .px_0()
@@ -2484,7 +2578,7 @@ impl VeloDbApp {
                                                     .into_any_element(),
                                             ))
                                             .child(field_box(
-                                                "SSH 用户名",
+                                                tr("SSH 用户名", "SSH Username"),
                                                 Input::new(&ni.ssh_user)
                                                     .appearance(false)
                                                     .px_0()
@@ -2495,7 +2589,7 @@ impl VeloDbApp {
                                             ))
                                             .when(is_key_auth, |g| {
                                                 g.child(field_box(
-                                                    "私钥路径",
+                                                    tr("私钥路径", "Private Key Path"),
                                                     div()
                                                         .flex()
                                                         .items_center()
@@ -2522,7 +2616,7 @@ impl VeloDbApp {
                                                                             files: true,
                                                                             directories: false,
                                                                             multiple: false,
-                                                                            prompt: Some("选择 SSH 私钥文件".into()),
+                                                                            prompt: Some(tr("选择 SSH 私钥文件", "Select SSH Private Key").into()),
                                                                         },
                                                                     );
                                                                     cx.spawn(async move |this, cx| {
@@ -2540,7 +2634,7 @@ impl VeloDbApp {
                                                                     })
                                                                     .detach();
                                                                 }))
-                                                                .child("选择…"),
+                                                                .child(tr("选择…", "Browse…")),
                                                         )
                                                         .into_any_element(),
                                                 ))
@@ -2548,9 +2642,9 @@ impl VeloDbApp {
                                             .when(!is_agent_auth, |g| {
                                                 g.child(field_box(
                                                     if is_pwd_auth {
-                                                        "SSH 密码"
+                                                        tr("SSH 密码", "SSH Password")
                                                     } else {
-                                                        "私钥口令（可选）"
+                                                        tr("私钥口令（可选）", "Key Passphrase (Optional)")
                                                     },
                                                     Input::new(&ni.ssh_secret)
                                                         .appearance(false)
@@ -2566,11 +2660,19 @@ impl VeloDbApp {
                                         let (dot_color, msg) = match agent_sock {
                                             Some(p) => (
                                                 t.green,
-                                                format!("已检测到 SSH Agent：{}", p.display()),
+                                                tf!(
+                                                    "已检测到 SSH Agent：{}",
+                                                    "SSH Agent detected: {}",
+                                                    p.display()
+                                                ),
                                             ),
                                             None => (
                                                 t.amber,
-                                                "未检测到 SSH_AUTH_SOCK 或 1Password Agent，请先启动本地 ssh-agent".into(),
+                                                tr(
+                                                    "未检测到 SSH_AUTH_SOCK 或 1Password Agent，请先启动本地 ssh-agent",
+                                                    "SSH_AUTH_SOCK or 1Password Agent not found; please start local ssh-agent first",
+                                                )
+                                                .into(),
                                             ),
                                         };
                                         d.child(
@@ -2620,7 +2722,10 @@ impl VeloDbApp {
                         div()
                             .text_size(t.fs_md())
                             .font_weight(gpui::FontWeight::MEDIUM)
-                            .child("只读安全锁（禁止写入与 DDL 变更）"),
+                            .child(tr(
+                                "只读安全锁（禁止写入与 DDL 变更）",
+                                "Read-Only Lock (block writes & DDL)",
+                            )),
                     )
                     .child(self.toggle_pill(
                         "nc-ro-toggle",
@@ -2648,7 +2753,7 @@ impl VeloDbApp {
                         div()
                             .text_size(t.fs_md())
                             .font_weight(gpui::FontWeight::MEDIUM)
-                            .child("允许 MCP 服务访问此连接"),
+                            .child(tr("允许 MCP 服务访问此连接", "Allow Local MCP Access")),
                     )
                     .child(self.toggle_pill(
                         "nc-mcp-toggle",
@@ -2690,13 +2795,13 @@ impl VeloDbApp {
                     this.nc_inputs = None;
                     cx.notify();
                 }))
-                .child("取消")
+                .child(tr("取消", "Cancel"))
                 .into_any_element()
         } else {
             div()
                 .id("nc-back-step1")
                 .role(gpui::Role::Button)
-                .aria_label("返回选择类型")
+                .aria_label(tr("返回选择类型", "Back to Database Picker"))
                 .focusable()
                 .tab_stop(true)
                 .focus_visible(|s| s.border_color(t.accent))
@@ -2717,7 +2822,7 @@ impl VeloDbApp {
                     cx.notify();
                 }))
                 .child(hgi("arrow-left", 13.0, t.text_2))
-                .child("返回选择类型")
+                .child(tr("返回选择类型", "Back"))
                 .into_any_element()
         };
 
@@ -2748,7 +2853,7 @@ impl VeloDbApp {
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.test_new_conn(cx);
                             }))
-                            .child("测试连接"),
+                            .child(tr("测试连接", "Test Connection")),
                     )
                     .child(
                         div()
@@ -2768,7 +2873,7 @@ impl VeloDbApp {
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.save_conn_from_form(false, cx);
                             }))
-                            .child("保存"),
+                            .child(tr("保存", "Save")),
                     )
                     .child(
                         div()
@@ -2787,7 +2892,7 @@ impl VeloDbApp {
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.save_conn_from_form(true, cx);
                             }))
-                            .child("保存并连接"),
+                            .child(tr("保存并连接", "Save & Connect")),
                     ),
             )
             .into_any_element();
@@ -2796,9 +2901,9 @@ impl VeloDbApp {
             "new-conn-step2",
             600.0,
             if is_editing {
-                format!("编辑 {} 连接", nc.driver.display_name())
+                tf!("编辑 {} 连接", "Edit {} Connection", nc.driver.display_name())
             } else {
-                format!("新建 {} 连接", nc.driver.display_name())
+                tf!("新建 {} 连接", "New {} Connection", nc.driver.display_name())
             },
             body,
             Some(footer),
@@ -2881,14 +2986,17 @@ impl VeloDbApp {
                         div()
                             .text_size(t.fs_xs())
                             .text_color(t.text_3)
-                            .child(format!("显示 {visible_count} / {total_count} 列")),
+                            .child(tf!(
+                                "显示 {visible_count} / {total_count} 列",
+                                "Showing {visible_count} / {total_count} columns"
+                            )),
                     )
                     .child(
                         div()
                             .flex()
                             .items_center()
                             .gap(px(6.0))
-                            .child(action_pill("col-vis-all", "全选").on_click(cx.listener(
+                            .child(action_pill("col-vis-all", tr("全选", "Show All")).on_click(cx.listener(
                                 move |this, _, _, cx| {
                                     if let Some(ts) = this
                                         .active_tab_mut()
@@ -2901,7 +3009,7 @@ impl VeloDbApp {
                                     cx.notify();
                                 },
                             )))
-                            .child(action_pill("col-vis-invert", "反选").on_click(cx.listener(
+                            .child(action_pill("col-vis-invert", tr("反选", "Invert")).on_click(cx.listener(
                                 move |this, _, _, cx| {
                                     if let Some(ts) = this
                                         .active_tab_mut()
@@ -2918,7 +3026,7 @@ impl VeloDbApp {
                                     cx.notify();
                                 },
                             )))
-                            .child(action_pill("col-vis-none", "隐藏").on_click(cx.listener(
+                            .child(action_pill("col-vis-none", tr("隐藏", "Hide All")).on_click(cx.listener(
                                 move |this, _, _, cx| {
                                     if let Some(ts) = this
                                         .active_tab_mut()
@@ -2948,7 +3056,7 @@ impl VeloDbApp {
                                 .text_center()
                                 .text_size(t.fs_sm())
                                 .text_color(t.text_3)
-                                .child("没有匹配的列"),
+                                .child(tr("没有匹配的列", "No matching columns")),
                         )
                     })
                     .children(filtered.into_iter().enumerate().map(|(i, c)| {
@@ -2987,20 +3095,31 @@ impl VeloDbApp {
                         )
                         .child(
                             div()
-                                .flex_shrink_0()
+                                .flex_shrink(1.0)
+                                .min_w_0()
+                                .max_w(px(130.0))
                                 .px(px(5.0))
                                 .py(px(1.0))
                                 .rounded(px(4.0))
                                 .bg(t.surface_2)
                                 .text_size(t.fs_xs())
                                 .text_color(t.text_3)
-                                .child(c.data_type.clone()),
+                                .truncate()
+                                .child(super::data_grid::compact_type_badge_label(&c.data_type)),
                         )
                     })),
             )
             .into_any_element();
 
-        self.modal_shell("cols-modal", 400.0, "列显示配置".into(), body, None, t, cx)
+        self.modal_shell(
+            "cols-modal",
+            400.0,
+            tr("列显示配置", "Visible Columns").into(),
+            body,
+            None,
+            t,
+            cx,
+        )
     }
 
     fn modal_confirm_dangerous_sql(&self, t: &VeloTheme, cx: &mut Context<Self>) -> AnyElement {
@@ -3008,9 +3127,9 @@ impl VeloDbApp {
             return div().into_any_element();
         };
         let title = if pending.is_prod {
-            "生产环境高危 SQL 执行确认"
+            tr("生产环境高危 SQL 执行确认", "Confirm Dangerous SQL on Production")
         } else {
-            "高危 SQL 执行确认"
+            tr("高危 SQL 执行确认", "Confirm Dangerous SQL")
         };
         let sql_preview = pending.statements.join(";\n");
 
@@ -3036,14 +3155,18 @@ impl VeloDbApp {
                             .font_weight(gpui::FontWeight::SEMIBOLD)
                             .text_color(t.red)
                             .child(if pending.is_prod {
-                                format!(
+                                tf!(
                                     "当前连接「{}」为生产环境（库：{}），检测到破坏性语句：",
-                                    pending.conn_name, pending.database
+                                    "Connection \"{}\" is a production environment (db: {}). Destructive statement detected:",
+                                    pending.conn_name,
+                                    pending.database
                                 )
                             } else {
-                                format!(
+                                tf!(
                                     "即将在「{}」（库：{}）执行可能造成数据丢失的语句：",
-                                    pending.conn_name, pending.database
+                                    "About to execute statements on \"{}\" (db: {}) that may cause data loss:",
+                                    pending.conn_name,
+                                    pending.database
                                 )
                             }),
                     )
@@ -3063,7 +3186,7 @@ impl VeloDbApp {
                         div()
                             .text_size(t.fs_xs())
                             .text_color(t.text_3)
-                            .child("待执行语句预览"),
+                            .child(tr("待执行语句预览", "SQL Preview")),
                     )
                     .child(
                         div()
@@ -3075,16 +3198,23 @@ impl VeloDbApp {
                             .bg(t.surface_1)
                             .border_1()
                             .border_color(t.border)
+                            .font_family(cx.theme().mono_font_family.clone())
                             .text_size(t.fs_xs())
                             .text_color(t.text_1)
-                            .child(sql_preview),
+                            .child(highlight_sql_styled_text(
+                                sql_preview,
+                                cx.theme().highlight_theme.as_ref(),
+                            )),
                     ),
             )
             .child(
                 div()
                     .text_size(t.fs_xs())
                     .text_color(t.text_3)
-                    .child("提示：该保护由「安全模式」控制，可在底部状态栏或偏好设置中切换。"),
+                    .child(tr(
+                        "提示：该保护由「安全模式」控制，可在底部状态栏或偏好设置中切换。",
+                        "Tip: This guard is controlled by Safe Mode and can be toggled in the status bar or Preferences.",
+                    )),
             )
             .into_any_element();
 
@@ -3095,7 +3225,7 @@ impl VeloDbApp {
             .justify_end()
             .gap(px(8.0))
             .child(
-                dialog_button("danger-sql-cancel", "取消", false, t).on_click(cx.listener(
+                dialog_button("danger-sql-cancel", tr("取消", "Cancel"), false, t).on_click(cx.listener(
                     |this, _, _, cx| {
                         this.data.pending_dangerous_sql = None;
                         this.data.active_modal = ActiveModal::None;
@@ -3122,7 +3252,7 @@ impl VeloDbApp {
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.confirm_dangerous_sql(cx);
                     }))
-                    .child("仍要执行"),
+                    .child(tr("仍要执行", "Execute Anyway")),
             )
             .into_any_element();
 
@@ -3164,18 +3294,29 @@ impl VeloDbApp {
                         .bg(t.red_soft)
                         .text_color(t.red)
                         .text_size(t.fs_md())
-                        .child("⚠ 安全模式：当前连接为生产环境，请仔细核对事务 SQL。"),
+                        .child(tr(
+                            "⚠ 安全模式：当前连接为生产环境，请仔细核对事务 SQL。",
+                            "⚠ Safe Mode: Connected to production. Please review the transaction SQL carefully.",
+                        )),
                 )
             })
             .child(
                 div()
+                    .id("preview-sql-code")
+                    .max_h(px(280.0))
+                    .overflow_y_scrollbar()
                     .p(px(12.0))
                     .rounded(px(6.0))
                     .bg(t.surface_1)
                     .border_1()
                     .border_color(t.border)
+                    .font_family(cx.theme().mono_font_family.clone())
                     .text_size(t.fs_sm())
-                    .child(sql_text),
+                    .text_color(t.text_1)
+                    .child(highlight_sql_styled_text(
+                        sql_text,
+                        cx.theme().highlight_theme.as_ref(),
+                    )),
             )
             .into_any_element();
 
@@ -3188,24 +3329,25 @@ impl VeloDbApp {
                     .h(px(28.0))
                     .px(px(12.0))
                     .rounded(px(6.0))
-                    .bg(t.green)
-                    .text_color(gpui::rgb(0x06281e))
+                    .bg(t.green_solid())
+                    .text_color(gpui::white())
                     .text_size(t.fs_md())
                     .font_weight(gpui::FontWeight::SEMIBOLD)
                     .flex()
                     .items_center()
                     .cursor_pointer()
+                    .hover(|s| s.opacity(0.9))
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.commit_staged_changes(cx);
                     }))
-                    .child("确认执行 COMMIT"),
+                    .child(tr("确认执行 COMMIT", "Commit Changes")),
             )
             .into_any_element();
 
         self.modal_shell(
             "preview-sql-modal",
             580.0,
-            "预览事务 SQL".into(),
+            tr("预览事务 SQL", "Preview Transaction SQL").into(),
             body,
             Some(footer),
             t,
@@ -3223,7 +3365,11 @@ impl VeloDbApp {
                 div()
                     .text_size(t.fs_md())
                     .text_color(t.text_2)
-                    .child(format!("在数据库 {} 中新建集合：", self.data.current_db)),
+                    .child(tf!(
+                        "在数据库 {} 中新建集合：",
+                        "Create collection in database {}:",
+                        self.data.current_db
+                    )),
             )
             .child(
                 div()
@@ -3249,7 +3395,7 @@ impl VeloDbApp {
             .justify_end()
             .gap(px(8.0))
             .child(
-                dialog_button("cancel-mongo-coll", "取消", false, t).on_click(cx.listener(
+                dialog_button("cancel-mongo-coll", tr("取消", "Cancel"), false, t).on_click(cx.listener(
                     |this, _, _, cx| {
                         this.data.active_modal = ActiveModal::None;
                         cx.notify();
@@ -3257,7 +3403,7 @@ impl VeloDbApp {
                 )),
             )
             .child(
-                dialog_button("confirm-mongo-coll", "创建集合", true, t).on_click(cx.listener(
+                dialog_button("confirm-mongo-coll", tr("创建集合", "Create Collection"), true, t).on_click(cx.listener(
                     |this, _, window, cx| {
                         this.confirm_create_mongo_collection(window, cx);
                     },
@@ -3268,7 +3414,7 @@ impl VeloDbApp {
         self.modal_shell(
             "create-mongo-coll-modal",
             440.0,
-            "新建 MongoDB 集合".into(),
+            tr("新建 MongoDB 集合", "New MongoDB Collection").into(),
             body,
             Some(footer),
             t,
@@ -3305,16 +3451,21 @@ impl VeloDbApp {
                         .text_size(t.fs_sm())
                         .font_weight(gpui::FontWeight::SEMIBOLD)
                         .text_color(t.red)
-                        .child("⚠ 当前为生产环境连接，删除集合操作不可恢复！"),
+                        .child(tr(
+                            "⚠ 当前为生产环境连接，删除集合操作不可恢复！",
+                            "⚠ Production connection: dropping a collection cannot be undone!",
+                        )),
                 )
             })
             .child(
                 div()
                     .text_size(t.fs_md())
                     .text_color(t.text_1)
-                    .child(format!(
-                        "确定永久删除数据库「{}」中的 MongoDB 集合「{}」及其全部文档和索引吗？",
-                        self.data.current_db, collection
+                    .child(tf!(
+                        "确定永久删除数据库「{0}」中的 MongoDB 集合「{1}」及其全部文档和索引吗？",
+                        "Permanently drop MongoDB collection \"{1}\" in database \"{0}\" along with all its documents and indexes?",
+                        self.data.current_db,
+                        collection
                     )),
             )
             .child(
@@ -3335,7 +3486,7 @@ impl VeloDbApp {
             .justify_end()
             .gap(px(8.0))
             .child(
-                dialog_button("cancel-drop-mongo-coll", "取消", false, t).on_click(cx.listener(
+                dialog_button("cancel-drop-mongo-coll", tr("取消", "Cancel"), false, t).on_click(cx.listener(
                     |this, _, _, cx| {
                         this.data.active_modal = ActiveModal::None;
                         cx.notify();
@@ -3358,14 +3509,14 @@ impl VeloDbApp {
                         this.data.active_modal = ActiveModal::None;
                         this.drop_mongo_collection(coll_owned.clone(), cx);
                     }))
-                    .child("确认删除集合"),
+                    .child(tr("确认删除集合", "Drop Collection")),
             )
             .into_any_element();
 
         self.modal_shell(
             "confirm-drop-mongo-coll-modal",
             460.0,
-            format!("删除集合 · {collection}"),
+            tf!("删除集合 · {collection}", "Drop Collection · {collection}"),
             body,
             Some(footer),
             t,
@@ -3401,7 +3552,10 @@ impl VeloDbApp {
                 div()
                     .text_size(t.fs_sm())
                     .text_color(t.text_2)
-                    .child("检测到查询参数占位符，请填写绑定值（数值和 NULL 默认自动识别，勾选「原样」可传入原始 SQL 片段如 IN 列表）"),
+                    .child(tr(
+                        "检测到查询参数占位符，请填写绑定值（数值和 NULL 默认自动识别，勾选「原样」可传入原始 SQL 片段如 IN 列表）",
+                        "Query parameter placeholders detected. Enter bound values (numbers and NULL are auto-detected; toggle Raw SQL for fragments like IN lists).",
+                    )),
             )
             .child(
                 div()
@@ -3471,7 +3625,7 @@ impl VeloDbApp {
                                         }
                                         cx.notify();
                                     }))
-                                    .child("原样 SQL"),
+                                    .child(tr("原样 SQL", "Raw SQL")),
                             )
                     })),
             )
@@ -3485,7 +3639,7 @@ impl VeloDbApp {
                             .text_size(t.fs_xs())
                             .font_weight(gpui::FontWeight::SEMIBOLD)
                             .text_color(t.text_3)
-                            .child("最终执行预览"),
+                            .child(tr("最终执行预览", "Execution Preview")),
                     )
                     .child(
                         div()
@@ -3496,9 +3650,13 @@ impl VeloDbApp {
                             .bg(t.surface_1)
                             .border_1()
                             .border_color(t.border)
+                            .font_family(cx.theme().mono_font_family.clone())
                             .text_size(t.fs_sm())
                             .text_color(t.text_1)
-                            .child(preview_sql),
+                            .child(highlight_sql_styled_text(
+                                preview_sql,
+                                cx.theme().highlight_theme.as_ref(),
+                            )),
                     ),
             )
             .into_any_element();
@@ -3509,7 +3667,7 @@ impl VeloDbApp {
             .justify_end()
             .gap(px(8.0))
             .child(
-                dialog_button("sql-param-cancel", "取消", false, t).on_click(cx.listener(
+                dialog_button("sql-param-cancel", tr("取消", "Cancel"), false, t).on_click(cx.listener(
                     |this, _, _, cx| {
                         this.sql_param_state = None;
                         this.data.active_modal = ActiveModal::None;
@@ -3521,9 +3679,9 @@ impl VeloDbApp {
                 dialog_button(
                     "sql-param-run",
                     if state.is_explain {
-                        "生成执行计划 (⏎)"
+                        tr("生成执行计划 (⏎)", "Run EXPLAIN (⏎)")
                     } else {
-                        "执行查询 (⏎)"
+                        tr("执行查询 (⏎)", "Run Query (⏎)")
                     },
                     true,
                     t,
@@ -3538,9 +3696,9 @@ impl VeloDbApp {
             "sql-params-modal",
             580.0,
             if state.is_explain {
-                "填写 EXPLAIN 查询参数".into()
+                tr("填写 EXPLAIN 查询参数", "EXPLAIN Query Parameters").into()
             } else {
-                "填写 SQL 查询参数".into()
+                tr("填写 SQL 查询参数", "SQL Query Parameters").into()
             },
             body,
             Some(footer),
@@ -3607,7 +3765,13 @@ impl VeloDbApp {
                                 let value = editor.read(cx).value();
                                 let sql = value.trim();
                                 if name.is_empty() || sql.is_empty() {
-                                    this.show_toast("请输入片段名称并确保编辑区有 SQL", cx);
+                                    this.show_toast(
+                                        tr(
+                                            "请输入片段名称并确保编辑区有 SQL",
+                                            "Enter a snippet name and make sure the editor has SQL",
+                                        ),
+                                        cx,
+                                    );
                                     return;
                                 }
                                 this.data.snippets.insert(
@@ -3621,9 +3785,9 @@ impl VeloDbApp {
                                 save_snippets(&this.data.snippets);
                                 this.snippet_name_input
                                     .update(cx, |s, cx| s.set_value("", window, cx));
-                                this.show_toast(format!("已保存片段：{name}"), cx);
+                                this.show_toast(tf!("已保存片段：{name}", "Saved snippet: {name}"), cx);
                             }))
-                            .child("保存当前 SQL"),
+                            .child(tr("保存当前 SQL", "Save Current SQL")),
                     ),
             )
             .child(
@@ -3670,7 +3834,7 @@ impl VeloDbApp {
                                 .text_center()
                                 .text_size(t.fs_sm())
                                 .text_color(t.text_3)
-                                .child("没有匹配的代码片段"),
+                                .child(tr("没有匹配的代码片段", "No matching snippets")),
                         )
                     })
                     .children(filtered_snippets.into_iter().map(|(i, s)| {
@@ -3735,9 +3899,12 @@ impl VeloDbApp {
                                             st.set_value(next, window, cx);
                                         });
                                         this.data.active_modal = ActiveModal::None;
-                                        this.show_toast(format!("已追加片段：{name_insert}"), cx);
+                                        this.show_toast(
+                                            tf!("已追加片段：{name_insert}", "Appended snippet: {name_insert}"),
+                                            cx,
+                                        );
                                     }))
-                                    .child("追加"),
+                                    .child(tr("追加", "Append")),
                             )
                             .child(
                                 div()
@@ -3758,9 +3925,12 @@ impl VeloDbApp {
                                             st.set_value(sql_replace.to_string(), window, cx)
                                         });
                                         this.data.active_modal = ActiveModal::None;
-                                        this.show_toast(format!("已替换编辑区：{name_replace}"), cx);
+                                        this.show_toast(
+                                            tf!("已替换编辑区：{name_replace}", "Replaced editor with: {name_replace}"),
+                                            cx,
+                                        );
                                     }))
-                                    .child("替换"),
+                                    .child(tr("替换", "Replace")),
                             )
                             .child(
                                 div()
@@ -3779,7 +3949,13 @@ impl VeloDbApp {
                                         let Some(editor) = this.active_sql_editor() else { return };
                                         let cur_sql = editor.read(cx).value().trim().to_string();
                                         if cur_sql.is_empty() {
-                                            this.show_toast("当前编辑区为空，无法覆盖片段", cx);
+                                            this.show_toast(
+                                                tr(
+                                                    "当前编辑区为空，无法覆盖片段",
+                                                    "Editor is empty; cannot overwrite snippet",
+                                                ),
+                                                cx,
+                                            );
                                             return;
                                         }
                                         if let Some(snip) =
@@ -3788,12 +3964,15 @@ impl VeloDbApp {
                                             snip.sql = cur_sql.into();
                                             save_snippets(&this.data.snippets);
                                             this.show_toast(
-                                                format!("已用当前 SQL 更新片段：{name_update}"),
+                                                tf!(
+                                                    "已用当前 SQL 更新片段：{name_update}",
+                                                    "Updated snippet with current SQL: {name_update}"
+                                                ),
                                                 cx,
                                             );
                                         }
                                     }))
-                                    .child("覆盖"),
+                                    .child(tr("覆盖", "Overwrite")),
                             )
                             .child(
                                 div()
@@ -3820,7 +3999,7 @@ impl VeloDbApp {
         self.modal_shell(
             "snippets-modal",
             600.0,
-            "管理 SQL 代码片段".into(),
+            tr("管理 SQL 代码片段", "Manage SQL Snippets").into(),
             body,
             None,
             t,
@@ -3828,1268 +4007,12 @@ impl VeloDbApp {
         )
     }
 
-    fn modal_settings(&self, t: &VeloTheme, cx: &mut Context<Self>) -> AnyElement {
-        let cat = self.data.settings_cat;
-        let s = &self.data.settings;
-
-        let nav_items: [(SettingsCategory, u32, u32, &'static str, &'static str); 9] = [
-            (SettingsCategory::General, 0x4da3ff, 0x0a7aff, "paint", "常规与外观"),
-            (SettingsCategory::Grid, 0x7c83ff, 0x5856d6, "table", "数据网格与格式"),
-            (SettingsCategory::Editor, 0xc084fc, 0x9333ea, "code", "SQL 编辑器"),
-            (SettingsCategory::Safety, 0x4ade80, 0x16a34a, "shield-check", "安全与查询"),
-            (SettingsCategory::Keys, 0xfb923c, 0xea580c, "keyboard", "快捷键"),
-            (SettingsCategory::Mcp, 0x2dd4bf, 0x0d9488, "plug", "MCP 服务"),
-            (SettingsCategory::Sync, 0x38bdf8, 0x0284c7, "cloud", "云端同步"),
-            (SettingsCategory::Updates, 0x60a5fa, 0x2563eb, "download", "软件更新"),
-            (SettingsCategory::Advanced, 0x94a3b8, 0x475569, "sliders", "高级与配置"),
-        ];
-
-        let row = |label: &'static str, desc: &'static str, ctrl: AnyElement| {
-            div()
-                .px(px(14.0))
-                .py(px(11.0))
-                .border_b_1()
-                .border_color(t.border)
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap(px(16.0))
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(2.0))
-                        .child(
-                            div()
-                                .text_size(t.fs_md())
-                                .font_weight(gpui::FontWeight::MEDIUM)
-                                .child(label),
-                        )
-                        .child(div().text_size(t.fs_sm()).text_color(t.text_3).child(desc)),
-                )
-                .child(ctrl)
-        };
-
-        let pane_body: AnyElement = match cat {
-            SettingsCategory::General => div()
-                .rounded(px(9.0))
-                .bg(t.surface_1)
-                .border_1()
-                .border_color(t.border)
-                .child(row(
-                    "界面主题",
-                    "默认跟随系统，可手动指定浅色或深色",
-                    self.select_dropdown(
-                        "set-theme",
-                        match s.theme.as_str() {
-                            "light" => "浅色",
-                            "dark" => "深色",
-                            _ => "跟随系统",
-                        }
-                        .into(),
-                        false,
-                        vec![
-                            (
-                                "跟随系统",
-                                s.theme == "system" || (s.theme != "light" && s.theme != "dark"),
-                                Box::new(cx.listener(|this, _, window, cx| {
-                                    this.data.settings.theme = "system".into();
-                                    this.data.open_dropdown = None;
-                                    this.sync_component_theme(window, cx);
-                                    save_settings(&this.data.settings);
-                                    this.maybe_auto_push_sync(cx);
-                                    cx.notify();
-                                })),
-                            ),
-                            (
-                                "浅色",
-                                s.theme == "light",
-                                Box::new(cx.listener(|this, _, window, cx| {
-                                    this.data.settings.theme = "light".into();
-                                    this.data.open_dropdown = None;
-                                    this.sync_component_theme(window, cx);
-                                    save_settings(&this.data.settings);
-                                    this.maybe_auto_push_sync(cx);
-                                    cx.notify();
-                                })),
-                            ),
-                            (
-                                "深色",
-                                s.theme == "dark",
-                                Box::new(cx.listener(|this, _, window, cx| {
-                                    this.data.settings.theme = "dark".into();
-                                    this.data.open_dropdown = None;
-                                    this.sync_component_theme(window, cx);
-                                    save_settings(&this.data.settings);
-                                    this.maybe_auto_push_sync(cx);
-                                    cx.notify();
-                                })),
-                            ),
-                        ],
-                        t,
-                        cx,
-                    ),
-                ))
-                .child(row(
-                    "macOS 毛玻璃透明效果",
-                    "开启窗口与侧边栏毛玻璃半透明质感",
-                    self.toggle_pill(
-                        "set-vibrancy",
-                        s.vibrancy,
-                        t,
-                        cx.listener(|this, _, _, cx| {
-                            this.data.settings.vibrancy = !this.data.settings.vibrancy;
-                            save_settings(&this.data.settings);
-                                    this.maybe_auto_push_sync(cx);
-                            cx.notify();
-                        }),
-                    ),
-                ))
-                .child(row(
-                    "表格行高密度",
-                    "控制数据网格的行高紧凑度",
-                    self.select_dropdown(
-                        "set-density",
-                        match s.row_density.as_str() {
-                            "compact" => "紧凑",
-                            "spacious" => "宽松",
-                            _ => "舒适",
-                        }
-                        .into(),
-                        false,
-                        vec![
-                            (
-                                "紧凑",
-                                s.row_density == "compact",
-                                Box::new(cx.listener(|this, _, _, cx| {
-                                    this.data.settings.row_density = "compact".into();
-                                    this.data.open_dropdown = None;
-                                    save_settings(&this.data.settings);
-                                    this.maybe_auto_push_sync(cx);
-                                    cx.notify();
-                                })),
-                            ),
-                            (
-                                "舒适",
-                                s.row_density != "compact" && s.row_density != "spacious",
-                                Box::new(cx.listener(|this, _, _, cx| {
-                                    this.data.settings.row_density = "comfortable".into();
-                                    this.data.open_dropdown = None;
-                                    save_settings(&this.data.settings);
-                                    this.maybe_auto_push_sync(cx);
-                                    cx.notify();
-                                })),
-                            ),
-                            (
-                                "宽松",
-                                s.row_density == "spacious",
-                                Box::new(cx.listener(|this, _, _, cx| {
-                                    this.data.settings.row_density = "spacious".into();
-                                    this.data.open_dropdown = None;
-                                    save_settings(&this.data.settings);
-                                    this.maybe_auto_push_sync(cx);
-                                    cx.notify();
-                                })),
-                            ),
-                        ],
-                        t,
-                        cx,
-                    ),
-                ))
-                .child(row(
-                    "全局字号",
-                    "统一调整侧边栏、输入框、表格、右侧检视器与编辑器字号 (11px – 16px)",
-                    self.select_dropdown(
-                        "set-global-fs",
-                        format!("{} px", s.font_size),
-                        false,
-                        [11u16, 12, 13, 14, 15, 16]
-                            .into_iter()
-                            .map(|sz| {
-                                let label: &'static str = match sz {
-                                    11 => "11 px",
-                                    12 => "12 px",
-                                    13 => "13 px",
-                                    14 => "14 px",
-                                    15 => "15 px",
-                                    _ => "16 px",
-                                };
-                                (
-                                    label,
-                                    s.font_size == sz,
-                                    Box::new(cx.listener(move |this, _, window, cx| {
-                                        this.data.settings.set_global_font_size(sz);
-                                        this.data.open_dropdown = None;
-                                        this.sync_component_theme(window, cx);
-                                        save_settings(&this.data.settings);
-                                        this.maybe_auto_push_sync(cx);
-                                        cx.notify();
-                                    })) as Box<dyn Fn(&gpui::MouseDownEvent, &mut gpui::Window, &mut gpui::App)>,
-                                )
-                            })
-                            .collect(),
-                        t,
-                        cx,
-                    ),
-                ))
-                .into_any_element(),
-
-            SettingsCategory::Grid => div()
-                .rounded(px(9.0))
-                .bg(t.surface_1)
-                .border_1()
-                .border_color(t.border)
-                .child(row(
-                    "默认分页 LIMIT",
-                    "打开表时默认拉取的行数",
-                    self.select_dropdown(
-                        "set-limit",
-                        format!("{} 行", s.default_limit),
-                        false,
-                        [(50usize, "50 行"), (100, "100 行"), (500, "500 行"), (1000, "1000 行")]
-                            .into_iter()
-                            .map(|(lim, label)| {
-                                (
-                                    label,
-                                    s.default_limit == lim,
-                                    Box::new(cx.listener(move |this, _, _, cx| {
-                                        this.data.settings.default_limit = lim;
-                                        this.data.open_dropdown = None;
-                                        save_settings(&this.data.settings);
-                                    this.maybe_auto_push_sync(cx);
-                                        cx.notify();
-                                    })) as Box<dyn Fn(&gpui::MouseDownEvent, &mut gpui::Window, &mut gpui::App)>,
-                                )
-                            })
-                            .collect(),
-                        t,
-                        cx,
-                    ),
-                ))
-                .child(row(
-                    "NULL 空值显示",
-                    "单元格为空值时的占位文案",
-                    self.select_dropdown(
-                        "set-null-lbl",
-                        s.null_label.clone(),
-                        false,
-                        ["NULL", "∅", "(null)"]
-                            .into_iter()
-                            .map(|lbl| {
-                                (
-                                    lbl,
-                                    s.null_label == lbl,
-                                    Box::new(cx.listener(move |this, _, _, cx| {
-                                        this.data.settings.null_label = lbl.into();
-                                        this.data.open_dropdown = None;
-                                        save_settings(&this.data.settings);
-                                    this.maybe_auto_push_sync(cx);
-                                        cx.notify();
-                                    })) as Box<dyn Fn(&gpui::MouseDownEvent, &mut gpui::Window, &mut gpui::App)>,
-                                )
-                            })
-                            .collect(),
-                        t,
-                        cx,
-                    ),
-                ))
-                .child(row(
-                    "数值千分位逗号",
-                    "为 int4 / int8 数值列启用千分位逗号",
-                    self.toggle_pill(
-                        "set-thousand",
-                        s.thousand_sep,
-                        t,
-                        cx.listener(|this, _, _, cx| {
-                            this.data.settings.thousand_sep = !this.data.settings.thousand_sep;
-                            save_settings(&this.data.settings);
-                                    this.maybe_auto_push_sync(cx);
-                            cx.notify();
-                        }),
-                    ),
-                ))
-                .child(row(
-                    "外键快捷跳转",
-                    "在外键列显示跳转图标，支持一键定位关联表",
-                    self.toggle_pill(
-                        "set-fk-jump",
-                        s.show_fk_jump,
-                        t,
-                        cx.listener(|this, _, _, cx| {
-                            this.data.settings.show_fk_jump = !this.data.settings.show_fk_jump;
-                            save_settings(&this.data.settings);
-                                    this.maybe_auto_push_sync(cx);
-                            cx.notify();
-                        }),
-                    ),
-                ))
-                .into_any_element(),
-
-            SettingsCategory::Editor => div()
-                .rounded(px(9.0))
-                .bg(t.surface_1)
-                .border_1()
-                .border_color(t.border)
-                .overflow_hidden()
-                .child(row(
-                    "显示行号",
-                    "在 SQL 编辑器左侧显示行号槽",
-                    self.toggle_pill(
-                        "set-line-nums",
-                        s.show_line_numbers,
-                        t,
-                        cx.listener(|this, _, window, cx| {
-                            this.data.settings.show_line_numbers =
-                                !this.data.settings.show_line_numbers;
-                            this.sync_all_editor_line_numbers(window, cx);
-                            save_settings(&this.data.settings);
-                            this.maybe_auto_push_sync(cx);
-                            cx.notify();
-                        }),
-                    ),
-                ))
-                .child(row(
-                    "关键字自动大写",
-                    "格式化时自动将 SELECT / WHERE 转为大写",
-                    self.toggle_pill(
-                        "set-upper",
-                        s.auto_uppercase,
-                        t,
-                        cx.listener(|this, _, _, cx| {
-                            this.data.settings.auto_uppercase = !this.data.settings.auto_uppercase;
-                            save_settings(&this.data.settings);
-                                    this.maybe_auto_push_sync(cx);
-                            cx.notify();
-                        }),
-                    ),
-                ))
-                .child(row(
-                    "默认执行范围",
-                    "无选中文本时按 ⌘⏎ 执行光标所在语句还是全部语句",
-                    self.select_dropdown(
-                        "set-run-behavior",
-                        if s.run_behavior == "all" {
-                            "全部语句".to_string()
-                        } else {
-                            "光标所在语句".to_string()
-                        },
-                        false,
-                        [
-                            ("statement", "光标所在语句"),
-                            ("all", "全部语句"),
-                        ]
-                        .into_iter()
-                        .map(|(val, label)| {
-                            (
-                                label,
-                                s.run_behavior == val,
-                                Box::new(cx.listener(move |this, _, _, cx| {
-                                    this.data.settings.run_behavior = val.to_string();
-                                    this.data.open_dropdown = None;
-                                    save_settings(&this.data.settings);
-                                    this.maybe_auto_push_sync(cx);
-                                    cx.notify();
-                                })) as Box<dyn Fn(&gpui::MouseDownEvent, &mut gpui::Window, &mut gpui::App)>,
-                            )
-                        })
-                        .collect(),
-                        t,
-                        cx,
-                    ),
-                ))
-                .into_any_element(),
-
-            SettingsCategory::Safety => div()
-                .rounded(px(9.0))
-                .bg(t.surface_1)
-                .border_1()
-                .border_color(t.border)
-                .overflow_hidden()
-                .child(row(
-                    "安全模式（暂存修改）",
-                    "默认将表格增删改写入暂存区，手动提交后生效",
-                    self.toggle_pill(
-                        "set-safe-mode",
-                        s.safe_mode,
-                        t,
-                        cx.listener(|this, _, _, cx| {
-                            this.data.settings.safe_mode = !this.data.settings.safe_mode;
-                            save_settings(&this.data.settings);
-                                    this.maybe_auto_push_sync(cx);
-                            cx.notify();
-                        }),
-                    ),
-                ))
-                .child(row(
-                    "SQL 查询超时",
-                    "超过指定时间后自动中止 SQL 工作台查询",
-                    self.select_dropdown(
-                        "set-query-timeout",
-                        if s.query_timeout_secs == 0 {
-                            "不限时".to_string()
-                        } else {
-                            format!("{} 秒", s.query_timeout_secs)
-                        },
-                        false,
-                        [
-                            (10_u64, "10 秒"),
-                            (30_u64, "30 秒"),
-                            (60_u64, "60 秒"),
-                            (120_u64, "120 秒"),
-                            (0_u64, "不限时"),
-                        ]
-                        .into_iter()
-                        .map(|(secs, label)| {
-                            (
-                                label,
-                                s.query_timeout_secs == secs,
-                                Box::new(cx.listener(move |this, _, _, cx| {
-                                    this.data.settings.query_timeout_secs = secs;
-                                    this.data.open_dropdown = None;
-                                    save_settings(&this.data.settings);
-                                    this.maybe_auto_push_sync(cx);
-                                    cx.notify();
-                                })) as Box<dyn Fn(&gpui::MouseDownEvent, &mut gpui::Window, &mut gpui::App)>,
-                            )
-                        })
-                        .collect(),
-                        t,
-                        cx,
-                    ),
-                ))
-                .into_any_element(),
-
-            SettingsCategory::Keys => div()
-                .rounded(px(9.0))
-                .bg(t.surface_1)
-                .border_1()
-                .border_color(t.border)
-                .overflow_hidden()
-                .children([
-                    ("全局命令面板（搜表 / 切库 / 切连接 / 命令）", "⌘ K"),
-                    ("全局跨表数据搜索", "⌘ ⇧ F"),
-                    ("在当前数据表结果中查找", "⌘ F"),
-                    ("新建 SQL 标签页", "⌘ T"),
-                    ("关闭当前标签页 / 重新打开关闭的标签页", "⌘ W / ⌘ ⇧ T"),
-                    ("切换第 1–9 个标签页 / 前后切换标签页", "⌘ 1–9 / ⌘ ⇧ [ ]"),
-                    ("运行 SQL 查询 / 停止运行", "⌘ ⏎ / ⌘ ."),
-                    ("查看执行计划 (EXPLAIN) / 格式化 SQL", "⌘ ⇧ E / ⌘ ⇧ L"),
-                    ("打开 / 保存 SQL 文件", "⌘ O / ⌘ S"),
-                    ("刷新当前数据 / 监控 / ER 图", "⌘ R"),
-                    ("网格内联编辑单元格 / 快速预览检视器", "Enter / Space"),
-                    ("切换侧栏 / 切换右侧检视器", "⌘ B / ⌘ J"),
-                    ("新建独立窗口 / 新建连接", "⌘ N / ⌘ ⇧ N"),
-                    ("打开偏好设置", "⌘ ,"),
-                    ("关闭弹窗或取消编辑", "Esc"),
-                ].into_iter().map(|(name, k)| {
-                    div()
-                        .px(px(14.0))
-                        .py(px(9.0))
-                        .border_b_1()
-                        .border_color(t.border)
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .child(div().text_size(t.fs_md()).child(name))
-                        .child(
-                            div()
-                                .px(px(6.0))
-                                .py(px(2.0))
-                                .rounded(px(4.0))
-                                .bg(t.surface_2)
-                                .border_1()
-                                .border_color(t.border)
-                                .text_size(t.fs_sm())
-                                .child(k),
-                        )
-                }))
-                .into_any_element(),
-
-            SettingsCategory::Mcp => self.render_mcp_settings(t, cx),
-
-            SettingsCategory::Updates => div()
-                .rounded(px(9.0))
-                .bg(t.surface_1)
-                .border_1()
-                .border_color(t.border)
-                .child(self.render_update_status(t, cx))
-                .child(row(
-                    "启动时自动检查更新",
-                    "发现新版本时在标题栏提示",
-                    self.toggle_pill(
-                        "set-auto-check-updates", s.auto_check_updates, t,
-                        cx.listener(|this, _, _, cx| {
-                            this.data.settings.auto_check_updates = !this.data.settings.auto_check_updates;
-                            save_settings(&this.data.settings);
-                            this.maybe_auto_push_sync(cx);
-                            cx.notify();
-                        }),
-                    ),
-                ))
-                .into_any_element(),
-
-            SettingsCategory::Sync => {
-                let sync = &self.data.sync_config;
-                let busy = self.data.sync_busy;
-                let conn_count = self.data.connections.len();
-                let Some(si) = self.sync_inputs.as_ref() else {
-                    return div().into_any_element();
-                };
-
-                let field_box = |label: &'static str, input_el: AnyElement| {
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(4.0))
-                        .child(
-                            div()
-                                .text_size(t.fs_sm())
-                                .font_weight(gpui::FontWeight::MEDIUM)
-                                .text_color(t.text_2)
-                                .child(label),
-                        )
-                        .child(
-                            div()
-                                .rounded(px(6.0))
-                                .bg(t.panel_bg)
-                                .border_1()
-                                .border_color(t.border)
-                                .px(px(8.0))
-                                .py(px(1.0))
-                                .child(input_el),
-                        )
-                };
-
-                let provider_form: AnyElement = match sync.provider {
-                    SyncProvider::S3 => div()
-                        .rounded(px(9.0))
-                        .bg(t.surface_1)
-                        .border_1()
-                        .border_color(t.border)
-                        .p(px(14.0))
-                        .flex()
-                        .flex_col()
-                        .gap(px(10.0))
-                        .child(
-                            div()
-                                .text_size(t.fs_sm())
-                                .font_weight(gpui::FontWeight::SEMIBOLD)
-                                .text_color(t.text_2)
-                                .child("S3 兼容存储配置（支持 AWS S3 / Cloudflare R2 / MinIO / 阿里云 OSS / 腾讯云 COS）"),
-                        )
-                        .child(
-                            div()
-                                .grid()
-                                .grid_cols(2)
-                                .gap(px(10.0))
-                                .child(field_box(
-                                    "Endpoint 地址",
-                                    Input::new(&si.s3_endpoint)
-                                        .appearance(false)
-                                        .px_0()
-                                        .py_0()
-                                        .h(t.control_h())
-                                        .text_size(t.fs_md())
-                                        .into_any_element(),
-                                ))
-                                .child(field_box(
-                                    "Region 区域",
-                                    Input::new(&si.s3_region)
-                                        .appearance(false)
-                                        .px_0()
-                                        .py_0()
-                                        .h(t.control_h())
-                                        .text_size(t.fs_md())
-                                        .into_any_element(),
-                                ))
-                                .child(field_box(
-                                    "Bucket 存储桶",
-                                    Input::new(&si.s3_bucket)
-                                        .appearance(false)
-                                        .px_0()
-                                        .py_0()
-                                        .h(t.control_h())
-                                        .text_size(t.fs_md())
-                                        .into_any_element(),
-                                ))
-                                .child(field_box(
-                                    "远端对象路径 (Object Key)",
-                                    Input::new(&si.s3_key)
-                                        .appearance(false)
-                                        .px_0()
-                                        .py_0()
-                                        .h(t.control_h())
-                                        .text_size(t.fs_md())
-                                        .into_any_element(),
-                                ))
-                                .child(field_box(
-                                    "Access Key ID",
-                                    Input::new(&si.s3_ak)
-                                        .appearance(false)
-                                        .px_0()
-                                        .py_0()
-                                        .h(t.control_h())
-                                        .text_size(t.fs_md())
-                                        .into_any_element(),
-                                ))
-                                .child(field_box(
-                                    "Secret Access Key",
-                                    Input::new(&si.s3_sk)
-                                        .appearance(false)
-                                        .px_0()
-                                        .py_0()
-                                        .h(t.control_h())
-                                        .text_size(t.fs_md())
-                                        .into_any_element(),
-                                )),
-                        )
-                        .child(field_box(
-                            "Session Token（可选，临时凭证使用）",
-                            Input::new(&si.s3_token)
-                                .appearance(false)
-                                .px_0()
-                                .py_0()
-                                .h(t.control_h())
-                                .text_size(t.fs_md())
-                                .into_any_element(),
-                        ))
-                        .child(
-                            div()
-                                .pt(px(4.0))
-                                .border_t_1()
-                                .border_color(t.border)
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .child(
-                                    div()
-                                        .flex()
-                                        .flex_col()
-                                        .gap(px(2.0))
-                                        .child(
-                                            div()
-                                                .text_size(t.fs_md())
-                                                .font_weight(gpui::FontWeight::MEDIUM)
-                                                .child("Path-Style 路径风格访问"),
-                                        )
-                                        .child(
-                                            div()
-                                                .text_size(t.fs_sm())
-                                                .text_color(t.text_3)
-                                                .child("MinIO / R2 / 自建 S3 推荐开启；OSS 等可按需关闭"),
-                                        ),
-                                )
-                                .child(self.toggle_pill(
-                                    "set-sync-path-style",
-                                    sync.s3.path_style,
-                                    t,
-                                    cx.listener(|this, _, _, cx| {
-                                        this.data.sync_config.s3.path_style =
-                                            !this.data.sync_config.s3.path_style;
-                                        save_sync_config(&this.data.sync_config);
-                                        cx.notify();
-                                    }),
-                                )),
-                        )
-                        .into_any_element(),
-
-                    SyncProvider::WebDav => div()
-                        .rounded(px(9.0))
-                        .bg(t.surface_1)
-                        .border_1()
-                        .border_color(t.border)
-                        .p(px(14.0))
-                        .flex()
-                        .flex_col()
-                        .gap(px(10.0))
-                        .child(
-                            div()
-                                .text_size(t.fs_sm())
-                                .font_weight(gpui::FontWeight::SEMIBOLD)
-                                .text_color(t.text_2)
-                                .child("WebDAV 配置（支持坚果云 / Nextcloud / ownCloud / 群晖 NAS / Alist）"),
-                        )
-                        .child(field_box(
-                            "WebDAV 服务地址 (Endpoint URL)",
-                            Input::new(&si.dav_endpoint)
-                                .appearance(false)
-                                .px_0()
-                                .py_0()
-                                .h(t.control_h())
-                                .text_size(t.fs_md())
-                                .into_any_element(),
-                        ))
-                        .child(
-                            div()
-                                .grid()
-                                .grid_cols(2)
-                                .gap(px(10.0))
-                                .child(field_box(
-                                    "用户名",
-                                    Input::new(&si.dav_user)
-                                        .appearance(false)
-                                        .px_0()
-                                        .py_0()
-                                        .h(t.control_h())
-                                        .text_size(t.fs_md())
-                                        .into_any_element(),
-                                ))
-                                .child(field_box(
-                                    "密码 / 应用专用密码",
-                                    Input::new(&si.dav_pass)
-                                        .appearance(false)
-                                        .px_0()
-                                        .py_0()
-                                        .h(t.control_h())
-                                        .text_size(t.fs_md())
-                                        .into_any_element(),
-                                )),
-                        )
-                        .child(field_box(
-                            "远端文件路径（自动创建父目录）",
-                            Input::new(&si.dav_path)
-                                .appearance(false)
-                                .px_0()
-                                .py_0()
-                                .h(t.control_h())
-                                .text_size(t.fs_md())
-                                .into_any_element(),
-                        ))
-                        .into_any_element(),
-                };
-
-                let status_text = self
-                    .data
-                    .sync_status_msg
-                    .clone()
-                    .unwrap_or_else(|| {
-                        format!(
-                            "当前本地共 {conn_count} 个主机连接 · 同步文件保存于远端配置快照"
-                        )
-                    });
-
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(12.0))
-                    // Enable + Provider selector
-                    .child(
-                        div()
-                            .rounded(px(9.0))
-                            .bg(t.surface_1)
-                            .border_1()
-                            .border_color(t.border)
-                            .overflow_hidden()
-                            .child(row(
-                                "启用云端配置同步",
-                                "跨设备同步全部主机连接配置（含凭证/SSH 配置）与全部应用偏好设置",
-                                self.toggle_pill(
-                                    "set-sync-enabled",
-                                    sync.enabled,
-                                    t,
-                                    cx.listener(|this, _, _, cx| {
-                                        this.data.sync_config.enabled =
-                                            !this.data.sync_config.enabled;
-                                        save_sync_config(&this.data.sync_config);
-                                        cx.notify();
-                                    }),
-                                ),
-                            ))
-                            .child(
-                                div()
-                                    .px(px(14.0))
-                                    .py(px(10.0))
-                                    .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .gap(px(12.0))
-                                    .child(
-                                        div()
-                                            .text_size(t.fs_md())
-                                            .font_weight(gpui::FontWeight::MEDIUM)
-                                            .child("存储后端协议"),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .gap(px(6.0))
-                                            .children(
-                                                [SyncProvider::S3, SyncProvider::WebDav]
-                                                    .into_iter()
-                                                    .enumerate()
-                                                    .map(|(i, prov)| {
-                                                        let active = sync.provider == prov;
-                                                        div()
-                                                            .id(("sync-prov-pill", i))
-                                                            .h(px(28.0))
-                                                            .px(px(12.0))
-                                                            .rounded(px(6.0))
-                                                            .bg(if active {
-                                                                t.accent_soft
-                                                            } else {
-                                                                t.panel_bg
-                                                            })
-                                                            .border_1()
-                                                            .border_color(if active {
-                                                                t.accent
-                                                            } else {
-                                                                t.border
-                                                            })
-                                                            .text_size(t.fs_md())
-                                                            .font_weight(if active {
-                                                                gpui::FontWeight::SEMIBOLD
-                                                            } else {
-                                                                gpui::FontWeight::NORMAL
-                                                            })
-                                                            .text_color(if active {
-                                                                t.accent
-                                                            } else {
-                                                                t.text_2
-                                                            })
-                                                            .flex()
-                                                            .items_center()
-                                                            .cursor_pointer()
-                                                            .hover(|s| s.border_color(t.accent))
-                                                            .on_click(cx.listener(
-                                                                move |this, _, _, cx| {
-                                                                    this.data.sync_config.provider =
-                                                                        prov;
-                                                                    save_sync_config(
-                                                                        &this.data.sync_config,
-                                                                    );
-                                                                    cx.notify();
-                                                                },
-                                                            ))
-                                                            .child(prov.display_name())
-                                                    }),
-                                            ),
-                                    ),
-                            ),
-                    )
-                    // Provider-specific form
-                    .child(provider_form)
-                    // Sync strategy & automation toggles
-                    .child(
-                        div()
-                            .rounded(px(9.0))
-                            .bg(t.surface_1)
-                            .border_1()
-                            .border_color(t.border)
-                            .child(row(
-                                "拉取冲突策略",
-                                "从云端拉取时对主机连接列表的处理方式",
-                                self.select_dropdown(
-                                    "set-sync-strategy",
-                                    sync.pull_strategy.display_name().into(),
-                                    false,
-                                    vec![
-                                        (
-                                            "合并主机（保留本地独有）",
-                                            sync.pull_strategy == SyncPullStrategy::Merge,
-                                            Box::new(cx.listener(|this, _, _, cx| {
-                                                this.data.sync_config.pull_strategy =
-                                                    SyncPullStrategy::Merge;
-                                                this.data.open_dropdown = None;
-                                                save_sync_config(&this.data.sync_config);
-                                                cx.notify();
-                                            })),
-                                        ),
-                                        (
-                                            "完全覆盖本地",
-                                            sync.pull_strategy == SyncPullStrategy::Overwrite,
-                                            Box::new(cx.listener(|this, _, _, cx| {
-                                                this.data.sync_config.pull_strategy =
-                                                    SyncPullStrategy::Overwrite;
-                                                this.data.open_dropdown = None;
-                                                save_sync_config(&this.data.sync_config);
-                                                cx.notify();
-                                            })),
-                                        ),
-                                    ],
-                                    t,
-                                    cx,
-                                ),
-                            ))
-                            .child(row(
-                                "同步 SQL 片段与收藏表",
-                                "除主机连接与设置外，同时同步已保存的 SQL 片段与收藏表",
-                                self.toggle_pill(
-                                    "set-sync-extras",
-                                    sync.sync_snippets && sync.sync_favorites,
-                                    t,
-                                    cx.listener(|this, _, _, cx| {
-                                        let next = !(this.data.sync_config.sync_snippets
-                                            && this.data.sync_config.sync_favorites);
-                                        this.data.sync_config.sync_snippets = next;
-                                        this.data.sync_config.sync_favorites = next;
-                                        save_sync_config(&this.data.sync_config);
-                                        cx.notify();
-                                    }),
-                                ),
-                            ))
-                            .child(row(
-                                "启动时自动拉取配置",
-                                "打开 VeloDB 时自动从云端同步最新主机配置与设置",
-                                self.toggle_pill(
-                                    "set-sync-auto-startup",
-                                    sync.auto_sync_on_startup,
-                                    t,
-                                    cx.listener(|this, _, _, cx| {
-                                        this.data.sync_config.auto_sync_on_startup =
-                                            !this.data.sync_config.auto_sync_on_startup;
-                                        save_sync_config(&this.data.sync_config);
-                                        cx.notify();
-                                    }),
-                                ),
-                            ))
-                            .child(row(
-                                "变更时自动上传",
-                                "新增/修改主机连接或调整设置后自动静默上传至云端",
-                                self.toggle_pill(
-                                    "set-sync-auto-push",
-                                    sync.auto_push_on_change,
-                                    t,
-                                    cx.listener(|this, _, _, cx| {
-                                        this.data.sync_config.auto_push_on_change =
-                                            !this.data.sync_config.auto_push_on_change;
-                                        save_sync_config(&this.data.sync_config);
-                                        cx.notify();
-                                    }),
-                                ),
-                            )),
-                    )
-                    // Status bar & action buttons
-                    .child(
-                        div()
-                            .px(px(12.0))
-                            .py(px(9.0))
-                            .rounded(px(8.0))
-                            .bg(t.surface_2)
-                            .border_1()
-                            .border_color(t.border)
-                            .text_size(t.fs_sm())
-                            .text_color(t.text_2)
-                            .child(status_text),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(8.0))
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(8.0))
-                                    .child(
-                                        div()
-                                            .id("sync-save-btn")
-                                            .h(px(30.0))
-                                            .px(px(12.0))
-                                            .rounded(px(6.0))
-                                            .bg(t.surface_2)
-                                            .border_1()
-                                            .border_color(t.border)
-                                            .text_size(t.fs_md())
-                                            .text_color(t.text_1)
-                                            .flex()
-                                            .items_center()
-                                            .cursor_pointer()
-                                            .hover(|s| s.bg(t.surface_3))
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.save_sync_settings_from_inputs(cx);
-                                            }))
-                                            .child("保存配置"),
-                                    )
-                                    .child(
-                                        div()
-                                            .id("sync-test-btn")
-                                            .h(px(30.0))
-                                            .px(px(12.0))
-                                            .rounded(px(6.0))
-                                            .bg(t.surface_2)
-                                            .border_1()
-                                            .border_color(t.border)
-                                            .text_size(t.fs_md())
-                                            .text_color(t.text_1)
-                                            .flex()
-                                            .items_center()
-                                            .cursor_pointer()
-                                            .hover(|s| s.bg(t.surface_3))
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.test_sync_connection_action(cx);
-                                            }))
-                                            .child(if busy { "处理中…" } else { "测试连接" }),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(8.0))
-                                    .child(
-                                        div()
-                                            .id("sync-pull-btn")
-                                            .h(px(30.0))
-                                            .px(px(12.0))
-                                            .rounded(px(6.0))
-                                            .bg(t.surface_2)
-                                            .border_1()
-                                            .border_color(t.border_strong)
-                                            .text_size(t.fs_md())
-                                            .font_weight(gpui::FontWeight::MEDIUM)
-                                            .text_color(t.text_1)
-                                            .flex()
-                                            .items_center()
-                                            .gap(px(5.0))
-                                            .cursor_pointer()
-                                            .hover(|s| s.bg(t.surface_3))
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.pull_sync_now(false, cx);
-                                            }))
-                                            .child(hgi("download", 13.0, t.text_1))
-                                            .child("从云端拉取"),
-                                    )
-                                    .child(
-                                        div()
-                                            .id("sync-push-btn")
-                                            .h(px(30.0))
-                                            .px(px(13.0))
-                                            .rounded(px(6.0))
-                                            .bg(t.accent)
-                                            .text_color(gpui::white())
-                                            .text_size(t.fs_md())
-                                            .font_weight(gpui::FontWeight::MEDIUM)
-                                            .flex()
-                                            .items_center()
-                                            .gap(px(5.0))
-                                            .cursor_pointer()
-                                            .hover(|s| s.opacity(0.92))
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.push_sync_now(false, cx);
-                                            }))
-                                            .child(hgi("upload", 13.0, gpui::white()))
-                                            .child("上传到云端"),
-                                    ),
-                            ),
-                    )
-                    .into_any_element()
-            }
-
-            SettingsCategory::Advanced => {
-                let toml_preview = s.to_toml_string();
-                let toml_copy = toml_preview.clone();
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(12.0))
-                    .child(
-                        div()
-                            .text_size(t.fs_sm())
-                            .text_color(t.text_3)
-                            .child("实时配置预览 (~/.config/velodb/settings.toml)"),
-                    )
-                    .child(
-                        div()
-                            .p(px(12.0))
-                            .rounded(px(6.0))
-                            .bg(t.surface_1)
-                            .border_1()
-                            .border_color(t.border)
-                            .max_h(px(260.0))
-                            .overflow_y_scrollbar()
-                            .text_size(t.fs_sm())
-                            .child(toml_preview),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .gap(px(8.0))
-                            .child(
-                                div()
-                                    .id("copy-toml-btn")
-                                    .h(px(28.0))
-                                    .px(px(12.0))
-                                    .rounded(px(6.0))
-                                    .bg(t.accent)
-                                    .text_color(gpui::white())
-                                    .text_size(t.fs_md())
-                                    .flex()
-                                    .items_center()
-                                    .cursor_pointer()
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        cx.write_to_clipboard(gpui::ClipboardItem::new_string(
-                                            toml_copy.clone(),
-                                        ));
-                                        this.show_toast("已复制 settings.toml", cx);
-                                    }))
-                                    .child("复制 settings.toml"),
-                            )
-                            .child(
-                                div()
-                                    .id("reset-settings-btn")
-                                    .h(px(28.0))
-                                    .px(px(12.0))
-                                    .rounded(px(6.0))
-                                    .bg(t.red_soft)
-                                    .text_color(t.red)
-                                    .text_size(t.fs_md())
-                                    .flex()
-                                    .items_center()
-                                    .cursor_pointer()
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.data.settings = AppSettings::default();
-                                        save_settings(&this.data.settings);
-                                        this.maybe_auto_push_sync(cx);
-                                        this.show_toast("已恢复默认设置", cx);
-                                    }))
-                                    .child("恢复默认设置"),
-                            ),
-                    )
-                    .into_any_element()
-            }
-        };
-
-        div()
-            .id("settings-modal-card")
-            .w(px(780.0))
-            .h(px(560.0))
-            .bg(t.panel_bg)
-            .border_1()
-            .border_color(t.border_strong)
-            .rounded(px(16.0))
-            .shadow_lg()
-            .overflow_hidden()
-            .flex()
-            .on_click(cx.listener(|_, _, _, cx| cx.stop_propagation()))
-            .child(
-                div()
-                    .w(px(210.0))
-                    .flex_shrink_0()
-                    .bg(t.sidebar_bg)
-                    .border_r_1()
-                    .border_color(t.border)
-                    .p(px(12.0))
-                    .flex()
-                    .flex_col()
-                    .gap(px(4.0))
-                    .child(
-                        div()
-                            .px(px(10.0))
-                            .pb(px(8.0))
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .text_size(t.fs_sm())
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_color(t.text_3)
-                            .child("偏好设置")
-                            .child("⌘,"),
-                    )
-                    .children(nav_items.into_iter().enumerate().map(
-                        |(i, (c, top_hex, bot_hex, ico, label))| {
-                            let active = cat == c;
-                            div()
-                                .id(("snav", i))
-                                .px(px(10.0))
-                                .py(px(7.5))
-                                .rounded(px(6.0))
-                                .flex()
-                                .items_center()
-                                .gap(px(9.0))
-                                .text_size(t.fs_md())
-                                .cursor_pointer()
-                                .bg(if active {
-                                    t.accent_soft
-                                } else {
-                                    gpui::transparent_black()
-                                })
-                                .text_color(if active { t.accent } else { t.text_2 })
-                                .font_weight(if active {
-                                    gpui::FontWeight::SEMIBOLD
-                                } else {
-                                    gpui::FontWeight::NORMAL
-                                })
-                                .hover(|s| s.bg(t.surface_2))
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    if c == SettingsCategory::Mcp {
-                                        this.open_mcp_settings(cx);
-                                        return;
-                                    }
-                                    this.data.open_dropdown = None;
-                                    this.data.settings_cat = c;
-                                    cx.notify();
-                                }))
-                                .child(macos_icon(top_hex, bot_hex, ico))
-                                .child(label)
-                        },
-                    )),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .flex()
-                    .flex_col()
-                    .min_w_0()
-                    .child(
-                        div()
-                            .px(px(20.0))
-                            .py(px(14.0))
-                            .border_b_1()
-                            .border_color(t.border)
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .child(
-                                        div()
-                                            .text_size(t.fs_lg())
-                                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                                            .child(cat.title()),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_size(t.fs_sm())
-                                            .text_color(t.text_3)
-                                            .child(cat.desc()),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .id("settings-close-x")
-                                    .w(px(24.0))
-                                    .h(px(24.0))
-                                    .rounded(px(6.0))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .cursor_pointer()
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.dismiss_active_modal(cx);
-                                    }))
-                                    .child(hgi("cancel", 14.0, t.text_2)),
-                            ),
-                    )
-                    .child(div().flex_1().overflow_y_scrollbar().p(px(18.0)).child(pane_body)),
-            )
-            .into_any_element()
-    }
-
     pub(super) fn select_dropdown<L: Into<gpui::SharedString>>(
         &self,
         id: &'static str,
         current_label: String,
         full_width: bool,
-        options: Vec<(
-            L,
-            bool,
-            Box<dyn Fn(&gpui::MouseDownEvent, &mut gpui::Window, &mut gpui::App)>,
-        )>,
+        options: Vec<SelectDropdownOption<L>>,
         t: &VeloTheme,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -5137,9 +4060,8 @@ impl VeloDbApp {
                             .id(gpui::SharedString::from(format!("{id}-menu")))
                             .absolute()
                             .top(if full_width { px(36.0) } else { px(32.0) })
-                            .left_0()
-                            .when(full_width, |d| d.right_0())
-                            .when(!full_width, |d| d.min_w(px(128.0)))
+                            .when(full_width, |d| d.left_0().right_0())
+                            .when(!full_width, |d| d.right_0().min_w(px(140.0)))
                             .when(options.len() > 6, |menu| menu.max_h(px(210.0)).overflow_y_scroll())
                             .occlude()
                             .rounded(px(8.0))
@@ -5166,6 +4088,7 @@ impl VeloDbApp {
                                         .justify_between()
                                         .gap(px(8.0))
                                         .text_size(t.fs_md())
+                                        .whitespace_nowrap()
                                         .cursor_pointer()
                                         .bg(if active {
                                             t.accent_soft
@@ -5205,18 +4128,694 @@ impl VeloDbApp {
     ) -> AnyElement {
         div()
             .id(id)
-            .w(px(36.0))
-            .h(px(20.0))
+            .w(px(38.0))
+            .h(px(22.0))
             .rounded(px(99.0))
             .bg(if checked { t.accent } else { t.surface_3 })
+            .border_1()
+            .border_color(if checked {
+                with_alpha(t.accent, 0.9)
+            } else {
+                t.border_strong
+            })
             .p(px(2.0))
             .flex()
             .items_center()
             .justify_end()
             .when(!checked, |d| d.justify_start())
             .cursor_pointer()
+            .hover(|s| s.opacity(0.92))
             .on_click(on_click)
-            .child(div().w(px(16.0)).h(px(16.0)).rounded_full().bg(gpui::white()))
+            .child(
+                div()
+                    .w(px(16.0))
+                    .h(px(16.0))
+                    .rounded_full()
+                    .bg(gpui::white())
+                    .shadow_sm(),
+            )
             .into_any_element()
+    }
+
+    fn modal_execution_log(&self, t: &VeloTheme, cx: &mut Context<Self>) -> AnyElement {
+        let query = self.exec_log_search_input.read(cx).value();
+        let q_lower = query.trim().to_ascii_lowercase();
+        let conn_filter = self.data.exec_log_conn_filter.clone();
+        let source_filter = self.data.exec_log_source_filter;
+        let only_errors = self.data.exec_log_only_errors;
+        let expanded_idx = self.data.exec_log_expanded_idx;
+        let total_logs = self.data.execution_logs.len();
+
+        // Build deduplicated connection choices: active connection first, then saved connections, then any historical connection seen in logs.
+        let mut conn_choices: Vec<(Option<String>, String, bool)> = Vec::new();
+        let mut push_conn = |id: Option<String>, name: String, is_active: bool| {
+            let exists = conn_choices.iter().any(|(cid, cname, _)| match (&id, cid) {
+                (Some(a), Some(b)) => a == b,
+                (None, None) => cname == &name,
+                _ => false,
+            });
+            if !exists && !name.is_empty() {
+                conn_choices.push((id, name, is_active));
+            }
+        };
+        if self.data.is_connected {
+            if let Some(c) = &self.data.active_conn {
+                push_conn(Some(c.id.clone()), c.name.clone(), true);
+            }
+        }
+        for c in &self.data.connections {
+            push_conn(Some(c.id.clone()), c.name.clone(), false);
+        }
+        for entry in &self.data.execution_logs {
+            if let Some(cname) = &entry.conn_name {
+                push_conn(entry.conn_id.clone(), cname.clone(), false);
+            }
+        }
+
+        let current_conn_label = match &conn_filter {
+            ExecutionLogConnFilter::All => tr("全部连接", "All Connections").to_string(),
+            ExecutionLogConnFilter::Connection { id, name } => {
+                let is_active = self.data.is_connected
+                    && self
+                        .data
+                        .active_conn
+                        .as_ref()
+                        .is_some_and(|c| id.as_deref() == Some(c.id.as_str()));
+                if is_active {
+                    tf!("{name} (当前)", "{name} (Current)")
+                } else {
+                    name.clone()
+                }
+            }
+        };
+
+        let mut conn_options: Vec<SelectDropdownOption<String>> =
+            Vec::with_capacity(conn_choices.len() + 1);
+        conn_options.push((
+            tr("全部连接", "All Connections").to_string(),
+            matches!(conn_filter, ExecutionLogConnFilter::All),
+            Box::new(cx.listener(|this, _, _, cx| {
+                this.data.exec_log_conn_filter = ExecutionLogConnFilter::All;
+                this.data.exec_log_source_filter = ExecutionLogSourceFilter::All;
+                this.data.exec_log_expanded_idx = None;
+                this.data.open_dropdown = None;
+                cx.notify();
+            })),
+        ));
+        for (cid, cname, is_active) in conn_choices {
+            let selected = match &conn_filter {
+                ExecutionLogConnFilter::Connection { id, name } => {
+                    (cid.is_some() && id.as_deref() == cid.as_deref())
+                        || (cid.is_none() && id.is_none() && name == &cname)
+                }
+                ExecutionLogConnFilter::All => false,
+            };
+            let label = if is_active {
+                tf!("{cname} (当前)", "{cname} (Current)")
+            } else {
+                cname.clone()
+            };
+            conn_options.push((
+                label,
+                selected,
+                Box::new(cx.listener(move |this, _, _, cx| {
+                    this.data.exec_log_conn_filter = ExecutionLogConnFilter::Connection {
+                        id: cid.clone(),
+                        name: cname.clone(),
+                    };
+                    this.data.exec_log_source_filter = ExecutionLogSourceFilter::All;
+                    this.data.exec_log_expanded_idx = None;
+                    this.data.open_dropdown = None;
+                    cx.notify();
+                })),
+            ));
+        }
+
+        let filtered: Vec<&crate::config::ExecutionLogEntry> = self
+            .data
+            .execution_logs
+            .iter()
+            .filter(|entry| {
+                let conn_ok = conn_filter.matches(entry);
+                let src_ok = source_filter.matches(entry.source);
+                let err_ok = !only_errors || entry.is_error;
+                let text_ok = q_lower.is_empty()
+                    || entry.sql.to_ascii_lowercase().contains(&q_lower)
+                    || entry.timestamp.to_ascii_lowercase().contains(&q_lower)
+                    || entry.source.label().to_ascii_lowercase().contains(&q_lower)
+                    || entry
+                        .conn_name
+                        .as_deref()
+                        .is_some_and(|n| n.to_ascii_lowercase().contains(&q_lower))
+                    || entry
+                        .database
+                        .as_deref()
+                        .is_some_and(|d| d.to_ascii_lowercase().contains(&q_lower))
+                    || entry
+                        .error_message
+                        .as_deref()
+                        .is_some_and(|e| e.to_ascii_lowercase().contains(&q_lower));
+                conn_ok && src_ok && err_ok && text_ok
+            })
+            .collect();
+
+        let conn_dropdown = self.select_dropdown(
+            "exec-log-conn-dd",
+            current_conn_label,
+            false,
+            conn_options,
+            t,
+            cx,
+        );
+
+        let source_pill = |id: &'static str,
+                           label: &'static str,
+                           target: ExecutionLogSourceFilter| {
+            let active = source_filter == target;
+            div()
+                .id(id)
+                .px(px(8.0))
+                .py(px(3.0))
+                .rounded(px(5.0))
+                .text_size(t.fs_xs())
+                .cursor_pointer()
+                .bg(if active { t.accent_soft } else { t.surface_1 })
+                .border_1()
+                .border_color(if active { t.accent } else { t.border })
+                .text_color(if active { t.accent } else { t.text_2 })
+                .font_weight(if active {
+                    gpui::FontWeight::SEMIBOLD
+                } else {
+                    gpui::FontWeight::NORMAL
+                })
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.data.exec_log_source_filter = target;
+                    this.data.exec_log_expanded_idx = None;
+                    cx.notify();
+                }))
+                .child(label)
+        };
+
+        let conn_has_logs = self
+            .data
+            .execution_logs
+            .iter()
+            .any(|entry| conn_filter.matches(entry));
+        let source_candidates: [(&'static str, &'static str, ExecutionLogSourceFilter); 6] = [
+            (
+                "exec-src-sql",
+                tr("SQL 工作台", "SQL Workbench"),
+                ExecutionLogSourceFilter::SqlWorkbench,
+            ),
+            (
+                "exec-src-grid",
+                tr("网格提交", "Grid Commit"),
+                ExecutionLogSourceFilter::GridCommit,
+            ),
+            (
+                "exec-src-ddl",
+                tr("结构 / 库表", "DDL / Admin"),
+                ExecutionLogSourceFilter::DdlAndAdmin,
+            ),
+            (
+                "exec-src-import",
+                tr("导入 / 还原", "Import / Restore"),
+                ExecutionLogSourceFilter::ImportAndRestore,
+            ),
+            ("exec-src-nosql", "Redis / Mongo", ExecutionLogSourceFilter::NoSql),
+            ("exec-src-mcp", "MCP", ExecutionLogSourceFilter::Mcp),
+        ];
+        let visible_sources: Vec<(&'static str, &'static str, ExecutionLogSourceFilter)> =
+            source_candidates
+                .into_iter()
+                .filter(|(_, _, target)| {
+                    source_filter == *target
+                        || self
+                            .data
+                            .execution_logs
+                            .iter()
+                            .any(|entry| conn_filter.matches(entry) && target.matches(entry.source))
+                })
+                .collect();
+
+        let shown_count = filtered.len();
+        let can_open_sql = self.data.is_connected;
+
+        let body = div()
+            .p(px(16.0))
+            .flex()
+            .flex_col()
+            .gap(px(10.0))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(180.0))
+                            .h(px(30.0))
+                            .px(px(10.0))
+                            .rounded(px(6.0))
+                            .bg(t.surface_1)
+                            .border_1()
+                            .border_color(t.border)
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(hgi("search", 13.0, t.text_3))
+                            .child(
+                                div().flex_1().min_w_0().child(
+                                    Input::new(&self.exec_log_search_input)
+                                        .appearance(false)
+                                        .cleanable(true)
+                                        .px_0()
+                                        .py_0()
+                                        .h(px(22.0))
+                                        .text_size(t.fs_sm()),
+                                ),
+                            ),
+                    )
+                    .child(div().w(px(190.0)).flex_shrink_0().child(conn_dropdown))
+                    .child(
+                        div()
+                            .id("exec-log-only-err")
+                            .h(px(28.0))
+                            .px(px(9.0))
+                            .rounded(px(6.0))
+                            .flex()
+                            .items_center()
+                            .text_size(t.fs_xs())
+                            .cursor_pointer()
+                            .bg(if only_errors { t.red_soft } else { t.surface_1 })
+                            .border_1()
+                            .border_color(if only_errors { t.red } else { t.border })
+                            .text_color(if only_errors { t.red } else { t.text_2 })
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.data.exec_log_only_errors = !this.data.exec_log_only_errors;
+                                this.data.exec_log_expanded_idx = None;
+                                cx.notify();
+                            }))
+                            .child(tr("仅报错", "Errors only")),
+                    )
+                    .child(
+                        div()
+                            .text_size(t.fs_xs())
+                            .text_color(t.text_3)
+                            .flex_shrink_0()
+                            .child(tf!("{shown_count} / {total_logs} 条", "{shown_count} / {total_logs}")),
+                    ),
+            )
+            .when(conn_has_logs || !visible_sources.is_empty(), |d| {
+                d.child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(source_pill(
+                            "exec-src-all",
+                            tr("全部来源", "All Sources"),
+                            ExecutionLogSourceFilter::All,
+                        ))
+                        .children(visible_sources.into_iter().map(|(id, label, target)| {
+                            source_pill(id, label, target)
+                        })),
+                )
+            })
+            .child(
+                div()
+                    .id("exec-log-scroll")
+                    .h(px(450.0))
+                    .overflow_y_scrollbar()
+                    .pr(px(4.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.0))
+                    .when(filtered.is_empty(), |d| {
+                        d.child(
+                            div()
+                                .py(px(48.0))
+                                .text_center()
+                                .text_size(t.fs_sm())
+                                .text_color(t.text_3)
+                                .child(if total_logs == 0 {
+                                    tr("暂无全局执行日志", "No execution logs yet")
+                                } else {
+                                    tr("当前筛选条件下没有匹配的执行日志", "No matching execution logs")
+                                }),
+                        )
+                    })
+                    .children(filtered.into_iter().enumerate().map(|(i, entry)| {
+                        let is_expanded = expanded_idx == Some(i);
+                        let sql_copy = entry.sql.clone();
+                        let sql_new_tab = entry.sql.clone();
+                        let conn_badge = match (&entry.conn_name, &entry.database) {
+                            (Some(c), Some(db)) if !db.is_empty() => Some(format!("{c} / {db}")),
+                            (Some(c), _) => Some(c.clone()),
+                            _ => None,
+                        };
+                        let source_color = if entry.is_error {
+                            t.red
+                        } else if entry.source == ExecutionLogSource::GridCommit
+                            || entry.source.is_ddl_or_admin()
+                        {
+                            t.amber
+                        } else if entry.source == ExecutionLogSource::Mcp {
+                            t.cyan
+                        } else {
+                            t.accent
+                        };
+                        div()
+                            .id(("exec-log-item", i))
+                            .p(px(10.0))
+                            .rounded(px(9.0))
+                            .bg(t.surface_1)
+                            .border_1()
+                            .border_color(if is_expanded {
+                                t.accent
+                            } else if entry.is_error {
+                                with_alpha(t.red, 0.4)
+                            } else {
+                                t.border
+                            })
+                            .cursor_pointer()
+                            .hover(|s| s.border_color(t.accent))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.data.exec_log_expanded_idx =
+                                    if this.data.exec_log_expanded_idx == Some(i) {
+                                        None
+                                    } else {
+                                        Some(i)
+                                    };
+                                cx.notify();
+                            }))
+                            .flex()
+                            .flex_col()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(8.0))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(6.0))
+                                            .flex_1()
+                                            .min_w_0()
+                                            .child(
+                                                div()
+                                                    .w(px(7.0))
+                                                    .h(px(7.0))
+                                                    .rounded_full()
+                                                    .flex_shrink_0()
+                                                    .bg(if entry.is_error { t.red } else { t.green }),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .truncate()
+                                                    .font_family(self.data.settings.font_family.clone())
+                                                    .text_size(t.fs_sm())
+                                                    .text_color(t.text_1)
+                                                    .child(sql_preview(&entry.sql)),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(5.0))
+                                            .flex_shrink_0()
+                                            .child(
+                                                div()
+                                                    .px(px(6.0))
+                                                    .py(px(1.0))
+                                                    .rounded(px(4.0))
+                                                    .bg(with_alpha(source_color, 0.14))
+                                                    .text_size(t.fs_xs())
+                                                    .text_color(source_color)
+                                                    .child(entry.source.label()),
+                                            )
+                                            .child(
+                                                div()
+                                                    .px(px(5.0))
+                                                    .py(px(1.0))
+                                                    .rounded(px(4.0))
+                                                    .bg(t.surface_2)
+                                                    .text_size(t.fs_xs())
+                                                    .text_color(t.text_3)
+                                                    .child(entry.elapsed_ms.clone()),
+                                            ),
+                                    ),
+                            )
+                            .when(!is_expanded, |d| {
+                                d.when_some(entry.error_message.as_ref(), |d2, err| {
+                                    d2.child(
+                                        div()
+                                            .text_size(t.fs_xs())
+                                            .text_color(t.red)
+                                            .truncate()
+                                            .child(err.clone()),
+                                    )
+                                })
+                            })
+                            .when(is_expanded, |d| {
+                                d.child(
+                                    div()
+                                        .id(("exec-log-sql-full", i))
+                                        .max_h(px(200.0))
+                                        .p(px(9.0))
+                                        .rounded(px(6.0))
+                                        .bg(t.panel_bg)
+                                        .border_1()
+                                        .border_color(t.border)
+                                        .font_family(self.data.settings.font_family.clone())
+                                        .text_size(t.fs_xs())
+                                        .on_click(cx.listener(|_, _, _, cx| {
+                                            cx.stop_propagation();
+                                        }))
+                                        .overflow_y_scrollbar()
+                                        .child(highlight_sql_styled_text(
+                                            entry.sql.to_string(),
+                                            cx.theme().highlight_theme.as_ref(),
+                                        )),
+                                )
+                                .when_some(entry.error_message.as_ref(), |d2, err| {
+                                    d2.child(
+                                        div()
+                                            .px(px(8.0))
+                                            .py(px(6.0))
+                                            .rounded(px(6.0))
+                                            .bg(t.red_soft)
+                                            .text_size(t.fs_xs())
+                                            .text_color(t.red)
+                                            .child(err.clone()),
+                                    )
+                                })
+                            })
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(8.0))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .flex_wrap()
+                                            .gap(px(6.0))
+                                            .min_w_0()
+                                            .child(
+                                                div()
+                                                    .text_size(t.fs_xs())
+                                                    .text_color(t.text_3)
+                                                    .child(entry.timestamp.clone()),
+                                            )
+                                            .when_some(conn_badge, |d, badge| {
+                                                d.child(
+                                                    div()
+                                                        .px(px(5.0))
+                                                        .py(px(1.0))
+                                                        .rounded(px(4.0))
+                                                        .bg(t.surface_2)
+                                                        .text_size(t.fs_xs())
+                                                        .text_color(t.text_2)
+                                                        .child(badge),
+                                                )
+                                            })
+                                            .when_some(entry.driver.clone(), |d, drv| {
+                                                d.child(
+                                                    div()
+                                                        .px(px(5.0))
+                                                        .py(px(1.0))
+                                                        .rounded(px(4.0))
+                                                        .bg(t.surface_2)
+                                                        .text_size(t.fs_xs())
+                                                        .text_color(t.text_3)
+                                                        .child(drv),
+                                                )
+                                            })
+                                            .when_some(entry.row_count, |d, rc| {
+                                                d.child(
+                                                    div()
+                                                        .px(px(5.0))
+                                                        .py(px(1.0))
+                                                        .rounded(px(4.0))
+                                                        .bg(t.surface_2)
+                                                        .text_size(t.fs_xs())
+                                                        .text_color(t.text_3)
+                                                        .child(tf!("{rc} 行", "{rc} rows")),
+                                                )
+                                            })
+                                            .when_some(entry.affected_rows, |d, aff| {
+                                                d.child(
+                                                    div()
+                                                        .px(px(5.0))
+                                                        .py(px(1.0))
+                                                        .rounded(px(4.0))
+                                                        .bg(t.surface_2)
+                                                        .text_size(t.fs_xs())
+                                                        .text_color(t.text_3)
+                                                        .child(tf!("影响 {aff} 行", "{aff} affected")),
+                                                )
+                                            })
+                                            .when(entry.is_error, |d| {
+                                                d.child(
+                                                    div()
+                                                        .px(px(5.0))
+                                                        .py(px(1.0))
+                                                        .rounded(px(4.0))
+                                                        .bg(t.red_soft)
+                                                        .text_size(t.fs_xs())
+                                                        .text_color(t.red)
+                                                        .child("ERROR"),
+                                                )
+                                            }),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(6.0))
+                                            .flex_shrink_0()
+                                            .child(
+                                                div()
+                                                    .id(("exec-log-copy", i))
+                                                    .px(px(7.0))
+                                                    .py(px(2.0))
+                                                    .rounded(px(4.0))
+                                                    .bg(t.panel_bg)
+                                                    .border_1()
+                                                    .border_color(t.border)
+                                                    .text_size(t.fs_xs())
+                                                    .text_color(t.text_2)
+                                                    .cursor_pointer()
+                                                    .hover(|s| s.bg(t.surface_2).text_color(t.text_1))
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        cx.stop_propagation();
+                                                        cx.write_to_clipboard(
+                                                            gpui::ClipboardItem::new_string(
+                                                                sql_copy.to_string(),
+                                                            ),
+                                                        );
+                                                        this.show_toast(
+                                                            tr("已复制 SQL", "SQL copied"),
+                                                            cx,
+                                                        );
+                                                    }))
+                                                    .child(tr("复制", "Copy")),
+                                            )
+                                            .when(can_open_sql, |d| {
+                                                d.child(
+                                                    div()
+                                                        .id(("exec-log-open-sql", i))
+                                                        .px(px(7.0))
+                                                        .py(px(2.0))
+                                                        .rounded(px(4.0))
+                                                        .bg(t.panel_bg)
+                                                        .border_1()
+                                                        .border_color(t.border)
+                                                        .text_size(t.fs_xs())
+                                                        .text_color(t.text_2)
+                                                        .cursor_pointer()
+                                                        .hover(|s| {
+                                                            s.bg(t.surface_2).text_color(t.text_1)
+                                                        })
+                                                        .on_click(cx.listener(
+                                                            move |this, _, window, cx| {
+                                                                cx.stop_propagation();
+                                                                this.data.active_modal =
+                                                                    ActiveModal::None;
+                                                                this.add_sql_tab_with_sql(
+                                                                    sql_new_tab.to_string(),
+                                                                    window,
+                                                                    cx,
+                                                                );
+                                                            },
+                                                        ))
+                                                        .child(tr("在 SQL 页签打开", "Open in SQL")),
+                                                )
+                                            }),
+                                    ),
+                            )
+                    })),
+            )
+            .into_any_element();
+
+        let footer = div()
+            .w_full()
+            .flex()
+            .items_center()
+            .justify_between()
+            .child(
+                div().when(total_logs > 0, |d| {
+                    d.child(
+                        div()
+                            .id("exec-log-clear-btn")
+                            .h(px(t.font_size + 21.0))
+                            .px(px(12.0))
+                            .rounded(px(8.0))
+                            .border_1()
+                            .border_color(with_alpha(t.red, 0.4))
+                            .bg(t.red_soft)
+                            .text_color(t.red)
+                            .text_size(t.fs_md())
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .flex()
+                            .items_center()
+                            .cursor_pointer()
+                            .hover(|s| s.opacity(0.88))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.clear_all_execution_logs(cx);
+                            }))
+                            .child(tr("清空全部日志", "Clear All Logs")),
+                    )
+                }),
+            )
+            .child(
+                dialog_button("exec-log-close", tr("关闭", "Close"), false, t).on_click(
+                    cx.listener(|this, _, _, cx| {
+                        this.dismiss_active_modal(cx);
+                    }),
+                ),
+            )
+            .into_any_element();
+
+        self.modal_shell(
+            "exec-log-modal",
+            860.0,
+            tr("全局执行日志", "Global Execution Log").into(),
+            body,
+            Some(footer),
+            t,
+            cx,
+        )
     }
 }

@@ -1,3 +1,5 @@
+use crate::i18n::tr;
+use crate::tf;
 use anyhow::{bail, ensure, Context, Result};
 use reqwest::{Client, StatusCode};
 use semver::Version;
@@ -210,8 +212,8 @@ fn newer_release_from_parts(
         .trim()
         .strip_prefix('v')
         .or_else(|| tag_name.trim().strip_prefix('V'))
-        .context("无法识别发布标签")?;
-    let version = Version::parse(tag).context("无法识别发布版本")?;
+        .context(tr("无法识别发布标签", "Unrecognized release tag"))?;
+    let version = Version::parse(tag).context(tr("无法识别发布版本", "Unrecognized release version"))?;
     if !version.pre.is_empty() || !version.cmp_precedence(current).is_gt() {
         return Ok(None);
     }
@@ -409,15 +411,18 @@ async fn fetch_from_api(
         request_timeout,
     )
     .await
-    .context("无法连接 GitHub")?;
+    .context(tr("无法连接 GitHub", "Failed to connect to GitHub"))?;
 
     if status == StatusCode::NOT_FOUND {
         return Ok(None);
     }
     if status == StatusCode::FORBIDDEN {
-        bail!("GitHub API 请求受限，请稍后再试");
+        bail!(tr("GitHub API 请求受限，请稍后再试", "GitHub API rate limit exceeded, please try again later"));
     }
-    ensure!(status.is_success(), "更新服务器返回状态码 {}", status.as_u16());
+    ensure!(
+        status.is_success(),
+        tf!("更新服务器返回状态码 {}", "Update server returned HTTP {}", status.as_u16())
+    );
     parse_release_response(repo, &bytes, current, platform_asset)
 }
 
@@ -522,7 +527,7 @@ async fn fetch_via_china_mirrors(
     if saw_404 {
         return Ok(None);
     }
-    bail!("无法连接 GitHub 或国内更新镜像")
+    bail!(tr("无法连接 GitHub 或国内更新镜像", "Failed to connect to GitHub or update mirrors"))
 }
 
 pub(crate) async fn check() -> Result<Option<Release>> {
@@ -636,7 +641,7 @@ pub(crate) async fn check() -> Result<Option<Release>> {
     }
 
     if !allow_mirrors {
-        bail!("无法直连 GitHub，且已禁用更新镜像");
+        bail!(tr("无法直连 GitHub，且已禁用更新镜像", "Cannot reach GitHub directly and update mirrors are disabled"));
     }
 
     // Step 2: Direct GitHub connectivity is poor or timed out; fall back to domestic mirrors.
@@ -681,7 +686,7 @@ impl PreparedUpdate {
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
-            .context("无法启动更新安装程序")?;
+            .context(tr("无法启动更新安装程序", "Failed to launch update installer"))?;
         self.root.disable_cleanup(true);
         Ok(())
     }
@@ -705,12 +710,17 @@ pub(crate) async fn prepare(
     progress: watch::Sender<Progress>,
     cancel: tokio::sync::oneshot::Receiver<()>,
 ) -> Result<DownloadOutcome> {
-    let asset = release.asset.as_ref().context("缺少匹配的安装包")?;
+    let asset = release
+        .asset
+        .as_ref()
+        .context(tr("缺少匹配的安装包", "No matching installer package found"))?;
     let Some(expected_sha256) = asset.normalized_sha256() else {
         return Ok(DownloadOutcome::Manual);
     };
     // Stage next to the target so all bundle renames stay on one filesystem.
-    let parent = target.parent().context("无法定位应用目录")?;
+    let parent = target
+        .parent()
+        .context(tr("无法定位应用目录", "Failed to locate application directory"))?;
     let mut staging = tempfile::Builder::new();
     staging.prefix(".velodb-update-");
     #[cfg(unix)]
@@ -746,11 +756,14 @@ pub(crate) async fn prepare(
         .arg(CURRENT)
         .output()
         .await
-        .context("无法准备安装包")?;
+        .context(tr("无法准备安装包", "Failed to prepare installer package"))?;
     ensure!(
         result.status.success(),
-        "准备更新失败：{}",
-        String::from_utf8_lossy(&result.stderr).trim()
+        tf!(
+            "准备更新失败：{}",
+            "Failed to prepare update: {}",
+            String::from_utf8_lossy(&result.stderr).trim()
+        )
     );
     tokio::fs::remove_file(&dmg).await?;
     Ok(DownloadOutcome::Ready(PreparedUpdate { root, target }))
@@ -763,7 +776,7 @@ async fn download_with_mirrors(
     dmg: &Path,
     progress: &watch::Sender<Progress>,
 ) -> Result<()> {
-    ensure!(expected_size > 0, "GitHub 安装包为空");
+    ensure!(expected_size > 0, tr("GitHub 安装包为空", "GitHub installer package is empty"));
     let client = build_client(DOWNLOAD_CONNECT_TIMEOUT)?;
     let mut last_err: Option<anyhow::Error> = None;
 
@@ -775,7 +788,7 @@ async fn download_with_mirrors(
         }
     }
 
-    Err(last_err.unwrap_or_else(|| anyhow::anyhow!("下载更新安装包失败")))
+    Err(last_err.unwrap_or_else(|| anyhow::anyhow!(tr("下载更新安装包失败", "Failed to download update package"))))
 }
 
 async fn download_single(
@@ -798,7 +811,10 @@ async fn download_single(
     let mut last_percent = 0;
     while let Some(chunk) = response.chunk().await? {
         received += chunk.len() as u64;
-        ensure!(received <= expected_size, "安装包超出 GitHub 标注的大小");
+        ensure!(
+            received <= expected_size,
+            tr("安装包超出 GitHub 标注的大小", "Installer package exceeds size declared by GitHub")
+        );
         file.write_all(&chunk).await?;
         digest.update(&chunk);
         let percent = (received.saturating_mul(100) / expected_size) as u8;
@@ -809,7 +825,7 @@ async fn download_single(
     }
     file.flush().await?;
     if received != expected_size || digest.finalize()[..] != *expected_sha256 {
-        bail!("安装包大小或 SHA-256 校验失败，请重新下载");
+        bail!(tr("安装包大小或 SHA-256 校验失败，请重新下载", "Package size or SHA-256 checksum mismatch, please retry download"));
     }
     Ok(())
 }

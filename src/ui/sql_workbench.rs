@@ -1,9 +1,11 @@
 use crate::adapter::postgres::format_sql;
 use crate::config::save_settings;
+use crate::i18n::tr;
+use crate::tf;
 use crate::ui::app::VeloDbApp;
 use crate::ui::data_grid::{
-    default_column_width_for, grid_rows, grid_viewport, render_typed_cell_content, GridColumns,
-    VisibleColumns, ROW_NUMBER_WIDTH,
+    compact_type_badge_label, default_column_width_for, grid_rows, grid_viewport,
+    header_badge_layout, render_typed_cell_content, GridColumns, VisibleColumns, ROW_NUMBER_WIDTH,
 };
 use crate::ui::icons::hgi;
 use crate::ui::sidebar::{build_sidebar_tooltip, SIDEBAR_TOOLTIP_DELAY};
@@ -58,7 +60,7 @@ fn fmt_stat_num(v: f64) -> String {
     }
 }
 
-pub(super) fn summarize_column(
+pub(crate) fn summarize_column(
     col_name: &str,
     rows: &crate::adapter::RowStore,
     col_idx: usize,
@@ -98,18 +100,20 @@ pub(super) fn summarize_column(
     };
     if non_null > 0 && numeric_count == non_null {
         let avg = sum / numeric_count as f64;
-        Some(format!(
-            "{col_name}: 非空 {non_null}{null_suffix} · SUM {} · AVG {} · MIN {} · MAX {}",
-            fmt_stat_num(sum),
-            fmt_stat_num(avg),
-            fmt_stat_num(min_val),
-            fmt_stat_num(max_val),
+        let sum_s = fmt_stat_num(sum);
+        let avg_s = fmt_stat_num(avg);
+        let min_s = fmt_stat_num(min_val);
+        let max_s = fmt_stat_num(max_val);
+        Some(tf!(
+            "{col_name}: 非空 {non_null}{null_suffix} · SUM {sum_s} · AVG {avg_s} · MIN {min_s} · MAX {max_s}",
+            "{col_name}: Non-null {non_null}{null_suffix} · SUM {sum_s} · AVG {avg_s} · MIN {min_s} · MAX {max_s}"
         ))
     } else {
-        Some(format!(
-            "{col_name}: 非空 {non_null}/{}{null_suffix} · 去重 {}",
-            rows.len(),
-            distinct.len()
+        let total = rows.len();
+        let distinct_cnt = distinct.len();
+        Some(tf!(
+            "{col_name}: 非空 {non_null}/{total}{null_suffix} · 去重 {distinct_cnt}",
+            "{col_name}: Non-null {non_null}/{total}{null_suffix} · Distinct {distinct_cnt}"
         ))
     }
 }
@@ -345,8 +349,9 @@ pub fn detect_dangerous_sql(statements: &[String], uses_json: bool) -> Vec<Strin
                                 upper.as_str(),
                                 "FLUSHDB" | "FLUSHALL" | "SHUTDOWN" | "SWAPDB" | "EVAL" | "EVALSHA"
                             ) {
-                                push_unique(format!(
-                                    "包含高危 Redis 命令 {upper}（可能清空/替换数据、执行脚本或停服）"
+                                push_unique(tf!(
+                                    "包含高危 Redis 命令 {upper}（可能清空/替换数据、执行脚本或停服）",
+                                    "Contains dangerous Redis command {upper} (may flush/replace data, run scripts, or shut down)"
                                 ));
                             }
                         }
@@ -372,8 +377,11 @@ pub fn detect_dangerous_sql(statements: &[String], uses_json: bool) -> Vec<Strin
                             })
                         }) {
                             push_unique(
-                                "聚合管道包含 $out / $merge 写阶段（可能覆盖目标集合数据）"
-                                    .to_string(),
+                                tr(
+                                    "聚合管道包含 $out / $merge 写阶段（可能覆盖目标集合数据）",
+                                    "Aggregation pipeline contains $out / $merge write stage (may overwrite target collection)",
+                                )
+                                .to_string(),
                             );
                         }
                     }
@@ -387,7 +395,13 @@ pub fn detect_dangerous_sql(statements: &[String], uses_json: bool) -> Vec<Strin
                             .and_then(|a| a.as_str())
                             .is_some_and(|a| a.eq_ignore_ascii_case("drop"))
                     {
-                        push_unique("包含删除集合/数据库操作".to_string());
+                        push_unique(
+                            tr(
+                                "包含删除集合/数据库操作",
+                                "Contains collection/database drop operation",
+                            )
+                            .to_string(),
+                        );
                     }
                 }
             } else if let Ok(cmds) = crate::adapter::redis::parse_redis_cli_commands(trimmed) {
@@ -398,8 +412,9 @@ pub fn detect_dangerous_sql(statements: &[String], uses_json: bool) -> Vec<Strin
                             upper.as_str(),
                             "FLUSHDB" | "FLUSHALL" | "SHUTDOWN" | "SWAPDB" | "EVAL" | "EVALSHA"
                         ) {
-                            push_unique(format!(
-                                "包含高危 Redis 命令 {upper}（可能清空/替换数据、执行脚本或停服）"
+                            push_unique(tf!(
+                                "包含高危 Redis 命令 {upper}（可能清空/替换数据、执行脚本或停服）",
+                                "Contains dangerous Redis command {upper} (may flush/replace data, run scripts, or shut down)"
                             ));
                         }
                     }
@@ -420,8 +435,9 @@ pub fn detect_dangerous_sql(statements: &[String], uses_json: bool) -> Vec<Strin
                         first.as_str(),
                         "FLUSHDB" | "FLUSHALL" | "SHUTDOWN" | "SWAPDB" | "EVAL" | "EVALSHA"
                     ) {
-                        push_unique(format!(
-                            "包含高危 Redis 命令 {first}（可能清空/替换数据、执行脚本或停服）"
+                        push_unique(tf!(
+                            "包含高危 Redis 命令 {first}（可能清空/替换数据、执行脚本或停服）",
+                            "Contains dangerous Redis command {first} (may flush/replace data, run scripts, or shut down)"
                         ));
                     }
                 }
@@ -449,20 +465,50 @@ pub fn detect_dangerous_sql(statements: &[String], uses_json: bool) -> Vec<Strin
         };
         match verb {
             "DROP" => {
-                let target = rest.first().map(|s| s.as_str()).unwrap_or("对象");
-                push_unique(format!("包含 DROP {target} 语句（将永久删除对象及数据）"));
+                let target = rest
+                    .first()
+                    .map(|s| s.as_str())
+                    .unwrap_or(tr("对象", "object"));
+                push_unique(tf!(
+                    "包含 DROP {target} 语句（将永久删除对象及数据）",
+                    "Contains DROP {target} statement (permanently deletes object and data)"
+                ));
             }
             "TRUNCATE" => {
-                push_unique("包含 TRUNCATE 语句（将不可恢复地清空整表数据）".to_string());
+                push_unique(
+                    tr(
+                        "包含 TRUNCATE 语句（将不可恢复地清空整表数据）",
+                        "Contains TRUNCATE statement (irreversibly empties the entire table)",
+                    )
+                    .to_string(),
+                );
             }
             "DELETE" if !rest.iter().any(|k| k == "WHERE") => {
-                push_unique("DELETE 语句缺少 WHERE 条件（将删除整表所有数据）".to_string());
+                push_unique(
+                    tr(
+                        "DELETE 语句缺少 WHERE 条件（将删除整表所有数据）",
+                        "DELETE statement has no WHERE clause (will delete all rows)",
+                    )
+                    .to_string(),
+                );
             }
             "UPDATE" if !rest.iter().any(|k| k == "WHERE") => {
-                push_unique("UPDATE 语句缺少 WHERE 条件（将修改整表所有数据）".to_string());
+                push_unique(
+                    tr(
+                        "UPDATE 语句缺少 WHERE 条件（将修改整表所有数据）",
+                        "UPDATE statement has no WHERE clause (will modify all rows)",
+                    )
+                    .to_string(),
+                );
             }
             "ALTER" if rest.iter().any(|k| k == "DROP") => {
-                push_unique("包含 ALTER ... DROP 语句（将删除表列、索引或约束）".to_string());
+                push_unique(
+                    tr(
+                        "包含 ALTER ... DROP 语句（将删除表列、索引或约束）",
+                        "Contains ALTER ... DROP statement (will drop columns, indexes, or constraints)",
+                    )
+                    .to_string(),
+                );
             }
             _ => {}
         }
@@ -1065,12 +1111,18 @@ impl VeloDbApp {
                 && !trimmed.starts_with('{')
                 && !trimmed.starts_with('[')
             {
-                self.show_toast("纯文本 Redis CLI 命令无需 JSON 格式化", cx);
+                self.show_toast(
+                    tr(
+                        "纯文本 Redis CLI 命令无需 JSON 格式化",
+                        "Plain-text Redis CLI commands don't need JSON formatting",
+                    ),
+                    cx,
+                );
                 return;
             }
             match serde_json::from_str::<serde_json::Value>(&text) {
                 Ok(v) => editor.update(cx, |s, cx| s.set_value(serde_json::to_string_pretty(&v).unwrap(), window, cx)),
-                Err(e) => self.show_toast(format!("JSON 格式错误：{e}"), cx),
+                Err(e) => self.show_toast(tf!("JSON 格式错误：{e}", "Invalid JSON: {e}"), cx),
             }
             return;
         }
@@ -1080,7 +1132,7 @@ impl VeloDbApp {
             self.data.settings.tab_size,
         );
         editor.update(cx, |state, cx| state.set_value(formatted, window, cx));
-        self.show_toast("SQL 已格式化", cx);
+        self.show_toast(tr("SQL 已格式化", "SQL formatted"), cx);
     }
 
     fn sql_header_cells(
@@ -1150,6 +1202,18 @@ impl VeloDbApp {
             } else {
                 ""
             };
+            let badge_label = col_type.map(compact_type_badge_label).unwrap_or_default();
+            let badge_layout = if badge_label.is_empty() {
+                None
+            } else {
+                header_badge_layout(
+                    f32::from(width),
+                    name,
+                    false,
+                    !sort_arrow.is_empty(),
+                    t.font_size,
+                )
+            };
             header_cells.push(
                 div()
                     .id(("sql-th", ci))
@@ -1157,6 +1221,7 @@ impl VeloDbApp {
                     .w(width)
                     .h(header_h)
                     .flex_shrink_0()
+                    .overflow_hidden()
                     .px(px(10.0))
                     .border_r_1()
                     .border_color(t.border)
@@ -1194,15 +1259,19 @@ impl VeloDbApp {
                     .child(
                         div()
                             .flex_1()
-                            .min_w_0()
+                            .when_some(badge_layout, |d, (min_name_w, _)| {
+                                d.min_w(px(min_name_w))
+                            })
+                            .when(badge_layout.is_none(), |d| d.min_w_0())
                             .truncate()
                             .child(format!("{name}{sort_arrow}")),
                     )
-                    .when_some(col_type, |d, ty| {
+                    .when_some(badge_layout, |d, (_, max_badge_w)| {
                         d.child(
                             div()
-                                .flex_shrink_0()
-                                .whitespace_nowrap()
+                                .flex_shrink(1.0)
+                                .min_w_0()
+                                .max_w(px(max_badge_w))
                                 .px(px(5.0))
                                 .py(px(1.0))
                                 .rounded(px(4.0))
@@ -1210,7 +1279,8 @@ impl VeloDbApp {
                                 .text_size(t.fs_xs())
                                 .font_weight(gpui::FontWeight::NORMAL)
                                 .text_color(t.text_3)
-                                .child(ty.to_string()),
+                                .truncate()
+                                .child(badge_label),
                         )
                     })
                     .child(
@@ -1426,11 +1496,15 @@ impl VeloDbApp {
             .and_then(|(_, _, summary)| summary.clone());
         let is_loading = ss.is_loading;
         let timing_text = if is_loading {
-            "正在执行...".to_string()
+            tr("正在执行...", "Running...").to_string()
         } else {
             active_res
-                .map(|r| format!("{:.1} ms · {} 行", r.elapsed_ms, r.rows.len()))
-                .unwrap_or_else(|| "未执行".into())
+                .map(|r| {
+                    let elapsed = r.elapsed_ms;
+                    let count = r.rows.len();
+                    tf!("{elapsed:.1} ms · {count} 行", "{elapsed:.1} ms · {count} rows")
+                })
+                .unwrap_or_else(|| tr("未执行", "Not run").into())
         };
 
         let res_tab_btn = |id: &'static str, label: String, target: SqlResultTab| {
@@ -1470,10 +1544,12 @@ impl VeloDbApp {
                             .gap(px(6.0))
                             .children(ss.results.iter().enumerate().map(|(idx, r)| {
                                 let is_cur = idx == active_res_idx;
+                                let num = idx + 1;
                                 let label = if r.columns.is_empty() {
-                                    format!("语句 {} (完成)", idx + 1)
+                                    tf!("语句 {num} (完成)", "Stmt {num} (OK)")
                                 } else {
-                                    format!("结果 {} ({} 行)", idx + 1, r.rows.len())
+                                    let count = r.rows.len();
+                                    tf!("结果 {num} ({count} 行)", "Result {num} ({count} rows)")
                                 };
                                 div()
                                     .id(("sql-res-set", idx))
@@ -1633,7 +1709,7 @@ impl VeloDbApp {
                         .p(px(20.0))
                         .text_size(t.fs_md())
                         .text_color(t.text_3)
-                        .child("点击「运行 (⌘⏎)」执行查询")
+                        .child(tr("点击「运行 (⌘⏎)」执行查询", "Click Run (⌘⏎) to execute query"))
                         .into_any_element()
                 }
             }
@@ -1662,9 +1738,20 @@ impl VeloDbApp {
                                 .text_size(t.fs_sm())
                                 .text_color(t.text_2)
                                 .child(if self.active_driver().is_postgres() {
-                                    format!("总耗时：{:.2} ms · 规划：{:.2} ms · 缓存命中：{}", exp.total_time_ms, exp.planning_time_ms, exp.shared_hit_blocks)
+                                    let total = exp.total_time_ms;
+                                    let plan = exp.planning_time_ms;
+                                    let hits = exp.shared_hit_blocks;
+                                    tf!(
+                                        "总耗时：{total:.2} ms · 规划：{plan:.2} ms · 缓存命中：{hits}",
+                                        "Total: {total:.2} ms · Plan: {plan:.2} ms · Shared Hits: {hits}"
+                                    )
                                 } else {
-                                    format!("{} 查询计划 · {} 个步骤", self.active_driver().display_name(), exp.nodes.len())
+                                    let drv = self.active_driver().display_name();
+                                    let steps = exp.nodes.len();
+                                    tf!(
+                                        "{drv} 查询计划 · {steps} 个步骤",
+                                        "{drv} Query Plan · {steps} steps"
+                                    )
                                 })
                                 .child(
                                     div()
@@ -1672,6 +1759,7 @@ impl VeloDbApp {
                                         .items_center()
                                         .gap(px(8.0))
                                         .when(exp.warnings > 0, |d| {
+                                            let warns = exp.warnings;
                                             d.child(
                                                 div()
                                                     .px(px(6.0))
@@ -1680,7 +1768,10 @@ impl VeloDbApp {
                                                     .bg(t.amber_soft)
                                                     .text_color(t.amber)
                                                     .text_size(t.fs_xs())
-                                                    .child(format!("{} 处全表扫描", exp.warnings)),
+                                                    .child(tf!(
+                                                        "{warns} 处全表扫描",
+                                                        "{warns} full scans"
+                                                    )),
                                             )
                                         })
                                         .when(!raw_json_copy.is_empty(), |d| {
@@ -1703,9 +1794,15 @@ impl VeloDbApp {
                                                                 raw_json_copy.clone(),
                                                             ),
                                                         );
-                                                        this.show_toast("已复制原始 EXPLAIN JSON", cx);
+                                                        this.show_toast(
+                                                            tr(
+                                                                "已复制原始 EXPLAIN JSON",
+                                                                "Raw EXPLAIN JSON copied",
+                                                            ),
+                                                            cx,
+                                                        );
                                                     }))
-                                                    .child("复制 JSON"),
+                                                    .child(tr("复制 JSON", "Copy JSON")),
                                             )
                                         }),
                                 ),
@@ -1730,9 +1827,9 @@ impl VeloDbApp {
                                         .text_size(t.fs_xs())
                                         .font_weight(gpui::FontWeight::SEMIBOLD)
                                         .text_color(t.text_3)
-                                        .child(div().flex_1().child("执行算子与细节"))
-                                        .child(div().w(px(96.0)).flex().justify_end().child("实际行数"))
-                                        .child(div().w(px(150.0)).flex().justify_end().child("耗时 / 占比")),
+                                        .child(div().flex_1().child(tr("执行算子与细节", "Operator & Details")))
+                                        .child(div().w(px(96.0)).flex().justify_end().child(tr("实际行数", "Actual Rows")))
+                                        .child(div().w(px(150.0)).flex().justify_end().child(tr("耗时 / 占比", "Time / Share"))),
                                 )
                                 .children(exp.nodes.iter().map(|n| {
                                     let op_lower = n.operation.to_ascii_lowercase();
@@ -1741,18 +1838,18 @@ impl VeloDbApp {
                                         || op_lower.contains("full")
                                         || op_lower == "all"
                                     {
-                                        Some(("全表扫描", t.amber_soft, t.amber))
+                                        Some((tr("全表扫描", "Full Scan"), t.amber_soft, t.amber))
                                     } else if op_lower.contains("index")
                                         || op_lower.contains("ref")
                                         || op_lower.contains("const")
                                         || op_lower.contains("primary")
                                     {
-                                        Some(("索引命中", t.green_soft, t.green))
+                                        Some((tr("索引命中", "Index"), t.green_soft, t.green))
                                     } else if op_lower.contains("sort")
                                         || op_lower.contains("hash")
                                         || op_lower.contains("aggregate")
                                     {
-                                        Some(("计算", t.purple_soft, t.purple))
+                                        Some((tr("计算", "Compute"), t.purple_soft, t.purple))
                                     } else {
                                         None
                                     };
@@ -1885,7 +1982,14 @@ impl VeloDbApp {
                         .p(px(20.0))
                         .text_size(t.fs_md())
                         .text_color(t.text_3)
-                        .child(if is_loading { "正在生成执行计划…" } else { "点击上方 EXPLAIN 查看当前 SQL 的执行计划" })
+                        .child(if is_loading {
+                            tr("正在生成执行计划…", "Generating query plan…")
+                        } else {
+                            tr(
+                                "点击上方 EXPLAIN 查看当前 SQL 的执行计划",
+                                "Click EXPLAIN above to inspect the query plan",
+                            )
+                        })
                         .into_any_element()
                 }
             }
@@ -1910,7 +2014,10 @@ impl VeloDbApp {
                                 div()
                                     .text_size(t.fs_xs())
                                     .text_color(t.text_3)
-                                    .child(format!("共 {} 条消息", ss.messages.len())),
+                                    .child({
+                                        let msg_count = ss.messages.len();
+                                        tf!("共 {msg_count} 条消息", "{msg_count} messages")
+                                    }),
                             )
                             .child(
                                 div()
@@ -1937,9 +2044,12 @@ impl VeloDbApp {
                                                             all_logs.clone(),
                                                         ),
                                                     );
-                                                    this.show_toast("已复制消息日志", cx);
+                                                    this.show_toast(
+                                                        tr("已复制消息日志", "Messages copied"),
+                                                        cx,
+                                                    );
                                                 }))
-                                                .child("复制日志"),
+                                                .child(tr("复制日志", "Copy Logs")),
                                         )
                                         .child(
                                             div()
@@ -1963,7 +2073,7 @@ impl VeloDbApp {
                                                     }
                                                     cx.notify();
                                                 }))
-                                                .child("清空"),
+                                                .child(tr("清空", "Clear")),
                                         )
                                     }),
                             ),
@@ -1988,16 +2098,21 @@ impl VeloDbApp {
                                             div()
                                                 .text_size(t.fs_sm())
                                                 .text_color(t.text_3)
-                                                .child("暂无执行日志"),
+                                                .child(tr("暂无执行日志", "No messages yet")),
                                         )
                                     })
                                     .children(ss.messages.iter().map(|line| {
                                         let lower = line.to_ascii_lowercase();
                                         let is_err = lower.contains("error")
+                                            || lower.contains("failed")
+                                            || lower.contains("timeout")
                                             || line.contains("错误")
                                             || line.contains("失败")
                                             || line.contains("超时");
                                         let is_ok = line.contains("✓")
+                                            || lower.contains("success")
+                                            || lower.contains("completed")
+                                            || lower.contains("row")
                                             || line.contains("成功")
                                             || line.contains("完成")
                                             || line.contains("行");
@@ -2013,372 +2128,6 @@ impl VeloDbApp {
                                             .child(line.clone())
                                     })),
                             ),
-                    )
-                    .into_any_element()
-            }
-            SqlResultTab::History => {
-                let hist_query = self.history_search_input.read(cx).value();
-                let q_lower = hist_query.trim().to_ascii_lowercase();
-                let scope = self.data.history_filter_scope;
-                let only_errors = self.data.history_only_errors;
-                let cur_conn_id = self.data.active_conn.as_ref().map(|c| c.id.as_str());
-                let cur_db = self.data.current_db.as_str();
-                let filtered: Vec<&crate::config::QueryHistoryEntry> = self
-                    .data
-                    .history
-                    .iter()
-                    .filter(|h| {
-                        let scope_ok = match scope {
-                            crate::ui::state::HistoryFilterScope::All => true,
-                            crate::ui::state::HistoryFilterScope::CurrentConn => cur_conn_id
-                                .is_some_and(|cid| h.conn_id.as_deref() == Some(cid)),
-                            crate::ui::state::HistoryFilterScope::CurrentDb => {
-                                cur_conn_id.is_some_and(|cid| h.conn_id.as_deref() == Some(cid))
-                                    && h.database.as_deref() == Some(cur_db)
-                            }
-                        };
-                        let err_ok = !only_errors || h.is_error;
-                        let text_ok = q_lower.is_empty()
-                            || h.sql.to_ascii_lowercase().contains(&q_lower)
-                            || h.time.to_ascii_lowercase().contains(&q_lower)
-                            || h.conn_name
-                                .as_deref()
-                                .is_some_and(|n| n.to_ascii_lowercase().contains(&q_lower))
-                            || h.database
-                                .as_deref()
-                                .is_some_and(|d| d.to_ascii_lowercase().contains(&q_lower));
-                        scope_ok && err_ok && text_ok
-                    })
-                    .collect();
-                let total_hist = self.data.history.len();
-
-                let scope_pill = |id: &'static str,
-                                  label: &'static str,
-                                  target: crate::ui::state::HistoryFilterScope| {
-                    let active = scope == target;
-                    div()
-                        .id(id)
-                        .px(px(7.0))
-                        .py(px(3.0))
-                        .rounded(px(5.0))
-                        .text_size(t.fs_xs())
-                        .cursor_pointer()
-                        .bg(if active { t.accent_soft } else { t.panel_bg })
-                        .border_1()
-                        .border_color(if active { t.accent } else { t.border })
-                        .text_color(if active { t.accent } else { t.text_2 })
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.data.history_filter_scope = target;
-                            cx.notify();
-                        }))
-                        .child(label)
-                };
-
-                div()
-                    .flex_1()
-                    .min_h_0()
-                    .flex()
-                    .flex_col()
-                    .child(
-                        div()
-                            .px(px(12.0))
-                            .py(px(8.0))
-                            .border_b_1()
-                            .border_color(t.border)
-                            .flex()
-                            .flex_wrap()
-                            .items_center()
-                            .gap(px(6.0))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w(px(140.0))
-                                    .h(px(28.0))
-                                    .px(px(8.0))
-                                    .rounded(px(6.0))
-                                    .bg(t.panel_bg)
-                                    .border_1()
-                                    .border_color(t.border)
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(6.0))
-                                    .child(hgi("search", 12.0, t.text_3))
-                                    .child(
-                                        div().flex_1().min_w_0().child(
-                                            gpui_component::input::Input::new(
-                                                &self.history_search_input,
-                                            )
-                                            .appearance(false)
-                                            .cleanable(true)
-                                            .px_0()
-                                            .py_0()
-                                            .h(px(22.0))
-                                            .text_size(t.fs_sm()),
-                                        ),
-                                    ),
-                            )
-                            .child(scope_pill(
-                                "hist-scope-all",
-                                "全部",
-                                crate::ui::state::HistoryFilterScope::All,
-                            ))
-                            .child(scope_pill(
-                                "hist-scope-conn",
-                                "当前连接",
-                                crate::ui::state::HistoryFilterScope::CurrentConn,
-                            ))
-                            .child(scope_pill(
-                                "hist-scope-db",
-                                "当前库",
-                                crate::ui::state::HistoryFilterScope::CurrentDb,
-                            ))
-                            .child(
-                                div()
-                                    .id("hist-only-err")
-                                    .px(px(7.0))
-                                    .py(px(3.0))
-                                    .rounded(px(5.0))
-                                    .text_size(t.fs_xs())
-                                    .cursor_pointer()
-                                    .bg(if only_errors { t.red_soft } else { t.panel_bg })
-                                    .border_1()
-                                    .border_color(if only_errors { t.red } else { t.border })
-                                    .text_color(if only_errors { t.red } else { t.text_2 })
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.data.history_only_errors =
-                                            !this.data.history_only_errors;
-                                        cx.notify();
-                                    }))
-                                    .child("仅报错"),
-                            )
-                            .child(
-                                div()
-                                    .text_size(t.fs_xs())
-                                    .text_color(t.text_3)
-                                    .child(format!("{} / {} 条", filtered.len(), total_hist)),
-                            )
-                            .when(total_hist > 0, |d| {
-                                d.child(
-                                    div()
-                                        .id("hist-clear-btn")
-                                        .px(px(8.0))
-                                        .py(px(4.0))
-                                        .rounded(px(5.0))
-                                        .border_1()
-                                        .border_color(t.border)
-                                        .bg(t.panel_bg)
-                                        .text_size(t.fs_xs())
-                                        .text_color(t.text_2)
-                                        .cursor_pointer()
-                                        .hover(|s| s.bg(t.red_soft).text_color(t.red))
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.clear_sql_history(cx);
-                                        }))
-                                        .child("清空"),
-                                )
-                            }),
-                    )
-                    .child(
-                        div()
-                            .id("hist-list-scroll")
-                            .flex_1()
-                            .overflow_y_scrollbar()
-                            .p(px(12.0))
-                            .flex()
-                            .flex_col()
-                            .gap(px(8.0))
-                            .when(filtered.is_empty(), |d| {
-                                d.child(
-                                    div()
-                                        .py(px(24.0))
-                                        .text_center()
-                                        .text_size(t.fs_sm())
-                                        .text_color(t.text_3)
-                                        .child(if total_hist == 0 {
-                                            "暂无查询历史"
-                                        } else {
-                                            "没有匹配的历史 SQL"
-                                        }),
-                                )
-                            })
-                            .children(filtered.into_iter().enumerate().map(|(i, h)| {
-                                let sql = h.sql.clone();
-                                let sql_copy = h.sql.clone();
-                                let sql_new_tab = h.sql.clone();
-                                let editor = ss.editor.clone();
-                                div()
-                                    .id(("hist-item", i))
-                                    .p(px(10.0))
-                                    .rounded(px(9.0))
-                                    .bg(t.panel_bg)
-                                    .border_1()
-                                    .border_color(t.border)
-                                    .cursor_pointer()
-                                    .hover(|s| s.border_color(t.accent))
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        editor.update(cx, |s, cx| {
-                                            s.set_value(sql.to_string(), window, cx)
-                                        });
-                                        this.show_toast("已载入历史 SQL", cx);
-                                    }))
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(5.0))
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .justify_between()
-                                            .gap(px(8.0))
-                                            .child(
-                                                div()
-                                                    .text_size(t.fs_md())
-                                                    .flex_1()
-                                                    .min_w_0()
-                                                    .truncate()
-                                                    .child(sql_preview(&h.sql)),
-                                            )
-                                            .child(
-                                                div()
-                                                    .flex_shrink_0()
-                                                    .px(px(5.0))
-                                                    .py(px(1.0))
-                                                    .rounded(px(4.0))
-                                                    .bg(t.surface_2)
-                                                    .text_size(t.fs_xs())
-                                                    .text_color(t.text_3)
-                                                    .child(h.elapsed_ms.clone()),
-                                            ),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .justify_between()
-                                            .gap(px(8.0))
-                                            .child(
-                                                div()
-                                                    .flex()
-                                                    .items_center()
-                                                    .gap(px(6.0))
-                                                    .min_w_0()
-                                                    .child(
-                                                        div()
-                                                            .text_size(t.fs_xs())
-                                                            .text_color(t.text_3)
-                                                            .child(format!("Executed at {}", h.time)),
-                                                    )
-                                                    .when_some(h.conn_name.clone(), |d, cname| {
-                                                        let label = match h.database.as_deref() {
-                                                            Some(db) if !db.is_empty() => {
-                                                                format!("{cname} / {db}")
-                                                            }
-                                                            _ => cname,
-                                                        };
-                                                        d.child(
-                                                            div()
-                                                                .px(px(5.0))
-                                                                .py(px(1.0))
-                                                                .rounded(px(4.0))
-                                                                .bg(t.surface_2)
-                                                                .text_size(t.fs_xs())
-                                                                .text_color(t.text_2)
-                                                                .child(label),
-                                                        )
-                                                    })
-                                                    .when_some(h.row_count, |d, rc| {
-                                                        d.child(
-                                                            div()
-                                                                .px(px(5.0))
-                                                                .py(px(1.0))
-                                                                .rounded(px(4.0))
-                                                                .bg(t.surface_2)
-                                                                .text_size(t.fs_xs())
-                                                                .text_color(t.text_3)
-                                                                .child(format!("{rc} 行")),
-                                                        )
-                                                    })
-                                                    .when(h.is_error, |d| {
-                                                        d.child(
-                                                            div()
-                                                                .px(px(5.0))
-                                                                .py(px(1.0))
-                                                                .rounded(px(4.0))
-                                                                .bg(t.red_soft)
-                                                                .text_size(t.fs_xs())
-                                                                .text_color(t.red)
-                                                                .child("ERROR"),
-                                                        )
-                                                    }),
-                                            )
-                                            .child(
-                                                div()
-                                                    .flex()
-                                                    .items_center()
-                                                    .gap(px(6.0))
-                                                    .child(
-                                                        div()
-                                                            .id(("hist-copy", i))
-                                                            .px(px(6.0))
-                                                            .py(px(2.0))
-                                                            .rounded(px(4.0))
-                                                            .bg(t.surface_1)
-                                                            .border_1()
-                                                            .border_color(t.border)
-                                                            .text_size(t.fs_xs())
-                                                            .text_color(t.text_2)
-                                                            .cursor_pointer()
-                                                            .hover(|s| {
-                                                                s.bg(t.surface_2)
-                                                                    .text_color(t.text_1)
-                                                            })
-                                                            .on_click(cx.listener(
-                                                                move |this, _, _, cx| {
-                                                                    cx.stop_propagation();
-                                                                    cx.write_to_clipboard(
-                                                                        gpui::ClipboardItem::new_string(
-                                                                            sql_copy.to_string(),
-                                                                        ),
-                                                                    );
-                                                                    this.show_toast(
-                                                                        "已复制历史 SQL",
-                                                                        cx,
-                                                                    );
-                                                                },
-                                                            ))
-                                                            .child("复制"),
-                                                    )
-                                                    .child(
-                                                        div()
-                                                            .id(("hist-newtab", i))
-                                                            .px(px(6.0))
-                                                            .py(px(2.0))
-                                                            .rounded(px(4.0))
-                                                            .bg(t.surface_1)
-                                                            .border_1()
-                                                            .border_color(t.border)
-                                                            .text_size(t.fs_xs())
-                                                            .text_color(t.text_2)
-                                                            .cursor_pointer()
-                                                            .hover(|s| {
-                                                                s.bg(t.surface_2)
-                                                                    .text_color(t.text_1)
-                                                            })
-                                                            .on_click(cx.listener(
-                                                                move |this, _, window, cx| {
-                                                                    cx.stop_propagation();
-                                                                    this.add_sql_tab_with_sql(
-                                                                        sql_new_tab.to_string(),
-                                                                        window,
-                                                                        cx,
-                                                                    );
-                                                                },
-                                                            ))
-                                                            .child("新标签"),
-                                                    ),
-                                            ),
-                                    )
-                            })),
                     )
                     .into_any_element()
             }
@@ -2433,9 +2182,9 @@ impl VeloDbApp {
                                     }))
                                     .child(hgi("play", 13.0, gpui::white()))
                                     .child(if is_loading {
-                                        "执行中..."
+                                        tr("执行中...", "Running...")
                                     } else {
-                                        "运行 (⌘⏎)"
+                                        tr("运行 (⌘⏎)", "Run (⌘⏎)")
                                     }),
                             )
                             .when(is_loading, |d| {
@@ -2458,7 +2207,7 @@ impl VeloDbApp {
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.cancel_active_sql(cx);
                                         }))
-                                        .child("停止"),
+                                        .child(tr("停止", "Stop")),
                                 )
                             })
                             .when(self.active_driver().supports_explain(), |d| d.child(
@@ -2500,7 +2249,7 @@ impl VeloDbApp {
                                         this.format_active_sql(window, cx);
                                     }))
                                     .child(hgi("magic", 13.0, t.text_2))
-                                    .child("格式化"),
+                                    .child(tr("格式化", "Format")),
                             )
                             .when(!self.active_driver().uses_json(), |d| {
                                 let is_stmt = self.data.settings.run_behavior == "statement";
@@ -2531,9 +2280,9 @@ impl VeloDbApp {
                                             cx.notify();
                                         }))
                                         .child(if is_stmt {
-                                            "范围：当前语句"
+                                            tr("范围：当前语句", "Scope: Current")
                                         } else {
-                                            "范围：全部语句"
+                                            tr("范围：全部语句", "Scope: All")
                                         }),
                                 )
                             }),
@@ -2560,7 +2309,7 @@ impl VeloDbApp {
                                         this.open_sql_file(cx);
                                     }))
                                     .child(hgi("folder", 13.0, t.text_2))
-                                    .child("打开"),
+                                    .child(tr("打开", "Open")),
                             )
                             .child(
                                 div()
@@ -2580,7 +2329,7 @@ impl VeloDbApp {
                                         this.save_sql_file(cx);
                                     }))
                                     .child(hgi("save", 13.0, t.text_2))
-                                    .child("保存"),
+                                    .child(tr("保存", "Save")),
                             )
                             .child(
                                 div()
@@ -2600,7 +2349,7 @@ impl VeloDbApp {
                                         this.open_snippets_modal(window, cx);
                                     }))
                                     .child(hgi("code", 13.0, t.text_2))
-                                    .child("代码片段")
+                                    .child(tr("代码片段", "Snippets"))
                                     .child(hgi("arrow-down", 11.0, t.text_3)),
                             )
                             .child(
@@ -2625,7 +2374,7 @@ impl VeloDbApp {
                                         cx.notify();
                                     }))
                                     .child(hgi("plus", 13.0, t.text_2))
-                                    .child("保存片段"),
+                                    .child(tr("保存片段", "Save Snippet")),
                             ),
                     ),
             )
@@ -2648,7 +2397,7 @@ impl VeloDbApp {
                             .h(px(editor_h))
                             .appearance(false)
                             .bordered(false)
-                            .text_size(t.fs_md()),
+                            .text_size(px(self.data.settings.effective_editor_font_size())),
                     )
                     // Bottom-edge draggable split handle (double-click to reset height)
                     .child(
@@ -2717,23 +2466,18 @@ impl VeloDbApp {
                                     .border_color(t.border)
                                     .child(res_tab_btn(
                                         "sqlres-res",
-                                        format!("查询结果 ({res_count})"),
+                                        tf!("查询结果 ({res_count})", "Results ({res_count})"),
                                         SqlResultTab::Result,
                                     ))
                                     .when(self.active_driver().supports_explain(), |d| d.child(res_tab_btn(
                                         "sqlres-exp",
-                                        "执行计划".into(),
+                                        tr("执行计划", "Explain").into(),
                                         SqlResultTab::Explain,
                                     )))
                                     .child(res_tab_btn(
                                         "sqlres-msg",
-                                        "消息日志".into(),
+                                        tr("消息日志", "Messages").into(),
                                         SqlResultTab::Messages,
-                                    ))
-                                    .child(res_tab_btn(
-                                        "sqlres-hist",
-                                        "查询历史".into(),
-                                        SqlResultTab::History,
                                     )),
                             )
                             .child(
@@ -2829,10 +2573,11 @@ impl VeloDbApp {
                                                             cx.write_to_clipboard(
                                                                 gpui::ClipboardItem::new_string(md),
                                                             );
+                                                            let row_count = ordered_rows.len();
                                                             this.show_toast(
-                                                                format!(
-                                                                    "已复制 Markdown 表格（{} 行）",
-                                                                    ordered_rows.len()
+                                                                tf!(
+                                                                    "已复制 Markdown 表格（{row_count} 行）",
+                                                                    "Copied Markdown table ({row_count} rows)"
                                                                 ),
                                                                 cx,
                                                             );
@@ -2867,7 +2612,7 @@ impl VeloDbApp {
                                                     );
                                                 }))
                                                 .child(hgi("download", 11.0, t.text_2))
-                                                .child("导出结果"),
+                                                .child(tr("导出结果", "Export")),
                                         )
                                     })
                                     .child(

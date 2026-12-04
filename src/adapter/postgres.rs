@@ -1,4 +1,5 @@
 use super::*;
+use crate::tf;
 use deadpool_postgres::{Config as PoolConfig, ManagerConfig, Pool, RecyclingMethod, Runtime};
 use futures_util::TryStreamExt;
 use native_tls::TlsConnector;
@@ -50,6 +51,7 @@ pub struct PostgresAdapter {
     pool: Pool,
     active_cancels: Arc<std::sync::Mutex<Vec<(u64, tokio_postgres::CancelToken)>>>,
     next_cancel_id: std::sync::atomic::AtomicU64,
+    fallback_key_cache: std::sync::Mutex<std::collections::HashMap<(String, String), Vec<String>>>,
 }
 
 struct PgCancelGuard {
@@ -113,7 +115,97 @@ impl PostgresAdapter {
             pool,
             active_cancels: Arc::new(std::sync::Mutex::new(Vec::new())),
             next_cancel_id: std::sync::atomic::AtomicU64::new(1),
+            fallback_key_cache: std::sync::Mutex::new(std::collections::HashMap::new()),
         })
+    }
+
+    async fn resolve_fallback_order_keys(
+        &self,
+        client: &tokio_postgres::Client,
+        schema: &str,
+        table: &str,
+        columns: &[ColumnDef],
+    ) -> Vec<String> {
+        let cache_eligible = schema != "pg_temp";
+        if cache_eligible {
+            if let Ok(cache) = self.fallback_key_cache.lock() {
+                if let Some(cached) = cache.get(&(schema.to_string(), table.to_string())) {
+                    return cached.clone();
+                }
+            }
+        }
+
+        let unique_cols: Option<Vec<String>> = client
+            .query_opt(
+                "SELECT array_agg(a.attname ORDER BY k.ord)::text[]
+                 FROM pg_class c
+                 JOIN pg_namespace n ON n.oid = c.relnamespace
+                 JOIN pg_index ix ON ix.indrelid = c.oid
+                 JOIN unnest(ix.indkey) WITH ORDINALITY AS k(attnum, ord) ON true
+                 JOIN pg_attribute a ON a.attrelid = c.oid AND a.attnum = k.attnum
+                 WHERE (($1 = 'pg_temp' AND n.oid = pg_my_temp_schema()) OR n.nspname = $1)
+                   AND c.relname = $2
+                   AND ix.indisunique
+                   AND ix.indisvalid
+                   AND ix.indpred IS NULL
+                   AND NOT EXISTS (
+                       SELECT 1
+                       FROM unnest(ix.indkey) AS u(attnum)
+                       LEFT JOIN pg_attribute pa ON pa.attrelid = c.oid AND pa.attnum = u.attnum
+                       WHERE u.attnum <= 0 OR pa.attnotnull IS NOT TRUE
+                   )
+                 GROUP BY ix.indexrelid
+                 ORDER BY count(*) ASC, ix.indexrelid ASC
+                 LIMIT 1",
+                &[&schema, &table],
+            )
+            .await
+            .ok()
+            .flatten()
+            .and_then(|r| r.get::<_, Option<Vec<String>>>(0));
+
+        let keys = if let Some(cols) = unique_cols.filter(|c| !c.is_empty()) {
+            cols
+        } else {
+            let relkind: Option<String> = client
+                .query_opt(
+                    "SELECT c.relkind::text
+                     FROM pg_class c
+                     JOIN pg_namespace n ON n.oid = c.relnamespace
+                     WHERE (($1 = 'pg_temp' AND n.oid = pg_my_temp_schema()) OR n.nspname = $1)
+                       AND c.relname = $2",
+                    &[&schema, &table],
+                )
+                .await
+                .ok()
+                .flatten()
+                .map(|r| r.get::<_, String>(0));
+            let has_col = |name: &str| columns.iter().any(|c| c.name == name);
+            match relkind.as_deref() {
+                Some("r" | "m") if self.config.driver == DbDriver::Cockroachdb => {
+                    if has_col("rowid") {
+                        Vec::new()
+                    } else {
+                        vec!["rowid".to_string()]
+                    }
+                }
+                Some("r" | "m") if !has_col("ctid") => vec!["ctid".to_string()],
+                Some("p") if !has_col("tableoid") && !has_col("ctid") => {
+                    vec!["tableoid".to_string(), "ctid".to_string()]
+                }
+                _ => Vec::new(),
+            }
+        };
+
+        if cache_eligible {
+            if let Ok(mut cache) = self.fallback_key_cache.lock() {
+                if cache.len() >= 256 {
+                    cache.clear();
+                }
+                cache.insert((schema.to_string(), table.to_string()), keys.clone());
+            }
+        }
+        keys
     }
 
     async fn get_client(&self) -> AdapterResult<deadpool_postgres::Object> {
@@ -309,8 +401,9 @@ pub fn export_rows_for_driver(
             out.join("\n")
         }
         ExportFormat::Xlsx => {
-            format!(
+            tf!(
                 "Excel 工作簿 (.xlsx) 预览：{table}\n列 ({})：{}\n当前预览行数：{} 行（保存时自动启用首行冻结、表头加粗与自适应列宽，长数字保持文本防止科学计数法截断）",
+                "Excel workbook (.xlsx) preview: {table}\nColumns ({}): {}\nPreview rows: {} (auto-enables frozen header row, bold headers, auto-fit column widths, and preserves long numbers as text on save)",
                 columns.len(),
                 columns.join(", "),
                 rows.len()
@@ -1225,12 +1318,21 @@ impl DatabaseAdapter for PostgresAdapter {
             }
         }
 
-        if let Some(sort_col) = &query.sort_col {
-            sql.push_str(&format!(
-                " ORDER BY {} {}",
-                quote_ident(sort_col),
-                if query.sort_asc { "ASC" } else { "DESC" }
-            ));
+        let fallback_keys = if columns.iter().any(|c| c.is_pk) {
+            Vec::new()
+        } else {
+            self.resolve_fallback_order_keys(&client, &query.schema, &query.table, columns)
+                .await
+        };
+        let order_terms = build_stable_order_terms(
+            self.config.driver,
+            query.sort_col.as_deref(),
+            query.sort_asc,
+            columns,
+            &fallback_keys,
+        );
+        if !order_terms.is_empty() {
+            sql.push_str(&format!(" ORDER BY {}", order_terms.join(", ")));
         }
 
         let params: &[(&(dyn ToSql + Sync), Type)] = &[

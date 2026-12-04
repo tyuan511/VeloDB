@@ -1073,7 +1073,7 @@ pub fn hydrate_sync_config_with(
 pub fn redact_sync_config_for_disk(
     cfg: &crate::config::sync::SyncConfig,
 ) -> crate::config::sync::SyncConfig {
-    if cfg!(test) {
+    if cfg!(test) || crate::bench::bench_config().is_some() {
         return cfg.clone();
     }
     let backend = active_backend();
@@ -1081,7 +1081,7 @@ pub fn redact_sync_config_for_disk(
 }
 
 pub fn hydrate_sync_config_from_keyring(cfg: &mut crate::config::sync::SyncConfig) -> bool {
-    if cfg!(test) {
+    if cfg!(test) || crate::bench::bench_config().is_some() {
         return false;
     }
     let backend = active_backend();
@@ -1093,7 +1093,7 @@ pub fn redact_connections_for_disk(
     scope: &str,
     conns: &[ConnectionConfig],
 ) -> Vec<ConnectionConfig> {
-    if cfg!(test) {
+    if cfg!(test) || crate::bench::bench_config().is_some() {
         return conns.to_vec();
     }
     let backend = active_backend();
@@ -1112,7 +1112,7 @@ pub fn hydrate_connections_from_keyring(
     scope: &str,
     conns: &mut [ConnectionConfig],
 ) -> bool {
-    if cfg!(test) {
+    if cfg!(test) || crate::bench::bench_config().is_some() {
         return false;
     }
     let backend = active_backend();

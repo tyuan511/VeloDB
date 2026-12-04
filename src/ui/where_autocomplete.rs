@@ -1,4 +1,6 @@
 use crate::adapter::{ColumnDef, DbDriver};
+use crate::i18n::tr;
+use crate::tf;
 use crate::ui::app::VeloDbApp;
 use crate::ui::icons::hgi;
 use crate::ui::theme::{with_alpha, VeloTheme};
@@ -804,7 +806,9 @@ impl VeloDbApp {
                             .when(!col.data_type.is_empty(), |d| {
                                 d.child(
                                     div()
-                                        .flex_shrink_0()
+                                        .flex_shrink(1.0)
+                                        .min_w_0()
+                                        .max_w(px(120.0))
                                         .px(px(5.0))
                                         .py(px(1.0))
                                         .rounded(px(4.0))
@@ -819,7 +823,10 @@ impl VeloDbApp {
                                         } else {
                                             theme.text_3
                                         })
-                                        .child(col.data_type.clone()),
+                                        .truncate()
+                                        .child(super::data_grid::compact_type_badge_label(
+                                            &col.data_type,
+                                        )),
                                 )
                             })
                             .into_any_element()
@@ -865,8 +872,11 @@ impl VeloDbApp {
                             .justify_between()
                             .text_size(px(10.0))
                             .text_color(t.text_3)
-                            .child("↑↓ 选择 · Tab / Enter 补全 · Esc 关闭")
-                            .child(format!("{item_count} 个字段")),
+                            .child(tr(
+                                "↑↓ 选择 · Tab / Enter 补全 · Esc 关闭",
+                                "↑↓ Select · Tab / Enter Complete · Esc Close",
+                            ))
+                            .child(tf!("{item_count} 个字段", "{item_count} cols")),
                     ),
             )
             .with_priority(30)

@@ -1,3 +1,4 @@
+use crate::tf;
 use anyhow::{bail, Result};
 use plist::{Dictionary, Value};
 
@@ -23,6 +24,6 @@ pub(super) fn scalar(fields: &Dictionary, key: &str) -> Result<String> {
         None => Ok(String::new()),
         Some(Value::Integer(value)) => Ok(value.to_string()),
         Some(Value::String(value)) => Ok(value.to_owned()),
-        _ => bail!("{key} 设置格式无效"),
+        _ => bail!(tf!("{key} 设置格式无效", "Invalid format for setting {key}")),
     }
 }

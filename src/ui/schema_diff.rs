@@ -2,6 +2,8 @@ use crate::adapter::{
     create_adapter_async, ColumnDef, ConnectionConfig, DatabaseAdapter, DbDriver, IndexDef,
     SchemaObjectType, TableStructure,
 };
+use crate::i18n::tr;
+use crate::tf;
 use crate::ui::app::VeloDbApp;
 use crate::ui::checkbox::checkbox_control;
 use crate::ui::icons::hgi;
@@ -11,6 +13,7 @@ use crate::ui::state::{
     ActiveModal, DatabaseDiffTableEntry, DbTableDiffStatus, SchemaDiffItem, SchemaDiffKind,
     SchemaDiffSide, SchemaDiffState,
 };
+use crate::ui::syntax_highlighter::highlight_sql_styled_text;
 use crate::ui::theme::VeloTheme;
 use gpui::{
     deferred, div, prelude::*, px, AnyElement, Context, Focusable, InteractiveElement,
@@ -18,6 +21,7 @@ use gpui::{
 };
 use gpui_component::input::{Input, InputEvent, InputState};
 use gpui_component::scroll::ScrollableElement;
+use gpui_component::ActiveTheme as _;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -195,7 +199,7 @@ pub(super) fn compute_schema_diff(
                 );
                 items.push(SchemaDiffItem {
                     kind: SchemaDiffKind::Added,
-                    category: "列",
+                    category: tr("列", "Column"),
                     name: col.name.clone(),
                     detail: format!("{}{null_sql}{def_sql}", col.data_type),
                 });
@@ -204,26 +208,25 @@ pub(super) fn compute_schema_diff(
             Some(dst) => {
                 let mut diffs = Vec::new();
                 if !col.data_type.eq_ignore_ascii_case(&dst.data_type) {
-                    diffs.push(format!("类型: {} → {}", dst.data_type, col.data_type));
+                    let from = &dst.data_type;
+                    let to = &col.data_type;
+                    diffs.push(tf!("类型: {from} → {to}", "Type: {from} → {to}"));
                 }
                 if col.nullable != dst.nullable {
-                    diffs.push(format!(
-                        "可空: {} → {}",
-                        if dst.nullable { "NULL" } else { "NOT NULL" },
-                        if col.nullable { "NULL" } else { "NOT NULL" }
-                    ));
+                    let from = if dst.nullable { "NULL" } else { "NOT NULL" };
+                    let to = if col.nullable { "NULL" } else { "NOT NULL" };
+                    diffs.push(tf!("可空: {from} → {to}", "Nullability: {from} → {to}"));
                 }
                 if col.default_expr != dst.default_expr {
-                    diffs.push(format!(
-                        "默认值: {} → {}",
-                        dst.default_expr.as_deref().unwrap_or("无"),
-                        col.default_expr.as_deref().unwrap_or("无")
-                    ));
+                    let none_lbl = tr("无", "None");
+                    let from = dst.default_expr.as_deref().unwrap_or(none_lbl);
+                    let to = col.default_expr.as_deref().unwrap_or(none_lbl);
+                    diffs.push(tf!("默认值: {from} → {to}", "Default: {from} → {to}"));
                 }
                 if !diffs.is_empty() {
                     items.push(SchemaDiffItem {
                         kind: SchemaDiffKind::Changed,
-                        category: "列",
+                        category: tr("列", "Column"),
                         name: col.name.clone(),
                         detail: diffs.join(" · "),
                     });
@@ -272,10 +275,11 @@ pub(super) fn compute_schema_diff(
                             }
                         }
                     } else {
-                        sql_lines.push(format!(
-                            "-- 请手动修改列 {}: {}",
-                            col.name,
-                            diffs.join(", ")
+                        let col_name = &col.name;
+                        let summary = diffs.join(", ");
+                        sql_lines.push(tf!(
+                            "-- 请手动修改列 {col_name}: {summary}",
+                            "-- Manually alter column {col_name}: {summary}"
                         ));
                     }
                 }
@@ -288,11 +292,15 @@ pub(super) fn compute_schema_diff(
         let key = dst.name.to_ascii_lowercase();
         if !src_cols.contains_key(&key) {
             let q_col = driver.quote_ident(&dst.name);
+            let dst_ty = &dst.data_type;
             items.push(SchemaDiffItem {
                 kind: SchemaDiffKind::Removed,
-                category: "列",
+                category: tr("列", "Column"),
                 name: dst.name.clone(),
-                detail: format!("目标表多余列 ({})", dst.data_type),
+                detail: tf!(
+                    "目标表多余列 ({dst_ty})",
+                    "Extra column in target ({dst_ty})"
+                ),
             });
             sql_lines.push(format!("ALTER TABLE {q_tbl} DROP COLUMN {q_col};"));
         }
@@ -382,16 +390,17 @@ pub(super) fn compute_schema_diff(
             None => {
                 items.push(SchemaDiffItem {
                     kind: SchemaDiffKind::Added,
-                    category: "索引",
+                    category: tr("索引", "Index"),
                     name: idx.name.clone(),
                     detail: format!("{uniq}({})", idx.columns),
                 });
                 if let Some(q_cols) = quote_index_cols(&idx.columns) {
                     sql_lines.push(format!("CREATE {uniq}INDEX {q_idx} ON {q_tbl} ({q_cols});"));
                 } else {
-                    sql_lines.push(format!(
-                        "-- 手动处理表达式索引：{q_idx} ON {q_tbl} ({})",
-                        idx.columns
+                    let idx_cols = &idx.columns;
+                    sql_lines.push(tf!(
+                        "-- 手动处理表达式索引：{q_idx} ON {q_tbl} ({idx_cols})",
+                        "-- Handle expression index manually: {q_idx} ON {q_tbl} ({idx_cols})"
                     ));
                 }
             }
@@ -411,7 +420,7 @@ pub(super) fn compute_schema_diff(
                     let dst_uniq = if dst.is_unique { "UNIQUE " } else { "" };
                     items.push(SchemaDiffItem {
                         kind: SchemaDiffKind::Changed,
-                        category: "索引",
+                        category: tr("索引", "Index"),
                         name: idx.name.clone(),
                         detail: format!(
                             "{dst_uniq}({}) → {uniq}({})",
@@ -424,9 +433,10 @@ pub(super) fn compute_schema_diff(
                             "CREATE {uniq}INDEX {q_idx} ON {q_tbl} ({q_cols});"
                         ));
                     } else {
-                        sql_lines.push(format!(
-                            "-- 手动处理表达式索引：{q_idx} ON {q_tbl} ({})",
-                            idx.columns
+                        let idx_cols = &idx.columns;
+                        sql_lines.push(tf!(
+                            "-- 手动处理表达式索引：{q_idx} ON {q_tbl} ({idx_cols})",
+                            "-- Handle expression index manually: {q_idx} ON {q_tbl} ({idx_cols})"
                         ));
                     }
                 }
@@ -436,11 +446,15 @@ pub(super) fn compute_schema_diff(
     for idx in target.indexes.iter().filter(|i| !is_pk_index(&i.name)) {
         let key = idx.name.to_ascii_lowercase();
         if !src_idx.contains_key(&key) {
+            let idx_cols = &idx.columns;
             items.push(SchemaDiffItem {
                 kind: SchemaDiffKind::Removed,
-                category: "索引",
+                category: tr("索引", "Index"),
                 name: idx.name.clone(),
-                detail: format!("目标表多余索引 ({})", idx.columns),
+                detail: tf!(
+                    "目标表多余索引 ({idx_cols})",
+                    "Extra index in target ({idx_cols})"
+                ),
             });
             sql_lines.push(drop_index_sql(&idx.name));
         }
@@ -455,14 +469,15 @@ pub(super) fn compute_schema_diff(
         let src_cmt = col.comment.as_deref().map(str::trim).filter(|s| !s.is_empty());
         let dst_cmt = dst.comment.as_deref().map(str::trim).filter(|s| !s.is_empty());
         if src_cmt != dst_cmt {
+            let none_lbl = tr("无", "None");
             items.push(SchemaDiffItem {
                 kind: SchemaDiffKind::Changed,
-                category: "注释",
+                category: tr("注释", "Comment"),
                 name: col.name.clone(),
                 detail: format!(
                     "{} → {}",
-                    dst_cmt.unwrap_or("无"),
-                    src_cmt.unwrap_or("无")
+                    dst_cmt.unwrap_or(none_lbl),
+                    src_cmt.unwrap_or(none_lbl)
                 ),
             });
             let q_col = driver.quote_ident(&col.name);
@@ -475,11 +490,12 @@ pub(super) fn compute_schema_diff(
                     None => sql_lines.push(format!("COMMENT ON COLUMN {q_tbl}.{q_col} IS NULL;")),
                 }
             } else {
-                sql_lines.push(format!(
-                    "-- 同步列注释 {}.{}: {}",
-                    target.table,
-                    col.name,
-                    src_cmt.unwrap_or("(清空)")
+                let tbl_n = &target.table;
+                let col_n = &col.name;
+                let cmt = src_cmt.unwrap_or_else(|| tr("(清空)", "(cleared)"));
+                sql_lines.push(tf!(
+                    "-- 同步列注释 {tbl_n}.{col_n}: {cmt}",
+                    "-- Sync column comment {tbl_n}.{col_n}: {cmt}"
                 ));
             }
         }
@@ -517,7 +533,7 @@ pub(super) fn compute_schema_diff(
                 (Some((st, sc)), None) => {
                     items.push(SchemaDiffItem {
                         kind: SchemaDiffKind::Added,
-                        category: "外键",
+                        category: tr("外键", "Foreign Key"),
                         name: col.name.clone(),
                         detail: format!("REFERENCES {st}({sc})"),
                     });
@@ -530,27 +546,37 @@ pub(super) fn compute_schema_diff(
                 (None, Some((dt, dc))) => {
                     items.push(SchemaDiffItem {
                         kind: SchemaDiffKind::Removed,
-                        category: "外键",
+                        category: tr("外键", "Foreign Key"),
                         name: col.name.clone(),
-                        detail: format!("目标表多余外键 → {dt}({dc})"),
+                        detail: tf!(
+                            "目标表多余外键 → {dt}({dc})",
+                            "Extra FK in target → {dt}({dc})"
+                        ),
                     });
                     if driver.is_mysql_family() {
-                        sql_lines.push(format!("-- 请核对约束名后执行: ALTER TABLE {q_tbl} DROP FOREIGN KEY {q_fk};"));
+                        sql_lines.push(tf!(
+                            "-- 请核对约束名后执行: ALTER TABLE {q_tbl} DROP FOREIGN KEY {q_fk};",
+                            "-- Verify constraint name before running: ALTER TABLE {q_tbl} DROP FOREIGN KEY {q_fk};"
+                        ));
                     } else {
-                        sql_lines.push(format!("-- 请核对约束名后执行: ALTER TABLE {q_tbl} DROP CONSTRAINT IF EXISTS {q_fk};"));
+                        sql_lines.push(tf!(
+                            "-- 请核对约束名后执行: ALTER TABLE {q_tbl} DROP CONSTRAINT IF EXISTS {q_fk};",
+                            "-- Verify constraint name before running: ALTER TABLE {q_tbl} DROP CONSTRAINT IF EXISTS {q_fk};"
+                        ));
                     }
                 }
                 (Some((st, sc)), Some((dt, dc))) => {
                     items.push(SchemaDiffItem {
                         kind: SchemaDiffKind::Changed,
-                        category: "外键",
+                        category: tr("外键", "Foreign Key"),
                         name: col.name.clone(),
                         detail: format!("{dt}({dc}) → {st}({sc})"),
                     });
-                    sql_lines.push(format!(
-                        "-- 外键目标变更 ({dt}.{dc} -> {st}.{sc}): 请先删除旧约束再执行\nALTER TABLE {q_tbl} ADD CONSTRAINT {q_fk} FOREIGN KEY ({q_col}) REFERENCES {} ({});",
-                        quote_fk_table(st),
-                        driver.quote_ident(sc)
+                    let q_ref_tbl = quote_fk_table(st);
+                    let q_ref_col = driver.quote_ident(sc);
+                    sql_lines.push(tf!(
+                        "-- 外键目标变更 ({dt}.{dc} -> {st}.{sc}): 请先删除旧约束再执行\nALTER TABLE {q_tbl} ADD CONSTRAINT {q_fk} FOREIGN KEY ({q_col}) REFERENCES {q_ref_tbl} ({q_ref_col});",
+                        "-- FK target changed ({dt}.{dc} -> {st}.{sc}): drop existing constraint first\nALTER TABLE {q_tbl} ADD CONSTRAINT {q_fk} FOREIGN KEY ({q_col}) REFERENCES {q_ref_tbl} ({q_ref_col});"
                     ));
                 }
                 (None, None) => {}
@@ -604,20 +630,28 @@ pub(super) fn compute_database_diff(
     for (key, src) in &src_map {
         match dst_map.get(key) {
             None => {
+                let dname = display_name(src);
+                let col_cnt = src.columns.len();
                 let ddl = if !src.ddl.trim().is_empty() {
                     src.ddl.trim().to_string()
                 } else {
-                    format!("-- 源表 {} 缺少 DDL，请手动建表", display_name(src))
+                    tf!(
+                        "-- 源表 {dname} 缺少 DDL，请手动建表",
+                        "-- Source table {dname} has no DDL; create table manually"
+                    )
                 };
                 entries.push(DatabaseDiffTableEntry {
                     schema: src.schema.clone(),
-                    table: display_name(src),
+                    table: dname.clone(),
                     status: DbTableDiffStatus::Added,
                     items: vec![SchemaDiffItem {
                         kind: SchemaDiffKind::Added,
-                        category: "数据表",
-                        name: display_name(src),
-                        detail: format!("目标库缺失，含 {} 列", src.columns.len()),
+                        category: tr("数据表", "Table"),
+                        name: dname,
+                        detail: tf!(
+                            "目标库缺失，含 {col_cnt} 列",
+                            "Missing in target ({col_cnt} cols)"
+                        ),
                     }],
                     migration_sql: ddl,
                     checked: true,
@@ -653,15 +687,20 @@ pub(super) fn compute_database_diff(
                     driver.quote_ident(&dst.table)
                 )
             };
+            let dname = display_name(dst);
+            let col_cnt = dst.columns.len();
             entries.push(DatabaseDiffTableEntry {
                 schema: dst.schema.clone(),
-                table: display_name(dst),
+                table: dname.clone(),
                 status: DbTableDiffStatus::Removed,
                 items: vec![SchemaDiffItem {
                     kind: SchemaDiffKind::Removed,
-                    category: "数据表",
-                    name: display_name(dst),
-                    detail: format!("基准库不存在此表（目标库含 {} 列）", dst.columns.len()),
+                    category: tr("数据表", "Table"),
+                    name: dname,
+                    detail: tf!(
+                        "基准库不存在此表（目标库含 {col_cnt} 列）",
+                        "Not in source (target has {col_cnt} cols)"
+                    ),
                 }],
                 migration_sql: format!("-- DROP TABLE {q_tbl};"),
                 checked: false,
@@ -711,7 +750,7 @@ impl VeloDbApp {
         cx: &mut Context<Self>,
     ) {
         let Some(active_adapter) = self.data.adapter.clone() else {
-            self.show_toast("请先连接数据库", cx);
+            self.show_toast(tr("请先连接数据库", "Connect to a database first"), cx);
             return;
         };
         let tables = extract_tables(&self.data.schema_objects);
@@ -730,7 +769,13 @@ impl VeloDbApp {
         }
 
         if tables.len() < 2 && self.data.databases.len() < 2 && connections.len() < 2 {
-            self.show_toast("当前库中至少需要 2 张表（或存在其他库/连接）才能进行结构对比", cx);
+            self.show_toast(
+                tr(
+                    "当前库中至少需要 2 张表（或存在其他库/连接）才能进行结构对比",
+                    "Need at least 2 tables (or another database/connection) to compare schemas",
+                ),
+                cx,
+            );
             return;
         }
 
@@ -751,7 +796,8 @@ impl VeloDbApp {
             meta_req_id: 0,
         };
 
-        let search_input = cx.new(|cx| InputState::new(window, cx).placeholder("搜索…"));
+        let search_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder(tr("搜索…", "Search…")));
         cx.subscribe_in(&search_input, window, |this, _, ev: &InputEvent, _, cx| {
             match ev {
                 InputEvent::Change => {
@@ -969,8 +1015,12 @@ impl VeloDbApp {
                             side.meta_error = None;
                             should_diff = true;
                         }
-                        Ok(Err(e)) => side.meta_error = Some(format!("连接失败：{e}")),
-                        Err(e) => side.meta_error = Some(format!("连接失败：{e}")),
+                        Ok(Err(e)) => {
+                            side.meta_error = Some(tf!("连接失败：{e}", "Connection failed: {e}"))
+                        }
+                        Err(e) => {
+                            side.meta_error = Some(tf!("连接失败：{e}", "Connection failed: {e}"))
+                        }
                     }
                 }
                 if should_diff {
@@ -1065,8 +1115,14 @@ impl VeloDbApp {
                             side.meta_error = None;
                             should_diff = true;
                         }
-                        Ok(Err(e)) => side.meta_error = Some(format!("切换库失败：{e}")),
-                        Err(e) => side.meta_error = Some(format!("切换库失败：{e}")),
+                        Ok(Err(e)) => {
+                            side.meta_error =
+                                Some(tf!("切换库失败：{e}", "Failed to switch database: {e}"))
+                        }
+                        Err(e) => {
+                            side.meta_error =
+                                Some(tf!("切换库失败：{e}", "Failed to switch database: {e}"))
+                        }
                     }
                 }
                 if should_diff {
@@ -1249,8 +1305,18 @@ impl VeloDbApp {
                         st.migration_sql = sql;
                         st.compared = true;
                     }
-                    Ok(Err(e)) => st.error = Some(format!("加载表结构失败：{e}")),
-                    Err(e) => st.error = Some(format!("加载表结构失败：{e}")),
+                    Ok(Err(e)) => {
+                        st.error = Some(tf!(
+                            "加载表结构失败：{e}",
+                            "Failed to load table structure: {e}"
+                        ))
+                    }
+                    Err(e) => {
+                        st.error = Some(tf!(
+                            "加载表结构失败：{e}",
+                            "Failed to load table structure: {e}"
+                        ))
+                    }
                 }
                 cx.notify();
             });
@@ -1343,7 +1409,12 @@ impl VeloDbApp {
                         st.migration_sql = sql;
                         st.compared = true;
                     }
-                    Err(e) => st.error = Some(format!("整库结构对比失败：{e}")),
+                    Err(e) => {
+                        st.error = Some(tf!(
+                            "整库结构对比失败：{e}",
+                            "Database schema diff failed: {e}"
+                        ))
+                    }
                 }
                 cx.notify();
             });
@@ -1370,9 +1441,12 @@ impl VeloDbApp {
         let decorated_sql = if st.migration_sql.is_empty() {
             String::new()
         } else if target_is_other_db {
-            format!(
-                "-- 目标连接: {} | 目标库: {} | 请确认在目标库中执行\n{}",
-                st.target.conn_name, st.target.database, st.migration_sql
+            let conn_n = &st.target.conn_name;
+            let db_n = &st.target.database;
+            let mig = &st.migration_sql;
+            tf!(
+                "-- 目标连接: {conn_n} | 目标库: {db_n} | 请确认在目标库中执行\n{mig}",
+                "-- Target connection: {conn_n} | Target DB: {db_n} | Ensure you run this on the target database\n{mig}"
             )
         } else {
             st.migration_sql.clone()
@@ -1647,7 +1721,11 @@ impl VeloDbApp {
             };
 
             let multi_schema = has_multiple_schemas(&side.tables);
-            let other_tag = if is_source { "目标" } else { "基准" };
+            let other_tag = if is_source {
+                tr("目标", "Target")
+            } else {
+                tr("基准", "Source")
+            };
             let tbl_opts: Vec<_> = if self.data.open_dropdown == Some(tbl_id_dd) {
                 filter_tables(&side.tables, &search_query)
                     .into_iter()
@@ -1672,14 +1750,14 @@ impl VeloDbApp {
             };
 
             let table_trigger = if side.loading_meta {
-                "正在加载表列表…".to_string()
+                tr("正在加载表列表…", "Loading tables…").to_string()
             } else if let Some(ref tbl) = side.selected_table {
                 format_table_label(tbl, multi_schema)
             } else {
-                "暂无可选数据表".to_string()
+                tr("暂无可选数据表", "No tables available").to_string()
             };
             let db_trigger = if side.database.is_empty() {
-                "默认库".to_string()
+                tr("默认库", "Default DB").to_string()
             } else {
                 side.database.clone()
             };
@@ -1700,7 +1778,7 @@ impl VeloDbApp {
                         .child(div().flex_1().min_w_0().child(searchable_select(
                             conn_id_dd,
                             side.conn_name.clone(),
-                            "没有匹配的连接",
+                            tr("没有匹配的连接", "No matching connections"),
                             true,
                             st.connections.len() <= 1,
                             conn_opts,
@@ -1708,7 +1786,7 @@ impl VeloDbApp {
                         .child(div().flex_1().min_w_0().child(searchable_select(
                             db_id_dd,
                             db_trigger,
-                            "没有匹配的数据库",
+                            tr("没有匹配的数据库", "No matching databases"),
                             true,
                             db_disabled,
                             db_opts,
@@ -1717,7 +1795,7 @@ impl VeloDbApp {
                 .child(searchable_select(
                     tbl_id_dd,
                     table_trigger,
-                    "没有匹配的数据表",
+                    tr("没有匹配的数据表", "No matching tables"),
                     false,
                     side.loading_meta || side.tables.is_empty(),
                     tbl_opts,
@@ -1775,7 +1853,7 @@ impl VeloDbApp {
                                             }
                                         }
                                     }))
-                                    .child("单表对比"),
+                                    .child(tr("单表对比", "Single Table")),
                             )
                             .child(
                                 div()
@@ -1799,7 +1877,7 @@ impl VeloDbApp {
                                             }
                                         }
                                     }))
-                                    .child("整库对比 (All Tables)"),
+                                    .child(tr("整库对比 (All Tables)", "Full Database")),
                             ),
                     )
                     .when(full_db_mode, |d| {
@@ -1829,9 +1907,21 @@ impl VeloDbApp {
                                 .items_center()
                                 .gap(px(8.0))
                                 .text_size(t.fs_xs())
-                                .child(div().text_color(t.green).child(format!("+ 新增 {added}")))
-                                .child(div().text_color(t.amber).child(format!("~ 变更 {changed}")))
-                                .child(div().text_color(t.red).child(format!("- 缺失 {removed}")))
+                                .child(
+                                    div()
+                                        .text_color(t.green)
+                                        .child(tf!("+ 新增 {added}", "+ Added {added}")),
+                                )
+                                .child(
+                                    div()
+                                        .text_color(t.amber)
+                                        .child(tf!("~ 变更 {changed}", "~ Changed {changed}")),
+                                )
+                                .child(
+                                    div()
+                                        .text_color(t.red)
+                                        .child(tf!("- 缺失 {removed}", "- Removed {removed}")),
+                                )
                                 .child(
                                     div()
                                         .id("sd-toggle-unchanged")
@@ -1845,14 +1935,17 @@ impl VeloDbApp {
                                             }
                                             cx.notify();
                                         }))
-                                        .child(format!(
-                                            "= 一致 {unchanged} ({})",
-                                            if st.show_unchanged_tables {
-                                                "隐藏"
+                                        .child({
+                                            let toggle = if st.show_unchanged_tables {
+                                                tr("隐藏", "Hide")
                                             } else {
-                                                "展开"
-                                            }
-                                        )),
+                                                tr("展开", "Show")
+                                            };
+                                            tf!(
+                                                "= 一致 {unchanged} ({toggle})",
+                                                "= Same {unchanged} ({toggle})"
+                                            )
+                                        }),
                                 ),
                         )
                     }),
@@ -1864,9 +1957,9 @@ impl VeloDbApp {
                     .gap(px(8.0))
                     .child(side_panel(
                         if full_db_mode {
-                            "基准库 (Source)"
+                            tr("基准库 (Source)", "Source Database")
                         } else {
-                            "基准表 (Source)"
+                            tr("基准表 (Source)", "Source Table")
                         },
                         &st.source,
                         &st.target,
@@ -1887,7 +1980,7 @@ impl VeloDbApp {
                             .tooltip_show_delay(SIDEBAR_TOOLTIP_DELAY)
                             .tooltip(move |window, cx| {
                                 build_sidebar_tooltip(
-                                    "交换基准表与目标表".to_string(),
+                                    tr("交换基准表与目标表", "Swap source and target").to_string(),
                                     swap_tip_theme,
                                     window,
                                     cx,
@@ -1908,9 +2001,20 @@ impl VeloDbApp {
                             }))
                             .child("→"),
                     )
-                    .child(side_panel("目标表 (Target)", &st.target, &st.source, false)),
+                    .child(side_panel(
+                        if full_db_mode {
+                            tr("目标库 (Target)", "Target Database")
+                        } else {
+                            tr("目标表 (Target)", "Target Table")
+                        },
+                        &st.target,
+                        &st.source,
+                        false,
+                    )),
             )
             .when(target_is_other_conn, |d| {
+                let conn_n = &st.target.conn_name;
+                let db_n = &st.target.database;
                 d.child(
                     div()
                         .px(px(10.0))
@@ -1919,13 +2023,15 @@ impl VeloDbApp {
                         .bg(t.amber_soft)
                         .text_color(t.amber)
                         .text_size(t.fs_xs())
-                        .child(format!(
-                            "目标表位于另一连接「{}」（库：{}），请复制迁移 SQL 后在目标连接窗口中执行，避免误改当前连接。",
-                            st.target.conn_name, st.target.database
+                        .child(tf!(
+                            "目标表位于另一连接「{conn_n}」（库：{db_n}），请复制迁移 SQL 后在目标连接窗口中执行，避免误改当前连接。",
+                            "Target belongs to another connection \"{conn_n}\" (DB: {db_n}). Copy the migration SQL and run it in the target connection."
                         )),
                 )
             })
             .when(cross_driver, |d| {
+                let src_drv = st.source.driver.display_name();
+                let dst_drv = st.target.driver.display_name();
                 d.child(
                     div()
                         .px(px(10.0))
@@ -1934,10 +2040,9 @@ impl VeloDbApp {
                         .bg(t.amber_soft)
                         .text_color(t.amber)
                         .text_size(t.fs_xs())
-                        .child(format!(
-                            "跨数据库类型对比（{} → {}），迁移 SQL 按目标方言生成，请核对数据类型兼容性。",
-                            st.source.driver.display_name(),
-                            st.target.driver.display_name()
+                        .child(tf!(
+                            "跨数据库类型对比（{src_drv} → {dst_drv}），迁移 SQL 按目标方言生成，请核对数据类型兼容性。",
+                            "Cross-engine diff ({src_drv} → {dst_drv}). Migration SQL uses target dialect; review data type compatibility."
                         )),
                 )
             })
@@ -1981,7 +2086,10 @@ impl VeloDbApp {
                                     div()
                                         .text_size(t.fs_sm())
                                         .text_color(t.text_3)
-                                        .child("正在并发拉取整库表结构…"),
+                                        .child(tr(
+                                            "正在并发拉取整库表结构…",
+                                            "Loading database schemas…",
+                                        )),
                                 )
                             })
                             .children(st.db_tables.iter().enumerate().filter_map(|(i, e)| {
@@ -2074,26 +2182,27 @@ impl VeloDbApp {
                             .gap(px(5.0))
                             .when_some(selected_entry, |d, entry| {
                                 if entry.items.is_empty() {
+                                    let tbl_n = &entry.table;
                                     d.child(
                                         div()
                                             .text_size(t.fs_sm())
                                             .text_color(t.green)
-                                            .child(format!(
-                                                "✓ 表 {} 在两侧库中结构完全一致",
-                                                entry.table
+                                            .child(tf!(
+                                                "✓ 表 {tbl_n} 在两侧库中结构完全一致",
+                                                "✓ Table {tbl_n} is identical in both databases"
                                             )),
                                     )
                                 } else {
                                     d.children(entry.items.iter().enumerate().map(|(i, item)| {
                                         let (badge, bg, fg) = match item.kind {
                                             SchemaDiffKind::Added => {
-                                                ("+ 新增", t.green_soft, t.green)
+                                                (tr("+ 新增", "+ Add"), t.green_soft, t.green)
                                             }
                                             SchemaDiffKind::Removed => {
-                                                ("- 删除", t.red_soft, t.red)
+                                                (tr("- 删除", "- Drop"), t.red_soft, t.red)
                                             }
                                             SchemaDiffKind::Changed => {
-                                                ("~ 变更", t.amber_soft, t.amber)
+                                                (tr("~ 变更", "~ Alter"), t.amber_soft, t.amber)
                                             }
                                         };
                                         div()
@@ -2158,21 +2267,31 @@ impl VeloDbApp {
                     .flex_col()
                     .gap(px(5.0))
                     .when(st.busy, |d| {
-                        d.child(div().text_size(t.fs_sm()).text_color(t.text_3).child("正在对比表结构…"))
+                        d.child(
+                            div()
+                                .text_size(t.fs_sm())
+                                .text_color(t.text_3)
+                                .child(tr("正在对比表结构…", "Comparing schemas…")),
+                        )
                     })
                     .when(!st.busy && st.compared && st.items.is_empty(), |d| {
                         d.child(
                             div()
                                 .text_size(t.fs_sm())
                                 .text_color(t.green)
-                                .child("✓ 两张表的列、索引、外键与注释完全一致"),
+                                .child(tr(
+                                    "✓ 两张表的列、索引、外键与注释完全一致",
+                                    "✓ Columns, indexes, foreign keys, and comments are identical",
+                                )),
                         )
                     })
                     .children(st.items.iter().enumerate().map(|(i, item)| {
                         let (badge, bg, fg) = match item.kind {
-                            SchemaDiffKind::Added => ("+ 新增", t.green_soft, t.green),
-                            SchemaDiffKind::Removed => ("- 删除", t.red_soft, t.red),
-                            SchemaDiffKind::Changed => ("~ 变更", t.amber_soft, t.amber),
+                            SchemaDiffKind::Added => (tr("+ 新增", "+ Add"), t.green_soft, t.green),
+                            SchemaDiffKind::Removed => (tr("- 删除", "- Drop"), t.red_soft, t.red),
+                            SchemaDiffKind::Changed => {
+                                (tr("~ 变更", "~ Alter"), t.amber_soft, t.amber)
+                            }
                         };
                         div()
                             .id(("sd-item", i))
@@ -2231,7 +2350,10 @@ impl VeloDbApp {
                             div()
                                 .text_size(t.fs_xs())
                                 .text_color(t.text_3)
-                                .child("生成的迁移 SQL（将目标表同步为基准表结构）"),
+                                .child(tr(
+                                    "生成的迁移 SQL（将目标表同步为基准表结构）",
+                                    "Generated Migration SQL (syncs target to match source)",
+                                )),
                         )
                         .child(
                             div()
@@ -2242,9 +2364,13 @@ impl VeloDbApp {
                                 .bg(t.surface_1)
                                 .border_1()
                                 .border_color(t.border)
+                                .font_family(cx.theme().mono_font_family.clone())
                                 .text_size(t.fs_xs())
                                 .text_color(t.text_1)
-                                .child(st.migration_sql.clone()),
+                                .child(highlight_sql_styled_text(
+                                    st.migration_sql.clone(),
+                                    cx.theme().highlight_theme.as_ref(),
+                                )),
                         ),
                 )
             })
@@ -2258,14 +2384,17 @@ impl VeloDbApp {
             .justify_between()
             .child(div().when(has_sql, |d| {
                 d.child(
-                    dialog_button("sd-copy-sql", "复制 SQL", false, t).on_click(cx.listener(
-                        move |this, _, _, cx| {
+                    dialog_button("sd-copy-sql", tr("复制 SQL", "Copy SQL"), false, t).on_click(
+                        cx.listener(move |this, _, _, cx| {
                             cx.write_to_clipboard(gpui::ClipboardItem::new_string(
                                 sql_copy.clone(),
                             ));
-                            this.show_toast("已复制迁移 SQL", cx);
-                        },
-                    )),
+                            this.show_toast(
+                                tr("已复制迁移 SQL", "Migration SQL copied"),
+                                cx,
+                            );
+                        }),
+                    ),
                 )
             }))
             .child(
@@ -2273,29 +2402,29 @@ impl VeloDbApp {
                     .flex()
                     .gap(px(8.0))
                     .child(
-                        dialog_button("sd-close", "关闭", false, t).on_click(cx.listener(
-                            |this, _, _, cx| {
+                        dialog_button("sd-close", tr("关闭", "Close"), false, t).on_click(
+                            cx.listener(|this, _, _, cx| {
                                 this.data.open_dropdown = None;
                                 this.data.active_modal = ActiveModal::None;
                                 this.schema_diff_state = None;
                                 cx.notify();
-                            },
-                        )),
+                            }),
+                        ),
                     )
                     .when(has_sql && !target_is_other_conn, |d| {
                         d.child(
-                            dialog_button("sd-open-sql", "在 SQL 工作台打开", true, t).on_click(
-                                cx.listener(move |this, _, window, cx| {
-                                    this.data.open_dropdown = None;
-                                    this.data.active_modal = ActiveModal::None;
-                                    this.schema_diff_state = None;
-                                    this.add_sql_tab_with_sql(
-                                        sql_open.clone(),
-                                        window,
-                                        cx,
-                                    );
-                                }),
-                            ),
+                            dialog_button(
+                                "sd-open-sql",
+                                tr("在 SQL 工作台打开", "Open in SQL Tab"),
+                                true,
+                                t,
+                            )
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.data.open_dropdown = None;
+                                this.data.active_modal = ActiveModal::None;
+                                this.schema_diff_state = None;
+                                this.add_sql_tab_with_sql(sql_open.clone(), window, cx);
+                            })),
                         )
                     }),
             )
@@ -2304,7 +2433,7 @@ impl VeloDbApp {
         self.modal_shell(
             "schema-diff-modal",
             760.0,
-            "表结构差异对比 (Schema Diff)".into(),
+            tr("表结构差异对比 (Schema Diff)", "Schema Diff").into(),
             body,
             Some(footer),
             t,

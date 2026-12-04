@@ -1,4 +1,6 @@
 use crate::adapter::{ColumnDef, DatabaseAdapter, DbDriver, SchemaObject, SchemaObjectType};
+use crate::i18n::{schema_object_meta_label, tr};
+use crate::tf;
 use anyhow::Result;
 use gpui::{App, Task, Window};
 use gpui_component::input::{CompletionProvider, HoverProvider, Rope};
@@ -586,6 +588,19 @@ fn detect_sql_clause(sql_before_cursor: &str) -> SqlClauseContext {
 }
 
 impl SqlLspCatalog {
+    pub(crate) fn bench_complete_count(
+        &self,
+        qualifier: Option<String>,
+        prefix: &str,
+        full_sql: &str,
+        sql_before_cursor: &str,
+    ) -> usize {
+        match self.complete_with_context(qualifier, prefix, full_sql, sql_before_cursor) {
+            CompletionResponse::Array(items) => items.len(),
+            CompletionResponse::List(list) => list.items.len(),
+        }
+    }
+
     fn complete_with_context(
         &self,
         qualifier: Option<String>,
@@ -638,7 +653,11 @@ impl SqlLspCatalog {
                     items.push(CompletionItem {
                         label: obj.name.clone(),
                         kind: Some(CompletionItemKind::STRUCT),
-                        detail: Some(format!("{} · {}", obj.schema, obj.meta)),
+                        detail: Some(format!(
+                        "{} · {}",
+                        obj.schema,
+                        schema_object_meta_label(&obj.meta)
+                    )),
                         ..Default::default()
                     });
                 }
@@ -700,7 +719,10 @@ impl SqlLspCatalog {
                                         items.push(CompletionItem {
                                             label: expr,
                                             kind: Some(CompletionItemKind::SNIPPET),
-                                            detail: Some("外键推荐连接条件".to_string()),
+                                            detail: Some(
+                                                tr("外键推荐连接条件", "FK join condition")
+                                                    .to_string(),
+                                            ),
                                             ..Default::default()
                                         });
                                     }
@@ -729,7 +751,11 @@ impl SqlLspCatalog {
                 items.push(CompletionItem {
                     label: obj.name.clone(),
                     kind: Some(kind),
-                    detail: Some(format!("{} · {}", obj.schema, obj.meta)),
+                    detail: Some(format!(
+                        "{} · {}",
+                        obj.schema,
+                        schema_object_meta_label(&obj.meta)
+                    )),
                     ..Default::default()
                 });
             }
@@ -854,18 +880,22 @@ impl SqlLspCatalog {
     fn hover_word(&self, lower: &str) -> Option<Hover> {
         // Check if hovering over a table/view/function
         if let Some(obj) = self.object_named(lower) {
-            let mut md = format!(
-                "### `{}.{}`\n\n- **信息**: {}",
-                obj.schema, obj.name, obj.meta
+            let schema = &obj.schema;
+            let name = &obj.name;
+            let meta = schema_object_meta_label(&obj.meta);
+            let mut md = tf!(
+                "### `{schema}.{name}`\n\n- **信息**: {meta}",
+                "### `{schema}.{name}`\n\n- **Info**: {meta}"
             );
             if let Some(cols) = self.columns_for(lower) {
-                md.push_str("\n\n**字段:**\n");
+                md.push_str(tr("\n\n**字段:**\n", "\n\n**Columns:**\n"));
                 for c in cols.iter().take(12) {
                     let pk = if c.is_pk { " *(PK)*" } else { "" };
                     md.push_str(&format!("- `{}`: `{}`{pk}\n", c.name, c.data_type));
                 }
                 if cols.len() > 12 {
-                    md.push_str(&format!("- *...共 {} 个字段*", cols.len()));
+                    let total = cols.len();
+                    md.push_str(&tf!("- *...共 {total} 个字段*", "- *...{total} columns total*"));
                 }
             }
             return Some(Hover {
@@ -880,23 +910,28 @@ impl SqlLspCatalog {
         // Check if hovering over a cached column
         for (tbl, cols) in &self.columns_by_table {
             if let Some(col) = cols.iter().find(|c| c.name.to_lowercase() == lower) {
-                let mut md = format!(
-                    "### `{tbl}.{}`\n\n- **类型**: `{}`\n- **可空**: {}",
-                    col.name,
-                    col.data_type,
-                    if col.nullable { "YES" } else { "NO" }
+                let col_name = &col.name;
+                let data_type = &col.data_type;
+                let nullable = if col.nullable { "YES" } else { "NO" };
+                let mut md = tf!(
+                    "### `{tbl}.{col_name}`\n\n- **类型**: `{data_type}`\n- **可空**: {nullable}",
+                    "### `{tbl}.{col_name}`\n\n- **Type**: `{data_type}`\n- **Nullable**: {nullable}"
                 );
                 if col.is_pk {
-                    md.push_str("\n- **主键**: PRIMARY KEY");
+                    md.push_str(tr(
+                        "\n- **主键**: PRIMARY KEY",
+                        "\n- **Primary Key**: PRIMARY KEY",
+                    ));
                 }
                 if let Some(ref ft) = col.fk_table {
-                    md.push_str(&format!(
-                        "\n- **外键**: → `{ft}.{}`",
-                        col.fk_column.as_deref().unwrap_or("")
+                    let fk_col = col.fk_column.as_deref().unwrap_or("");
+                    md.push_str(&tf!(
+                        "\n- **外键**: → `{ft}.{fk_col}`",
+                        "\n- **Foreign Key**: → `{ft}.{fk_col}`"
                     ));
                 }
                 if let Some(ref cmt) = col.comment {
-                    md.push_str(&format!("\n- **注释**: {cmt}"));
+                    md.push_str(&tf!("\n- **注释**: {cmt}", "\n- **Comment**: {cmt}"));
                 }
                 return Some(Hover {
                     contents: HoverContents::Markup(MarkupContent {

@@ -1,9 +1,12 @@
+use crate::i18n::tr;
 use crate::adapter::{
     ColumnDef, ConnectionConfig, DatabaseAdapter, DbDriver, ExplainPlan, ExportFormat,
     QueryResult, SchemaObjectType, ServerMetrics, SslMode, StagedChange, TableStructure,
 };
 use crate::config::sync::SyncConfig;
-use crate::config::{AppSettings, QueryHistoryEntry, RecentQuickConnection, SqlSnippet};
+use crate::config::{
+    AppSettings, ExecutionLogEntry, RecentQuickConnection, SqlSnippet,
+};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
@@ -34,7 +37,6 @@ pub enum SqlResultTab {
     Result,
     Explain,
     Messages,
-    History,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -65,29 +67,56 @@ pub enum SettingsCategory {
 impl SettingsCategory {
     pub fn title(&self) -> &'static str {
         match self {
-            Self::General => "常规与外观",
-            Self::Grid => "数据网格与格式",
-            Self::Editor => "SQL 编辑器",
-            Self::Safety => "安全与查询",
-            Self::Keys => "快捷键",
-            Self::Mcp => "MCP 服务",
-            Self::Sync => "云端配置同步",
-            Self::Updates => "软件更新",
-            Self::Advanced => "高级与配置",
+            Self::General => tr("常规与外观", "General & Appearance"),
+            Self::Grid => tr("数据网格与格式", "Data Grid & Formatting"),
+            Self::Editor => tr("SQL 编辑器", "SQL Editor"),
+            Self::Safety => tr("安全与查询", "Safety & Queries"),
+            Self::Keys => tr("快捷键", "Keybindings"),
+            Self::Mcp => tr("MCP 服务", "MCP Server"),
+            Self::Sync => tr("云端配置同步", "Cloud Sync"),
+            Self::Updates => tr("软件更新", "Updates"),
+            Self::Advanced => tr("高级与配置", "Advanced"),
         }
     }
 
     pub fn desc(&self) -> &'static str {
         match self {
-            Self::General => "主题、字体、毛玻璃与界面密度（调整后实时生效）",
-            Self::Grid => "表格默认分页、NULL 展示、时区与数值格式化",
-            Self::Editor => "代码字号、行号、缩进与执行行为",
-            Self::Safety => "安全模式策略、生产库保护与超时控制",
-            Self::Keys => "快捷键方案、Vim 模式与常用快捷键一览",
-            Self::Mcp => "通过本机 HTTP 或 stdio 访问已保存的数据库连接",
-            Self::Sync => "基于 S3 兼容存储或 WebDAV 同步全部主机连接与偏好设置",
-            Self::Updates => "检查 VeloDB 的最新稳定版本并安装更新",
-            Self::Advanced => "导出 settings.toml、重置偏好与清理本地缓存",
+            Self::General => tr(
+                "语言、主题、字体、毛玻璃与界面密度（调整后实时生效）",
+                "Language, theme, fonts, vibrancy, and density (applied live)",
+            ),
+            Self::Grid => tr(
+                "表格默认分页、NULL 展示、时区与数值格式化",
+                "Default page size, NULL display, timezone, and number formatting",
+            ),
+            Self::Editor => tr(
+                "代码字号、行号、缩进与执行行为",
+                "Editor font size, line numbers, indentation, and run behavior",
+            ),
+            Self::Safety => tr(
+                "安全模式策略、生产库保护与超时控制",
+                "Safe mode rules, production safeguards, and query timeouts",
+            ),
+            Self::Keys => tr(
+                "工作台常用键盘快捷键一览",
+                "Keyboard shortcuts for navigating and editing",
+            ),
+            Self::Mcp => tr(
+                "通过本机 stdio MCP 协议安全访问已保存的数据库连接",
+                "Access saved connections locally via stdio MCP",
+            ),
+            Self::Sync => tr(
+                "基于 S3 兼容存储或 WebDAV 同步全部主机连接与偏好设置",
+                "Sync saved connections and preferences via S3 or WebDAV",
+            ),
+            Self::Updates => tr(
+                "检查 VeloDB 的最新稳定版本并安装更新",
+                "Check for and install the latest stable VeloDB release",
+            ),
+            Self::Advanced => tr(
+                "导出 settings.toml、重置偏好与清理本地缓存",
+                "Export settings.toml, reset preferences, and clear local cache",
+            ),
         }
     }
 }
@@ -144,12 +173,56 @@ pub enum ExportScope {
     FullTable,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
-pub enum HistoryFilterScope {
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub enum ExecutionLogConnFilter {
     #[default]
     All,
-    CurrentConn,
-    CurrentDb,
+    Connection {
+        id: Option<String>,
+        name: String,
+    },
+}
+
+impl ExecutionLogConnFilter {
+    pub fn matches(&self, entry: &ExecutionLogEntry) -> bool {
+        match self {
+            Self::All => true,
+            Self::Connection { id, name } => {
+                if let Some(target_id) = id {
+                    entry.conn_id.as_deref() == Some(target_id.as_str())
+                } else {
+                    entry.conn_id.is_none() && entry.conn_name.as_deref() == Some(name.as_str())
+                }
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum ExecutionLogSourceFilter {
+    #[default]
+    All,
+    SqlWorkbench,
+    GridCommit,
+    DdlAndAdmin,
+    ImportAndRestore,
+    NoSql,
+    Mcp,
+}
+
+impl ExecutionLogSourceFilter {
+    pub fn matches(&self, source: crate::config::ExecutionLogSource) -> bool {
+        use crate::config::ExecutionLogSource;
+        match self {
+            Self::All => true,
+            Self::SqlWorkbench => source == ExecutionLogSource::SqlWorkbench,
+            Self::GridCommit => source == ExecutionLogSource::GridCommit,
+            Self::DdlAndAdmin => source.is_ddl_or_admin(),
+            Self::ImportAndRestore => source.is_import_or_restore(),
+            Self::NoSql => source.is_nosql(),
+            Self::Mcp => source == ExecutionLogSource::Mcp,
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -719,6 +792,7 @@ pub enum ActiveModal {
         collection: String,
     },
     DatabaseDump,
+    ExecutionLog,
 }
 
 #[derive(Debug)]
@@ -771,8 +845,8 @@ impl FilterOp {
             FilterOp::Gte => ">=",
             FilterOp::Lt => "<",
             FilterOp::Lte => "<=",
-            FilterOp::Contains => "包含",
-            FilterOp::StartsWith => "开头为",
+            FilterOp::Contains => tr("包含", "Contains"),
+            FilterOp::StartsWith => tr("开头为", "Starts with"),
             FilterOp::InList => "IN (…)",
             FilterOp::IsNull => "IS NULL",
             FilterOp::IsNotNull => "IS NOT NULL",
@@ -995,7 +1069,7 @@ impl Default for NewConnForm {
             name: "local_postgres".to_string(),
             group: String::new(),
             pinned: false,
-            tag: "本地".to_string(),
+            tag: tr("本地", "Local").to_string(),
             color: "#3b82f6".to_string(),
             host: "127.0.0.1".to_string(),
             port: "5432".to_string(),
@@ -1142,9 +1216,11 @@ pub struct AppData {
     pub sync_busy: bool,
     pub sync_status_msg: Option<String>,
     pub snippets: Vec<SqlSnippet>,
-    pub history: Vec<QueryHistoryEntry>,
-    pub history_filter_scope: HistoryFilterScope,
-    pub history_only_errors: bool,
+    pub execution_logs: Vec<ExecutionLogEntry>,
+    pub exec_log_conn_filter: ExecutionLogConnFilter,
+    pub exec_log_source_filter: ExecutionLogSourceFilter,
+    pub exec_log_only_errors: bool,
+    pub exec_log_expanded_idx: Option<usize>,
 
     pub active_modal: ActiveModal,
     pub pending_dangerous_sql: Option<PendingDangerousSql>,
@@ -1160,4 +1236,67 @@ pub struct AppData {
     pub sidebar_ctx_menu: SidebarContextMenu,
     pub tab_ctx_menu: TabContextMenu,
     pub toast: Option<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::ExecutionLogSource;
+
+    fn sample_log(
+        conn_id: Option<&str>,
+        conn_name: Option<&str>,
+        source: ExecutionLogSource,
+    ) -> ExecutionLogEntry {
+        ExecutionLogEntry {
+            timestamp: "2026-12-04 23:30:00".into(),
+            elapsed_ms: "1.5 ms".into(),
+            sql: Arc::from("SELECT 1;"),
+            source,
+            conn_id: conn_id.map(str::to_string),
+            conn_name: conn_name.map(str::to_string),
+            driver: Some("PostgreSQL".into()),
+            database: Some("app".into()),
+            affected_rows: None,
+            row_count: Some(1),
+            is_error: false,
+            error_message: None,
+        }
+    }
+
+    #[test]
+    fn execution_log_filters_match_connections_and_sources() {
+        let pg = sample_log(Some("c-pg"), Some("Prod PG"), ExecutionLogSource::SqlWorkbench);
+        let my = sample_log(Some("c-my"), Some("Dev MySQL"), ExecutionLogSource::AlterStructure);
+        let quick = sample_log(None, Some("Quick"), ExecutionLogSource::Mcp);
+
+        assert!(ExecutionLogConnFilter::All.matches(&pg));
+        assert!(ExecutionLogConnFilter::All.matches(&quick));
+
+        let pg_filter = ExecutionLogConnFilter::Connection {
+            id: Some("c-pg".into()),
+            name: "Prod PG".into(),
+        };
+        assert!(pg_filter.matches(&pg));
+        assert!(!pg_filter.matches(&my));
+        assert!(!pg_filter.matches(&quick));
+
+        let quick_filter = ExecutionLogConnFilter::Connection {
+            id: None,
+            name: "Quick".into(),
+        };
+        assert!(quick_filter.matches(&quick));
+        assert!(!quick_filter.matches(&pg));
+
+        assert!(ExecutionLogSourceFilter::All.matches(ExecutionLogSource::Mcp));
+        assert!(ExecutionLogSourceFilter::DdlAndAdmin.matches(ExecutionLogSource::AlterStructure));
+        assert!(ExecutionLogSourceFilter::DdlAndAdmin.matches(ExecutionLogSource::CreateTable));
+        assert!(ExecutionLogSourceFilter::DdlAndAdmin.matches(ExecutionLogSource::DatabaseAdmin));
+        assert!(!ExecutionLogSourceFilter::DdlAndAdmin.matches(ExecutionLogSource::GridCommit));
+        assert!(ExecutionLogSourceFilter::ImportAndRestore.matches(ExecutionLogSource::Import));
+        assert!(ExecutionLogSourceFilter::ImportAndRestore.matches(ExecutionLogSource::DumpRestore));
+        assert!(ExecutionLogSourceFilter::NoSql.matches(ExecutionLogSource::RedisEditor));
+        assert!(ExecutionLogSourceFilter::NoSql.matches(ExecutionLogSource::MongoEditor));
+        assert!(ExecutionLogSourceFilter::Mcp.matches(ExecutionLogSource::Mcp));
+    }
 }

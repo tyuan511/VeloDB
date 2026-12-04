@@ -2,6 +2,8 @@ use super::doc_common::{
     ensure_read_only_sql, is_select_like_sql, json_value_to_cell, require_driver_uri,
 };
 use super::*;
+use crate::i18n::tr;
+use crate::tf;
 use reqwest::Client;
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -15,20 +17,31 @@ pub struct ClickHouseAdapter {
     password: String,
     database: String,
     active_query_ids: std::sync::Mutex<std::collections::HashMap<i32, String>>,
+    sorting_key_cache: std::sync::Mutex<std::collections::HashMap<(String, String), Vec<String>>>,
 }
 
 impl ClickHouseAdapter {
     pub fn new(config: ConnectionConfig) -> AdapterResult<Self> {
         let raw_uri = require_driver_uri(&config)?;
-        let parsed = url::Url::parse(raw_uri)
-            .map_err(|e| AdapterError::InvalidConfig(format!("无效 ClickHouse URI: {e}")))?;
+        let parsed = url::Url::parse(raw_uri).map_err(|e| {
+            AdapterError::InvalidConfig(tf!(
+                "无效 ClickHouse URI: {e}",
+                "Invalid ClickHouse URI: {e}"
+            ))
+        })?;
         let http_scheme = match parsed.scheme().to_ascii_lowercase().as_str() {
             "clickhouse+https" | "https" => "https",
             _ => "http",
         };
-        let host = parsed
-            .host_str()
-            .ok_or_else(|| AdapterError::InvalidConfig("ClickHouse URI 缺少主机地址".into()))?;
+        let host = parsed.host_str().ok_or_else(|| {
+            AdapterError::InvalidConfig(
+                tr(
+                    "ClickHouse URI 缺少主机地址",
+                    "ClickHouse URI is missing a host",
+                )
+                .into(),
+            )
+        })?;
         let port = parsed.port().unwrap_or(if http_scheme == "https" { 8443 } else { 8123 });
         let base_url = format!("{http_scheme}://{host}:{port}/");
         let username = if !config.username.is_empty() {
@@ -47,7 +60,12 @@ impl ClickHouseAdapter {
             .pool_max_idle_per_host(4)
             .pool_idle_timeout(Duration::from_secs(60))
             .build()
-            .map_err(|e| AdapterError::Connection(format!("HTTP 客户端初始化失败: {e}")))?;
+            .map_err(|e| {
+                AdapterError::Connection(tf!(
+                    "HTTP 客户端初始化失败: {e}",
+                    "Failed to initialize HTTP client: {e}"
+                ))
+            })?;
 
         Ok(Self {
             config,
@@ -57,7 +75,41 @@ impl ClickHouseAdapter {
             password,
             database,
             active_query_ids: std::sync::Mutex::new(std::collections::HashMap::new()),
+            sorting_key_cache: std::sync::Mutex::new(std::collections::HashMap::new()),
         })
+    }
+
+    async fn resolve_sorting_keys(&self, db: &str, table: &str) -> Vec<String> {
+        let key = (db.to_string(), table.to_string());
+        if let Ok(cache) = self.sorting_key_cache.lock() {
+            if let Some(cached) = cache.get(&key) {
+                return cached.clone();
+            }
+        }
+        let sql = format!(
+            "SELECT name FROM system.columns \
+             WHERE database = '{}' AND table = '{}' AND is_in_sorting_key = 1 \
+             ORDER BY position",
+            escape_ch_str(db),
+            escape_ch_str(table)
+        );
+        let cols: Vec<String> = self
+            .query_json(&sql, Some(db), true)
+            .await
+            .ok()
+            .map(|(_, _, rows)| {
+                rows.into_iter()
+                    .filter_map(|mut r| r.pop().flatten())
+                    .collect()
+            })
+            .unwrap_or_default();
+        if let Ok(mut cache) = self.sorting_key_cache.lock() {
+            if cache.len() >= 256 {
+                cache.clear();
+            }
+            cache.insert(key, cols.clone());
+        }
+        cols
     }
 
     async fn send_query(
@@ -81,15 +133,16 @@ impl ClickHouseAdapter {
         if !query_params.is_empty() {
             req = req.query(&query_params);
         }
-        let resp = req
-            .send()
-            .await
-            .map_err(|e| AdapterError::Connection(format!("ClickHouse 连接失败: {e}")))?;
+        let resp = req.send().await.map_err(|e| {
+            AdapterError::Connection(tf!(
+                "ClickHouse 连接失败: {e}",
+                "Failed to connect to ClickHouse: {e}"
+            ))
+        })?;
         let status = resp.status();
-        let text = resp
-            .text()
-            .await
-            .map_err(|e| AdapterError::Query(format!("读取响应失败: {e}")))?;
+        let text = resp.text().await.map_err(|e| {
+            AdapterError::Query(tf!("读取响应失败: {e}", "Failed to read response: {e}"))
+        })?;
         if !status.is_success() {
             return Err(AdapterError::Query(text.trim().to_string()));
         }
@@ -122,8 +175,12 @@ impl ClickHouseAdapter {
         let trimmed = sql.trim().trim_end_matches(';');
         let body = format!("{trimmed}\nFORMAT JSONCompact");
         let text = self.send_query(&body, database, read_only).await?;
-        let parsed: ChCompactResp = serde_json::from_str(&text)
-            .map_err(|e| AdapterError::Query(format!("解析 ClickHouse JSON 失败: {e}")))?;
+        let parsed: ChCompactResp = serde_json::from_str(&text).map_err(|e| {
+            AdapterError::Query(tf!(
+                "解析 ClickHouse JSON 失败: {e}",
+                "Failed to parse ClickHouse JSON: {e}"
+            ))
+        })?;
         let col_count = parsed.meta.len();
         let mut columns = Vec::with_capacity(col_count);
         let mut column_types = Vec::with_capacity(col_count);
@@ -180,6 +237,7 @@ impl DatabaseAdapter for ClickHouseAdapter {
             password: self.password.clone(),
             database: next_db,
             active_query_ids: std::sync::Mutex::new(std::collections::HashMap::new()),
+            sorting_key_cache: std::sync::Mutex::new(std::collections::HashMap::new()),
         }))
     }
 
@@ -394,12 +452,20 @@ impl DatabaseAdapter for ClickHouseAdapter {
             sql.push_str(" WHERE ");
             sql.push_str(w);
         }
-        if let Some(sort_col) = &query.sort_col {
-            sql.push_str(&format!(
-                " ORDER BY {} {}",
-                quote_ch_ident(sort_col),
-                if query.sort_asc { "ASC" } else { "DESC" }
-            ));
+        let fallback_keys = if columns.iter().any(|c| c.is_pk) {
+            Vec::new()
+        } else {
+            self.resolve_sorting_keys(db, &query.table).await
+        };
+        let order_terms = build_stable_order_terms(
+            DbDriver::Clickhouse,
+            query.sort_col.as_deref(),
+            query.sort_asc,
+            columns,
+            &fallback_keys,
+        );
+        if !order_terms.is_empty() {
+            sql.push_str(&format!(" ORDER BY {}", order_terms.join(", ")));
         }
         let fetch = query.limit.saturating_add(1);
         sql.push_str(&format!(" LIMIT {fetch} OFFSET {}", query.offset));
@@ -462,7 +528,10 @@ impl DatabaseAdapter for ClickHouseAdapter {
                 rows: rows.into(),
                 affected_rows: count,
                 elapsed_ms,
-                message: format!("✓ 返回 {count} 行 ({elapsed_ms:.1} ms)"),
+                message: tf!(
+                    "✓ 返回 {count} 行 ({elapsed_ms:.1} ms)",
+                    "✓ Returned {count} rows ({elapsed_ms:.1} ms)"
+                ),
             })
         } else {
             let text = self.send_query(trimmed, None, read_only).await?;
@@ -475,7 +544,10 @@ impl DatabaseAdapter for ClickHouseAdapter {
                     rows: RowStore::new(),
                     affected_rows: 0,
                     elapsed_ms,
-                    message: format!("✓ 执行成功 ({elapsed_ms:.1} ms)"),
+                    message: tf!(
+                        "✓ 执行成功 ({elapsed_ms:.1} ms)",
+                        "✓ Executed ({elapsed_ms:.1} ms)"
+                    ),
                 })
             } else {
                 let mut rows = RowStore::new();
@@ -486,7 +558,10 @@ impl DatabaseAdapter for ClickHouseAdapter {
                     rows,
                     affected_rows: 1,
                     elapsed_ms,
-                    message: format!("✓ 执行成功 ({elapsed_ms:.1} ms)"),
+                    message: tf!(
+                        "✓ 执行成功 ({elapsed_ms:.1} ms)",
+                        "✓ Executed ({elapsed_ms:.1} ms)"
+                    ),
                 })
             }
         }
@@ -527,7 +602,13 @@ impl DatabaseAdapter for ClickHouseAdapter {
     }
 
     async fn commit_staged_changes(&self, _: &[StagedChange]) -> AdapterResult<u64> {
-        Err(AdapterError::Query("ClickHouse 网格暂为只读".into()))
+        Err(AdapterError::Query(
+            tr(
+                "ClickHouse 网格暂为只读",
+                "ClickHouse data grid is currently read-only",
+            )
+            .into(),
+        ))
     }
 
     async fn get_server_metrics(&self) -> AdapterResult<ServerMetrics> {
@@ -692,7 +773,15 @@ impl DatabaseAdapter for ClickHouseAdapter {
             .lock()
             .ok()
             .and_then(|m| m.get(&pid).cloned())
-            .ok_or_else(|| AdapterError::Query("未找到对应的活跃查询 ID，请刷新监控列表".into()))?;
+            .ok_or_else(|| {
+                AdapterError::Query(
+                    tr(
+                        "未找到对应的活跃查询 ID，请刷新监控列表",
+                        "Matching active query ID not found; please refresh the monitor list",
+                    )
+                    .into(),
+                )
+            })?;
         let escaped = query_id.replace('\'', "''");
         let sql = format!("KILL QUERY WHERE query_id = '{escaped}' SYNC");
         self.send_query(&sql, Some("system"), false).await?;

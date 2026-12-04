@@ -1,4 +1,6 @@
 use crate::adapter::{ColumnDef, DbDriver, SchemaObjectType};
+use crate::i18n::tr;
+use crate::tf;
 use crate::ui::app::VeloDbApp;
 use crate::ui::checkbox::checkbox_control;
 use crate::ui::icons::hgi;
@@ -134,14 +136,26 @@ fn cell_matches_keyword(val: &str, _kw: &str, kw_lower: &str, exact: bool) -> bo
 impl VeloDbApp {
     pub fn open_global_search_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.active_driver().uses_json() {
-            self.show_toast("当前文档/键值数据库请直接使用左侧搜索框", cx);
+            self.show_toast(
+                tr(
+                    "当前文档/键值数据库请直接使用左侧搜索框",
+                    "Use the sidebar search box for this document/key-value database",
+                ),
+                cx,
+            );
             return;
         }
         let input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("输入要跨表查找的值（如订单号、邮箱、ID）…")
+            InputState::new(window, cx).placeholder(tr(
+                "输入要跨表查找的值（如订单号、邮箱、ID）…",
+                "Value to search across tables (order ID, email, ID)…",
+            ))
         });
         let table_filter_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("表名范围过滤（留空扫描当前库全部表）…")
+            InputState::new(window, cx).placeholder(tr(
+                "表名范围过滤（留空扫描当前库全部表）…",
+                "Filter table names (leave empty to scan all tables)…",
+            ))
         });
         cx.subscribe_in(&input, window, |this, _, ev: &InputEvent, _, cx| {
             if matches!(ev, InputEvent::PressEnter { .. })
@@ -222,7 +236,7 @@ impl VeloDbApp {
             }
             let kw = st.query_input.read(cx).value().trim().to_string();
             if kw.is_empty() {
-                st.error = Some("请输入要搜索的关键词".into());
+                st.error = Some(tr("请输入要搜索的关键词", "Enter a keyword to search").into());
                 cx.notify();
                 return;
             }
@@ -237,7 +251,13 @@ impl VeloDbApp {
                 .map(|o| (o.schema.clone(), o.name.clone()))
                 .collect();
             if tables.is_empty() {
-                st.error = Some("当前筛选条件下没有可扫描的数据表".into());
+                st.error = Some(
+                    tr(
+                        "当前筛选条件下没有可扫描的数据表",
+                        "No tables match the current filter",
+                    )
+                    .into(),
+                );
                 cx.notify();
                 return;
             }
@@ -508,11 +528,10 @@ impl VeloDbApp {
                     )
                     .when(!busy, |d| {
                         d.child(
-                            dialog_button("gs-run-btn", "全库搜索", true, t).on_click(
-                                cx.listener(|this, _, _, cx| {
+                            dialog_button("gs-run-btn", tr("全库搜索", "Search"), true, t)
+                                .on_click(cx.listener(|this, _, _, cx| {
                                     this.run_global_search(cx);
-                                }),
-                            ),
+                                })),
                         )
                     })
                     .when(busy, |d| {
@@ -535,7 +554,7 @@ impl VeloDbApp {
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.cancel_global_search(cx);
                                 }))
-                                .child("停止"),
+                                .child(tr("停止", "Stop")),
                         )
                     }),
             )
@@ -572,7 +591,7 @@ impl VeloDbApp {
                     .child(
                         checkbox_control(
                             "gs-exact-toggle",
-                            "精确匹配",
+                            tr("精确匹配", "Exact Match"),
                             exact,
                             t,
                             cx.listener(|this, &checked, _, cx| {
@@ -610,31 +629,31 @@ impl VeloDbApp {
                         div()
                             .text_size(t.fs_xs())
                             .text_color(t.text_3)
-                            .child(if st.busy {
-                                format!(
-                                    "正在并发扫描：{} / {} 张表 · 已命中 {} 条",
-                                    st.searched_tables,
-                                    st.total_tables,
-                                    st.hits.len()
-                                )
-                            } else if st.cancelled {
-                                format!(
-                                    "已停止（已扫描 {} / {} 张表，命中 {} 条记录）",
-                                    st.searched_tables,
-                                    st.total_tables,
-                                    st.hits.len()
-                                )
-                            } else if st.searched_tables > 0 {
-                                format!(
-                                    "已扫描 {} / {} 张表，命中 {} 条记录（点击结果直接跳转定位）",
-                                    st.searched_tables,
-                                    st.total_tables,
-                                    st.hits.len()
-                                )
-                            } else {
-                                format!(
-                                    "当前库共 {total_db_tables} 张表，支持 {GLOBAL_SEARCH_CONCURRENCY} 并发流式扫描（每表返回前 {GLOBAL_SEARCH_PER_TABLE_LIMIT} 条，总计上限 {GLOBAL_SEARCH_MAX_HITS} 条）"
-                                )
+                            .child({
+                                let searched = st.searched_tables;
+                                let total = st.total_tables;
+                                let hits_len = st.hits.len();
+                                if st.busy {
+                                    tf!(
+                                        "正在并发扫描：{searched} / {total} 张表 · 已命中 {hits_len} 条",
+                                        "Scanning: {searched} / {total} tables · {hits_len} hits"
+                                    )
+                                } else if st.cancelled {
+                                    tf!(
+                                        "已停止（已扫描 {searched} / {total} 张表，命中 {hits_len} 条记录）",
+                                        "Stopped ({searched} / {total} tables scanned, {hits_len} hits)"
+                                    )
+                                } else if st.searched_tables > 0 {
+                                    tf!(
+                                        "已扫描 {searched} / {total} 张表，命中 {hits_len} 条记录（点击结果直接跳转定位）",
+                                        "Scanned {searched} / {total} tables, {hits_len} hits (click a result to jump)"
+                                    )
+                                } else {
+                                    tf!(
+                                        "当前库共 {total_db_tables} 张表，支持 {GLOBAL_SEARCH_CONCURRENCY} 并发流式扫描（每表返回前 {GLOBAL_SEARCH_PER_TABLE_LIMIT} 条，总计上限 {GLOBAL_SEARCH_MAX_HITS} 条）",
+                                        "{total_db_tables} tables available, {GLOBAL_SEARCH_CONCURRENCY}x concurrent streaming scan (up to {GLOBAL_SEARCH_PER_TABLE_LIMIT}/table, {GLOBAL_SEARCH_MAX_HITS} max)"
+                                    )
+                                }
                             }),
                     )
                     .when(st.busy || (st.total_tables > 0 && st.searched_tables > 0), |d| {
@@ -672,7 +691,7 @@ impl VeloDbApp {
                                 .p(px(16.0))
                                 .text_size(t.fs_sm())
                                 .text_color(t.text_3)
-                                .child("未找到匹配的记录"),
+                                .child(tr("未找到匹配的记录", "No matching records found")),
                         )
                     })
                     .children(st.hits.iter().enumerate().map(|(i, hit)| {
@@ -733,13 +752,13 @@ impl VeloDbApp {
                                     .flex_shrink_0()
                                     .text_size(t.fs_xs())
                                     .text_color(t.text_3)
-                                    .child("跳转 ↗"),
+                                    .child(tr("跳转 ↗", "Open ↗")),
                             )
                     })),
             )
             .into_any_element();
 
-        let footer = dialog_button("gs-close-btn", "关闭", false, t)
+        let footer = dialog_button("gs-close-btn", tr("关闭", "Close"), false, t)
             .on_click(cx.listener(|this, _, _, cx| {
                 this.cancel_global_search(cx);
                 this.data.active_modal = ActiveModal::None;
@@ -751,7 +770,7 @@ impl VeloDbApp {
         self.modal_shell(
             "global-search-modal",
             680.0,
-            "全局跨表数据搜索 (Find in Database)".into(),
+            tr("全局跨表数据搜索 (Find in Database)", "Find in Database").into(),
             body,
             Some(footer),
             t,

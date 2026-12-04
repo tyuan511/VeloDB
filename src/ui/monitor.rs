@@ -1,3 +1,5 @@
+use crate::i18n::tr;
+use crate::tf;
 use crate::ui::app::VeloDbApp;
 use crate::ui::icons::hgi;
 use crate::ui::theme::VeloTheme;
@@ -18,41 +20,57 @@ impl VeloDbApp {
         );
 
         let subtitle = if mysql {
-            "PROCESSLIST 与服务器状态采样"
+            tr(
+                "PROCESSLIST 与服务器状态采样",
+                "PROCESSLIST & server status sampling",
+            )
         } else if ch {
-            "system.processes 与 system.parts 实时采样"
+            tr(
+                "system.processes 与 system.parts 实时采样",
+                "Live sampling from system.processes & system.parts",
+            )
         } else if redis {
-            "INFO 与 CLIENT LIST 实时采样"
+            tr(
+                "INFO 与 CLIENT LIST 实时采样",
+                "Live sampling from INFO & CLIENT LIST",
+            )
         } else {
-            "pg_stat_activity 与 pg_stat_database 实时采样"
+            tr(
+                "pg_stat_activity 与 pg_stat_database 实时采样",
+                "Live sampling from pg_stat_activity & pg_stat_database",
+            )
         };
         let cache_label = if mysql {
-            "InnoDB 缓冲池"
+            tr("InnoDB 缓冲池", "InnoDB Buffer Pool")
         } else if ch {
-            "MarkCache 命中"
+            tr("MarkCache 命中", "MarkCache Hit")
         } else if redis {
-            "Keyspace 命中"
+            tr("Keyspace 命中", "Keyspace Hit")
         } else {
-            "共享缓冲区健康"
+            tr("共享缓冲区健康", "Shared Buffers Health")
         };
-        let size_title = if redis { "内存占用" } else { "数据库体积" };
+        let size_title = if redis {
+            tr("内存占用", "Memory Usage")
+        } else {
+            tr("数据库体积", "Database Size")
+        };
         let size_sub = if mysql {
-            "采样表的数据与索引"
+            tr("采样表的数据与索引", "Sampled tables data & indexes")
         } else if ch {
-            "system.parts 活跃分区"
+            tr("system.parts 活跃分区", "Active parts in system.parts")
         } else if redis {
             "used_memory_human"
         } else {
             "pg_database_size"
         };
         let throughput_title = if mysql {
-            "平均查询数 / 秒"
+            tr("平均查询数 / 秒", "Avg Queries / sec")
         } else if ch {
-            "累计查询数"
+            tr("累计查询数", "Total Queries")
         } else if redis {
-            "每秒操作数 (OPS)"
+            tr("每秒操作数 (OPS)", "Ops / sec (OPS)")
         } else {
-            "累计事务数"
+            tr("累计事务数", "Total Transactions")
         };
 
         let card = |label: &'static str, val: String, sub: String, color: gpui::Hsla| {
@@ -98,12 +116,16 @@ impl VeloDbApp {
                             .flex()
                             .flex_col()
                             .gap(px(2.0))
-                            .child(
+                            .child({
+                                let driver_name = driver.display_name();
                                 div()
                                     .text_size(t.fs_xl())
                                     .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .child(format!("{} 实时监控", driver.display_name())),
-                            )
+                                    .child(tf!(
+                                        "{driver_name} 实时监控",
+                                        "{driver_name} Live Monitor"
+                                    ))
+                            })
                             .child(
                                 div()
                                     .text_size(t.fs_md())
@@ -119,7 +141,7 @@ impl VeloDbApp {
                             .child({
                                 let cur = self.data.monitor_refresh_secs;
                                 let opts: &[(Option<u64>, &'static str)] = &[
-                                    (None, "手动"),
+                                    (None, tr("手动", "Manual")),
                                     (Some(2), "2s"),
                                     (Some(5), "5s"),
                                     (Some(10), "10s"),
@@ -176,10 +198,13 @@ impl VeloDbApp {
                                     .hover(|s| s.bg(t.surface_3))
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.refresh_monitor(cx);
-                                        this.show_toast("已刷新实时指标", cx);
+                                        this.show_toast(
+                                            tr("已刷新实时指标", "Live metrics refreshed"),
+                                            cx,
+                                        );
                                     }))
                                     .child(hgi("refresh", 13.0, t.text_2))
-                                    .child("刷新"),
+                                    .child(tr("刷新", "Refresh")),
                             ),
                     ),
             )
@@ -189,20 +214,21 @@ impl VeloDbApp {
                     .grid_cols(4)
                     .gap(px(12.0))
                     .child(card(
-                        "活跃连接数",
+                        tr("活跃连接数", "Active Connections"),
                         m.map(|x| format!("{} / {}", x.active_connections, x.max_connections))
                             .unwrap_or_else(|| "-".into()),
                         m.map(|x| {
-                            format!(
-                                "{} 活跃 · {} 空闲 · {} 等待",
-                                x.active_count, x.idle_count, x.waiting_count
+                            let (a, i, w) = (x.active_count, x.idle_count, x.waiting_count);
+                            tf!(
+                                "{a} 活跃 · {i} 空闲 · {w} 等待",
+                                "{a} active · {i} idle · {w} waiting"
                             )
                         })
                         .unwrap_or_default(),
                         t.accent,
                     ))
                     .child(card(
-                        "缓存命中率",
+                        tr("缓存命中率", "Cache Hit Ratio"),
                         m.map(|x| format!("{:.2}%", x.cache_hit_ratio))
                             .unwrap_or_else(|| "-".into()),
                         cache_label.into(),
@@ -217,7 +243,10 @@ impl VeloDbApp {
                     .child(card(
                         throughput_title,
                         m.map(|x| format!("{}", x.tps)).unwrap_or_else(|| "-".into()),
-                        m.map(|x| format!("平均延迟 {:.1}ms", x.avg_latency_ms))
+                        m.map(|x| {
+                            let lat = x.avg_latency_ms;
+                            tf!("平均延迟 {lat:.1}ms", "Avg latency {lat:.1}ms")
+                        })
                             .unwrap_or_default(),
                         t.purple,
                     )),
@@ -246,13 +275,16 @@ impl VeloDbApp {
                                 div()
                                     .text_size(t.fs_lg())
                                     .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .child("活跃会话"),
+                                    .child(tr("活跃会话", "Active Sessions")),
                             )
                             .child(
                                 div()
                                     .text_size(t.fs_xs())
                                     .text_color(t.text_3)
-                                    .child(format!("显示 {shown_sessions} / {total_sessions} · 点击语句可复制")),
+                                    .child(tf!(
+                                        "显示 {shown_sessions} / {total_sessions} · 点击语句可复制",
+                                        "Showing {shown_sessions} / {total_sessions} · Click query to copy"
+                                    )),
                             ),
                     )
                     .child(
@@ -273,7 +305,7 @@ impl VeloDbApp {
                                 this.data.monitor_hide_idle = !this.data.monitor_hide_idle;
                                 cx.notify();
                             }))
-                            .child("隐藏空闲会话"),
+                            .child(tr("隐藏空闲会话", "Hide Idle")),
                     )
             })
             .child(
@@ -295,11 +327,11 @@ impl VeloDbApp {
                             .text_size(t.fs_md())
                             .font_weight(gpui::FontWeight::SEMIBOLD)
                             .child(div().w(px(76.0)).child("PID"))
-                            .child(div().w(px(110.0)).child("用户"))
-                            .child(div().w(px(110.0)).child("状态"))
-                            .child(div().w(px(80.0)).child("耗时"))
-                            .child(div().flex_1().child("查询语句"))
-                            .child(div().w(px(136.0)).child("操作")),
+                            .child(div().w(px(110.0)).child(tr("用户", "User")))
+                            .child(div().w(px(110.0)).child(tr("状态", "State")))
+                            .child(div().w(px(80.0)).child(tr("耗时", "Duration")))
+                            .child(div().flex_1().child(tr("查询语句", "Query")))
+                            .child(div().w(px(136.0)).child(tr("操作", "Actions"))),
                     )
                     .when_some(m, |d, metrics| {
                         let hide_idle = self.data.monitor_hide_idle;
@@ -360,7 +392,13 @@ impl VeloDbApp {
                                                             query_copy.clone(),
                                                         ),
                                                     );
-                                                    this.show_toast("已复制会话查询语句", cx);
+                                                    this.show_toast(
+                                                        tr(
+                                                            "已复制会话查询语句",
+                                                            "Session query copied",
+                                                        ),
+                                                        cx,
+                                                    );
                                                 }))
                                                 .child(s.query.clone()),
                                         )
@@ -369,7 +407,7 @@ impl VeloDbApp {
                                                 .w(px(136.0))
                                                 .text_size(t.fs_xs())
                                                 .text_color(t.text_3)
-                                                .child("只读连接")
+                                                .child(tr("只读连接", "Read-only"))
                                                 .into_any_element()
                                         } else {
                                             div()
@@ -401,7 +439,7 @@ impl VeloDbApp {
                                                                     );
                                                                 },
                                                             ))
-                                                            .child("取消"),
+                                                            .child(tr("取消", "Cancel")),
                                                     )
                                                 })
                                                 .when(!ch, |d| {
@@ -447,8 +485,9 @@ impl VeloDbApp {
                                                                         this.data.monitor_armed_terminate_pid =
                                                                             Some(pid);
                                                                         this.show_toast(
-                                                                            format!(
-                                                                                "再次点击以强制断开会话 PID {pid}"
+                                                                            tf!(
+                                                                                "再次点击以强制断开会话 PID {pid}",
+                                                                                "Click again to kill session PID {pid}"
                                                                             ),
                                                                             cx,
                                                                         );
@@ -457,9 +496,9 @@ impl VeloDbApp {
                                                                 },
                                                             ))
                                                             .child(if is_armed {
-                                                                "确认断开"
+                                                                tr("确认断开", "Confirm")
                                                             } else {
-                                                                "断开"
+                                                                tr("断开", "Kill")
                                                             }),
                                                     )
                                                 })
@@ -477,7 +516,11 @@ impl VeloDbApp {
                         div()
                             .text_size(t.fs_lg())
                             .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .child(if redis { "键空间分布" } else { "存储占用排行" }),
+                            .child(if redis {
+                                tr("键空间分布", "Keyspace Distribution")
+                            } else {
+                                tr("存储占用排行", "Top Tables by Storage")
+                            }),
                     )
                     .child(
                         div()
@@ -498,10 +541,14 @@ impl VeloDbApp {
                                     .text_size(t.fs_md())
                                     .font_weight(gpui::FontWeight::SEMIBOLD)
                                     .child(div().w(px(130.0)).child("Schema"))
-                                    .child(div().flex_1().child("对象"))
-                                    .child(div().w(px(180.0)).child(if redis { "详情" } else { "总大小" }))
-                                    .child(div().w(px(110.0)).child("数据"))
-                                    .child(div().w(px(110.0)).child("索引")),
+                                    .child(div().flex_1().child(tr("对象", "Object")))
+                                    .child(div().w(px(180.0)).child(if redis {
+                                        tr("详情", "Details")
+                                    } else {
+                                        tr("总大小", "Total Size")
+                                    }))
+                                    .child(div().w(px(110.0)).child(tr("数据", "Data")))
+                                    .child(div().w(px(110.0)).child(tr("索引", "Index"))),
                             )
                             .children(top_tables.iter().map(|tbl| {
                                 div()

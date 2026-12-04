@@ -1,4 +1,6 @@
 use crate::adapter::{ColumnDef, SchemaObjectType, TableStructure};
+use crate::i18n::tr;
+use crate::tf;
 use crate::ui::app::VeloDbApp;
 use crate::ui::checkbox::checkbox_control;
 use crate::ui::icons::hgi;
@@ -1500,7 +1502,13 @@ pub(super) fn rank_er_search_matches(
 impl VeloDbApp {
     pub fn open_er_diagram_tab(&mut self, window: &mut gpui::Window, cx: &mut Context<Self>) {
         if self.active_driver().uses_json() {
-            self.show_toast("当前文档/键值数据库不支持关系型 ER 图", cx);
+            self.show_toast(
+                tr(
+                    "当前文档/键值数据库不支持关系型 ER 图",
+                    "Relational ER diagrams are not supported for document/key-value databases",
+                ),
+                cx,
+            );
             return;
         }
         if let Some(existing) = self.data.tabs.iter().find(|t| t.kind == TabKind::ErDiagram) {
@@ -1508,8 +1516,9 @@ impl VeloDbApp {
             cx.notify();
             return;
         }
-        let search_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("输入表名筛选…"));
+        let search_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(tr("输入表名筛选…", "Filter tables…"))
+        });
         cx.subscribe_in(&search_input, window, |this, _, ev: &InputEvent, window, cx| {
             match ev {
                 InputEvent::Change => {
@@ -1553,7 +1562,7 @@ impl VeloDbApp {
         });
         self.data.tabs.push(TabItem {
             id: id.clone(),
-            title: "ER 关系图".to_string(),
+            title: tr("ER 关系图", "ER Diagram").to_string(),
             kind: TabKind::ErDiagram,
             table_state: None,
             sql_state: None,
@@ -2064,7 +2073,7 @@ impl VeloDbApp {
                 .items_center()
                 .justify_center()
                 .text_color(t.text_3)
-                .child("未加载 ER 图")
+                .child(tr("未加载 ER 图", "ER diagram not loaded"))
                 .into_any_element();
         };
 
@@ -2333,10 +2342,9 @@ impl VeloDbApp {
                                     } else {
                                         t.text_3
                                     })
-                                    .child(
-                                        selected_trigger_label
-                                            .unwrap_or_else(|| "定位数据表…".to_string()),
-                                    ),
+                                    .child(selected_trigger_label.unwrap_or_else(|| {
+                                        tr("定位数据表…", "Jump to table…").to_string()
+                                    })),
                             ),
                     )
                     .child(hgi("arrow-down", 11.0, t.text_3)),
@@ -2383,12 +2391,13 @@ impl VeloDbApp {
                                         ),
                                     )
                                     .when(!query_empty, |d| {
+                                        let opt_count = picker_options.len();
                                         d.child(
                                             div()
                                                 .flex_shrink_0()
                                                 .text_size(px(10.5))
                                                 .text_color(t.text_3)
-                                                .child(format!("{} 项", picker_options.len())),
+                                                .child(tf!("{opt_count} 项", "{opt_count} items")),
                                         )
                                     }),
                             )
@@ -2409,7 +2418,7 @@ impl VeloDbApp {
                                                 .text_center()
                                                 .text_size(t.fs_xs())
                                                 .text_color(t.text_3)
-                                                .child("没有匹配的数据表"),
+                                                .child(tr("没有匹配的数据表", "No matching tables")),
                                         )
                                     })
                                     .children(picker_options.iter().enumerate().map(
@@ -2426,10 +2435,14 @@ impl VeloDbApp {
                                                 .get(node_idx)
                                                 .copied()
                                                 .unwrap_or(0);
+                                            let col_cnt = node.columns.len();
                                             let meta = if rel_cnt > 0 {
-                                                format!("{} 列 · {} 关联", node.columns.len(), rel_cnt)
+                                                tf!(
+                                                    "{col_cnt} 列 · {rel_cnt} 关联",
+                                                    "{col_cnt} cols · {rel_cnt} rels"
+                                                )
                                             } else {
-                                                format!("{} 列", node.columns.len())
+                                                tf!("{col_cnt} 列", "{col_cnt} cols")
                                             };
                                             div()
                                                 .id(("er-picker-opt", opt_idx))
@@ -2526,7 +2539,7 @@ impl VeloDbApp {
                     .child(
                         checkbox_control(
                             "er-only-related",
-                            "仅看有关联的表",
+                            tr("仅看有关联的表", "Related Only"),
                             only_related,
                             t,
                             cx.listener(|this, &checked, _, cx| {
@@ -2543,7 +2556,7 @@ impl VeloDbApp {
                     .child(
                         checkbox_control(
                             "er-infer-logical-fk",
-                            "推断同名逻辑外键",
+                            tr("推断同名逻辑外键", "Infer Logical FKs"),
                             st.infer_logical_fks,
                             t,
                             cx.listener(|this, &checked, _, cx| {
@@ -2587,12 +2600,17 @@ impl VeloDbApp {
                             .text_size(t.fs_xs())
                             .text_color(t.text_2)
                             .child(if st.loading {
-                                format!("正在加载表结构 {} / {}…", st.loaded_count, st.total_count)
+                                let loaded = st.loaded_count;
+                                let total = st.total_count;
+                                tf!(
+                                    "正在加载表结构 {loaded} / {total}…",
+                                    "Loading schemas {loaded} / {total}…"
+                                )
                             } else {
-                                format!(
-                                    "{} 张表 · {} 条关系",
-                                    visible_set.len(),
-                                    visible_edge_count
+                                let tbl_cnt = visible_set.len();
+                                tf!(
+                                    "{tbl_cnt} 张表 · {visible_edge_count} 条关系",
+                                    "{tbl_cnt} tables · {visible_edge_count} relations"
                                 )
                             }),
                     ),
@@ -2603,8 +2621,8 @@ impl VeloDbApp {
                     .items_center()
                     .gap(px(5.0))
                     .child(
-                        toolbar_btn("er-relayout", "自动排版".into(), false).on_click(cx.listener(
-                            |this, _, _, cx| {
+                        toolbar_btn("er-relayout", tr("自动排版", "Auto Layout").into(), false)
+                            .on_click(cx.listener(|this, _, _, cx| {
                                 if let Some(st) = this.er_diagram_state.as_mut() {
                                     let edges = st.edges.clone();
                                     layout_er_graph(&mut st.nodes, &edges);
@@ -2615,16 +2633,18 @@ impl VeloDbApp {
                                 let fit_whole = this.frame_er_diagram_readable(cx);
                                 if !fit_whole {
                                     this.show_toast(
-                                        "已按拓扑关系重新排版并保持可读比例（按 0 或「适应画布」查看全局）",
+                                        tr(
+                                            "已按拓扑关系重新排版并保持可读比例（按 0 或「适应画布」查看全局）",
+                                            "Re-laid out by topology at readable zoom (press 0 or click Fit View to see all)",
+                                        ),
                                         cx,
                                     );
                                 }
-                            },
-                        )),
+                            })),
                     )
                     .child(
-                        toolbar_btn("er-export-svg", "导出 SVG".into(), false).on_click(
-                            cx.listener(|this, _, _, cx| {
+                        toolbar_btn("er-export-svg", tr("导出 SVG", "Export SVG").into(), false)
+                            .on_click(cx.listener(|this, _, _, cx| {
                                 let Some(st) = this.er_diagram_state.as_ref() else {
                                     return;
                                 };
@@ -2642,38 +2662,49 @@ impl VeloDbApp {
                                     if let Ok(Ok(Some(path))) = picker.await {
                                         let write_res = std::fs::write(&path, svg.as_bytes());
                                         let _ = this.update(cx, |app, cx| match write_res {
-                                            Ok(_) => app.show_toast(
-                                                format!("已导出 ER 矢量图到 {}", path.display()),
-                                                cx,
-                                            ),
+                                            Ok(_) => {
+                                                let p = path.display();
+                                                app.show_toast(
+                                                    tf!(
+                                                        "已导出 ER 矢量图到 {p}",
+                                                        "Exported ER SVG to {p}"
+                                                    ),
+                                                    cx,
+                                                );
+                                            }
                                             Err(e) => app.show_toast(
-                                                format!("导出 SVG 失败：{e}"),
+                                                tf!("导出 SVG 失败：{e}", "Failed to export SVG: {e}"),
                                                 cx,
                                             ),
                                         });
                                     }
                                 })
                                 .detach();
-                            }),
-                        ),
+                            })),
                     )
                     .child(
-                        toolbar_btn("er-copy-mermaid", "复制 Mermaid".into(), false).on_click(
+                        toolbar_btn(
+                            "er-copy-mermaid",
+                            tr("复制 Mermaid", "Copy Mermaid").into(),
+                            false,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            if let Some(st) = this.er_diagram_state.as_ref() {
+                                let md = export_mermaid_er(&st.nodes, &st.edges);
+                                cx.write_to_clipboard(gpui::ClipboardItem::new_string(md));
+                                this.show_toast(
+                                    tr("已复制 Mermaid ER 图代码", "Mermaid ER diagram copied"),
+                                    cx,
+                                );
+                            }
+                        })),
+                    )
+                    .child(
+                        toolbar_btn("er-refresh", tr("刷新", "Refresh").into(), false).on_click(
                             cx.listener(|this, _, _, cx| {
-                                if let Some(st) = this.er_diagram_state.as_ref() {
-                                    let md = export_mermaid_er(&st.nodes, &st.edges);
-                                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(md));
-                                    this.show_toast("已复制 Mermaid ER 图代码", cx);
-                                }
+                                this.refresh_er_diagram(cx);
                             }),
                         ),
-                    )
-                    .child(
-                        toolbar_btn("er-refresh", "刷新".into(), false).on_click(cx.listener(
-                            |this, _, _, cx| {
-                                this.refresh_er_diagram(cx);
-                            },
-                        )),
                     ),
             );
 
@@ -3093,7 +3124,11 @@ impl VeloDbApp {
                                         .tooltip_show_delay(SIDEBAR_TOOLTIP_DELAY)
                                         .tooltip(move |window, cx| {
                                             build_sidebar_tooltip(
-                                                "打开数据表（或双击卡片）".to_string(),
+                                                tr(
+                                                    "打开数据表（或双击卡片）",
+                                                    "Open table (or double-click card)",
+                                                )
+                                                .to_string(),
                                                 open_tip_theme,
                                                 window,
                                                 cx,
@@ -3126,7 +3161,7 @@ impl VeloDbApp {
                                 .px(px(4.0))
                                 .text_size(px((10.0 * zoom).clamp(7.5, 11.0)))
                                 .text_color(t.text_3)
-                                .child(format!("{total_cols} 列")),
+                                .child(tf!("{total_cols} 列", "{total_cols} cols")),
                         )
                     })
                     .when(!compact_cards, |card| {
@@ -3252,7 +3287,10 @@ impl VeloDbApp {
                                             .items_center()
                                             .text_size(px((10.5 * zoom).clamp(6.5, 14.0)))
                                             .text_color(t.text_3)
-                                            .child(format!("… 其余 {hidden_cols} 列")),
+                                            .child(tf!(
+                                                "… 其余 {hidden_cols} 列",
+                                                "… {hidden_cols} more cols"
+                                            )),
                                     )
                                 }),
                         )
@@ -3295,10 +3333,13 @@ impl VeloDbApp {
                         div()
                             .font_weight(gpui::FontWeight::SEMIBOLD)
                             .text_color(t.accent)
-                            .child(format!("{tbl_name} ({col_count} 列)")),
+                            .child(tf!(
+                                "{tbl_name} ({col_count} 列)",
+                                "{tbl_name} ({col_count} cols)"
+                            )),
                     )
                     .when(!outgoing_neighbors.is_empty(), |d| {
-                        d.child(div().text_color(t.text_3).child("→ 引用"))
+                        d.child(div().text_color(t.text_3).child(tr("→ 引用", "→ Refs")))
                             .children(outgoing_neighbors.into_iter().take(5).enumerate().map(
                                 |(idx, (target_idx, name, col_name, is_inf))| {
                                     div()
@@ -3337,7 +3378,11 @@ impl VeloDbApp {
                             })
                     })
                     .when(!incoming_neighbors.is_empty(), |d| {
-                        d.child(div().text_color(t.text_3).child("← 被引用"))
+                        d.child(
+                            div()
+                                .text_color(t.text_3)
+                                .child(tr("← 被引用", "← Referenced by")),
+                        )
                             .children(incoming_neighbors.into_iter().take(5).enumerate().map(
                                 |(idx, (src_idx, name, col_name, is_inf))| {
                                     div()
@@ -3388,7 +3433,7 @@ impl VeloDbApp {
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.open_table_tab(&sch_open, &tbl_open, None, window, cx);
                             }))
-                            .child("打开表 ↗"),
+                            .child(tr("打开表 ↗", "Open Table ↗")),
                     )
                     .child(
                         div()
@@ -3436,7 +3481,7 @@ impl VeloDbApp {
                                 .items_center()
                                 .gap(px(5.0))
                                 .child(div().w(px(14.0)).h(px(2.0)).rounded_full().bg(t.accent))
-                                .child("物理外键"),
+                                .child(tr("物理外键", "Foreign Key")),
                         )
                     })
                     .when(has_inferred_edges, |d| {
@@ -3465,10 +3510,13 @@ impl VeloDbApp {
                                                 .bg(t.purple),
                                         ),
                                 )
-                                .child("推断外键"),
+                                .child(tr("推断外键", "Inferred FK")),
                         )
                     })
-                    .child("悬停或点击表聚焦关系 · 双击打开表")
+                    .child(tr(
+                        "悬停或点击表聚焦关系 · 双击打开表",
+                        "Hover or click to focus · Double-click to open",
+                    ))
                     .into_any_element(),
             )
         } else {
@@ -3532,11 +3580,11 @@ impl VeloDbApp {
             )
             .child(div().w(px(1.0)).h(px(16.0)).bg(t.border).mx(px(2.0)))
             .child(
-                toolbar_btn("er-fit-view", "适应画布".into(), false).on_click(cx.listener(
-                    |this, _, _, cx| {
+                toolbar_btn("er-fit-view", tr("适应画布", "Fit View").into(), false).on_click(
+                    cx.listener(|this, _, _, cx| {
                         this.fit_er_diagram_to_view(cx);
-                    },
-                )),
+                    }),
+                ),
             );
 
         div()
@@ -3670,11 +3718,14 @@ impl VeloDbApp {
                                 .text_size(t.fs_md())
                                 .text_color(t.text_3)
                                 .child(if st.nodes.is_empty() {
-                                    "当前库暂无可展示的数据表"
+                                    tr("当前库暂无可展示的数据表", "No tables to display in this database")
                                 } else if only_related {
-                                    "当前库中没有检测到外键关联的表（可取消勾选「仅看有关联的表」）"
+                                    tr(
+                                        "当前库中没有检测到外键关联的表（可取消勾选「仅看有关联的表」）",
+                                        "No tables with foreign keys detected (uncheck \"Related Only\" to show all)",
+                                    )
                                 } else {
-                                    "没有匹配的表"
+                                    tr("没有匹配的表", "No matching tables")
                                 }),
                         )
                     }),

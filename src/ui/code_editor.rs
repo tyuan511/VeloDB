@@ -175,7 +175,7 @@ pub struct CodeEditorBoxOptions {
     pub bg: Hsla,
     pub border_color: Hsla,
     pub radius: Pixels,
-    pub font_size: Pixels,
+    pub font_size: Option<Pixels>,
     pub readonly: bool,
     pub fixed_height: Option<Pixels>,
     pub min_height: Option<Pixels>,
@@ -187,7 +187,7 @@ impl CodeEditorBoxOptions {
             bg: t.surface_1,
             border_color: t.border,
             radius: px(7.0),
-            font_size: t.fs_md(),
+            font_size: None,
             readonly: false,
             fixed_height: None,
             min_height: None,
@@ -210,7 +210,7 @@ impl CodeEditorBoxOptions {
     }
 
     pub fn font_size(mut self, font_size: Pixels) -> Self {
-        self.font_size = font_size;
+        self.font_size = Some(font_size);
         self
     }
 
@@ -239,7 +239,7 @@ pub fn render_code_editor_box(
         .appearance(false)
         .bordered(false)
         .readonly(options.readonly)
-        .text_size(options.font_size);
+        .when_some(options.font_size, |ed, fs| ed.text_size(fs));
 
     let mut container = div()
         .rounded(options.radius)

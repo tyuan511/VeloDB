@@ -1,4 +1,6 @@
 use super::{AdapterError, AdapterResult, ConnectionConfig, SshTunnelConfig, SslMode};
+use crate::i18n::tr;
+use crate::tf;
 use russh::client::{self, Handle, KeyboardInteractiveAuthResponse};
 #[cfg(unix)]
 use russh::keys::agent::client::AgentClient;
@@ -198,6 +200,7 @@ pub fn is_likely_disconnect_error(err_msg: &str) -> bool {
         "ssh channel",
         "ssh transport",
         "ssh disconnect",
+        "ssh connection",
         "ssh 连接",
     ]
     .iter()
@@ -266,7 +269,11 @@ fn expand_tilde(raw: &str) -> PathBuf {
 fn resolve_target_endpoint(config: &ConnectionConfig) -> AdapterResult<(String, u16)> {
     if config.driver.is_file_based() {
         return Err(AdapterError::InvalidConfig(
-            "文件型数据库不支持 SSH 隧道".into(),
+            tr(
+                "文件型数据库不支持 SSH 隧道",
+                "SSH tunnels are not supported for file-based databases",
+            )
+            .into(),
         ));
     }
     if config.driver.uses_uri_form() {
@@ -275,19 +282,29 @@ fn resolve_target_endpoint(config: &ConnectionConfig) -> AdapterResult<(String, 
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .ok_or_else(|| AdapterError::InvalidConfig("缺少连接 URI".into()))?;
-        let parsed = Url::parse(raw_uri)
-            .map_err(|e| AdapterError::InvalidConfig(format!("URI 解析失败: {e}")))?;
+            .ok_or_else(|| {
+                AdapterError::InvalidConfig(tr("缺少连接 URI", "Missing connection URI").into())
+            })?;
+        let parsed = Url::parse(raw_uri).map_err(|e| {
+            AdapterError::InvalidConfig(tf!("URI 解析失败: {e}", "Failed to parse URI: {e}"))
+        })?;
         if parsed.scheme().eq_ignore_ascii_case("mongodb+srv") {
             return Err(AdapterError::InvalidConfig(
-                "mongodb+srv:// 集群地址不支持 SSH 端口转发，请使用标准 mongodb://host:port 连接"
-                    .into(),
+                tr(
+                    "mongodb+srv:// 集群地址不支持 SSH 端口转发，请使用标准 mongodb://host:port 连接",
+                    "SSH port forwarding is not supported for mongodb+srv:// URIs; use a standard mongodb://host:port URI instead",
+                )
+                .into(),
             ));
         }
         let host = parsed
             .host_str()
             .filter(|h| !h.is_empty())
-            .ok_or_else(|| AdapterError::InvalidConfig("连接 URI 缺少主机名".into()))?
+            .ok_or_else(|| {
+                AdapterError::InvalidConfig(
+                    tr("连接 URI 缺少主机名", "Connection URI is missing a hostname").into(),
+                )
+            })?
             .to_string();
         let port = parsed.port().unwrap_or_else(|| config.driver.default_port());
         return Ok((host, port));
@@ -319,15 +336,22 @@ fn rewrite_config_for_tunnel(config: &ConnectionConfig, local_port: u16) -> Adap
             .driver_uri
             .as_deref()
             .map(str::trim)
-            .ok_or_else(|| AdapterError::InvalidConfig("缺少连接 URI".into()))?;
-        let mut parsed = Url::parse(raw_uri)
-            .map_err(|e| AdapterError::InvalidConfig(format!("URI 解析失败: {e}")))?;
-        parsed
-            .set_host(Some("127.0.0.1"))
-            .map_err(|_| AdapterError::InvalidConfig("无法重写 URI 主机地址".into()))?;
-        parsed
-            .set_port(Some(local_port))
-            .map_err(|_| AdapterError::InvalidConfig("无法重写 URI 端口".into()))?;
+            .ok_or_else(|| {
+                AdapterError::InvalidConfig(tr("缺少连接 URI", "Missing connection URI").into())
+            })?;
+        let mut parsed = Url::parse(raw_uri).map_err(|e| {
+            AdapterError::InvalidConfig(tf!("URI 解析失败: {e}", "Failed to parse URI: {e}"))
+        })?;
+        parsed.set_host(Some("127.0.0.1")).map_err(|_| {
+            AdapterError::InvalidConfig(
+                tr("无法重写 URI 主机地址", "Failed to rewrite URI host").into(),
+            )
+        })?;
+        parsed.set_port(Some(local_port)).map_err(|_| {
+            AdapterError::InvalidConfig(
+                tr("无法重写 URI 端口", "Failed to rewrite URI port").into(),
+            )
+        })?;
         if config.driver == super::DbDriver::Mongodb {
             let has_direct = parsed
                 .query_pairs()
@@ -349,11 +373,15 @@ fn rewrite_config_for_tunnel(config: &ConnectionConfig, local_port: u16) -> Adap
 async fn establish_ssh_session(ssh: &SshTunnelConfig) -> AdapterResult<Handle<TunnelHandler>> {
     let ssh_host = ssh.host.trim();
     if ssh_host.is_empty() {
-        return Err(AdapterError::InvalidConfig("SSH 跳板机地址不能为空".into()));
+        return Err(AdapterError::InvalidConfig(
+            tr("SSH 跳板机地址不能为空", "SSH bastion host cannot be empty").into(),
+        ));
     }
     let ssh_user = ssh.username.trim();
     if ssh_user.is_empty() {
-        return Err(AdapterError::InvalidConfig("SSH 用户名不能为空".into()));
+        return Err(AdapterError::InvalidConfig(
+            tr("SSH 用户名不能为空", "SSH username cannot be empty").into(),
+        ));
     }
     let ssh_port = if ssh.port == 0 { 22 } else { ssh.port };
 
@@ -375,37 +403,62 @@ async fn establish_ssh_session(ssh: &SshTunnelConfig) -> AdapterResult<Handle<Tu
         client::connect(client_cfg, (ssh_host, ssh_port), handler),
     )
     .await
-    .map_err(|_| AdapterError::Connection(format!("SSH 连接超时 ({ssh_host}:{ssh_port})")))?
-    .map_err(|e| AdapterError::Connection(format!("SSH 连接失败 ({ssh_host}:{ssh_port}): {e}")))?;
+    .map_err(|_| {
+        AdapterError::Connection(tf!(
+            "SSH 连接超时 ({ssh_host}:{ssh_port})",
+            "SSH connection timed out ({ssh_host}:{ssh_port})"
+        ))
+    })?
+    .map_err(|e| {
+        AdapterError::Connection(tf!(
+            "SSH 连接失败 ({ssh_host}:{ssh_port}): {e}",
+            "SSH connection failed ({ssh_host}:{ssh_port}): {e}"
+        ))
+    })?;
 
     if ssh.auth_type.eq_ignore_ascii_case("agent") {
         #[cfg(unix)]
         {
             let sock = detect_ssh_agent_socket().ok_or_else(|| {
                 AdapterError::Connection(
-                    "未检测到可用的 SSH Agent（请确认 SSH_AUTH_SOCK 或 1Password SSH Agent 已启用）"
-                        .into(),
+                    tr(
+                        "未检测到可用的 SSH Agent（请确认 SSH_AUTH_SOCK 或 1Password SSH Agent 已启用）",
+                        "No available SSH agent detected (ensure SSH_AUTH_SOCK or 1Password SSH Agent is enabled)",
+                    )
+                    .into(),
                 )
             })?;
             let mut agent = AgentClient::connect_uds(&sock).await.map_err(|e| {
-                AdapterError::Connection(format!(
+                AdapterError::Connection(tf!(
                     "连接 SSH Agent 失败 ({}): {e}",
+                    "Failed to connect to SSH agent ({}): {e}",
                     sock.display()
                 ))
             })?;
-            let identities = agent
-                .request_identities()
-                .await
-                .map_err(|e| AdapterError::Connection(format!("读取 SSH Agent 密钥列表失败: {e}")))?;
+            let identities = agent.request_identities().await.map_err(|e| {
+                AdapterError::Connection(tf!(
+                    "读取 SSH Agent 密钥列表失败: {e}",
+                    "Failed to list SSH agent identities: {e}"
+                ))
+            })?;
             if identities.is_empty() {
                 return Err(AdapterError::Connection(
-                    "SSH Agent 中没有任何已加载的密钥（可执行 `ssh-add` 添加私钥）".into(),
+                    tr(
+                        "SSH Agent 中没有任何已加载的密钥（可执行 `ssh-add` 添加私钥）",
+                        "No keys loaded in SSH agent (run `ssh-add` to add a private key)",
+                    )
+                    .into(),
                 ));
             }
             let hash_alg = session
                 .best_supported_rsa_hash()
                 .await
-                .map_err(|e| AdapterError::Connection(format!("协商 SSH 密钥算法失败: {e}")))?
+                .map_err(|e| {
+                    AdapterError::Connection(tf!(
+                        "协商 SSH 密钥算法失败: {e}",
+                        "Failed to negotiate SSH key algorithm: {e}"
+                    ))
+                })?
                 .flatten();
             let mut authed = false;
             let mut last_err = None;
@@ -432,17 +485,22 @@ async fn establish_ssh_session(ssh: &SshTunnelConfig) -> AdapterResult<Handle<Tu
             }
             if !authed {
                 let detail = last_err
-                    .map(|e| format!("（{e}）"))
+                    .map(|e| tf!("（{e}）", " ({e})"))
                     .unwrap_or_default();
-                return Err(AdapterError::Connection(format!(
-                    "SSH Agent 认证被跳板机拒绝，请检查用户名及 Agent 中的密钥{detail}"
+                return Err(AdapterError::Connection(tf!(
+                    "SSH Agent 认证被跳板机拒绝，请检查用户名及 Agent 中的密钥{detail}",
+                    "SSH agent authentication rejected by bastion; check username and loaded keys{detail}"
                 )));
             }
         }
         #[cfg(not(unix))]
         {
             return Err(AdapterError::InvalidConfig(
-                "当前平台暂不支持 Unix SSH Agent，请改用私钥或密码认证".into(),
+                tr(
+                    "当前平台暂不支持 Unix SSH Agent，请改用私钥或密码认证",
+                    "Unix SSH agent is not supported on this platform; use a private key or password instead",
+                )
+                .into(),
             ));
         }
     } else if ssh.auth_type.eq_ignore_ascii_case("password") {
@@ -450,17 +508,31 @@ async fn establish_ssh_session(ssh: &SshTunnelConfig) -> AdapterResult<Handle<Tu
             .password
             .as_deref()
             .filter(|s| !s.is_empty())
-            .ok_or_else(|| AdapterError::InvalidConfig("请输入 SSH 登录密码".into()))?;
+            .ok_or_else(|| {
+                AdapterError::InvalidConfig(
+                    tr("请输入 SSH 登录密码", "Please enter the SSH password").into(),
+                )
+            })?;
         let auth = session
             .authenticate_password(ssh_user, password)
             .await
-            .map_err(|e| AdapterError::Connection(format!("SSH 密码认证失败: {e}")))?;
+            .map_err(|e| {
+                AdapterError::Connection(tf!(
+                    "SSH 密码认证失败: {e}",
+                    "SSH password authentication failed: {e}"
+                ))
+            })?;
         if !auth.success() {
             // Many bastions disable plain "password" auth in favor of PAM "keyboard-interactive".
             let mut kbi = session
                 .authenticate_keyboard_interactive_start(ssh_user, None::<String>)
                 .await
-                .map_err(|e| AdapterError::Connection(format!("SSH 认证失败: {e}")))?;
+                .map_err(|e| {
+                    AdapterError::Connection(tf!(
+                        "SSH 认证失败: {e}",
+                        "SSH authentication failed: {e}"
+                    ))
+                })?;
             let mut authed = matches!(kbi, KeyboardInteractiveAuthResponse::Success);
             let mut rounds = 0u8;
             while let KeyboardInteractiveAuthResponse::InfoRequest { prompts, .. } = kbi {
@@ -472,33 +544,48 @@ async fn establish_ssh_session(ssh: &SshTunnelConfig) -> AdapterResult<Handle<Tu
                 kbi = session
                     .authenticate_keyboard_interactive_respond(responses)
                     .await
-                    .map_err(|e| AdapterError::Connection(format!("SSH 交互认证失败: {e}")))?;
+                    .map_err(|e| {
+                        AdapterError::Connection(tf!(
+                            "SSH 交互认证失败: {e}",
+                            "SSH keyboard-interactive authentication failed: {e}"
+                        ))
+                    })?;
                 if matches!(kbi, KeyboardInteractiveAuthResponse::Success) {
                     authed = true;
                     break;
                 }
             }
             if !authed {
-                return Err(AdapterError::Connection("SSH 用户名或密码错误".into()));
+                return Err(AdapterError::Connection(
+                    tr("SSH 用户名或密码错误", "Invalid SSH username or password").into(),
+                ));
             }
         }
     } else {
         let raw_key_path = ssh.private_key_path.trim();
         if raw_key_path.is_empty() {
-            return Err(AdapterError::InvalidConfig("请填写 SSH 私钥路径".into()));
+            return Err(AdapterError::InvalidConfig(
+                tr("请填写 SSH 私钥路径", "Please enter the SSH private key path").into(),
+            ));
         }
         let key_path = expand_tilde(raw_key_path);
         let passphrase = ssh.passphrase.as_deref().filter(|s| !s.is_empty());
         let key_pair = load_secret_key(&key_path, passphrase).map_err(|e| {
-            AdapterError::Connection(format!(
+            AdapterError::Connection(tf!(
                 "读取 SSH 私钥失败 ({}): {e}",
+                "Failed to read SSH private key ({}): {e}",
                 key_path.display()
             ))
         })?;
         let hash_alg = session
             .best_supported_rsa_hash()
             .await
-            .map_err(|e| AdapterError::Connection(format!("协商 SSH 密钥算法失败: {e}")))?
+            .map_err(|e| {
+                AdapterError::Connection(tf!(
+                    "协商 SSH 密钥算法失败: {e}",
+                    "Failed to negotiate SSH key algorithm: {e}"
+                ))
+            })?
             .flatten();
         let auth = session
             .authenticate_publickey(
@@ -506,10 +593,19 @@ async fn establish_ssh_session(ssh: &SshTunnelConfig) -> AdapterResult<Handle<Tu
                 russh::keys::PrivateKeyWithHashAlg::new(Arc::new(key_pair), hash_alg),
             )
             .await
-            .map_err(|e| AdapterError::Connection(format!("SSH 公钥认证失败: {e}")))?;
+            .map_err(|e| {
+                AdapterError::Connection(tf!(
+                    "SSH 公钥认证失败: {e}",
+                    "SSH public key authentication failed: {e}"
+                ))
+            })?;
         if !auth.success() {
             return Err(AdapterError::Connection(
-                "SSH 公钥认证被跳板机拒绝，请检查用户名与公钥".into(),
+                tr(
+                    "SSH 公钥认证被跳板机拒绝，请检查用户名与公钥",
+                    "SSH public key authentication rejected by bastion; check username and key",
+                )
+                .into(),
             ));
         }
     }
@@ -528,12 +624,20 @@ pub async fn open_tunnel_for_config(
     let session_slot = Arc::new(Mutex::new(initial_session));
     let ssh_cfg = ssh.clone();
 
-    let listener = TcpListener::bind(("127.0.0.1", 0))
-        .await
-        .map_err(|e| AdapterError::Connection(format!("绑定本地隧道端口失败: {e}")))?;
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.map_err(|e| {
+        AdapterError::Connection(tf!(
+            "绑定本地隧道端口失败: {e}",
+            "Failed to bind local tunnel port: {e}"
+        ))
+    })?;
     let local_port = listener
         .local_addr()
-        .map_err(|e| AdapterError::Connection(format!("获取本地隧道端口失败: {e}")))?
+        .map_err(|e| {
+            AdapterError::Connection(tf!(
+                "获取本地隧道端口失败: {e}",
+                "Failed to get local tunnel port: {e}"
+            ))
+        })?
         .port();
 
     let session_ref = Arc::clone(&session_slot);

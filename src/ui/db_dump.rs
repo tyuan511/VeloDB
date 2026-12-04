@@ -1,4 +1,6 @@
 use crate::adapter::{ColumnDef, DatabaseAdapter, DbDriver, SchemaObjectType, TableDataQuery};
+use crate::i18n::tr;
+use crate::tf;
 use crate::ui::app::VeloDbApp;
 use crate::ui::checkbox::{checkbox_control, checkbox_row, checkbox_size};
 use crate::ui::icons::hgi;
@@ -166,7 +168,13 @@ impl VeloDbApp {
         cx: &mut Context<Self>,
     ) {
         if self.active_driver().uses_json() {
-            self.show_toast("当前文档/键值数据库暂不支持 SQL Dump 备份导入", cx);
+            self.show_toast(
+                tr(
+                    "当前文档/键值数据库暂不支持 SQL Dump 备份导入",
+                    "SQL dump/import is not supported for this document/key-value database",
+                ),
+                cx,
+            );
             return;
         }
         let tables: Vec<(String, String)> = self
@@ -178,8 +186,10 @@ impl VeloDbApp {
             .map(|o| (o.schema.clone(), o.name.clone()))
             .collect();
         let selected_tables: HashSet<(String, String)> = tables.iter().cloned().collect();
-        let table_search_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("搜索要导出的表…"));
+        let table_search_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(tr("搜索要导出的表…", "Search tables to export…"))
+        });
         cx.subscribe(&table_search_input, |this, _, ev: &InputEvent, cx| {
             if matches!(ev, InputEvent::Change) {
                 this.notify_modal(cx);
@@ -228,7 +238,7 @@ impl VeloDbApp {
             }
             if st.busy {
                 st.busy = false;
-                st.status_message = Some("操作已取消".into());
+                st.status_message = Some(tr("操作已取消", "Operation cancelled").into());
                 had_running = true;
             }
         }
@@ -250,7 +260,13 @@ impl VeloDbApp {
             files: true,
             directories: false,
             multiple: false,
-            prompt: Some("选择要导入执行的 .sql 脚本文件".into()),
+            prompt: Some(
+                tr(
+                    "选择要导入执行的 .sql 脚本文件",
+                    "Select a .sql script file to import",
+                )
+                .into(),
+            ),
         });
         let rt = self.rt.clone();
         let session = self.session_generation;
@@ -304,8 +320,12 @@ impl VeloDbApp {
                         st.error = None;
                         st.status_message = None;
                     }
-                    Ok(Err(e)) => st.error = Some(format!("读取 SQL 文件失败：{e}")),
-                    Err(e) => st.error = Some(format!("读取 SQL 文件失败：{e}")),
+                    Ok(Err(e)) => {
+                        st.error = Some(tf!("读取 SQL 文件失败：{e}", "Failed to read SQL file: {e}"))
+                    }
+                    Err(e) => {
+                        st.error = Some(tf!("读取 SQL 文件失败：{e}", "Failed to read SQL file: {e}"))
+                    }
                 }
                 cx.notify();
             });
@@ -325,7 +345,13 @@ impl VeloDbApp {
                 return;
             }
             if !st.include_schema && !st.include_data {
-                st.error = Some("请至少勾选「包含表结构」或「包含表数据」".into());
+                st.error = Some(
+                    tr(
+                        "请至少勾选「包含表结构」或「包含表数据」",
+                        "Select at least \"Include Schema\" or \"Include Data\"",
+                    )
+                    .into(),
+                );
                 cx.notify();
                 return;
             }
@@ -336,7 +362,13 @@ impl VeloDbApp {
                 .cloned()
                 .collect();
             if targets.is_empty() {
-                st.error = Some("请至少选择 1 张表进行导出".into());
+                st.error = Some(
+                    tr(
+                        "请至少选择 1 张表进行导出",
+                        "Select at least one table to export",
+                    )
+                    .into(),
+                );
                 cx.notify();
                 return;
             }
@@ -380,7 +412,7 @@ impl VeloDbApp {
                     st.status_message = None;
                     st.progress_done = 0;
                     st.progress_total = total_tables;
-                    st.progress_label = "正在准备导出…".into();
+                    st.progress_label = tr("正在准备导出…", "Preparing export…").into();
                     st.cancel_flag = Some(Arc::clone(&cancel_flag));
                     cx.notify();
                     Some(st.req_id)
@@ -443,9 +475,10 @@ impl VeloDbApp {
                             label,
                         } => {
                             st.progress_done = done_tables;
-                            st.progress_label = format!(
-                                "正在导出 {done_tables} / {} 张表（{}）· 已写入 {total_rows} 行",
-                                st.progress_total, label
+                            let total = st.progress_total;
+                            st.progress_label = tf!(
+                                "正在导出 {done_tables} / {total} 张表（{label}）· 已写入 {total_rows} 行",
+                                "Exporting {done_tables} / {total} tables ({label}) · {total_rows} rows written"
                             );
                         }
                         DumpProgressEvent::ExportDone { tables, rows, dest } => {
@@ -457,13 +490,18 @@ impl VeloDbApp {
                                 .file_name()
                                 .and_then(|n| n.to_str())
                                 .unwrap_or("dump.sql");
-                            st.status_message = Some(format!(
-                                "导出完成：共 {tables} 张表、{rows} 行数据 → {fname}"
+                            st.status_message = Some(tf!(
+                                "导出完成：共 {tables} 张表、{rows} 行数据 → {fname}",
+                                "Export complete: {tables} tables, {rows} rows → {fname}"
                             ));
-                            app.show_toast(format!("已导出 SQL Dump：{fname}"), cx);
+                            app.show_toast(
+                                tf!("已导出 SQL Dump：{fname}", "SQL dump exported: {fname}"),
+                                cx,
+                            );
                             done = true;
                         }
                         DumpProgressEvent::Failed(err) => {
+                            app.data.execution_logs = crate::config::load_execution_logs();
                             st.busy = false;
                             st.cancel_flag = None;
                             st.task_abort = None;
@@ -484,7 +522,13 @@ impl VeloDbApp {
 
     fn start_sql_script_import(&mut self, cx: &mut Context<Self>) {
         if self.data.active_conn.as_ref().is_some_and(|c| c.read_only) {
-            self.show_toast("只读连接不允许导入执行 SQL 脚本", cx);
+            self.show_toast(
+                tr(
+                    "只读连接不允许导入执行 SQL 脚本",
+                    "Cannot import SQL script in read-only mode",
+                ),
+                cx,
+            );
             return;
         }
         let Some(adapter) = self.data.adapter.clone() else {
@@ -498,7 +542,13 @@ impl VeloDbApp {
                 return;
             }
             if st.script_statements.is_empty() {
-                st.error = Some("请先选择包含可执行语句的 .sql 脚本文件".into());
+                st.error = Some(
+                    tr(
+                        "请先选择包含可执行语句的 .sql 脚本文件",
+                        "Select a .sql script file with executable statements first",
+                    )
+                    .into(),
+                );
                 cx.notify();
                 return;
             }
@@ -508,7 +558,7 @@ impl VeloDbApp {
             st.status_message = None;
             st.progress_done = 0;
             st.progress_total = st.script_statements.len();
-            st.progress_label = "正在执行 SQL 脚本…".into();
+            st.progress_label = tr("正在执行 SQL 脚本…", "Executing SQL script…").into();
             (
                 st.script_statements.clone(),
                 st.continue_on_error,
@@ -516,6 +566,7 @@ impl VeloDbApp {
             )
         };
 
+        let log_ctx = self.execution_log_context();
         let cancel_flag = Arc::new(AtomicBool::new(false));
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<DumpProgressEvent>();
         let bg_cancel = Arc::clone(&cancel_flag);
@@ -523,24 +574,65 @@ impl VeloDbApp {
         let rt = self.rt.clone();
 
         let handle = rt.spawn(async move {
+            const MAX_LOG_STMTS: usize = 100;
+            let mut logs: Vec<crate::config::ExecutionLogEntry> = Vec::new();
+            let mut omitted_stmts = 0usize;
             let mut executed = 0usize;
             let mut errors = 0usize;
             let mut first_err: Option<String> = None;
             for (idx, stmt) in statements.iter().enumerate() {
                 if bg_cancel.load(Ordering::Relaxed) {
+                    if omitted_stmts > 0 {
+                        logs.push(log_ctx.build_entry(
+                            crate::config::ExecutionLogSource::DumpRestore,
+                            format!("-- [+{omitted_stmts} more script statements omitted]"),
+                            0.0,
+                            None,
+                            None,
+                            None,
+                        ));
+                    }
+                    crate::config::append_execution_logs(logs);
                     return;
                 }
+                let t0 = std::time::Instant::now();
                 match adapter.execute_sql(stmt, false).await {
-                    Ok(_) => {
+                    Ok(q) => {
                         executed += 1;
+                        if logs.len() < MAX_LOG_STMTS {
+                            logs.push(log_ctx.build_entry(
+                                crate::config::ExecutionLogSource::DumpRestore,
+                                stmt.clone(),
+                                t0.elapsed().as_secs_f64() * 1000.0,
+                                None,
+                                (q.affected_rows > 0).then_some(q.affected_rows),
+                                None,
+                            ));
+                        } else {
+                            omitted_stmts += 1;
+                        }
                     }
                     Err(e) => {
                         errors += 1;
-                        let msg = format!("第 {} 条语句执行失败：{e}", idx + 1);
+                        let err_str = e.to_string();
+                        logs.push(log_ctx.build_entry(
+                            crate::config::ExecutionLogSource::DumpRestore,
+                            stmt.clone(),
+                            t0.elapsed().as_secs_f64() * 1000.0,
+                            None,
+                            None,
+                            Some(err_str.clone()),
+                        ));
+                        let stmt_num = idx + 1;
+                        let msg = tf!(
+                            "第 {stmt_num} 条语句执行失败：{err_str}",
+                            "Statement #{stmt_num} failed: {err_str}"
+                        );
                         if first_err.is_none() {
                             first_err = Some(msg.clone());
                         }
                         if !continue_on_error {
+                            crate::config::append_execution_logs(logs);
                             let _ = tx.send(DumpProgressEvent::Failed(msg));
                             return;
                         }
@@ -560,6 +652,17 @@ impl VeloDbApp {
                     });
                 }
             }
+            if omitted_stmts > 0 {
+                logs.push(log_ctx.build_entry(
+                    crate::config::ExecutionLogSource::DumpRestore,
+                    format!("-- [+{omitted_stmts} more script statements omitted]"),
+                    0.0,
+                    None,
+                    None,
+                    None,
+                ));
+            }
+            crate::config::append_execution_logs(logs);
             let _ = tx.send(DumpProgressEvent::ImportDone { executed, errors });
         });
 
@@ -592,34 +695,52 @@ impl VeloDbApp {
                             last_error,
                         } => {
                             st.progress_done = done_stmts;
+                            let total = st.progress_total;
                             st.progress_label = if errors > 0 {
-                                format!(
-                                    "已执行 {done_stmts} / {} 条语句（失败 {errors} 条）",
-                                    st.progress_total
+                                tf!(
+                                    "已执行 {done_stmts} / {total} 条语句（失败 {errors} 条）",
+                                    "Executed {done_stmts} / {total} statements ({errors} failed)"
                                 )
                             } else {
-                                format!("已执行 {done_stmts} / {} 条语句…", st.progress_total)
+                                tf!(
+                                    "已执行 {done_stmts} / {total} 条语句…",
+                                    "Executed {done_stmts} / {total} statements…"
+                                )
                             };
                             if let Some(err) = last_error {
                                 st.error = Some(err);
                             }
                         }
                         DumpProgressEvent::ImportDone { executed, errors } => {
+                            app.data.execution_logs = crate::config::load_execution_logs();
                             st.busy = false;
                             st.progress_done = st.progress_total;
                             st.cancel_flag = None;
                             st.task_abort = None;
                             st.status_message = Some(if errors > 0 {
-                                format!("脚本导入完成：成功 {executed} 条，失败 {errors} 条")
+                                tf!(
+                                    "脚本导入完成：成功 {executed} 条，失败 {errors} 条",
+                                    "Import finished: {executed} succeeded, {errors} failed"
+                                )
                             } else {
-                                format!("脚本导入完成：成功执行 {executed} 条 SQL 语句")
+                                tf!(
+                                    "脚本导入完成：成功执行 {executed} 条 SQL 语句",
+                                    "Import complete: executed {executed} SQL statements"
+                                )
                             });
-                            app.show_toast(format!("已导入执行 {executed} 条 SQL 语句"), cx);
+                            app.show_toast(
+                                tf!(
+                                    "已导入执行 {executed} 条 SQL 语句",
+                                    "Imported and executed {executed} SQL statements"
+                                ),
+                                cx,
+                            );
                             let cur_schema = app.data.current_schema.clone();
                             app.refresh_schema(cur_schema, cx);
                             done = true;
                         }
                         DumpProgressEvent::Failed(err) => {
+                            app.data.execution_logs = crate::config::load_execution_logs();
                             st.busy = false;
                             st.cancel_flag = None;
                             st.task_abort = None;
@@ -743,7 +864,10 @@ impl VeloDbApp {
                                 div()
                                     .text_size(t.fs_xs())
                                     .text_color(t.text_3)
-                                    .child(format!("已选 {selected_count} / {total_tables} 张表")),
+                                    .child(tf!(
+                                        "已选 {selected_count} / {total_tables} 张表",
+                                        "Selected {selected_count} / {total_tables}"
+                                    )),
                             )
                             .child(
                                 div()
@@ -766,7 +890,7 @@ impl VeloDbApp {
                                         }
                                         cx.notify();
                                     }))
-                                    .child("全选"),
+                                    .child(tr("全选", "All")),
                             )
                             .child(
                                 div()
@@ -789,7 +913,7 @@ impl VeloDbApp {
                                         }
                                         cx.notify();
                                     }))
-                                    .child("清空"),
+                                    .child(tr("清空", "None")),
                             ),
                     )
                     .child(
@@ -812,7 +936,7 @@ impl VeloDbApp {
                                         .text_center()
                                         .text_size(t.fs_sm())
                                         .text_color(t.text_3)
-                                        .child("没有匹配的数据表"),
+                                        .child(tr("没有匹配的数据表", "No matching tables")),
                                 )
                             })
                             .children(filtered.into_iter().enumerate().map(|(i, tbl)| {
@@ -859,7 +983,7 @@ impl VeloDbApp {
                             .child(
                                 checkbox_control(
                                     "dump-opt-schema",
-                                    "包含表结构 (DDL)",
+                                    tr("包含表结构 (DDL)", "Include Schema (DDL)"),
                                     st.include_schema,
                                     t,
                                     cx.listener(|this, &checked, _, cx| {
@@ -874,7 +998,7 @@ impl VeloDbApp {
                             .child(
                                 checkbox_control(
                                     "dump-opt-data",
-                                    "包含表数据 (INSERT)",
+                                    tr("包含表数据 (INSERT)", "Include Data (INSERT)"),
                                     st.include_data,
                                     t,
                                     cx.listener(|this, &checked, _, cx| {
@@ -889,7 +1013,7 @@ impl VeloDbApp {
                             .child(
                                 checkbox_control(
                                     "dump-opt-drop",
-                                    "添加 DROP TABLE IF EXISTS",
+                                    tr("添加 DROP TABLE IF EXISTS", "Add DROP TABLE IF EXISTS"),
                                     st.include_drop,
                                     t,
                                     cx.listener(|this, &checked, _, cx| {
@@ -910,7 +1034,7 @@ impl VeloDbApp {
                     .as_ref()
                     .and_then(|p| p.file_name())
                     .and_then(|n| n.to_str())
-                    .unwrap_or("尚未选择 .sql 脚本文件");
+                    .unwrap_or_else(|| tr("尚未选择 .sql 脚本文件", "No .sql file selected"));
                 div()
                     .flex()
                     .flex_col()
@@ -924,7 +1048,10 @@ impl VeloDbApp {
                                 .bg(t.amber_soft)
                                 .text_color(t.amber)
                                 .text_size(t.fs_sm())
-                                .child("当前连接为只读模式，无法导入执行 SQL 脚本。"),
+                                .child(tr(
+                                    "当前连接为只读模式，无法导入执行 SQL 脚本。",
+                                    "This connection is read-only; SQL scripts cannot be imported.",
+                                )),
                         )
                     })
                     .child(
@@ -958,18 +1085,27 @@ impl VeloDbApp {
                                             .text_size(t.fs_xs())
                                             .text_color(t.text_3)
                                             .child(if st.script_statements.is_empty() {
-                                                "支持包含多条 DDL / INSERT / UPDATE 语句的标准 .sql 文件"
-                                                    .to_string()
+                                                tr(
+                                                    "支持包含多条 DDL / INSERT / UPDATE 语句的标准 .sql 文件",
+                                                    "Supports standard .sql files with multiple DDL / INSERT / UPDATE statements",
+                                                )
+                                                .to_string()
                                             } else {
-                                                format!(
-                                                    "已解析出 {} 条可执行 SQL 语句",
-                                                    st.script_statements.len()
+                                                let count = st.script_statements.len();
+                                                tf!(
+                                                    "已解析出 {count} 条可执行 SQL 语句",
+                                                    "Parsed {count} executable SQL statements"
                                                 )
                                             }),
                                     ),
                             )
                             .child(
-                                dialog_button("dump-pick-sql", "选择 .sql 文件", false, t)
+                                dialog_button(
+                                    "dump-pick-sql",
+                                    tr("选择 .sql 文件", "Choose .sql File"),
+                                    false,
+                                    t,
+                                )
                                     .when(busy, |b| b.opacity(0.45))
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         if !this
@@ -1001,7 +1137,7 @@ impl VeloDbApp {
                         div().flex().items_center().gap(px(8.0)).child(
                             checkbox_control(
                                 "dump-opt-continue",
-                                "遇错继续执行后续语句",
+                                tr("遇错继续执行后续语句", "Continue on error"),
                                 st.continue_on_error,
                                 t,
                                 cx.listener(|this, &checked, _, cx| {
@@ -1028,10 +1164,14 @@ impl VeloDbApp {
                     .flex()
                     .items_center()
                     .gap(px(8.0))
-                    .child(tab_btn("dump-tab-export", "导出 SQL Dump", DbDumpMode::Export))
+                    .child(tab_btn(
+                        "dump-tab-export",
+                        tr("导出 SQL Dump", "Export SQL Dump"),
+                        DbDumpMode::Export,
+                    ))
                     .child(tab_btn(
                         "dump-tab-import",
-                        "导入执行 .sql 脚本",
+                        tr("导入执行 .sql 脚本", "Import .sql Script"),
                         DbDumpMode::ImportScript,
                     )),
             )
@@ -1099,7 +1239,7 @@ impl VeloDbApp {
             .justify_end()
             .gap(px(8.0))
             .child(
-                dialog_button("dump-close", "关闭", false, t).on_click(cx.listener(
+                dialog_button("dump-close", tr("关闭", "Close"), false, t).on_click(cx.listener(
                     |this, _, _, cx| {
                         this.cancel_db_dump(cx);
                         this.data.active_modal = ActiveModal::None;
@@ -1128,33 +1268,40 @@ impl VeloDbApp {
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.cancel_db_dump(cx);
                         }))
-                        .child("停止"),
+                        .child(tr("停止", "Stop")),
                 )
             })
             .when(!busy && mode == DbDumpMode::Export, |d| {
                 d.child(
-                    dialog_button("dump-start-export", "导出为 .sql", true, t).on_click(
-                        cx.listener(|this, _, _, cx| {
+                    dialog_button("dump-start-export", tr("导出为 .sql", "Export .sql"), true, t)
+                        .on_click(cx.listener(|this, _, _, cx| {
                             this.start_sql_dump_export(cx);
-                        }),
-                    ),
+                        })),
                 )
             })
             .when(!busy && mode == DbDumpMode::ImportScript && !read_only, |d| {
                 d.child(
-                    dialog_button("dump-start-import", "开始导入执行", true, t).on_click(
-                        cx.listener(|this, _, _, cx| {
-                            this.start_sql_script_import(cx);
-                        }),
-                    ),
+                    dialog_button(
+                        "dump-start-import",
+                        tr("开始导入执行", "Run Import"),
+                        true,
+                        t,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.start_sql_script_import(cx);
+                    })),
                 )
             })
             .into_any_element();
 
+        let cur_db = &self.data.current_db;
         self.modal_shell(
             "db-dump-modal",
             660.0,
-            format!("数据库 SQL 备份与导入（{}）", self.data.current_db),
+            tf!(
+                "数据库 SQL 备份与导入（{cur_db}）",
+                "SQL Backup & Restore ({cur_db})"
+            ),
             body,
             Some(footer),
             t,
@@ -1178,7 +1325,7 @@ async fn run_dump_export_task(
 ) -> Result<(), String> {
     let file = tokio::fs::File::create(&dest)
         .await
-        .map_err(|e| format!("无法创建导出文件：{e}"))?;
+        .map_err(|e| tf!("无法创建导出文件：{e}", "Failed to create export file: {e}"))?;
     let mut writer = tokio::io::BufWriter::with_capacity(128 * 1024, file);
 
     let header = format!(
@@ -1189,7 +1336,7 @@ async fn run_dump_export_task(
     writer
         .write_all(header.as_bytes())
         .await
-        .map_err(|e| format!("写入失败：{e}"))?;
+        .map_err(|e| tf!("写入失败：{e}", "Write failed: {e}"))?;
 
     let mut total_rows = 0usize;
     for (idx, (sch, tbl)) in targets.iter().enumerate() {
@@ -1211,7 +1358,12 @@ async fn run_dump_export_task(
                 adapter
                     .get_table_structure(sch, tbl)
                     .await
-                    .map_err(|e| format!("读取表 {tbl} 结构失败：{e}"))?,
+                    .map_err(|e| {
+                        tf!(
+                            "读取表 {tbl} 结构失败：{e}",
+                            "Failed to read structure of table {tbl}: {e}"
+                        )
+                    })?,
             )
         } else if include_schema {
             adapter.get_table_structure(sch, tbl).await.ok()
@@ -1229,7 +1381,7 @@ async fn run_dump_export_task(
             writer
                 .write_all(block.as_bytes())
                 .await
-                .map_err(|e| format!("写入 DDL 失败：{e}"))?;
+                .map_err(|e| tf!("写入 DDL 失败：{e}", "Failed to write DDL: {e}"))?;
         }
 
         if include_data {
@@ -1258,7 +1410,12 @@ async fn run_dump_export_task(
                         &cols,
                     )
                     .await
-                    .map_err(|e| format!("读取表 {tbl} 数据失败：{e}"))?;
+                    .map_err(|e| {
+                        tf!(
+                            "读取表 {tbl} 数据失败：{e}",
+                            "Failed to read data of table {tbl}: {e}"
+                        )
+                    })?;
 
                 if page.rows.is_empty() {
                     break;
@@ -1267,7 +1424,7 @@ async fn run_dump_export_task(
                 writer
                     .write_all(inserts.as_bytes())
                     .await
-                    .map_err(|e| format!("写入数据失败：{e}"))?;
+                    .map_err(|e| tf!("写入数据失败：{e}", "Failed to write data: {e}"))?;
                 total_rows += page.rows.len();
                 offset += page.rows.len();
                 if !page.has_more || page.rows.len() < DUMP_PAGE_SIZE {
@@ -1279,13 +1436,13 @@ async fn run_dump_export_task(
         writer
             .write_all(b"\n")
             .await
-            .map_err(|e| format!("写入失败：{e}"))?;
+            .map_err(|e| tf!("写入失败：{e}", "Write failed: {e}"))?;
     }
 
     writer
         .flush()
         .await
-        .map_err(|e| format!("刷新导出文件失败：{e}"))?;
+        .map_err(|e| tf!("刷新导出文件失败：{e}", "Failed to flush export file: {e}"))?;
 
     let _ = tx.send(DumpProgressEvent::ExportDone {
         tables: targets.len(),

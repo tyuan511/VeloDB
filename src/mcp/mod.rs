@@ -430,16 +430,56 @@ impl McpSession {
                 let adapter = self.selected()?;
                 Ok(json!(adapter.get_server_metrics().await?))
             }
-            Tool::RunReadQuery => Ok(json!(
-                self.selected()?
-                    .execute_sql(required_string(args, "sql")?, self.read_only)
-                    .await?
-            )),
-            Tool::ExplainQuery => Ok(json!(
-                self.selected()?
-                    .explain_sql(required_string(args, "sql")?)
-                    .await?
-            )),
+            Tool::RunReadQuery => {
+                let adapter = self.selected()?;
+                let sql = required_string(args, "sql")?;
+                crate::crash::record_sql(Some(adapter.driver()), sql);
+                let started = std::time::Instant::now();
+                let res = adapter.execute_sql(sql, self.read_only).await;
+                let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
+                let cfg = adapter.config();
+                let entry = crate::config::ExecutionLogEntry {
+                    timestamp: crate::config::now_execution_timestamp(),
+                    elapsed_ms: format!("{elapsed_ms:.1} ms"),
+                    sql: std::sync::Arc::from(sql),
+                    source: crate::config::ExecutionLogSource::Mcp,
+                    conn_id: Some(cfg.id.clone()),
+                    conn_name: Some(cfg.name.clone()),
+                    driver: Some(adapter.driver().display_name().to_string()),
+                    database: (!cfg.database.is_empty()).then(|| cfg.database.clone()),
+                    affected_rows: res.as_ref().ok().and_then(|r| (r.affected_rows > 0).then_some(r.affected_rows)),
+                    row_count: res.as_ref().ok().map(|r| r.rows.len()),
+                    is_error: res.is_err(),
+                    error_message: res.as_ref().err().map(|e| e.to_string()),
+                };
+                let _ = crate::config::append_execution_log(entry);
+                Ok(json!(res?))
+            }
+            Tool::ExplainQuery => {
+                let adapter = self.selected()?;
+                let sql = required_string(args, "sql")?;
+                crate::crash::record_sql(Some(adapter.driver()), sql);
+                let started = std::time::Instant::now();
+                let res = adapter.explain_sql(sql).await;
+                let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
+                let cfg = adapter.config();
+                let entry = crate::config::ExecutionLogEntry {
+                    timestamp: crate::config::now_execution_timestamp(),
+                    elapsed_ms: format!("{elapsed_ms:.1} ms"),
+                    sql: std::sync::Arc::from(format!("EXPLAIN {sql}")),
+                    source: crate::config::ExecutionLogSource::Mcp,
+                    conn_id: Some(cfg.id.clone()),
+                    conn_name: Some(cfg.name.clone()),
+                    driver: Some(adapter.driver().display_name().to_string()),
+                    database: (!cfg.database.is_empty()).then(|| cfg.database.clone()),
+                    affected_rows: None,
+                    row_count: None,
+                    is_error: res.is_err(),
+                    error_message: res.as_ref().err().map(|e| e.to_string()),
+                };
+                let _ = crate::config::append_execution_log(entry);
+                Ok(json!(res?))
+            }
         }
     }
 }

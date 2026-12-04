@@ -1,15 +1,19 @@
 use crate::adapter::DbDriver;
+use crate::i18n::tr;
+use crate::tf;
 use crate::ui::app::VeloDbApp;
 use crate::ui::checkbox::checkbox_control;
 use crate::ui::create_table::default_text_type_for_driver;
 use crate::ui::modals::dialog_button;
 use crate::ui::state::{ActiveModal, AlterStructureModalState, AlterStructureMode};
+use crate::ui::syntax_highlighter::highlight_sql_styled_text;
 use crate::ui::theme::VeloTheme;
 use gpui::{
     div, prelude::*, px, AnyElement, Context, Focusable, ParentElement, Styled, Window,
 };
 use gpui_component::input::{Input, InputState};
 use gpui_component::scroll::ScrollableElement;
+use gpui_component::ActiveTheme as _;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AlterStructureSpec {
@@ -82,7 +86,11 @@ pub fn build_alter_structure_statements(
     spec: &AlterStructureSpec,
 ) -> Result<Vec<String>, String> {
     if !driver.supports_ddl() {
-        return Err(format!("{} 暂不支持表结构修改", driver.display_name()));
+        let driver_name = driver.display_name();
+        return Err(tf!(
+            "{driver_name} 暂不支持表结构修改",
+            "{driver_name} does not support altering table structure"
+        ));
     }
     let fq = qualify_table(driver, schema, table);
     match spec {
@@ -94,11 +102,11 @@ pub fn build_alter_structure_statements(
         } => {
             let col = name.trim();
             if col.is_empty() {
-                return Err("请输入字段名".into());
+                return Err(tr("请输入字段名", "Enter a column name").into());
             }
             let ty = data_type.trim();
             if ty.is_empty() {
-                return Err("请输入数据类型".into());
+                return Err(tr("请输入数据类型", "Enter a data type").into());
             }
             let col_q = driver.quote_ident(col);
             let mut sql = if driver == DbDriver::Clickhouse {
@@ -125,15 +133,19 @@ pub fn build_alter_structure_statements(
             default_expr,
         } => {
             if driver == DbDriver::Sqlite {
-                return Err("SQLite 不支持直接 ALTER COLUMN 修改列定义，请在 SQL 页签重建表".into());
+                return Err(tr(
+                    "SQLite 不支持直接 ALTER COLUMN 修改列定义，请在 SQL 页签重建表",
+                    "SQLite does not support ALTER COLUMN; recreate the table in a SQL tab",
+                )
+                .into());
             }
             let new_col = name.trim();
             if new_col.is_empty() {
-                return Err("请输入字段名".into());
+                return Err(tr("请输入字段名", "Enter a column name").into());
             }
             let ty = data_type.trim();
             if ty.is_empty() {
-                return Err("请输入数据类型".into());
+                return Err(tr("请输入数据类型", "Enter a data type").into());
             }
             let orig_q = driver.quote_ident(original_name.trim());
             let new_q = driver.quote_ident(new_col);
@@ -173,7 +185,7 @@ pub fn build_alter_structure_statements(
                     ));
                 }
                 if stmts.is_empty() {
-                    return Err("未检测到任何字段修改".into());
+                    return Err(tr("未检测到任何字段修改", "No column changes detected").into());
                 }
                 Ok(stmts)
             } else if driver.is_mysql_family() {
@@ -237,7 +249,11 @@ pub fn build_alter_structure_statements(
             unique,
         } => {
             if driver == DbDriver::Clickhouse {
-                return Err("ClickHouse 请通过 ORDER BY 或 skipping index 管理索引".into());
+                return Err(tr(
+                    "ClickHouse 请通过 ORDER BY 或 skipping index 管理索引",
+                    "Manage ClickHouse indexes via ORDER BY or skipping indexes",
+                )
+                .into());
             }
             let cols: Vec<String> = columns_csv
                 .split(',')
@@ -246,11 +262,15 @@ pub fn build_alter_structure_statements(
                 .map(|c| driver.quote_ident(c))
                 .collect();
             if cols.is_empty() {
-                return Err("请输入至少一个索引字段（多个字段用逗号分隔）".into());
+                return Err(tr(
+                    "请输入至少一个索引字段（多个字段用逗号分隔）",
+                    "Enter at least one index column (comma-separated)",
+                )
+                .into());
             }
             let idx = index_name.trim();
             if idx.is_empty() {
-                return Err("请输入索引名".into());
+                return Err(tr("请输入索引名", "Enter an index name").into());
             }
             let unique_kw = if *unique { "UNIQUE " } else { "" };
             Ok(vec![format!(
@@ -262,7 +282,7 @@ pub fn build_alter_structure_statements(
         AlterStructureSpec::DropIndex { index_name } => {
             let idx = index_name.trim();
             if idx.is_empty() {
-                return Err("索引名不能为空".into());
+                return Err(tr("索引名不能为空", "Index name cannot be empty").into());
             }
             let idx_q = driver.quote_ident(idx);
             if driver.is_mysql_family() {
@@ -291,11 +311,23 @@ impl VeloDbApp {
         cx: &mut Context<Self>,
     ) {
         if !self.active_driver().supports_ddl() {
-            self.show_toast("当前数据库不支持表结构修改", cx);
+            self.show_toast(
+                tr(
+                    "当前数据库不支持表结构修改",
+                    "This database does not support altering table structure",
+                ),
+                cx,
+            );
             return;
         }
         if self.data.active_conn.as_ref().is_some_and(|c| c.read_only) {
-            self.show_toast("当前连接为只读模式，无法修改表结构", cx);
+            self.show_toast(
+                tr(
+                    "当前连接为只读模式，无法修改表结构",
+                    "Cannot alter table structure in read-only mode",
+                ),
+                cx,
+            );
             return;
         }
         let Some(ts) = self.active_tab().and_then(|t| t.table_state.as_ref()) else {
@@ -324,7 +356,10 @@ impl VeloDbApp {
         let col_type_input = cx.new(|cx| InputState::new(window, cx).default_value(c_type));
         let col_default_input = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("可选，如 'pending' 或 0")
+                .placeholder(tr(
+                    "可选，如 'pending' 或 0",
+                    "Optional, e.g. 'pending' or 0",
+                ))
                 .default_value(c_def)
         });
         let idx_name_input = cx.new(|cx| {
@@ -332,7 +367,7 @@ impl VeloDbApp {
         });
         let idx_cols_input = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("多个字段用逗号分隔")
+                .placeholder(tr("多个字段用逗号分隔", "Comma-separated column names"))
                 .default_value(first_col)
         });
 
@@ -370,7 +405,11 @@ impl VeloDbApp {
 
     fn current_alter_structure_statements(&self, cx: &gpui::App) -> Result<Vec<String>, String> {
         let Some(st) = self.alter_structure_state.as_ref() else {
-            return Err("表结构修改状态未初始化".into());
+            return Err(tr(
+                "表结构修改状态未初始化",
+                "Alter structure state not initialized",
+            )
+            .into());
         };
         let spec = match &st.mode {
             AlterStructureMode::AddColumn => AlterStructureSpec::AddColumn {
@@ -429,28 +468,51 @@ impl VeloDbApp {
         }
         cx.notify();
 
+        let log_ctx = self.execution_log_context();
         let session = self.session_generation;
         let rt = self.rt.clone();
         let this = cx.weak_entity();
         self.window_cx
             .spawn(async move |cx| {
-                let res: Result<(), String> = rt
+                let (res, log_entries) = rt
                     .spawn(async move {
+                        let mut logs = Vec::with_capacity(stmts.len());
                         for sql in stmts {
-                            adapter
-                                .execute_sql(&sql, false)
-                                .await
-                                .map_err(|e| e.to_string())?;
+                            let started = std::time::Instant::now();
+                            match adapter.execute_sql(&sql, false).await {
+                                Ok(qres) => {
+                                    logs.push(log_ctx.build_entry(
+                                        crate::config::ExecutionLogSource::AlterStructure,
+                                        sql,
+                                        started.elapsed().as_secs_f64() * 1000.0,
+                                        None,
+                                        Some(qres.affected_rows),
+                                        None,
+                                    ));
+                                }
+                                Err(e) => {
+                                    let msg = e.to_string();
+                                    logs.push(log_ctx.build_entry(
+                                        crate::config::ExecutionLogSource::AlterStructure,
+                                        sql,
+                                        started.elapsed().as_secs_f64() * 1000.0,
+                                        None,
+                                        None,
+                                        Some(msg.clone()),
+                                    ));
+                                    return (Err(msg), logs);
+                                }
+                            }
                         }
-                        Ok(())
+                        (Ok(()), logs)
                     })
                     .await
-                    .map_err(|e| e.to_string())
-                    .and_then(|r| r);
+                    .unwrap_or_else(|e| (Err(e.to_string()), Vec::new()));
                 let _ = this.update_in(cx, |app, _, cx| {
                     if app.session_generation != session {
                         return;
                     }
+                    app.record_execution_log_batch(log_entries);
                     if let Some(st) = app.alter_structure_state.as_mut() {
                         st.busy = false;
                     }
@@ -459,11 +521,14 @@ impl VeloDbApp {
                             app.data.active_modal = ActiveModal::None;
                             app.alter_structure_state = None;
                             app.reload_active_table(cx);
-                            app.show_toast("表结构变更已执行并刷新", cx);
+                            app.show_toast(
+                                tr("表结构变更已执行并刷新", "Structure updated and refreshed"),
+                                cx,
+                            );
                         }
                         Err(e) => {
                             if let Some(st) = app.alter_structure_state.as_mut() {
-                                st.error = Some(format!("执行失败：{e}"));
+                                st.error = Some(tf!("执行失败：{e}", "Execution failed: {e}"));
                             }
                         }
                     }
@@ -482,17 +547,27 @@ impl VeloDbApp {
             return div().into_any_element();
         };
 
+        let tbl = &st.table;
         let title = match &st.mode {
-            AlterStructureMode::AddColumn => format!("新增字段 · {}", st.table),
+            AlterStructureMode::AddColumn => tf!("新增字段 · {tbl}", "Add Column · {tbl}"),
             AlterStructureMode::ModifyColumn { original_name } => {
-                format!("修改字段 {original_name} · {}", st.table)
+                tf!(
+                    "修改字段 {original_name} · {tbl}",
+                    "Modify Column {original_name} · {tbl}"
+                )
             }
             AlterStructureMode::DropColumn { column_name } => {
-                format!("删除字段 {column_name} · {}", st.table)
+                tf!(
+                    "删除字段 {column_name} · {tbl}",
+                    "Drop Column {column_name} · {tbl}"
+                )
             }
-            AlterStructureMode::CreateIndex => format!("新建索引 · {}", st.table),
+            AlterStructureMode::CreateIndex => tf!("新建索引 · {tbl}", "Create Index · {tbl}"),
             AlterStructureMode::DropIndex { index_name } => {
-                format!("删除索引 {index_name} · {}", st.table)
+                tf!(
+                    "删除索引 {index_name} · {tbl}",
+                    "Drop Index {index_name} · {tbl}"
+                )
             }
         };
 
@@ -539,17 +614,23 @@ impl VeloDbApp {
                             .grid()
                             .grid_cols(2)
                             .gap(px(10.0))
-                            .child(field("字段名", &st.col_name_input))
-                            .child(field("数据类型", &st.col_type_input)),
+                            .child(field(tr("字段名", "Column Name"), &st.col_name_input))
+                            .child(field(tr("数据类型", "Data Type"), &st.col_type_input)),
                     )
-                    .child(field("默认值表达式（可选）", &st.col_default_input))
+                    .child(field(
+                        tr("默认值表达式（可选）", "Default Expression (Optional)"),
+                        &st.col_default_input,
+                    ))
                     .child(
                         div().flex().items_center().child(checkbox_control(
                             "alter-col-nullable",
                             if st.nullable {
-                                "NOT NULL（当前允许空值 NULL）"
+                                tr(
+                                    "NOT NULL（当前允许空值 NULL）",
+                                    "NOT NULL (currently nullable)",
+                                )
                             } else {
-                                "NOT NULL（非空约束）"
+                                tr("NOT NULL（非空约束）", "NOT NULL")
                             },
                             !st.nullable,
                             t,
@@ -569,13 +650,16 @@ impl VeloDbApp {
                             .grid()
                             .grid_cols(2)
                             .gap(px(10.0))
-                            .child(field("索引名称", &st.idx_name_input))
-                            .child(field("索引字段（逗号分隔）", &st.idx_cols_input)),
+                            .child(field(tr("索引名称", "Index Name"), &st.idx_name_input))
+                            .child(field(
+                                tr("索引字段（逗号分隔）", "Columns (comma-separated)"),
+                                &st.idx_cols_input,
+                            )),
                     )
                     .child(
                         div().flex().items_center().child(checkbox_control(
                             "alter-idx-unique",
-                            "UNIQUE 唯一索引",
+                            tr("UNIQUE 唯一索引", "UNIQUE Index"),
                             st.idx_unique,
                             t,
                             cx.listener(|this, &unique, _, cx| {
@@ -595,9 +679,9 @@ impl VeloDbApp {
                         .bg(t.red_soft)
                         .text_size(t.fs_sm())
                         .text_color(t.red)
-                        .child(format!(
-                            "确认要从表 {} 删除字段「{column_name}」吗？该字段数据将一并删除。",
-                            st.table
+                        .child(tf!(
+                            "确认要从表 {tbl} 删除字段「{column_name}」吗？该字段数据将一并删除。",
+                            "Drop column \"{column_name}\" from table {tbl}? All data in this column will be lost."
                         )),
                 );
             }
@@ -609,7 +693,10 @@ impl VeloDbApp {
                         .bg(t.amber_soft)
                         .text_size(t.fs_sm())
                         .text_color(t.amber)
-                        .child(format!("确认要删除索引「{index_name}」吗？")),
+                        .child(tf!(
+                            "确认要删除索引「{index_name}」吗？",
+                            "Drop index \"{index_name}\"?"
+                        )),
                 );
             }
         }
@@ -629,9 +716,13 @@ impl VeloDbApp {
                     .border_color(t.border)
                     .max_h(px(130.0))
                     .overflow_y_scrollbar()
+                    .font_family(cx.theme().mono_font_family.clone())
                     .text_size(t.fs_xs())
-                    .text_color(t.text_2)
-                    .child(ddl_preview.clone()),
+                    .text_color(t.text_1)
+                    .child(highlight_sql_styled_text(
+                        ddl_preview.clone(),
+                        cx.theme().highlight_theme.as_ref(),
+                    )),
             )
             .when_some(st.error.as_ref(), |d, err| {
                 d.child(
@@ -657,33 +748,37 @@ impl VeloDbApp {
             .flex()
             .gap(px(8.0))
             .child(
-                dialog_button("alter-open-sql", "在 SQL 页签编辑", false, t).on_click(
-                    cx.listener(move |this, _, window, cx| {
-                        this.data.active_modal = ActiveModal::None;
-                        this.alter_structure_state = None;
-                        this.add_sql_tab_with_sql(ddl_for_sql.clone(), window, cx);
-                    }),
-                ),
+                dialog_button(
+                    "alter-open-sql",
+                    tr("在 SQL 页签编辑", "Edit in SQL Tab"),
+                    false,
+                    t,
+                )
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.data.active_modal = ActiveModal::None;
+                    this.alter_structure_state = None;
+                    this.add_sql_tab_with_sql(ddl_for_sql.clone(), window, cx);
+                })),
             )
             .child(
-                dialog_button("alter-cancel", "取消", false, t).on_click(cx.listener(
-                    |this, _, _, cx| {
+                dialog_button("alter-cancel", tr("取消", "Cancel"), false, t).on_click(
+                    cx.listener(|this, _, _, cx| {
                         this.data.active_modal = ActiveModal::None;
                         this.alter_structure_state = None;
                         cx.notify();
-                    },
-                )),
+                    }),
+                ),
             )
             .when(can_exec, |d| {
                 d.child(
                     dialog_button(
                         "alter-exec",
                         if busy {
-                            "执行中…"
+                            tr("执行中…", "Running…")
                         } else if is_danger {
-                            "确认删除"
+                            tr("确认删除", "Drop")
                         } else {
-                            "立即执行"
+                            tr("立即执行", "Execute")
                         },
                         true,
                         t,

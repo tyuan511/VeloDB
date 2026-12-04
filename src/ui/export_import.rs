@@ -2,6 +2,8 @@ use crate::adapter::postgres::export_rows_for_driver;
 use crate::adapter::{
     AdapterResult, ColumnDef, DatabaseAdapter, DbDriver, ExportFormat, TableDataQuery,
 };
+use crate::i18n::tr;
+use crate::tf;
 use crate::ui::app::VeloDbApp;
 use crate::ui::checkbox::checkbox_control;
 use crate::ui::icons::hgi;
@@ -22,7 +24,7 @@ use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-pub(super) struct ParsedImportData {
+pub(crate) struct ParsedImportData {
     pub format: ImportDataFormat,
     pub headers: Vec<String>,
     pub rows: Vec<Vec<Option<String>>>,
@@ -71,12 +73,20 @@ fn parse_json_import(text: &str) -> Result<ParsedImportData, String> {
         match val {
             serde_json::Value::Array(items) => {
                 if items.is_empty() {
-                    return Err("JSON 数组为空，没有可导入的数据行".into());
+                    return Err(tr(
+                        "JSON 数组为空，没有可导入的数据行",
+                        "JSON array is empty; no rows to import",
+                    )
+                    .into());
                 }
                 let mut objects = Vec::with_capacity(items.len());
                 for (idx, item) in items.into_iter().enumerate() {
                     let serde_json::Value::Object(map) = item else {
-                        return Err(format!("JSON 第 {} 项不是对象（需要对象数组）", idx + 1));
+                        let item_num = idx + 1;
+                        return Err(tf!(
+                            "JSON 第 {item_num} 项不是对象（需要对象数组）",
+                            "JSON item #{item_num} is not an object (array of objects required)"
+                        ));
                     };
                     objects.push(map);
                 }
@@ -85,7 +95,13 @@ fn parse_json_import(text: &str) -> Result<ParsedImportData, String> {
             serde_json::Value::Object(map) => {
                 return Ok(objects_to_table(vec![map]));
             }
-            _ => return Err("JSON 根元素必须为对象数组或单条对象".into()),
+            _ => {
+                return Err(tr(
+                    "JSON 根元素必须为对象数组或单条对象",
+                    "JSON root must be an array of objects or a single object",
+                )
+                .into());
+            }
         }
     }
 
@@ -96,15 +112,23 @@ fn parse_json_import(text: &str) -> Result<ParsedImportData, String> {
         if trimmed.is_empty() {
             continue;
         }
-        let val: serde_json::Value = serde_json::from_str(trimmed)
-            .map_err(|e| format!("JSON 解析失败（第 {} 行）：{e}", idx + 1))?;
+        let line_num = idx + 1;
+        let val: serde_json::Value = serde_json::from_str(trimmed).map_err(|e| {
+            tf!(
+                "JSON 解析失败（第 {line_num} 行）：{e}",
+                "Failed to parse JSON (line {line_num}): {e}"
+            )
+        })?;
         let serde_json::Value::Object(map) = val else {
-            return Err(format!("NDJSON 第 {} 行不是 JSON 对象", idx + 1));
+            return Err(tf!(
+                "NDJSON 第 {line_num} 行不是 JSON 对象",
+                "NDJSON line {line_num} is not a JSON object"
+            ));
         };
         objects.push(map);
     }
     if objects.is_empty() {
-        return Err("JSON 内容为空".into());
+        return Err(tr("JSON 内容为空", "JSON content is empty").into());
     }
     Ok(objects_to_table(objects))
 }
@@ -117,23 +141,27 @@ fn parse_delimited_import(text: &str, delimiter: u8, fmt: ImportDataFormat) -> R
         .from_reader(text.as_bytes());
     let headers: Vec<String> = reader
         .headers()
-        .map_err(|e| format!("读取表头失败：{e}"))?
+        .map_err(|e| tf!("读取表头失败：{e}", "Failed to read header row: {e}"))?
         .iter()
         .map(|h| h.trim().to_string())
         .collect();
     if headers.is_empty() {
-        return Err("文件缺少表头行".into());
+        return Err(tr("文件缺少表头行", "File is missing a header row").into());
     }
     let mut rows = Vec::new();
     for record in reader.records() {
-        let rec = record.map_err(|e| format!("解析数据行失败：{e}"))?;
+        let rec = record.map_err(|e| tf!("解析数据行失败：{e}", "Failed to parse row: {e}"))?;
         let row: Vec<Option<String>> = (0..headers.len())
             .map(|i| rec.get(i).map(|s| s.to_string()))
             .collect();
         rows.push(row);
     }
     if rows.is_empty() {
-        return Err("文件只有表头，没有可导入的数据行".into());
+        return Err(tr(
+            "文件只有表头，没有可导入的数据行",
+            "File contains only headers and no data rows",
+        )
+        .into());
     }
     Ok(ParsedImportData {
         format: fmt,
@@ -161,24 +189,34 @@ fn calamine_cell_to_option(cell: &Data) -> Option<String> {
     }
 }
 
-pub(super) fn parse_xlsx_file(
+pub(crate) fn parse_xlsx_file(
     path: &std::path::Path,
     sheet_idx: usize,
 ) -> Result<(ParsedImportData, Vec<String>), String> {
     let mut workbook = calamine::open_workbook_auto(path)
-        .map_err(|e| format!("打开 Excel 工作簿失败：{e}"))?;
+        .map_err(|e| tf!("打开 Excel 工作簿失败：{e}", "Failed to open Excel workbook: {e}"))?;
     let sheet_names = workbook.sheet_names();
     if sheet_names.is_empty() {
-        return Err("Excel 文件不包含任何工作表 (Sheet)".into());
+        return Err(tr(
+            "Excel 文件不包含任何工作表 (Sheet)",
+            "Excel file contains no worksheets",
+        )
+        .into());
     }
     let idx = sheet_idx.min(sheet_names.len() - 1);
     let sheet_name = &sheet_names[idx];
-    let range = workbook
-        .worksheet_range(sheet_name)
-        .map_err(|e| format!("读取工作表「{sheet_name}」失败：{e}"))?;
+    let range = workbook.worksheet_range(sheet_name).map_err(|e| {
+        tf!(
+            "读取工作表「{sheet_name}」失败：{e}",
+            "Failed to read sheet \"{sheet_name}\": {e}"
+        )
+    })?;
     let mut iter = range.rows();
     let Some(header_row) = iter.next() else {
-        return Err(format!("工作表「{sheet_name}」为空"));
+        return Err(tf!(
+            "工作表「{sheet_name}」为空",
+            "Sheet \"{sheet_name}\" is empty"
+        ));
     };
     let headers: Vec<String> = header_row
         .iter()
@@ -191,7 +229,10 @@ pub(super) fn parse_xlsx_file(
         })
         .collect();
     if headers.is_empty() {
-        return Err(format!("工作表「{sheet_name}」缺少表头列"));
+        return Err(tf!(
+            "工作表「{sheet_name}」缺少表头列",
+            "Sheet \"{sheet_name}\" has no header columns"
+        ));
     }
     let mut rows = Vec::new();
     for r in iter {
@@ -203,7 +244,10 @@ pub(super) fn parse_xlsx_file(
         }
     }
     if rows.is_empty() {
-        return Err(format!("工作表「{sheet_name}」只有表头，没有数据行"));
+        return Err(tf!(
+            "工作表「{sheet_name}」只有表头，没有数据行",
+            "Sheet \"{sheet_name}\" has only headers and no data rows"
+        ));
     }
     Ok((
         ParsedImportData {
@@ -215,7 +259,7 @@ pub(super) fn parse_xlsx_file(
     ))
 }
 
-pub(super) fn write_xlsx_file(
+pub(crate) fn write_xlsx_file(
     dest_path: &std::path::Path,
     sheet_name: &str,
     columns: &[String],
@@ -238,7 +282,7 @@ pub(super) fn write_xlsx_file(
     for (ci, col) in columns.iter().enumerate() {
         worksheet
             .write_string_with_format(0, ci as u16, col, &header_fmt)
-            .map_err(|e| format!("写入表头失败：{e}"))?;
+            .map_err(|e| tf!("写入表头失败：{e}", "Failed to write header: {e}"))?;
     }
     let _ = worksheet.set_freeze_panes(1, 0);
 
@@ -259,21 +303,21 @@ pub(super) fn write_xlsx_file(
                         if num.is_finite() {
                             worksheet
                                 .write_number(excel_row, ci as u16, num)
-                                .map_err(|e| format!("写入单元格失败：{e}"))?;
+                                .map_err(|e| tf!("写入单元格失败：{e}", "Failed to write cell: {e}"))?;
                             continue;
                         }
                     }
                 }
                 worksheet
                     .write_string(excel_row, ci as u16, val)
-                    .map_err(|e| format!("写入单元格失败：{e}"))?;
+                    .map_err(|e| tf!("写入单元格失败：{e}", "Failed to write cell: {e}"))?;
             }
         }
     }
     worksheet.autofit();
     workbook
         .save(dest_path)
-        .map_err(|e| format!("保存 Excel 文件失败：{e}"))?;
+        .map_err(|e| tf!("保存 Excel 文件失败：{e}", "Failed to save Excel file: {e}"))?;
     Ok(rows.len())
 }
 
@@ -386,7 +430,7 @@ fn inferred_type_for_driver(driver: DbDriver, kind: &str) -> String {
     }
 }
 
-pub(super) fn infer_columns_from_rows(
+pub(crate) fn infer_columns_from_rows(
     driver: DbDriver,
     headers: &[String],
     rows: &[Vec<Option<String>>],
@@ -493,10 +537,10 @@ pub(super) fn build_create_table_sql_for_import(
 ) -> Result<String, String> {
     let table_trimmed = table_name.trim();
     if table_trimmed.is_empty() {
-        return Err("请输入新表名".into());
+        return Err(tr("请输入新表名", "Enter a new table name").into());
     }
     if cols.is_empty() {
-        return Err("没有可建表的列定义".into());
+        return Err(tr("没有可建表的列定义", "No column definitions to create table").into());
     }
     let fq = if schema.trim().is_empty() || driver == DbDriver::Sqlite {
         driver.quote_ident(table_trimmed)
@@ -526,10 +570,10 @@ pub(super) fn build_create_table_sql_for_import(
     Ok(format!("CREATE TABLE {fq} (\n{}\n);", lines.join(",\n")))
 }
 
-pub(super) fn parse_import_text(source_name: &str, raw: &str) -> Result<ParsedImportData, String> {
+pub(crate) fn parse_import_text(source_name: &str, raw: &str) -> Result<ParsedImportData, String> {
     let text = raw.strip_prefix('\u{feff}').unwrap_or(raw).trim();
     if text.is_empty() {
-        return Err("导入内容为空".into());
+        return Err(tr("导入内容为空", "Import content is empty").into());
     }
     let lower_name = source_name.to_ascii_lowercase();
     let looks_json = lower_name.ends_with(".json")
@@ -574,7 +618,7 @@ pub(super) fn auto_map_columns(
         .collect()
 }
 
-pub(super) fn build_import_insert_batches(
+pub(crate) fn build_import_insert_batches(
     driver: DbDriver,
     schema: &str,
     table: &str,
@@ -582,9 +626,10 @@ pub(super) fn build_import_insert_batches(
     chunk_size: usize,
 ) -> Result<Vec<String>, String> {
     if !driver.supports_ddl() {
-        return Err(format!(
-            "{} 暂不支持批量 SQL 导入",
-            driver.display_name()
+        let driver_name = driver.display_name();
+        return Err(tf!(
+            "{driver_name} 暂不支持批量 SQL 导入",
+            "{driver_name} does not support batch SQL import"
         ));
     }
     let active_cols: Vec<(usize, &str)> = state
@@ -594,10 +639,10 @@ pub(super) fn build_import_insert_batches(
         .filter_map(|(idx, m)| m.target_col.as_deref().map(|t| (idx, t)))
         .collect();
     if active_cols.is_empty() {
-        return Err("请至少映射一列到目标表字段".into());
+        return Err(tr("请至少映射一列到目标表字段", "Map at least one source column").into());
     }
     if state.rows.is_empty() {
-        return Err("没有可导入的数据行".into());
+        return Err(tr("没有可导入的数据行", "No rows to import").into());
     }
 
     let fq = if schema.trim().is_empty() {
@@ -738,7 +783,11 @@ async fn write_rows_chunk<W: tokio::io::AsyncWrite + Unpin>(
             }
         }
         ExportFormat::Xlsx => {
-            return Err("Excel 导出请使用专用写入路径".into());
+            return Err(tr(
+                "Excel 导出请使用专用写入路径",
+                "Excel export requires the dedicated writer path",
+            )
+            .into());
         }
         ExportFormat::Tsv => {
             for r in rows {
@@ -861,7 +910,7 @@ async fn write_rows_chunk<W: tokio::io::AsyncWrite + Unpin>(
     writer
         .write_all(buf.as_bytes())
         .await
-        .map_err(|e| format!("写入文件失败：{e}"))?;
+        .map_err(|e| tf!("写入文件失败：{e}", "Failed to write file: {e}"))?;
     Ok(())
 }
 
@@ -890,8 +939,9 @@ async fn stream_export_to_file(
                     .map_err(|e| e.to_string())?;
                 let count = page.rows.len();
                 if fetched.len() + count > MAX_XLSX_ROWS {
-                    return Err(format!(
-                        "Excel (.xlsx) 全量导出上限为 {MAX_XLSX_ROWS} 行，超大表请改用流式 CSV 导出"
+                    return Err(tf!(
+                        "Excel (.xlsx) 全量导出上限为 {MAX_XLSX_ROWS} 行，超大表请改用流式 CSV 导出",
+                        "Excel (.xlsx) export is limited to {MAX_XLSX_ROWS} rows; use streaming CSV for larger tables"
                     ));
                 }
                 fetched.extend(page.rows.iter().map(|r| r.to_owned_vec()));
@@ -918,13 +968,13 @@ async fn stream_export_to_file(
             write_xlsx_file(&dest, &sheet_owned, &cols_owned, &all_rows)
         })
         .await
-        .map_err(|e| format!("写出 Excel 任务异常：{e}"))?;
+        .map_err(|e| tf!("写出 Excel 任务异常：{e}", "Excel export task failed: {e}"))?;
     }
 
     use tokio::io::AsyncWriteExt;
     let file = tokio::fs::File::create(dest_path)
         .await
-        .map_err(|e| format!("创建文件失败：{e}"))?;
+        .map_err(|e| tf!("创建文件失败：{e}", "Failed to create file: {e}"))?;
     let mut writer = tokio::io::BufWriter::with_capacity(128 * 1024, file);
     let mut written = 0usize;
 
@@ -934,7 +984,7 @@ async fn stream_export_to_file(
                 writer
                     .write_all(b"\xEF\xBB\xBF")
                     .await
-                    .map_err(|e| format!("写入文件失败：{e}"))?;
+                    .map_err(|e| tf!("写入文件失败：{e}", "Failed to write file: {e}"))?;
             }
             let header = columns
                 .iter()
@@ -944,10 +994,14 @@ async fn stream_export_to_file(
             writer
                 .write_all(header.as_bytes())
                 .await
-                .map_err(|e| format!("写入文件失败：{e}"))?;
+                .map_err(|e| tf!("写入文件失败：{e}", "Failed to write file: {e}"))?;
         }
         ExportFormat::Xlsx => {
-            return Err("Excel 导出请使用专用写入路径".into());
+            return Err(tr(
+                "Excel 导出请使用专用写入路径",
+                "Excel export requires the dedicated writer path",
+            )
+            .into());
         }
         ExportFormat::Tsv => {
             let clean = |s: &str| s.replace('\t', " ").replace('\r', "").replace('\n', " ");
@@ -955,7 +1009,7 @@ async fn stream_export_to_file(
             writer
                 .write_all(header.as_bytes())
                 .await
-                .map_err(|e| format!("写入文件失败：{e}"))?;
+                .map_err(|e| tf!("写入文件失败：{e}", "Failed to write file: {e}"))?;
         }
         ExportFormat::Markdown => {
             if !columns.is_empty() {
@@ -968,14 +1022,14 @@ async fn stream_export_to_file(
                 writer
                     .write_all(header.as_bytes())
                     .await
-                    .map_err(|e| format!("写入文件失败：{e}"))?;
+                    .map_err(|e| tf!("写入文件失败：{e}", "Failed to write file: {e}"))?;
             }
         }
         ExportFormat::Json => {
             writer
                 .write_all(b"[\n")
                 .await
-                .map_err(|e| format!("写入文件失败：{e}"))?;
+                .map_err(|e| tf!("写入文件失败：{e}", "Failed to write file: {e}"))?;
         }
         ExportFormat::Ndjson | ExportFormat::SqlInsert => {}
     }
@@ -1033,12 +1087,12 @@ async fn stream_export_to_file(
         writer
             .write_all(b"\n]")
             .await
-            .map_err(|e| format!("写入文件失败：{e}"))?;
+            .map_err(|e| tf!("写入文件失败：{e}", "Failed to write file: {e}"))?;
     }
     writer
         .flush()
         .await
-        .map_err(|e| format!("刷新文件缓冲失败：{e}"))?;
+        .map_err(|e| tf!("刷新文件缓冲失败：{e}", "Failed to flush file buffer: {e}"))?;
     Ok(written)
 }
 
@@ -1105,12 +1159,22 @@ impl VeloDbApp {
         cx: &mut Context<Self>,
     ) {
         if self.data.active_conn.as_ref().is_some_and(|c| c.read_only) {
-            self.show_toast("当前连接为只读模式，无法建表导入", cx);
+            self.show_toast(
+                tr(
+                    "当前连接为只读模式，无法建表导入",
+                    "Cannot import as new table in read-only mode",
+                ),
+                cx,
+            );
             return;
         }
         if !self.active_driver().supports_ddl() {
+            let driver_name = self.active_driver().display_name();
             self.show_toast(
-                format!("{} 暂不支持从文件自动建表", self.active_driver().display_name()),
+                tf!(
+                    "{driver_name} 暂不支持从文件自动建表",
+                    "{driver_name} does not support creating tables from files"
+                ),
                 cx,
             );
             return;
@@ -1251,7 +1315,7 @@ impl VeloDbApp {
 
     fn copy_export_content(&mut self, cx: &mut Context<Self>) {
         let Some((cols, rows, schema, table)) = self.export_snapshot_data() else {
-            self.show_toast("当前没有可导出的数据", cx);
+            self.show_toast(tr("当前没有可导出的数据", "No data available to export"), cx);
             return;
         };
         let fmt = self.data.export_fmt;
@@ -1260,7 +1324,7 @@ impl VeloDbApp {
             && self.data.export_state.scope == ExportScope::FullTable
         {
             let Some(adapter) = self.data.adapter.clone() else {
-                self.show_toast("请先连接数据库", cx);
+                self.show_toast(tr("请先连接数据库", "Connect to a database first"), cx);
                 return;
             };
             let Some(ts) = self.active_tab().and_then(|t| t.table_state.as_ref()) else {
@@ -1279,7 +1343,8 @@ impl VeloDbApp {
             let col_defs = ts.columns.to_vec();
             let col_proj = self.export_visible_col_indices();
             self.data.export_state.busy = true;
-            self.data.export_state.status = Some("正在拉取全量表数据…".into());
+            self.data.export_state.status =
+                Some(tr("正在拉取全量表数据…", "Fetching full table data…").into());
             cx.notify();
 
             let rt = self.rt.clone();
@@ -1310,13 +1375,18 @@ impl VeloDbApp {
                             );
                             cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
                             app.data.active_modal = ActiveModal::None;
-                            app.show_toast(format!("已复制全量 {count} 行导出内容"), cx);
+                            app.show_toast(
+                                tf!("已复制全量 {count} 行导出内容", "Copied all {count} rows"),
+                                cx,
+                            );
                         }
                         Ok(Err(e)) => {
-                            app.data.export_state.status = Some(format!("拉取数据失败：{e}"));
+                            app.data.export_state.status =
+                                Some(tf!("拉取数据失败：{e}", "Failed to fetch data: {e}"));
                         }
                         Err(e) => {
-                            app.data.export_state.status = Some(format!("拉取数据失败：{e}"));
+                            app.data.export_state.status =
+                                Some(tf!("拉取数据失败：{e}", "Failed to fetch data: {e}"));
                         }
                     }
                     cx.notify();
@@ -1330,7 +1400,7 @@ impl VeloDbApp {
         let content = export_rows_for_driver(driver, &cols, &rows, &schema, &table, fmt);
         cx.write_to_clipboard(gpui::ClipboardItem::new_string(content));
         self.data.active_modal = ActiveModal::None;
-        self.show_toast(format!("已复制 {count} 行导出内容"), cx);
+        self.show_toast(tf!("已复制 {count} 行导出内容", "Copied {count} rows"), cx);
     }
 
     pub fn cancel_active_export(&mut self, cx: &mut Context<Self>) {
@@ -1338,13 +1408,13 @@ impl VeloDbApp {
             handle.abort();
         }
         self.data.export_state.busy = false;
-        self.data.export_state.status = Some("已取消导出".into());
+        self.data.export_state.status = Some(tr("已取消导出", "Export cancelled").into());
         cx.notify();
     }
 
     fn save_export_to_file(&mut self, cx: &mut Context<Self>) {
         let Some((cols, rows, schema, table)) = self.export_snapshot_data() else {
-            self.show_toast("当前没有可导出的数据", cx);
+            self.show_toast(tr("当前没有可导出的数据", "No data available to export"), cx);
             return;
         };
         let fmt = self.data.export_fmt;
@@ -1360,7 +1430,7 @@ impl VeloDbApp {
 
         let full_query = if target == ExportTarget::Table && scope == ExportScope::FullTable {
             let Some(adapter) = self.data.adapter.clone() else {
-                self.show_toast("请先连接数据库", cx);
+                self.show_toast(tr("请先连接数据库", "Connect to a database first"), cx);
                 return;
             };
             let Some(ts) = self.active_tab().and_then(|t| t.table_state.as_ref()) else {
@@ -1415,9 +1485,13 @@ impl VeloDbApp {
                 }
                 app.data.export_state.busy = true;
                 app.data.export_state.status = Some(if is_full {
-                    "正在流式分页导出全量表数据…".into()
+                    tr(
+                        "正在流式分页导出全量表数据…",
+                        "Streaming full table export…",
+                    )
+                    .into()
                 } else {
-                    "正在写入文件…".into()
+                    tr("正在写入文件…", "Writing file…").into()
                 });
                 cx.notify();
             });
@@ -1433,7 +1507,10 @@ impl VeloDbApp {
                     Ok(Ok(count)) => {
                         app.data.export_state.status = None;
                         app.data.active_modal = ActiveModal::None;
-                        app.show_toast(format!("已流式导出 {count} 行到文件"), cx);
+                        app.show_toast(
+                            tf!("已流式导出 {count} 行到文件", "Exported {count} rows to file"),
+                            cx,
+                        );
                     }
                     Ok(Err(e)) => {
                         app.data.export_state.status = Some(e);
@@ -1585,7 +1662,8 @@ impl VeloDbApp {
                                 cx.notify();
                             }
                             Err(e) => {
-                                app.data.import_state.error = Some(format!("解析 Excel 失败：{e}"));
+                                app.data.import_state.error =
+                                    Some(tf!("解析 Excel 失败：{e}", "Failed to parse Excel: {e}"));
                                 cx.notify();
                             }
                         }
@@ -1599,13 +1677,15 @@ impl VeloDbApp {
                         match res {
                             Ok(Ok(text)) => app.apply_parsed_import(file_name, text, window, cx),
                             Ok(Err(e)) => {
-                                app.data.import_state.error = Some(format!(
-                                    "读取文件失败（文本文件仅支持 UTF-8，Excel 请使用 .xlsx/.xls）：{e}"
+                                app.data.import_state.error = Some(tf!(
+                                    "读取文件失败（文本文件仅支持 UTF-8，Excel 请使用 .xlsx/.xls）：{e}",
+                                    "Failed to read file (UTF-8 required for text; use .xlsx/.xls for Excel): {e}"
                                 ));
                                 cx.notify();
                             }
                             Err(e) => {
-                                app.data.import_state.error = Some(format!("读取文件失败：{e}"));
+                                app.data.import_state.error =
+                                    Some(tf!("读取文件失败：{e}", "Failed to read file: {e}"));
                                 cx.notify();
                             }
                         }
@@ -1617,11 +1697,17 @@ impl VeloDbApp {
 
     fn load_import_from_clipboard(&mut self, window: &mut gpui::Window, cx: &mut Context<Self>) {
         let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) else {
-            self.data.import_state.error = Some("剪贴板中没有文本内容".into());
+            self.data.import_state.error =
+                Some(tr("剪贴板中没有文本内容", "Clipboard does not contain text").into());
             cx.notify();
             return;
         };
-        self.apply_parsed_import("剪贴板数据".to_string(), text, window, cx);
+        self.apply_parsed_import(
+            tr("剪贴板数据", "Clipboard Data").to_string(),
+            text,
+            window,
+            cx,
+        );
     }
 
     fn execute_import_into_table(&mut self, cx: &mut Context<Self>) {
@@ -1629,12 +1715,19 @@ impl VeloDbApp {
             return;
         }
         if self.data.active_conn.as_ref().is_some_and(|c| c.read_only) {
-            self.data.import_state.error = Some("当前连接为只读模式，无法导入数据".into());
+            self.data.import_state.error = Some(
+                tr(
+                    "当前连接为只读模式，无法导入数据",
+                    "Cannot import data in read-only mode",
+                )
+                .into(),
+            );
             cx.notify();
             return;
         }
         let Some(adapter) = self.data.adapter.clone() else {
-            self.data.import_state.error = Some("请先连接数据库".into());
+            self.data.import_state.error =
+                Some(tr("请先连接数据库", "Connect to a database first").into());
             cx.notify();
             return;
         };
@@ -1672,7 +1765,13 @@ impl VeloDbApp {
             (sch, tbl, Some(ddl))
         } else {
             let Some(ts) = self.active_tab().and_then(|t| t.table_state.as_ref()) else {
-                self.data.import_state.error = Some("请先打开目标数据表，或切换到「导入为新表」".into());
+                self.data.import_state.error = Some(
+                    tr(
+                        "请先打开目标数据表，或切换到「导入为新表」",
+                        "Open a target table first, or switch to \"Create New Table\"",
+                    )
+                    .into(),
+                );
                 cx.notify();
                 return;
             };
@@ -1698,6 +1797,7 @@ impl VeloDbApp {
         self.data.import_state.error = None;
         cx.notify();
 
+        let log_ctx = self.execution_log_context();
         let rt = self.rt.clone();
         let session = self.session_generation;
         let open_sch = schema.clone();
@@ -1707,11 +1807,48 @@ impl VeloDbApp {
             .spawn(async move |cx| {
                 let res: Result<u64, String> = rt
                     .spawn(async move {
+                        const MAX_LOG_STMTS: usize = 100;
+                        let mut logs: Vec<crate::config::ExecutionLogEntry> = Vec::new();
+                        let mut omitted_stmts = 0usize;
+                        let mut push_log = |sql: String,
+                                            elapsed_ms: f64,
+                                            affected: Option<u64>,
+                                            err: Option<String>| {
+                            if logs.len() < MAX_LOG_STMTS || err.is_some() {
+                                logs.push(log_ctx.build_entry(
+                                    crate::config::ExecutionLogSource::Import,
+                                    sql,
+                                    elapsed_ms,
+                                    None,
+                                    affected,
+                                    err,
+                                ));
+                            } else {
+                                omitted_stmts += 1;
+                            }
+                        };
+
                         if let Some(ddl) = create_ddl {
-                            adapter
-                                .execute_sql(&ddl, false)
-                                .await
-                                .map_err(|e| format!("建表失败：{e}"))?;
+                            let t0 = std::time::Instant::now();
+                            match adapter.execute_sql(&ddl, false).await {
+                                Ok(q) => push_log(
+                                    ddl,
+                                    t0.elapsed().as_secs_f64() * 1000.0,
+                                    Some(q.affected_rows),
+                                    None,
+                                ),
+                                Err(e) => {
+                                    let msg = e.to_string();
+                                    push_log(
+                                        ddl,
+                                        t0.elapsed().as_secs_f64() * 1000.0,
+                                        None,
+                                        Some(msg.clone()),
+                                    );
+                                    crate::config::append_execution_logs(logs);
+                                    return Err(tf!("建表失败：{msg}", "Failed to create table: {msg}"));
+                                }
+                            }
                         }
                         // Use a SAVEPOINT for SQLite so multi-batch imports are atomic and fast
                         // whether or not the shared connection already has an active transaction.
@@ -1723,9 +1860,25 @@ impl VeloDbApp {
                                 .is_ok();
                         let mut affected = 0_u64;
                         for sql in batches {
+                            let t0 = std::time::Instant::now();
                             match adapter.execute_sql(&sql, false).await {
-                                Ok(q) => affected += q.affected_rows,
+                                Ok(q) => {
+                                    affected += q.affected_rows;
+                                    push_log(
+                                        sql,
+                                        t0.elapsed().as_secs_f64() * 1000.0,
+                                        Some(q.affected_rows),
+                                        None,
+                                    );
+                                }
                                 Err(e) => {
+                                    let msg = e.to_string();
+                                    push_log(
+                                        sql,
+                                        t0.elapsed().as_secs_f64() * 1000.0,
+                                        None,
+                                        Some(msg.clone()),
+                                    );
                                     if use_sp {
                                         let _ = adapter
                                             .execute_sql("ROLLBACK TO SAVEPOINT velodb_import", false)
@@ -1734,16 +1887,34 @@ impl VeloDbApp {
                                             .execute_sql("RELEASE SAVEPOINT velodb_import", false)
                                             .await;
                                     }
-                                    return Err(e.to_string());
+                                    crate::config::append_execution_logs(logs);
+                                    return Err(msg);
                                 }
                             }
                         }
                         if use_sp {
-                            adapter
+                            if let Err(e) = adapter
                                 .execute_sql("RELEASE SAVEPOINT velodb_import", false)
                                 .await
-                                .map_err(|e| format!("提交导入事务失败：{e}"))?;
+                            {
+                                crate::config::append_execution_logs(logs);
+                                return Err(tf!(
+                                    "提交导入事务失败：{e}",
+                                    "Failed to commit import transaction: {e}"
+                                ));
+                            }
                         }
+                        if omitted_stmts > 0 {
+                            logs.push(log_ctx.build_entry(
+                                crate::config::ExecutionLogSource::Import,
+                                format!("-- [+{omitted_stmts} more import batch statements omitted]"),
+                                0.0,
+                                None,
+                                Some(affected),
+                                None,
+                            ));
+                        }
+                        crate::config::append_execution_logs(logs);
                         Ok(affected)
                     })
                     .await
@@ -1754,6 +1925,7 @@ impl VeloDbApp {
                     if app.session_generation != session {
                         return;
                     }
+                    app.data.execution_logs = crate::config::load_execution_logs();
                     app.data.import_state.busy = false;
                     match res {
                         Ok(affected) => {
@@ -1764,19 +1936,26 @@ impl VeloDbApp {
                                 app.refresh_schema(sch_refresh, cx);
                                 app.open_table_tab(&open_sch, &open_tbl, None, window, cx);
                                 app.show_toast(
-                                    format!("已创建表 {open_tbl} 并导入 {total_rows} 行"),
+                                    tf!(
+                                        "已创建表 {open_tbl} 并导入 {total_rows} 行",
+                                        "Created table {open_tbl} and imported {total_rows} rows"
+                                    ),
                                     cx,
                                 );
                             } else {
                                 app.query_active_table(cx);
                                 app.show_toast(
-                                    format!("导入完成：提交 {total_rows} 行（影响 {affected} 行）"),
+                                    tf!(
+                                        "导入完成：提交 {total_rows} 行（影响 {affected} 行）",
+                                        "Import complete: submitted {total_rows} rows ({affected} affected)"
+                                    ),
                                     cx,
                                 );
                             }
                         }
                         Err(e) => {
-                            app.data.import_state.error = Some(format!("导入执行失败：{e}"));
+                            app.data.import_state.error =
+                                Some(tf!("导入执行失败：{e}", "Import failed: {e}"));
                         }
                     }
                     cx.notify();
@@ -1814,7 +1993,7 @@ impl VeloDbApp {
                     format!("{}.{}", ts.schema, ts.table)
                 }
             })
-            .unwrap_or_else(|| "当前数据表".into());
+            .unwrap_or_else(|| tr("当前数据表", "Current Table").into());
         let supports_conflict = self.active_driver().supports_grid_edit();
 
         let drag_accent = t.accent;
@@ -1844,13 +2023,18 @@ impl VeloDbApp {
                     .text_size(t.fs_lg())
                     .font_weight(gpui::FontWeight::SEMIBOLD)
                     .child(if st.rows.is_empty() {
-                        "拖拽 CSV / TSV / JSON / Excel (.xlsx) 文件到此处".to_string()
+                        tr(
+                            "拖拽 CSV / TSV / JSON / Excel (.xlsx) 文件到此处",
+                            "Drop a CSV / TSV / JSON / Excel (.xlsx) file here",
+                        )
+                        .to_string()
                     } else {
-                        format!(
-                            "已载入：{}（{} 行 · {} 列）",
-                            st.source_name,
-                            st.rows.len(),
-                            st.source_headers.len()
+                        let src = &st.source_name;
+                        let r_cnt = st.rows.len();
+                        let c_cnt = st.source_headers.len();
+                        tf!(
+                            "已载入：{src}（{r_cnt} 行 · {c_cnt} 列）",
+                            "Loaded: {src} ({r_cnt} rows · {c_cnt} cols)"
                         )
                     }),
             )
@@ -1858,7 +2042,10 @@ impl VeloDbApp {
                 div()
                     .text_size(t.fs_sm())
                     .text_color(t.text_3)
-                    .child("支持 CSV、TSV、JSON/NDJSON 及 Excel (.xlsx/.xls)；自动推断类型并支持导入为新表"),
+                    .child(tr(
+                        "支持 CSV、TSV、JSON/NDJSON 及 Excel (.xlsx/.xls)；自动推断类型并支持导入为新表",
+                        "Supports CSV, TSV, JSON/NDJSON & Excel (.xlsx/.xls) with auto type inference",
+                    )),
             )
             .child(
                 div()
@@ -1866,13 +2053,19 @@ impl VeloDbApp {
                     .flex()
                     .gap(px(8.0))
                     .child(
-                        dialog_button("import-pick-file", "选择文件…", true, t).on_click(
-                            cx.listener(|_, _, _, cx| {
+                        dialog_button("import-pick-file", tr("选择文件…", "Choose File…"), true, t)
+                            .on_click(cx.listener(|_, _, _, cx| {
                                 let picker = cx.prompt_for_paths(gpui::PathPromptOptions {
                                     files: true,
                                     directories: false,
                                     multiple: false,
-                                    prompt: Some("选择 CSV / TSV / JSON / Excel (.xlsx) 文件".into()),
+                                    prompt: Some(
+                                        tr(
+                                            "选择 CSV / TSV / JSON / Excel (.xlsx) 文件",
+                                            "Select a CSV / TSV / JSON / Excel (.xlsx) file",
+                                        )
+                                        .into(),
+                                    ),
                                 });
                                 cx.spawn(async move |this, cx| {
                                     if let Ok(Ok(Some(paths))) = picker.await {
@@ -1884,11 +2077,15 @@ impl VeloDbApp {
                                     }
                                 })
                                 .detach();
-                            }),
-                        ),
+                            })),
                     )
                     .child(
-                        dialog_button("import-paste-clip", "从剪贴板解析", false, t).on_click(
+                        dialog_button(
+                            "import-paste-clip",
+                            tr("从剪贴板解析", "Paste from Clipboard"),
+                            false,
+                            t,
+                        ).on_click(
                             cx.listener(|this, _, window, cx| {
                                 this.load_import_from_clipboard(window, cx);
                             }),
@@ -1955,7 +2152,10 @@ impl VeloDbApp {
                                             );
                                             cx.notify();
                                         }))
-                                        .child(format!("导入到当前表 ({table_label})")),
+                                        .child(tf!(
+                                            "导入到当前表 ({table_label})",
+                                            "Import to Table ({table_label})"
+                                        )),
                                 )
                             })
                             .child(
@@ -1986,7 +2186,10 @@ impl VeloDbApp {
                                         }
                                         cx.notify();
                                     }))
-                                    .child("从文件新建表 (自动推断类型)"),
+                                    .child(tr(
+                                        "从文件新建表 (自动推断类型)",
+                                        "Create New Table (Auto-Infer Types)",
+                                    )),
                             ),
                     ),
             )
@@ -2005,7 +2208,7 @@ impl VeloDbApp {
                             div()
                                 .text_size(t.fs_xs())
                                 .text_color(t.text_3)
-                                .child("工作表 (Sheet):"),
+                                .child(tr("工作表 (Sheet):", "Sheet:")),
                         )
                         .children(sheets.into_iter().enumerate().map(|(si, sname)| {
                             let is_sel = si == active_sheet;
@@ -2047,7 +2250,7 @@ impl VeloDbApp {
                                         .text_size(t.fs_sm())
                                         .font_weight(gpui::FontWeight::SEMIBOLD)
                                         .text_color(t.text_2)
-                                        .child("新表名称"),
+                                        .child(tr("新表名称", "Table Name")),
                                 )
                                 .child(
                                     div()
@@ -2074,7 +2277,10 @@ impl VeloDbApp {
                             div()
                                 .text_size(t.fs_xs())
                                 .text_color(t.text_3)
-                                .child("自动推断列定义（点击类型切换类型，点击 PK 切换主键）"),
+                                .child(tr(
+                                    "自动推断列定义（点击类型切换类型，点击 PK 切换主键）",
+                                    "Inferred columns (click type to cycle, click PK to toggle primary key)",
+                                )),
                         )
                         .child(
                             div()
@@ -2184,7 +2390,10 @@ impl VeloDbApp {
                                         .text_size(t.fs_sm())
                                         .font_weight(gpui::FontWeight::SEMIBOLD)
                                         .text_color(t.text_2)
-                                        .child("字段映射（点击切换目标列或跳过）"),
+                                        .child(tr(
+                                            "字段映射（点击切换目标列或跳过）",
+                                            "Column Mapping (click to cycle target or skip)",
+                                        )),
                                 )
                                 .child(
                                     div()
@@ -2195,7 +2404,7 @@ impl VeloDbApp {
                                             row.child(
                                                 checkbox_control(
                                                     "import-empty-null",
-                                                    "空串转 NULL",
+                                                    tr("空串转 NULL", "Empty as NULL"),
                                                     st.empty_as_null,
                                                     t,
                                                     cx.listener(|this, &checked, _, cx| {
@@ -2211,7 +2420,7 @@ impl VeloDbApp {
                                             row.child(
                                                 checkbox_control(
                                                     "import-conflict-ignore",
-                                                    "冲突跳过",
+                                                    tr("冲突跳过", "Skip Conflicts"),
                                                     st.on_conflict_ignore,
                                                     t,
                                                     cx.listener(|this, &checked, _, cx| {
@@ -2277,7 +2486,7 @@ impl VeloDbApp {
                                         .child(format!(
                                             "{} → {}",
                                             m.source_name,
-                                            mapped.unwrap_or("跳过")
+                                            mapped.unwrap_or_else(|| tr("跳过", "Skip"))
                                         ))
                                 })),
                         ),
@@ -2301,11 +2510,14 @@ impl VeloDbApp {
                             div()
                                 .text_size(t.fs_xs())
                                 .text_color(t.text_3)
-                                .child(format!(
-                                    "数据预览（前 {} 行，共 {} 行）",
-                                    preview_rows.len(),
-                                    st.rows.len()
-                                )),
+                                .child({
+                                    let shown = preview_rows.len();
+                                    let total = st.rows.len();
+                                    tf!(
+                                        "数据预览（前 {shown} 行，共 {total} 行）",
+                                        "Data Preview (first {shown} of {total} rows)"
+                                    )
+                                }),
                         )
                         .children(preview_rows.into_iter().map(|row| {
                             let line = row
@@ -2355,19 +2567,22 @@ impl VeloDbApp {
                     .text_size(t.fs_xs())
                     .text_color(t.text_3)
                     .child(if create_new {
-                        if st.new_table_name.trim().is_empty() {
-                            "目标：新建数据表".to_string()
+                        let tbl_n = st.new_table_name.trim();
+                        if tbl_n.is_empty() {
+                            tr("目标：新建数据表", "Target: New Table").to_string()
                         } else {
-                            format!(
-                                "目标新表：{} · {} 列",
-                                st.new_table_name.trim(),
-                                mapped_count
+                            tf!(
+                                "目标新表：{tbl_n} · {mapped_count} 列",
+                                "New Table: {tbl_n} · {mapped_count} cols"
                             )
                         }
                     } else if st.rows.is_empty() {
-                        format!("目标表：{table_label}")
+                        tf!("目标表：{table_label}", "Target: {table_label}")
                     } else {
-                        format!("目标表：{table_label} · 已映射 {mapped_count} 列")
+                        tf!(
+                            "目标表：{table_label} · 已映射 {mapped_count} 列",
+                            "Target: {table_label} · {mapped_count} cols mapped"
+                        )
                     }),
             )
             .child(
@@ -2375,23 +2590,26 @@ impl VeloDbApp {
                     .flex()
                     .gap(px(8.0))
                     .child(
-                        dialog_button("import-cancel-btn", "取消", false, t).on_click(cx.listener(
-                            |this, _, _, cx| {
+                        dialog_button("import-cancel-btn", tr("取消", "Cancel"), false, t)
+                            .on_click(cx.listener(|this, _, _, cx| {
                                 this.data.active_modal = ActiveModal::None;
                                 cx.notify();
-                            },
-                        )),
+                            })),
                     )
                     .when(can_import, |d| {
+                        let row_cnt = st.rows.len();
                         d.child(
                             dialog_button(
                                 "import-run-btn",
                                 if st.busy {
-                                    "正在导入…".to_string()
+                                    tr("正在导入…", "Importing…").to_string()
                                 } else if create_new {
-                                    format!("建表并导入 {} 行", st.rows.len())
+                                    tf!(
+                                        "建表并导入 {row_cnt} 行",
+                                        "Create & Import {row_cnt} Rows"
+                                    )
                                 } else {
-                                    format!("导入 {} 行", st.rows.len())
+                                    tf!("导入 {row_cnt} 行", "Import {row_cnt} Rows")
                                 },
                                 true,
                                 t,
@@ -2407,7 +2625,11 @@ impl VeloDbApp {
         self.modal_shell(
             "import-modal",
             620.0,
-            format!("导入 CSV / JSON 到 {table_label}").into(),
+            tf!(
+                "导入 CSV / JSON 到 {table_label}",
+                "Import CSV / JSON to {table_label}"
+            )
+            .into(),
             body,
             Some(footer),
             t,
@@ -2516,12 +2738,15 @@ impl VeloDbApp {
                                 .border_color(t.border)
                                 .child(scope_btn(
                                     "exp-scope-cur",
-                                    format!("当前页 ({loaded_count} 行)"),
+                                    tf!(
+                                        "当前页 ({loaded_count} 行)",
+                                        "Current Page ({loaded_count} rows)"
+                                    ),
                                     ExportScope::CurrentRows,
                                 ))
                                 .child(scope_btn(
                                     "exp-scope-all",
-                                    "全量表数据".into(),
+                                    tr("全量表数据", "Full Table").into(),
                                     ExportScope::FullTable,
                                 )),
                         )
@@ -2542,7 +2767,10 @@ impl VeloDbApp {
                         .unwrap_or(0);
                     d.child(checkbox_control(
                         "exp-only-visible-cols",
-                        format!("仅导出当前显示的列（已隐藏 {hidden_cnt} 列）"),
+                        tf!(
+                            "仅导出当前显示的列（已隐藏 {hidden_cnt} 列）",
+                            "Export visible columns only ({hidden_cnt} hidden)"
+                        ),
                         only_vis,
                         t,
                         cx.listener(|this, checked: &bool, _, cx| {
@@ -2556,7 +2784,10 @@ impl VeloDbApp {
                 let bom = self.data.export_state.csv_utf8_bom;
                 d.child(checkbox_control(
                     "exp-csv-utf8-bom",
-                    "附带 UTF-8 BOM（兼容 Excel 直接打开中文不乱码）",
+                    tr(
+                        "附带 UTF-8 BOM（兼容 Excel 直接打开中文不乱码）",
+                        "Include UTF-8 BOM (prevents encoding issues in Excel)",
+                    ),
                     bom,
                     t,
                     cx.listener(|this, checked: &bool, _, cx| {
@@ -2582,9 +2813,15 @@ impl VeloDbApp {
                     .text_size(t.fs_xs())
                     .text_color(t.text_3)
                     .child(if es.scope == ExportScope::FullTable && is_table {
-                        "上方仅预览前 20 行；导出时将按当前筛选与排序自动分页拉取全部行"
+                        tr(
+                            "上方仅预览前 20 行；导出时将按当前筛选与排序自动分页拉取全部行",
+                            "Showing first 20 rows above; export will stream all rows with current filter & sort",
+                        )
                     } else {
-                        "上方预览最多显示前 20 行；保存或复制将包含当前全部已加载行"
+                        tr(
+                            "上方预览最多显示前 20 行；保存或复制将包含当前全部已加载行",
+                            "Showing up to 20 rows above; save or copy includes all currently loaded rows",
+                        )
                     }),
             )
             .when_some(es.status.as_ref(), |d, status| {
@@ -2603,28 +2840,35 @@ impl VeloDbApp {
             .gap(px(8.0))
             .when(busy, |d| {
                 d.child(
-                    dialog_button("cancel-export-btn", "取消导出", false, t).on_click(
-                        cx.listener(|this, _, _, cx| {
+                    dialog_button("cancel-export-btn", tr("取消导出", "Cancel Export"), false, t)
+                        .on_click(cx.listener(|this, _, _, cx| {
                             this.cancel_active_export(cx);
-                        }),
-                    ),
+                        })),
                 )
             })
             .when(self.data.export_fmt != ExportFormat::Xlsx, |d| {
                 d.child(
-                    dialog_button("copy-export-btn", "复制到剪贴板", false, t).on_click(
-                        cx.listener(move |this, _, _, cx| {
-                            if !busy {
-                                this.copy_export_content(cx);
-                            }
-                        }),
-                    ),
+                    dialog_button(
+                        "copy-export-btn",
+                        tr("复制到剪贴板", "Copy to Clipboard"),
+                        false,
+                        t,
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if !busy {
+                            this.copy_export_content(cx);
+                        }
+                    })),
                 )
             })
             .child(
                 dialog_button(
                     "save-export-btn",
-                    if busy { "正在导出…" } else { "保存为文件…" },
+                    if busy {
+                        tr("正在导出…", "Exporting…")
+                    } else {
+                        tr("保存为文件…", "Save to File…")
+                    },
                     true,
                     t,
                 )
@@ -2637,9 +2881,9 @@ impl VeloDbApp {
             .into_any_element();
 
         let title = if is_table {
-            "导出表数据"
+            tr("导出表数据", "Export Table Data")
         } else {
-            "导出查询结果"
+            tr("导出查询结果", "Export Query Results")
         };
 
         self.modal_shell(

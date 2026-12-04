@@ -1,5 +1,7 @@
 use super::postgres::{quote_ident, staged_statement};
 use super::*;
+use crate::i18n::tr;
+use crate::tf;
 use rusqlite::fallible_iterator::FallibleIterator;
 use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
 use rusqlite::types::ValueRef;
@@ -28,7 +30,11 @@ impl SqliteAdapter {
         let path = PathBuf::from(config.file_path.as_deref().unwrap_or(&config.database));
         if !path.is_absolute() || path.file_name().is_none() {
             return Err(AdapterError::InvalidConfig(
-                "请选择 SQLite 文件或输入绝对路径".into(),
+                tr(
+                    "请选择 SQLite 文件或输入绝对路径",
+                    "Please choose a SQLite file or enter an absolute path",
+                )
+                .into(),
             ));
         }
         config.file_path = Some(path.to_string_lossy().into_owned());
@@ -398,6 +404,7 @@ impl DatabaseAdapter for SqliteAdapter {
                 .join(", ")
         };
         let q = query.clone();
+        let cols_owned = columns.to_vec();
         self.run(false, move |db| {
             let start = Instant::now();
             let fq = format!("main.{}", quote_ident(&q.table));
@@ -405,9 +412,33 @@ impl DatabaseAdapter for SqliteAdapter {
             if let Some(filter) = q.where_clause.as_deref().filter(|s| !s.trim().is_empty()) {
                 sql.push_str(&format!(" WHERE ({filter})"));
             }
-            if let Some(col) = &q.sort_col {
-                let dir = if q.sort_asc { "ASC" } else { "DESC" };
-                sql.push_str(&format!(" ORDER BY {} {dir}", quote_ident(col)));
+            let pk_strictly_unique = cols_owned.iter().any(|c| c.is_pk)
+                && cols_owned
+                    .iter()
+                    .filter(|c| c.is_pk)
+                    .all(|c| !c.nullable || c.data_type.trim().eq_ignore_ascii_case("integer"));
+            let has_explicit_rowid = cols_owned
+                .iter()
+                .any(|c| c.name.eq_ignore_ascii_case("_rowid_"));
+            let fallback_keys = if !pk_strictly_unique && !has_explicit_rowid {
+                let probe = format!("SELECT _rowid_ FROM {fq} LIMIT 0");
+                if db.prepare(&probe).is_ok() {
+                    vec!["_rowid_".to_string()]
+                } else {
+                    Vec::new()
+                }
+            } else {
+                Vec::new()
+            };
+            let order_terms = build_stable_order_terms(
+                DbDriver::Sqlite,
+                q.sort_col.as_deref(),
+                q.sort_asc,
+                &cols_owned,
+                &fallback_keys,
+            );
+            if !order_terms.is_empty() {
+                sql.push_str(&format!(" ORDER BY {}", order_terms.join(", ")));
             }
             sql.push_str(&format!(
                 " LIMIT {} OFFSET {}",
@@ -453,14 +484,18 @@ impl DatabaseAdapter for SqliteAdapter {
                 let rows = read_rows(&mut stmt)?;
                 output = Some((columns, column_types, rows));
             }
-            let (columns, column_types, rows) =
-                output.ok_or_else(|| AdapterError::Query("请输入 SQL".into()))?;
+            let (columns, column_types, rows) = output.ok_or_else(|| {
+                AdapterError::Query(tr("请输入 SQL", "Please enter a SQL statement").into())
+            })?;
             let affected_rows = db.total_changes() - before;
             let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
             let message = if columns.is_empty() {
-                format!("执行成功，影响 {affected_rows} 行")
+                tf!(
+                    "执行成功，影响 {affected_rows} 行",
+                    "Executed, {affected_rows} rows affected"
+                )
             } else {
-                format!("返回 {} 行", rows.len())
+                tf!("返回 {} 行", "Returned {} rows", rows.len())
             };
             Ok(QueryResult {
                 columns,
@@ -539,7 +574,11 @@ impl DatabaseAdapter for SqliteAdapter {
                         });
                     if !valid {
                         return Err(AdapterError::Query(
-                            "编辑或删除行需要完整的主键列，且主键值不能为空".into(),
+                            tr(
+                                "编辑或删除行需要完整的主键列，且主键值不能为空",
+                                "Editing or deleting rows requires complete, non-null primary key columns",
+                            )
+                            .into(),
                         ));
                     }
                 }
@@ -559,11 +598,21 @@ impl DatabaseAdapter for SqliteAdapter {
 
     async fn get_server_metrics(&self) -> AdapterResult<ServerMetrics> {
         Err(AdapterError::Query(
-            "SQLite 文件连接没有服务器会话监控".into(),
+            tr(
+                "SQLite 文件连接没有服务器会话监控",
+                "SQLite file connections do not have server session monitoring",
+            )
+            .into(),
         ))
     }
     async fn cancel_session(&self, _: i32, _: bool) -> AdapterResult<bool> {
-        Err(AdapterError::Query("SQLite 文件连接没有服务器会话".into()))
+        Err(AdapterError::Query(
+            tr(
+                "SQLite 文件连接没有服务器会话",
+                "SQLite file connections do not have server sessions",
+            )
+            .into(),
+        ))
     }
 }
 
@@ -708,6 +757,118 @@ mod tests {
         assert!(!other.exists());
         assert!(ConnectionConfig::from_uri("sqlite://remote/path.db").is_err());
         assert!(ConnectionConfig::from_uri("sqlite:relative.db").is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn pagination_three_pages_without_duplicates_for_pk_keyless_and_views() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("paging.db");
+        Connection::open(&path)?;
+        let url = url::Url::from_file_path(&path)
+            .unwrap()
+            .to_string()
+            .replacen("file:", "sqlite:", 1);
+        let adapter = create_adapter(ConnectionConfig::from_uri(&url)?)?;
+
+        adapter
+            .execute_sql(
+                "CREATE TABLE orders(id INTEGER PRIMARY KEY, status TEXT, amount INT);
+                 CREATE TABLE events(kind TEXT, seq INT);
+                 CREATE VIEW v_events AS SELECT kind, seq FROM events;",
+                false,
+            )
+            .await?;
+        for i in 1..=9 {
+            adapter
+                .execute_sql(
+                    &format!("INSERT INTO orders VALUES({i}, 'open', {});", i * 10),
+                    false,
+                )
+                .await?;
+            adapter
+                .execute_sql(&format!("INSERT INTO events VALUES('click', {i});"), false)
+                .await?;
+        }
+
+        // 1. Primary-key table: 3 pages with no sort_col and with tied sort_col.
+        let orders_cols = adapter.get_table_structure("main", "orders").await?.columns;
+        for sort_col in [None, Some("status".to_string())] {
+            let mut seen_pks = Vec::new();
+            for page_idx in 0..3 {
+                let page = adapter
+                    .query_table_page(
+                        &TableDataQuery {
+                            schema: "main".into(),
+                            table: "orders".into(),
+                            where_clause: None,
+                            sort_col: sort_col.clone(),
+                            sort_asc: true,
+                            limit: 3,
+                            offset: page_idx * 3,
+                        },
+                        &orders_cols,
+                    )
+                    .await?;
+                assert_eq!(page.rows.len(), 3);
+                assert_eq!(page.has_more, page_idx < 2);
+                for row in page.rows.iter() {
+                    seen_pks.push(row.cell(0).unwrap().to_owned());
+                }
+            }
+            assert_eq!(seen_pks, ["1", "2", "3", "4", "5", "6", "7", "8", "9"]);
+        }
+
+        // 2. Keyless table (no PK) falls back to _rowid_ across 3 pages.
+        let events_cols = adapter.get_table_structure("main", "events").await?.columns;
+        assert!(events_cols.iter().all(|c| !c.is_pk));
+        let mut seen_seqs = Vec::new();
+        for page_idx in 0..3 {
+            let page = adapter
+                .query_table_page(
+                    &TableDataQuery {
+                        schema: "main".into(),
+                        table: "events".into(),
+                        where_clause: None,
+                        sort_col: Some("kind".into()),
+                        sort_asc: true,
+                        limit: 3,
+                        offset: page_idx * 3,
+                    },
+                    &events_cols,
+                )
+                .await?;
+            assert_eq!(page.rows.len(), 3);
+            for row in page.rows.iter() {
+                seen_seqs.push(row.cell(1).unwrap().to_owned());
+            }
+        }
+        assert_eq!(seen_seqs, ["1", "2", "3", "4", "5", "6", "7", "8", "9"]);
+
+        // 3. View (no PK, no _rowid_) falls back to all columns cleanly.
+        let view_cols = adapter.get_table_structure("main", "v_events").await?.columns;
+        let mut seen_view_seqs = Vec::new();
+        for page_idx in 0..3 {
+            let page = adapter
+                .query_table_page(
+                    &TableDataQuery {
+                        schema: "main".into(),
+                        table: "v_events".into(),
+                        where_clause: None,
+                        sort_col: None,
+                        sort_asc: true,
+                        limit: 3,
+                        offset: page_idx * 3,
+                    },
+                    &view_cols,
+                )
+                .await?;
+            assert_eq!(page.rows.len(), 3);
+            for row in page.rows.iter() {
+                seen_view_seqs.push(row.cell(1).unwrap().to_owned());
+            }
+        }
+        assert_eq!(seen_view_seqs, ["1", "2", "3", "4", "5", "6", "7", "8", "9"]);
         Ok(())
     }
 }

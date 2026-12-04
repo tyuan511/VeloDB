@@ -5,10 +5,11 @@ use std::collections::HashMap;
 
 pub(super) fn dbeaver(text: &str, project: Option<&Path>) -> Result<Vec<Entry>> {
     let data: Value = serde_json::from_str(text.trim_start_matches('\u{feff}'))
-        .context("DBeaver JSON 格式无效")?;
-    let connections = data["connections"]
-        .as_object()
-        .context("配置中缺少 DBeaver 连接列表")?;
+        .context(tr("DBeaver JSON 格式无效", "Invalid DBeaver JSON format"))?;
+    let connections = data["connections"].as_object().context(tr(
+        "配置中缺少 DBeaver 连接列表",
+        "Missing DBeaver connections list in configuration",
+    ))?;
     Ok(connections
         .values()
         .map(|entry| {
@@ -20,17 +21,26 @@ pub(super) fn dbeaver(text: &str, project: Option<&Path>) -> Result<Vec<Entry>> 
 
 fn dbeaver_entry(entry: &Value, project: Option<&Path>) -> Result<ConnectionConfig> {
     let c = &entry["configuration"];
-    ensure!(c.is_object(), "缺少连接配置");
+    ensure!(
+        c.is_object(),
+        tr("缺少连接配置", "Missing connection configuration")
+    );
     let field = |key: &str| c[key].as_str().unwrap_or_default();
     let handlers = c["handlers"].as_object();
     ensure!(
         field("config-profile").is_empty()
             && !handlers.is_some_and(|h| h.values().any(|v| v["enabled"] != false)),
-        "请手动配置此连接的网络或隧道设置"
+        tr(
+            "请手动配置此连接的网络或隧道设置",
+            "Please manually configure network or tunnel settings for this connection",
+        )
     );
     ensure!(
         matches!(field("auth-model"), "" | "native"),
-        "请手动配置此身份验证方式"
+        tr(
+            "请手动配置此身份验证方式",
+            "Please manually configure this authentication method",
+        )
     );
     let user = c["auth-properties"]["user"]
         .as_str()
@@ -50,7 +60,7 @@ fn dbeaver_entry(entry: &Value, project: Option<&Path>) -> Result<ConnectionConf
                 Value::String(s) => s.clone(),
                 Value::Null => String::new(),
                 Value::Number(n) => n.to_string(),
-                _ => bail!("端口无效"),
+                _ => bail!(tr("端口无效", "Invalid port")),
             };
             server_config(kind, field("host"), &port, field("database"), user)?
         }
@@ -78,12 +88,17 @@ pub(super) fn datagrip(
     local: Option<&str>,
     project: Option<&Path>,
 ) -> Result<Vec<Entry>> {
-    let doc = Document::parse(text.trim_start_matches('\u{feff}'))
-        .context("DataGrip 数据源 XML 格式无效")?;
+    let doc = Document::parse(text.trim_start_matches('\u{feff}')).context(tr(
+        "DataGrip 数据源 XML 格式无效",
+        "Invalid DataGrip data sources XML format",
+    ))?;
     let local_doc = local
         .map(|s| Document::parse(s.trim_start_matches('\u{feff}')))
         .transpose()
-        .context("DataGrip 本地设置 XML 格式无效")?;
+        .context(tr(
+            "DataGrip 本地设置 XML 格式无效",
+            "Invalid DataGrip local settings XML format",
+        ))?;
     let local_sources: HashMap<_, _> = local_doc
         .iter()
         .flat_map(|doc| doc.descendants())
@@ -98,7 +113,10 @@ pub(super) fn datagrip(
         !nodes.is_empty()
             || doc.descendants().any(|n| n.has_tag_name("data-sources")
                 || n.attribute("name") == Some("DataSourceManagerImpl")),
-        "配置中缺少 DataGrip 数据源列表"
+        tr(
+            "配置中缺少 DataGrip 数据源列表",
+            "Missing DataGrip data sources list in configuration",
+        )
     );
     Ok(nodes
         .into_iter()
@@ -132,7 +150,10 @@ fn datagrip_entry(
                 && setting.attribute("enabled") != Some("false")
                 && setting.text() != Some("false")
             {
-                bail!("请手动配置此连接的 SSH 或 SSL 设置");
+                bail!(tr(
+                    "请手动配置此连接的 SSH 或 SSL 设置",
+                    "Please manually configure SSH or SSL settings for this connection",
+                ));
             }
             if tag == "read-only" {
                 cfg.read_only |= setting.text() != Some("false");

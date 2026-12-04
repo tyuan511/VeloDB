@@ -1,8 +1,11 @@
 use crate::adapter::DbDriver;
+use crate::i18n::tr;
+use crate::tf;
 use crate::ui::app::VeloDbApp;
 use crate::ui::icons::hgi;
 use crate::ui::modals::dialog_button;
 use crate::ui::state::{ActiveModal, CreateTableColRow, CreateTableModalState, TableSubview};
+use crate::ui::syntax_highlighter::highlight_sql_styled_text;
 use crate::ui::theme::VeloTheme;
 use gpui::{
     div, prelude::*, px, AnyElement, Context, Focusable, InteractiveElement, ParentElement, Styled,
@@ -10,6 +13,7 @@ use gpui::{
 };
 use gpui_component::input::{Input, InputState};
 use gpui_component::scroll::ScrollableElement;
+use gpui_component::ActiveTheme as _;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CreateTableColSpec {
@@ -48,12 +52,12 @@ pub fn build_create_table_sql(
 ) -> Result<String, String> {
     let table_name = table.trim();
     if table_name.is_empty() {
-        return Err("请输入表名".into());
+        return Err(tr("请输入表名", "Enter a table name").into());
     }
     let valid_cols: Vec<&CreateTableColSpec> =
         cols.iter().filter(|c| !c.name.trim().is_empty()).collect();
     if valid_cols.is_empty() {
-        return Err("请至少添加一个有效字段".into());
+        return Err(tr("请至少添加一个有效字段", "Add at least one valid column").into());
     }
 
     let fq = if schema.trim().is_empty()
@@ -175,11 +179,23 @@ impl VeloDbApp {
     pub fn open_create_table_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let driver = self.active_driver();
         if !driver.supports_ddl() {
-            self.show_toast("当前数据库不支持建表操作", cx);
+            self.show_toast(
+                tr(
+                    "当前数据库不支持建表操作",
+                    "This database does not support creating tables",
+                ),
+                cx,
+            );
             return;
         }
         if self.data.active_conn.as_ref().is_some_and(|c| c.read_only) {
-            self.show_toast("当前连接为只读模式，无法新建表", cx);
+            self.show_toast(
+                tr(
+                    "当前连接为只读模式，无法新建表",
+                    "Cannot create table in read-only mode",
+                ),
+                cx,
+            );
             return;
         }
         let schema = if self.data.current_schema.is_empty() {
@@ -196,13 +212,17 @@ impl VeloDbApp {
             self.data.current_schema.clone()
         };
 
-        let table_input = cx.new(|cx| InputState::new(window, cx).placeholder("例如 orders"));
+        let table_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(tr("例如 orders", "e.g. orders"))
+        });
         let id_col = CreateTableColRow {
             name_input: cx.new(|cx| InputState::new(window, cx).default_value("id")),
             type_input: cx.new(|cx| {
                 InputState::new(window, cx).default_value(default_pk_type_for_driver(driver))
             }),
-            default_input: cx.new(|cx| InputState::new(window, cx).placeholder("可选")),
+            default_input: cx.new(|cx| {
+                InputState::new(window, cx).placeholder(tr("可选", "Optional"))
+            }),
             is_pk: true,
             nullable: false,
             auto_increment: driver != DbDriver::Clickhouse,
@@ -212,7 +232,9 @@ impl VeloDbApp {
             type_input: cx.new(|cx| {
                 InputState::new(window, cx).default_value(default_text_type_for_driver(driver))
             }),
-            default_input: cx.new(|cx| InputState::new(window, cx).placeholder("可选")),
+            default_input: cx.new(|cx| {
+                InputState::new(window, cx).placeholder(tr("可选", "Optional"))
+            }),
             is_pk: false,
             nullable: false,
             auto_increment: false,
@@ -243,7 +265,9 @@ impl VeloDbApp {
             type_input: cx.new(|cx| {
                 InputState::new(window, cx).default_value(default_text_type_for_driver(driver))
             }),
-            default_input: cx.new(|cx| InputState::new(window, cx).placeholder("可选")),
+            default_input: cx.new(|cx| {
+                InputState::new(window, cx).placeholder(tr("可选", "Optional"))
+            }),
             is_pk: false,
             nullable: true,
             auto_increment: false,
@@ -254,7 +278,7 @@ impl VeloDbApp {
 
     fn current_create_table_ddl(&self, cx: &gpui::App) -> Result<(String, String, String), String> {
         let Some(st) = self.create_table_state.as_ref() else {
-            return Err("建表状态未初始化".into());
+            return Err(tr("建表状态未初始化", "Create table state not initialized").into());
         };
         let table = st.table_input.read(cx).value().trim().to_string();
         let cols: Vec<CreateTableColSpec> = st
@@ -296,6 +320,9 @@ impl VeloDbApp {
         }
         cx.notify();
 
+        let log_ctx = self.execution_log_context();
+        let sql_log = sql.clone();
+        let started = std::time::Instant::now();
         let session = self.session_generation;
         let rt = self.rt.clone();
         let this = cx.weak_entity();
@@ -304,6 +331,7 @@ impl VeloDbApp {
                 let res = rt
                     .spawn(async move { adapter.execute_sql(&sql, false).await })
                     .await;
+                let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
                 let _ = this.update_in(cx, |app, window, cx| {
                     if app.session_generation != session {
                         return;
@@ -312,7 +340,16 @@ impl VeloDbApp {
                         st.busy = false;
                     }
                     match res {
-                        Ok(Ok(_)) => {
+                        Ok(Ok(qres)) => {
+                            let entry = log_ctx.build_entry(
+                                crate::config::ExecutionLogSource::CreateTable,
+                                sql_log,
+                                elapsed_ms,
+                                None,
+                                Some(qres.affected_rows),
+                                None,
+                            );
+                            app.data.execution_logs = crate::config::append_execution_log(entry);
                             app.data.active_modal = ActiveModal::None;
                             app.create_table_state = None;
                             let cur_schema = app.data.current_schema.clone();
@@ -325,16 +362,41 @@ impl VeloDbApp {
                                 window,
                                 cx,
                             );
-                            app.show_toast(format!("已创建表 {table}"), cx);
+                            app.show_toast(
+                                tf!("已创建表 {table}", "Created table {table}"),
+                                cx,
+                            );
                         }
                         Ok(Err(e)) => {
+                            let msg = e.to_string();
+                            let entry = log_ctx.build_entry(
+                                crate::config::ExecutionLogSource::CreateTable,
+                                sql_log,
+                                elapsed_ms,
+                                None,
+                                None,
+                                Some(msg.clone()),
+                            );
+                            app.data.execution_logs = crate::config::append_execution_log(entry);
                             if let Some(st) = app.create_table_state.as_mut() {
-                                st.error = Some(format!("建表失败：{e}"));
+                                st.error =
+                                    Some(tf!("建表失败：{msg}", "Failed to create table: {msg}"));
                             }
                         }
                         Err(e) => {
+                            let msg = e.to_string();
+                            let entry = log_ctx.build_entry(
+                                crate::config::ExecutionLogSource::CreateTable,
+                                sql_log,
+                                elapsed_ms,
+                                None,
+                                None,
+                                Some(msg.clone()),
+                            );
+                            app.data.execution_logs = crate::config::append_execution_log(entry);
                             if let Some(st) = app.create_table_state.as_mut() {
-                                st.error = Some(format!("建表失败：{e}"));
+                                st.error =
+                                    Some(tf!("建表失败：{msg}", "Failed to create table: {msg}"));
                             }
                         }
                     }
@@ -390,7 +452,7 @@ impl VeloDbApp {
                                 div()
                                     .text_size(t.fs_xs())
                                     .text_color(t.text_3)
-                                    .child("目标 Schema"),
+                                    .child(tr("目标 Schema", "Target Schema")),
                             )
                             .child(
                                 div()
@@ -405,7 +467,7 @@ impl VeloDbApp {
                                     .text_size(t.fs_md())
                                     .text_color(t.text_2)
                                     .child(if st.schema.is_empty() {
-                                        "默认".to_string()
+                                        tr("默认", "Default").to_string()
                                     } else {
                                         st.schema.clone()
                                     }),
@@ -421,7 +483,7 @@ impl VeloDbApp {
                                 div()
                                     .text_size(t.fs_xs())
                                     .text_color(t.text_3)
-                                    .child("表名"),
+                                    .child(tr("表名", "Table Name")),
                             )
                             .child(
                                 div()
@@ -454,7 +516,10 @@ impl VeloDbApp {
                             .text_size(t.fs_sm())
                             .font_weight(gpui::FontWeight::SEMIBOLD)
                             .text_color(t.text_2)
-                            .child(format!("字段列表 ({})", st.columns.len())),
+                            .child({
+                                let col_count = st.columns.len();
+                                tf!("字段列表 ({col_count})", "Columns ({col_count})")
+                            }),
                     )
                     .child(
                         div()
@@ -476,7 +541,7 @@ impl VeloDbApp {
                                 this.add_create_table_column(window, cx);
                             }))
                             .child(hgi("plus", 12.0, t.accent))
-                            .child("添加字段"),
+                            .child(tr("添加字段", "Add Column")),
                     ),
             )
             .child(
@@ -564,8 +629,8 @@ impl VeloDbApp {
                                 },
                             )))
                             .child(
-                                pill(("ct-nn", idx), "非空", !col.nullable).on_click(cx.listener(
-                                    move |this, _, _, cx| {
+                                pill(("ct-nn", idx), tr("非空", "NN"), !col.nullable).on_click(
+                                    cx.listener(move |this, _, _, cx| {
                                         if let Some(c) = this
                                             .create_table_state
                                             .as_mut()
@@ -574,11 +639,11 @@ impl VeloDbApp {
                                             c.nullable = !c.nullable;
                                         }
                                         cx.notify();
-                                    },
-                                )),
+                                    }),
+                                ),
                             )
                             .child(
-                                pill(("ct-ai", idx), "自增", col.auto_increment).on_click(
+                                pill(("ct-ai", idx), tr("自增", "AI"), col.auto_increment).on_click(
                                     cx.listener(move |this, _, _, cx| {
                                         if let Some(c) = this
                                             .create_table_state
@@ -623,9 +688,13 @@ impl VeloDbApp {
                     .border_color(t.border)
                     .max_h(px(140.0))
                     .overflow_y_scrollbar()
+                    .font_family(cx.theme().mono_font_family.clone())
                     .text_size(t.fs_xs())
-                    .text_color(t.text_2)
-                    .child(ddl_preview),
+                    .text_color(t.text_1)
+                    .child(highlight_sql_styled_text(
+                        ddl_preview,
+                        cx.theme().highlight_theme.as_ref(),
+                    )),
             )
             .when_some(st.error.as_ref(), |d, err| {
                 d.child(
@@ -647,17 +716,21 @@ impl VeloDbApp {
             .gap(px(8.0))
             .when(can_open_sql, |d| {
                 d.child(
-                    dialog_button("ct-open-sql", "在 SQL 页签编辑", false, t).on_click(
-                        cx.listener(move |this, _, window, cx| {
-                            this.data.active_modal = ActiveModal::None;
-                            this.create_table_state = None;
-                            this.add_sql_tab_with_sql(ddl_for_sql.clone(), window, cx);
-                        }),
-                    ),
+                    dialog_button(
+                        "ct-open-sql",
+                        tr("在 SQL 页签编辑", "Edit in SQL Tab"),
+                        false,
+                        t,
+                    )
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.data.active_modal = ActiveModal::None;
+                        this.create_table_state = None;
+                        this.add_sql_tab_with_sql(ddl_for_sql.clone(), window, cx);
+                    })),
                 )
             })
             .child(
-                dialog_button("ct-cancel", "取消", false, t).on_click(cx.listener(
+                dialog_button("ct-cancel", tr("取消", "Cancel"), false, t).on_click(cx.listener(
                     |this, _, _, cx| {
                         this.data.active_modal = ActiveModal::None;
                         this.create_table_state = None;
@@ -668,7 +741,11 @@ impl VeloDbApp {
             .child(
                 dialog_button(
                     "ct-submit",
-                    if busy { "创建中…" } else { "立即创建" },
+                    if busy {
+                        tr("创建中…", "Creating…")
+                    } else {
+                        tr("立即创建", "Create")
+                    },
                     true,
                     t,
                 )
@@ -683,7 +760,7 @@ impl VeloDbApp {
         self.modal_shell(
             "create-table-modal",
             740.0,
-            "可视化新建表".into(),
+            tr("可视化新建表", "Create Table").into(),
             body,
             Some(footer),
             t,

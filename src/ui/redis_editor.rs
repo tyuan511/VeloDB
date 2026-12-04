@@ -1,4 +1,6 @@
 use crate::adapter::TableDataQuery;
+use crate::i18n::tr;
+use crate::tf;
 use crate::ui::app::VeloDbApp;
 use crate::ui::code_editor::{
     new_code_editor_state, render_code_editor_box, sync_json_editor, CodeEditorBoxOptions,
@@ -30,7 +32,7 @@ pub(super) fn build_redis_save_commands(
 ) -> Result<Vec<Vec<Value>>, String> {
     let key = key.trim();
     if key.is_empty() {
-        return Err("键名不能为空".into());
+        return Err(tr("键名不能为空", "Key name cannot be empty").into());
     }
     let mut cmds = Vec::new();
     match key_type {
@@ -47,13 +49,17 @@ pub(super) fn build_redis_save_commands(
             }
         }
         "hash" => {
-            let parsed: Value = serde_json::from_str(raw_value.trim())
-                .map_err(|e| format!("Hash 值需要 JSON 对象，如 {{\"field\":\"val\"}}：{e}"))?;
+            let parsed: Value = serde_json::from_str(raw_value.trim()).map_err(|e| {
+                tf!(
+                    "Hash 值需要 JSON 对象，如 {{\"field\":\"val\"}}：{e}",
+                    "Hash value must be a JSON object, e.g. {{\"field\":\"val\"}}: {e}"
+                )
+            })?;
             let Value::Object(map) = parsed else {
-                return Err("Hash 值必须为 JSON 对象".into());
+                return Err(tr("Hash 值必须为 JSON 对象", "Hash value must be a JSON object").into());
             };
             if map.is_empty() {
-                return Err("Hash 至少需要一个字段".into());
+                return Err(tr("Hash 至少需要一个字段", "Hash requires at least one field").into());
             }
             cmds.push(vec![json!("DEL"), json!(key)]);
             let mut argv = vec![json!("HSET"), json!(key)];
@@ -69,13 +75,23 @@ pub(super) fn build_redis_save_commands(
             cmds.push(argv);
         }
         "list" | "set" => {
-            let parsed: Value = serde_json::from_str(raw_value.trim())
-                .map_err(|e| format!("列表/集合需要 JSON 数组，如 [\"a\",\"b\"]：{e}"))?;
+            let parsed: Value = serde_json::from_str(raw_value.trim()).map_err(|e| {
+                tf!(
+                    "列表/集合需要 JSON 数组，如 [\"a\",\"b\"]：{e}",
+                    "List/Set value must be a JSON array, e.g. [\"a\",\"b\"]: {e}"
+                )
+            })?;
             let Value::Array(items) = parsed else {
-                return Err("列表/集合值必须为 JSON 数组".into());
+                return Err(
+                    tr(
+                        "列表/集合值必须为 JSON 数组",
+                        "List/Set value must be a JSON array",
+                    )
+                    .into(),
+                );
             };
             if items.is_empty() {
-                return Err("至少需要一个元素".into());
+                return Err(tr("至少需要一个元素", "At least one element is required").into());
             }
             cmds.push(vec![json!("DEL"), json!(key)]);
             let op = if key_type == "list" { "RPUSH" } else { "SADD" };
@@ -92,22 +108,37 @@ pub(super) fn build_redis_save_commands(
         }
         "zset" => {
             let parsed: Value = serde_json::from_str(raw_value.trim()).map_err(|e| {
-                format!("ZSet 需要二维数组 [[\"member\", score], ...]：{e}")
+                tf!(
+                    "ZSet 需要二维数组 [[\"member\", score], ...]：{e}",
+                    "ZSet value must be a 2D array [[\"member\", score], ...]: {e}"
+                )
             })?;
             let Value::Array(items) = parsed else {
-                return Err("ZSet 值必须为 JSON 数组".into());
+                return Err(tr("ZSet 值必须为 JSON 数组", "ZSet value must be a JSON array").into());
             };
             if items.is_empty() {
-                return Err("ZSet 至少需要一个成员".into());
+                return Err(tr("ZSet 至少需要一个成员", "ZSet requires at least one member").into());
             }
             cmds.push(vec![json!("DEL"), json!(key)]);
             let mut argv = vec![json!("ZADD"), json!(key)];
             for item in items {
                 let Value::Array(pair) = item else {
-                    return Err("ZSet 每项必须是 [\"member\", score]".into());
+                    return Err(
+                        tr(
+                            "ZSet 每项必须是 [\"member\", score]",
+                            "Each ZSet entry must be [\"member\", score]",
+                        )
+                        .into(),
+                    );
                 };
                 if pair.len() != 2 {
-                    return Err("ZSet 每项必须是 [\"member\", score]".into());
+                    return Err(
+                        tr(
+                            "ZSet 每项必须是 [\"member\", score]",
+                            "Each ZSet entry must be [\"member\", score]",
+                        )
+                        .into(),
+                    );
                 }
                 let member = match &pair[0] {
                     Value::String(s) => s.clone(),
@@ -116,13 +147,21 @@ pub(super) fn build_redis_save_commands(
                 let score = pair[1]
                     .as_f64()
                     .or_else(|| pair[1].as_str().and_then(|s| s.parse::<f64>().ok()))
-                    .ok_or_else(|| format!("ZSet 分数无效：{:?}", pair[1]))?;
+                    .ok_or_else(|| {
+                        let raw_score = &pair[1];
+                        tf!("ZSet 分数无效：{raw_score:?}", "Invalid ZSet score: {raw_score:?}")
+                    })?;
                 argv.push(json!(score));
                 argv.push(json!(member));
             }
             cmds.push(argv);
         }
-        other => return Err(format!("暂不支持编辑 {other} 类型的键")),
+        other => {
+            return Err(tf!(
+                "暂不支持编辑 {other} 类型的键",
+                "Editing keys of type '{other}' is not supported"
+            ));
+        }
     }
 
     if let Some(ttl) = ttl_secs {
@@ -204,11 +243,21 @@ fn format_loaded_redis_value(key_type: &str, raw_json_result: &str) -> String {
 impl VeloDbApp {
     pub fn open_redis_new_key_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.data.active_conn.as_ref().is_some_and(|c| c.read_only) {
-            self.show_toast("当前连接为只读模式，无法新增键", cx);
+            self.show_toast(
+                tr(
+                    "当前连接为只读模式，无法新增键",
+                    "Cannot create key in read-only mode",
+                ),
+                cx,
+            );
             return;
         }
-        let key_input = cx.new(|cx| InputState::new(window, cx).placeholder("例如 session:user:1"));
-        let ttl_input = cx.new(|cx| InputState::new(window, cx).placeholder("-1（永不过期）"));
+        let key_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(tr("例如 session:user:1", "e.g. session:user:1"))
+        });
+        let ttl_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(tr("-1（永不过期）", "-1 (No expiry)"))
+        });
         let value_input = new_code_editor_state(
             CodeEditorOptions::json(self.data.settings.show_line_numbers).language("text"),
             window,
@@ -248,7 +297,13 @@ impl VeloDbApp {
         cx: &mut Context<Self>,
     ) {
         if self.data.active_conn.as_ref().is_some_and(|c| c.read_only) {
-            self.show_toast("当前连接为只读模式，无法编辑键", cx);
+            self.show_toast(
+                tr(
+                    "当前连接为只读模式，无法编辑键",
+                    "Cannot edit key in read-only mode",
+                ),
+                cx,
+            );
             return;
         }
         let Some(adapter) = self.data.adapter.clone() else {
@@ -331,8 +386,12 @@ impl VeloDbApp {
                                 cx,
                             );
                         }
-                        Ok(Err(e)) => st.error = Some(format!("读取键值失败：{e}")),
-                        Err(e) => st.error = Some(format!("读取键值失败：{e}")),
+                        Ok(Err(e)) => {
+                            st.error = Some(tf!("读取键值失败：{e}", "Failed to load key value: {e}"))
+                        }
+                        Err(e) => {
+                            st.error = Some(tf!("读取键值失败：{e}", "Failed to load key value: {e}"))
+                        }
                     }
                     cx.notify();
                 });
@@ -342,33 +401,79 @@ impl VeloDbApp {
 
     pub fn delete_redis_key(&mut self, key: String, cx: &mut Context<Self>) {
         if self.data.active_conn.as_ref().is_some_and(|c| c.read_only) {
-            self.show_toast("当前连接为只读模式，无法删除键", cx);
+            self.show_toast(
+                tr(
+                    "当前连接为只读模式，无法删除键",
+                    "Cannot delete key in read-only mode",
+                ),
+                cx,
+            );
             return;
         }
         let Some(adapter) = self.data.adapter.clone() else {
             return;
         };
         let payload = json!({ "command": ["DEL", key] }).to_string();
+        let log_ctx = self.execution_log_context();
+        let payload_log = payload.clone();
+        let started = std::time::Instant::now();
         let session = self.session_generation;
         let rt = self.rt.clone();
         cx.spawn(async move |this, cx| {
             let res = rt
                 .spawn(async move { adapter.execute_sql(&payload, false).await })
                 .await;
+            let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
             let _ = this.update(cx, |app, cx| {
                 if app.session_generation != session {
                     return;
                 }
                 match res {
                     Ok(Ok(_)) => {
+                        app.data.execution_logs = crate::config::append_execution_log(
+                            log_ctx.build_entry(
+                                crate::config::ExecutionLogSource::RedisEditor,
+                                payload_log,
+                                elapsed_ms,
+                                None,
+                                None,
+                                None,
+                            ),
+                        );
                         app.data.active_modal = ActiveModal::None;
                         app.redis_key_state = None;
                         app.reload_active_table(cx);
                         app.load_redis_keys(cx);
-                        app.show_toast(format!("已删除键 {key}"), cx);
+                        app.show_toast(tf!("已删除键 {key}", "Deleted key {key}"), cx);
                     }
-                    Ok(Err(e)) => app.show_toast(format!("删除失败：{e}"), cx),
-                    Err(e) => app.show_toast(format!("删除失败：{e}"), cx),
+                    Ok(Err(e)) => {
+                        let msg = e.to_string();
+                        app.data.execution_logs = crate::config::append_execution_log(
+                            log_ctx.build_entry(
+                                crate::config::ExecutionLogSource::RedisEditor,
+                                payload_log,
+                                elapsed_ms,
+                                None,
+                                None,
+                                Some(msg.clone()),
+                            ),
+                        );
+                        app.show_toast(tf!("删除失败：{msg}", "Delete failed: {msg}"), cx);
+                    }
+                    Err(e) => {
+                        let msg = e.to_string();
+                        app.data.execution_logs = crate::config::append_execution_log(
+                            log_ctx.build_entry(
+                                crate::config::ExecutionLogSource::RedisEditor,
+                                payload_log,
+                                elapsed_ms,
+                                None,
+                                None,
+                                Some(msg.clone()),
+                            ),
+                        );
+                        app.show_toast(tf!("删除失败：{msg}", "Delete failed: {msg}"), cx);
+                    }
                 }
                 cx.notify();
             });
@@ -378,7 +483,13 @@ impl VeloDbApp {
 
     fn save_redis_key(&mut self, cx: &mut Context<Self>) {
         if self.data.active_conn.as_ref().is_some_and(|c| c.read_only) {
-            self.show_toast("当前连接为只读模式，无法保存键", cx);
+            self.show_toast(
+                tr(
+                    "当前连接为只读模式，无法保存键",
+                    "Cannot save key in read-only mode",
+                ),
+                cx,
+            );
             return;
         }
         let Some(adapter) = self.data.adapter.clone() else {
@@ -400,7 +511,13 @@ impl VeloDbApp {
                     Ok(v) => Some(v),
                     Err(_) => {
                         if let Some(st) = self.redis_key_state.as_mut() {
-                            st.error = Some("TTL 必须为整数（秒），-1 表示永不过期".into());
+                            st.error = Some(
+                                tr(
+                                    "TTL 必须为整数（秒），-1 表示永不过期",
+                                    "TTL must be an integer in seconds (-1 for no expiry)",
+                                )
+                                .into(),
+                            );
                         }
                         cx.notify();
                         return;
@@ -429,6 +546,7 @@ impl VeloDbApp {
         }
         cx.notify();
 
+        let log_ctx = self.execution_log_context();
         let session = self.session_generation;
         let rt = self.rt.clone();
         let payload = if cmds.len() == 1 {
@@ -436,6 +554,8 @@ impl VeloDbApp {
         } else {
             json!({ "commands": cmds }).to_string()
         };
+        let payload_log = payload.clone();
+        let started = std::time::Instant::now();
         cx.spawn(async move |this, cx| {
             let res: Result<(), String> = rt
                 .spawn(async move {
@@ -448,6 +568,7 @@ impl VeloDbApp {
                 .await
                 .map_err(|e| e.to_string())
                 .and_then(|r| r);
+            let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
 
             let _ = this.update(cx, |app, cx| {
                 if app.session_generation != session {
@@ -458,15 +579,35 @@ impl VeloDbApp {
                 }
                 match res {
                     Ok(()) => {
+                        app.data.execution_logs = crate::config::append_execution_log(
+                            log_ctx.build_entry(
+                                crate::config::ExecutionLogSource::RedisEditor,
+                                payload_log,
+                                elapsed_ms,
+                                None,
+                                None,
+                                None,
+                            ),
+                        );
                         app.data.active_modal = ActiveModal::None;
                         app.redis_key_state = None;
                         app.reload_active_table(cx);
                         app.load_redis_keys(cx);
-                        app.show_toast("Redis 键值已保存", cx);
+                        app.show_toast(tr("Redis 键值已保存", "Redis key saved"), cx);
                     }
                     Err(e) => {
+                        app.data.execution_logs = crate::config::append_execution_log(
+                            log_ctx.build_entry(
+                                crate::config::ExecutionLogSource::RedisEditor,
+                                payload_log,
+                                elapsed_ms,
+                                None,
+                                None,
+                                Some(e.clone()),
+                            ),
+                        );
                         if let Some(st) = app.redis_key_state.as_mut() {
-                            st.error = Some(format!("保存失败：{e}"));
+                            st.error = Some(tf!("保存失败：{e}", "Save failed: {e}"));
                         }
                     }
                 }
@@ -518,10 +659,22 @@ impl VeloDbApp {
         };
 
         let hint = match st.key_type.as_str() {
-            "hash" => "输入 JSON 对象，例如：{\"name\":\"alice\",\"role\":\"admin\"}",
-            "list" | "set" => "输入 JSON 数组，例如：[\"item1\",\"item2\"]",
-            "zset" => "输入二维 JSON 数组，例如：[[\"alice\",100],[\"bob\",80]]",
-            _ => "输入字符串内容（支持多行文本或 JSON 字符串）",
+            "hash" => tr(
+                "输入 JSON 对象，例如：{\"name\":\"alice\",\"role\":\"admin\"}",
+                "Enter a JSON object, e.g. {\"name\":\"alice\",\"role\":\"admin\"}",
+            ),
+            "list" | "set" => tr(
+                "输入 JSON 数组，例如：[\"item1\",\"item2\"]",
+                "Enter a JSON array, e.g. [\"item1\",\"item2\"]",
+            ),
+            "zset" => tr(
+                "输入二维 JSON 数组，例如：[[\"alice\",100],[\"bob\",80]]",
+                "Enter a 2D JSON array, e.g. [[\"alice\",100],[\"bob\",80]]",
+            ),
+            _ => tr(
+                "输入字符串内容（支持多行文本或 JSON 字符串）",
+                "Enter string content (multi-line text or JSON supported)",
+            ),
         };
 
         let body = div()
@@ -539,7 +692,7 @@ impl VeloDbApp {
                             .text_size(t.fs_sm())
                             .font_weight(gpui::FontWeight::MEDIUM)
                             .text_color(t.text_2)
-                            .child("数据类型"),
+                            .child(tr("数据类型", "Data Type")),
                     )
                     .child(
                         div()
@@ -567,7 +720,12 @@ impl VeloDbApp {
                             .flex()
                             .flex_col()
                             .gap(px(4.0))
-                            .child(div().text_size(t.fs_xs()).text_color(t.text_3).child("键名 (Key)"))
+                            .child(
+                                div()
+                                    .text_size(t.fs_xs())
+                                    .text_color(t.text_3)
+                                    .child(tr("键名 (Key)", "Key")),
+                            )
                             .child(
                                 div()
                                     .h(t.control_h())
@@ -594,7 +752,12 @@ impl VeloDbApp {
                             .flex()
                             .flex_col()
                             .gap(px(4.0))
-                            .child(div().text_size(t.fs_xs()).text_color(t.text_3).child("TTL（秒，-1 永久）"))
+                            .child(
+                                div()
+                                    .text_size(t.fs_xs())
+                                    .text_color(t.text_3)
+                                    .child(tr("TTL（秒，-1 永久）", "TTL (sec, -1 persistent)")),
+                            )
                             .child(
                                 div()
                                     .h(t.control_h())
@@ -633,7 +796,7 @@ impl VeloDbApp {
                             .p(px(12.0))
                             .text_size(t.fs_sm())
                             .text_color(t.text_3)
-                            .child("正在读取键值…")
+                            .child(tr("正在读取键值…", "Loading key value…"))
                             .into_any_element()
                     } else {
                         render_code_editor_box(
@@ -670,7 +833,7 @@ impl VeloDbApp {
             .w_full()
             .child(div().when(!is_new, |d| {
                 d.child(
-                    dialog_button("redis-del-btn", "删除此键", false, t)
+                    dialog_button("redis-del-btn", tr("删除此键", "Delete Key"), false, t)
                         .when(disabled, |b| b.opacity(0.45).cursor_default())
                         .on_click(cx.listener(move |this, _, _, cx| {
                             if !disabled {
@@ -684,7 +847,7 @@ impl VeloDbApp {
                     .flex()
                     .gap(px(8.0))
                     .child(
-                        dialog_button("redis-cancel-btn", "取消", false, t).on_click(
+                        dialog_button("redis-cancel-btn", tr("取消", "Cancel"), false, t).on_click(
                             cx.listener(|this, _, _, cx| {
                                 this.data.active_modal = ActiveModal::None;
                                 this.redis_key_state = None;
@@ -696,11 +859,11 @@ impl VeloDbApp {
                         dialog_button(
                             "redis-save-btn",
                             if loading {
-                                "读取中…"
+                                tr("读取中…", "Loading…")
                             } else if busy {
-                                "保存中…"
+                                tr("保存中…", "Saving…")
                             } else {
-                                "保存键值"
+                                tr("保存键值", "Save")
                             },
                             true,
                             t,
@@ -719,9 +882,9 @@ impl VeloDbApp {
             "redis-key-modal",
             640.0,
             if is_new {
-                "新增 Redis / Valkey 键".into()
+                tr("新增 Redis / Valkey 键", "New Redis / Valkey Key").into()
             } else {
-                "编辑 Redis / Valkey 键".into()
+                tr("编辑 Redis / Valkey 键", "Edit Redis / Valkey Key").into()
             },
             body,
             Some(footer),
@@ -817,10 +980,12 @@ impl VeloDbApp {
                             .collect();
                     }
                     Ok(Err(e)) => {
-                        app.redis_browser.keys_error = Some(format!("加载键列表失败：{e}"));
+                        app.redis_browser.keys_error =
+                            Some(tf!("加载键列表失败：{e}", "Failed to load keys: {e}"));
                     }
                     Err(e) => {
-                        app.redis_browser.keys_error = Some(format!("加载键列表失败：{e}"));
+                        app.redis_browser.keys_error =
+                            Some(tf!("加载键列表失败：{e}", "Failed to load keys: {e}"));
                     }
                 }
                 cx.notify();
@@ -969,10 +1134,12 @@ impl VeloDbApp {
                             );
                         }
                         Ok((Err(e), _)) => {
-                            app.redis_browser.detail_error = Some(format!("读取键值失败：{e}"));
+                            app.redis_browser.detail_error =
+                                Some(tf!("读取键值失败：{e}", "Failed to load key value: {e}"));
                         }
                         Err(e) => {
-                            app.redis_browser.detail_error = Some(format!("读取键值失败：{e}"));
+                            app.redis_browser.detail_error =
+                                Some(tf!("读取键值失败：{e}", "Failed to load key value: {e}"));
                         }
                     }
                     cx.notify();
@@ -983,7 +1150,10 @@ impl VeloDbApp {
 
     fn save_redis_browser_detail(&mut self, cx: &mut Context<Self>) {
         if self.data.active_conn.as_ref().is_some_and(|c| c.read_only) {
-            self.show_toast("当前连接为只读模式，无法保存", cx);
+            self.show_toast(
+                tr("当前连接为只读模式，无法保存", "Cannot save in read-only mode"),
+                cx,
+            );
             return;
         }
         if self.redis_browser.loading_detail || self.redis_browser.saving_detail {
@@ -1008,8 +1178,13 @@ impl VeloDbApp {
             match ttl_raw.parse::<i64>() {
                 Ok(v) => Some(v),
                 Err(_) => {
-                    self.redis_browser.detail_error =
-                        Some("TTL 必须为整数（秒），-1 表示永不过期".into());
+                    self.redis_browser.detail_error = Some(
+                        tr(
+                            "TTL 必须为整数（秒），-1 表示永不过期",
+                            "TTL must be an integer in seconds (-1 for no expiry)",
+                        )
+                        .into(),
+                    );
                     cx.notify();
                     return;
                 }
@@ -1033,11 +1208,14 @@ impl VeloDbApp {
         self.redis_browser.detail_error = None;
         cx.notify();
 
+        let log_ctx = self.execution_log_context();
         let payload = if cmds.len() == 1 {
             json!({ "command": cmds[0] }).to_string()
         } else {
             json!({ "commands": cmds }).to_string()
         };
+        let payload_log = payload.clone();
+        let started = std::time::Instant::now();
         let session = self.session_generation;
         let rt = self.rt.clone();
         let val_clone = val_text.clone();
@@ -1054,6 +1232,7 @@ impl VeloDbApp {
                 .await
                 .map_err(|e| e.to_string())
                 .and_then(|r| r);
+            let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
             let _ = this.update(cx, |app, cx| {
                 if app.session_generation != session {
                     return;
@@ -1061,6 +1240,16 @@ impl VeloDbApp {
                 app.redis_browser.saving_detail = false;
                 match res {
                     Ok(()) => {
+                        app.data.execution_logs = crate::config::append_execution_log(
+                            log_ctx.build_entry(
+                                crate::config::ExecutionLogSource::RedisEditor,
+                                payload_log,
+                                elapsed_ms,
+                                None,
+                                None,
+                                None,
+                            ),
+                        );
                         app.redis_browser.raw_value = val_clone.clone();
                         if !ttl_clone.is_empty() {
                             app.redis_browser.selected_ttl = ttl_clone;
@@ -1074,10 +1263,21 @@ impl VeloDbApp {
                         );
                         app.reload_active_table(cx);
                         app.load_redis_keys(cx);
-                        app.show_toast(format!("已保存键 {key}"), cx);
+                        app.show_toast(tf!("已保存键 {key}", "Saved key {key}"), cx);
                     }
                     Err(e) => {
-                        app.redis_browser.detail_error = Some(format!("保存失败：{e}"));
+                        app.data.execution_logs = crate::config::append_execution_log(
+                            log_ctx.build_entry(
+                                crate::config::ExecutionLogSource::RedisEditor,
+                                payload_log,
+                                elapsed_ms,
+                                None,
+                                None,
+                                Some(e.clone()),
+                            ),
+                        );
+                        app.redis_browser.detail_error =
+                            Some(tf!("保存失败：{e}", "Save failed: {e}"));
                     }
                 }
                 cx.notify();
@@ -1116,14 +1316,17 @@ impl VeloDbApp {
             .collect();
 
         let current_type_label = match rb.type_filter.as_deref() {
-            None => format!("全部类型 ({total_loaded})"),
+            None => tf!("全部类型 ({total_loaded})", "All Types ({total_loaded})"),
             Some(ty) => {
                 let cnt = type_counts.get(ty).copied().unwrap_or(0);
                 format!("{} ({cnt})", ty.to_ascii_uppercase())
             }
         };
-        let mut type_options: Vec<(Option<String>, String, usize)> =
-            vec![(None, "全部类型".to_string(), total_loaded)];
+        let mut type_options: Vec<(Option<String>, String, usize)> = vec![(
+            None,
+            tr("全部类型", "All Types").to_string(),
+            total_loaded,
+        )];
         for (ty, cnt) in &type_counts {
             type_options.push((Some(ty.clone()), ty.to_ascii_uppercase(), *cnt));
         }
@@ -1509,9 +1712,11 @@ impl VeloDbApp {
                                     .tooltip(move |window, cx| {
                                         crate::ui::sidebar::build_sidebar_tooltip(
                                             if is_tree {
-                                                "切换为扁平列表".to_string()
+                                                tr("切换为扁平列表", "Switch to Flat List")
+                                                    .to_string()
                                             } else {
-                                                "切换为命名空间树".to_string()
+                                                tr("切换为命名空间树", "Switch to Namespace Tree")
+                                                    .to_string()
                                             },
                                             tree_tip_theme,
                                             window,
@@ -1659,7 +1864,10 @@ impl VeloDbApp {
                     .gap(px(6.0))
                     .text_size(t.fs_xs())
                     .text_color(t.text_3)
-                    .child(format!("{} / {} 键", filtered_count, total_loaded))
+                    .child(tf!(
+                        "{filtered_count} / {total_loaded} 键",
+                        "{filtered_count} / {total_loaded} keys"
+                    ))
                     .child(
                         div()
                             .flex()
@@ -1687,7 +1895,7 @@ impl VeloDbApp {
                                             this.redis_browser.scan_limit = next_lim;
                                             this.load_redis_keys(cx);
                                         }))
-                                        .child(format!("加载至 {next_lim}")),
+                                        .child(tf!("加载至 {next_lim}", "Load {next_lim}")),
                                 )
                             })
                             .child(format!("{:.0} ms", rb.keys_elapsed_ms)),
@@ -1740,13 +1948,16 @@ impl VeloDbApp {
                     div()
                         .text_size(t.fs_md())
                         .text_color(t.text_2)
-                        .child(format!("共加载 {total_keys} 个键，在左侧点击任意键查看详情")),
+                        .child(tf!(
+                            "共加载 {total_keys} 个键，在左侧点击任意键查看详情",
+                            "Loaded {total_keys} keys. Select a key on the left to inspect."
+                        )),
                 )
                 .when(!is_ro, |d| {
                     d.child(
                         redis_detail_btn(
                             "rd-empty-new-key",
-                            "+ 新增 Redis 键",
+                            tr("+ 新增 Redis 键", "+ New Redis Key"),
                             t.control_h(),
                             px(6.0),
                             t.fs_sm(),
@@ -1852,7 +2063,7 @@ impl VeloDbApp {
                                     .child(
                                         redis_detail_btn(
                                             "rd-rename-confirm",
-                                            "确定",
+                                            tr("确定", "OK"),
                                             t.control_h(),
                                             px(6.0),
                                             t.fs_sm(),
@@ -1867,7 +2078,7 @@ impl VeloDbApp {
                                     .child(
                                         redis_detail_btn(
                                             "rd-rename-cancel",
-                                            "取消",
+                                            tr("取消", "Cancel"),
                                             t.control_h(),
                                             px(6.0),
                                             t.fs_sm(),
@@ -1902,7 +2113,7 @@ impl VeloDbApp {
                             .child(
                                 redis_detail_btn(
                                     "rd-copy-key-name",
-                                    "复制键名",
+                                    tr("复制键名", "Copy Key"),
                                     t.control_h(),
                                     px(6.0),
                                     t.fs_sm(),
@@ -1914,7 +2125,7 @@ impl VeloDbApp {
                                     cx.write_to_clipboard(gpui::ClipboardItem::new_string(
                                         key_copy.clone(),
                                     ));
-                                    this.show_toast("已复制键名", cx);
+                                    this.show_toast(tr("已复制键名", "Key name copied"), cx);
                                 })),
                             )
                             .child({
@@ -1922,7 +2133,7 @@ impl VeloDbApp {
                                 let loading_detail = rb.loading_detail;
                                 redis_detail_btn(
                                     "rd-copy-key-val",
-                                    "复制值",
+                                    tr("复制值", "Copy Value"),
                                     t.control_h(),
                                     px(6.0),
                                     t.fs_sm(),
@@ -1937,7 +2148,7 @@ impl VeloDbApp {
                                     cx.write_to_clipboard(gpui::ClipboardItem::new_string(
                                         raw_val_copy.clone(),
                                     ));
-                                    this.show_toast("已复制键值", cx);
+                                    this.show_toast(tr("已复制键值", "Value copied"), cx);
                                 }))
                             })
                             .when(!is_ro && !rb.renaming_key, |d| {
@@ -1945,7 +2156,7 @@ impl VeloDbApp {
                                 d.child(
                                     redis_detail_btn(
                                         "rd-rename-key-btn",
-                                        "重命名",
+                                        tr("重命名", "Rename"),
                                         t.control_h(),
                                         px(6.0),
                                         t.fs_sm(),
@@ -1965,7 +2176,7 @@ impl VeloDbApp {
                             .child(
                                 redis_detail_btn(
                                     "rd-detail-reload",
-                                    "刷新",
+                                    tr("刷新", "Refresh"),
                                     t.control_h(),
                                     px(6.0),
                                     t.fs_sm(),
@@ -1987,7 +2198,7 @@ impl VeloDbApp {
                                 d.child(
                                     redis_detail_btn(
                                         "rd-detail-delete",
-                                        "删除键",
+                                        tr("删除键", "Delete"),
                                         t.control_h(),
                                         px(6.0),
                                         t.fs_sm(),
@@ -2015,7 +2226,12 @@ impl VeloDbApp {
                             .flex()
                             .items_center()
                             .gap(px(8.0))
-                            .child(div().text_size(t.fs_xs()).text_color(t.text_3).child("TTL (秒)"))
+                            .child(
+                                div()
+                                    .text_size(t.fs_xs())
+                                    .text_color(t.text_3)
+                                    .child(tr("TTL (秒)", "TTL (s)")),
+                            )
                             .when_some(rb.ttl_input.as_ref(), |d, inp| {
                                 d.child(
                                     div()
@@ -2049,7 +2265,7 @@ impl VeloDbApp {
                                     })
                                     .child(
                                         format_short_ttl(&rb.selected_ttl)
-                                            .unwrap_or_else(|| "永久".into()),
+                                            .unwrap_or_else(|| tr("永久", "Persistent").into()),
                                     ),
                             )
                             .when(!size_meta.is_empty(), |d| {
@@ -2072,9 +2288,9 @@ impl VeloDbApp {
                                     redis_detail_btn(
                                         "rd-toggle-json-pretty",
                                         if rb.string_pretty_json {
-                                            "JSON 美化"
+                                            tr("JSON 美化", "Pretty JSON")
                                         } else {
-                                            "原始文本"
+                                            tr("原始文本", "Raw Text")
                                         },
                                         compact_h,
                                         px(5.0),
@@ -2119,9 +2335,9 @@ impl VeloDbApp {
                                     redis_detail_btn(
                                         "rd-toggle-edit-mode",
                                         if rb.edit_mode {
-                                            "切换表格视图"
+                                            tr("切换表格视图", "Table View")
                                         } else {
-                                            "编辑 JSON"
+                                            tr("编辑 JSON", "Edit JSON")
                                         },
                                         compact_h,
                                         px(5.0),
@@ -2146,9 +2362,9 @@ impl VeloDbApp {
                                     redis_detail_btn(
                                         "rd-detail-save",
                                         if rb.saving_detail {
-                                            "保存中…"
+                                            tr("保存中…", "Saving…")
                                         } else {
-                                            "保存修改"
+                                            tr("保存修改", "Save")
                                         },
                                         compact_h,
                                         px(5.0),
@@ -2175,14 +2391,26 @@ impl VeloDbApp {
                 .justify_center()
                 .text_size(t.fs_sm())
                 .text_color(t.text_3)
-                .child("正在读取键值…")
+                .child(tr("正在读取键值…", "Loading key value…"))
                 .into_any_element()
         } else if is_string || rb.edit_mode {
             let hint = match key_type.as_str() {
-                "hash" => "编辑 JSON 对象后点击「保存修改」（原子事务提交）",
-                "list" | "set" => "编辑 JSON 数组后点击「保存修改」（原子事务提交）",
-                "zset" => "编辑二维数组 [[\"member\", score], ...] 后点击「保存修改」",
-                _ => "直接编辑文本或 JSON，留空 TTL 将保留原过期时间 (KEEPTTL)",
+                "hash" => tr(
+                    "编辑 JSON 对象后点击「保存修改」（原子事务提交）",
+                    "Edit the JSON object and click Save (atomic transaction)",
+                ),
+                "list" | "set" => tr(
+                    "编辑 JSON 数组后点击「保存修改」（原子事务提交）",
+                    "Edit the JSON array and click Save (atomic transaction)",
+                ),
+                "zset" => tr(
+                    "编辑二维数组 [[\"member\", score], ...] 后点击「保存修改」",
+                    "Edit the 2D array [[\"member\", score], ...] and click Save",
+                ),
+                _ => tr(
+                    "直接编辑文本或 JSON，留空 TTL 将保留原过期时间 (KEEPTTL)",
+                    "Edit text or JSON directly. Leave TTL empty to preserve expiry (KEEPTTL)",
+                ),
             };
             div()
                 .flex_1()
@@ -2322,7 +2550,10 @@ impl VeloDbApp {
         let key_type = self.redis_browser.selected_type.clone();
         let ttl = self.redis_browser.selected_ttl.clone();
         // Use RENAMENX so we never silently overwrite an existing target key.
+        let log_ctx = self.execution_log_context();
         let payload = json!({ "command": ["RENAMENX", old_key, new_key] }).to_string();
+        let payload_log = payload.clone();
+        let started = std::time::Instant::now();
         let session = self.session_generation;
         let rt = self.rt.clone();
         let this = cx.weak_entity();
@@ -2332,18 +2563,32 @@ impl VeloDbApp {
                 let res = rt
                     .spawn(async move { adapter.execute_sql(&payload, false).await })
                     .await;
+                let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
                 let _ = this.update_in(cx, |app, window, cx| {
                     if app.session_generation != session {
                         return;
                     }
                     match res {
                         Ok(Ok(qres)) => {
+                            app.data.execution_logs = crate::config::append_execution_log(
+                                log_ctx.build_entry(
+                                    crate::config::ExecutionLogSource::RedisEditor,
+                                    payload_log,
+                                    elapsed_ms,
+                                    None,
+                                    None,
+                                    None,
+                                ),
+                            );
                             let renamed = qres
                                 .rows
                                 .cell(0, 0)
                                 .is_some_and(|v| v.trim() == "1" || v.trim().eq_ignore_ascii_case("true"));
                             if renamed {
-                                app.show_toast(format!("已重命名为 {new_key}"), cx);
+                                app.show_toast(
+                                    tf!("已重命名为 {new_key}", "Renamed to {new_key}"),
+                                    cx,
+                                );
                                 app.load_redis_keys(cx);
                                 if app.redis_browser.selected_key.as_deref() == Some(old_key.as_str())
                                 {
@@ -2351,13 +2596,42 @@ impl VeloDbApp {
                                 }
                             } else {
                                 app.show_toast(
-                                    format!("目标键名 {new_key} 已存在，未覆盖"),
+                                    tf!(
+                                        "目标键名 {new_key} 已存在，未覆盖",
+                                        "Key '{new_key}' already exists; not overwritten"
+                                    ),
                                     cx,
                                 );
                             }
                         }
-                        Ok(Err(e)) => app.show_toast(format!("重命名失败：{e}"), cx),
-                        Err(e) => app.show_toast(format!("重命名失败：{e}"), cx),
+                        Ok(Err(e)) => {
+                            let msg = e.to_string();
+                            app.data.execution_logs = crate::config::append_execution_log(
+                                log_ctx.build_entry(
+                                    crate::config::ExecutionLogSource::RedisEditor,
+                                    payload_log,
+                                    elapsed_ms,
+                                    None,
+                                    None,
+                                    Some(msg.clone()),
+                                ),
+                            );
+                            app.show_toast(tf!("重命名失败：{msg}", "Rename failed: {msg}"), cx);
+                        }
+                        Err(e) => {
+                            let msg = e.to_string();
+                            app.data.execution_logs = crate::config::append_execution_log(
+                                log_ctx.build_entry(
+                                    crate::config::ExecutionLogSource::RedisEditor,
+                                    payload_log,
+                                    elapsed_ms,
+                                    None,
+                                    None,
+                                    Some(msg.clone()),
+                                ),
+                            );
+                            app.show_toast(tf!("重命名失败：{msg}", "Rename failed: {msg}"), cx);
+                        }
                     }
                 });
             })
@@ -2374,7 +2648,7 @@ impl VeloDbApp {
         cx: &mut Context<Self>,
     ) {
         if self.data.active_conn.as_ref().is_some_and(|c| c.read_only) {
-            self.show_toast("当前连接为只读模式", cx);
+            self.show_toast(tr("当前连接为只读模式", "Connection is read-only"), cx);
             return;
         }
         if self.redis_browser.saving_detail {
@@ -2406,7 +2680,10 @@ impl VeloDbApp {
         };
         self.redis_browser.saving_detail = true;
         cx.notify();
+        let log_ctx = self.execution_log_context();
         let payload = cmd.to_string();
+        let payload_log = payload.clone();
+        let started = std::time::Instant::now();
         let ttl = self.redis_browser.selected_ttl.clone();
         let session = self.session_generation;
         let rt = self.rt.clone();
@@ -2417,6 +2694,7 @@ impl VeloDbApp {
                 let res = rt
                     .spawn(async move { adapter.execute_sql(&payload, false).await })
                     .await;
+                let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
                 let _ = this.update_in(cx, |app, window, cx| {
                     if app.session_generation != session {
                         return;
@@ -2424,15 +2702,51 @@ impl VeloDbApp {
                     app.redis_browser.saving_detail = false;
                     match res {
                         Ok(Ok(_)) => {
-                            app.show_toast("已移除该项", cx);
+                            app.data.execution_logs = crate::config::append_execution_log(
+                                log_ctx.build_entry(
+                                    crate::config::ExecutionLogSource::RedisEditor,
+                                    payload_log,
+                                    elapsed_ms,
+                                    None,
+                                    None,
+                                    None,
+                                ),
+                            );
+                            app.show_toast(tr("已移除该项", "Item removed"), cx);
                             // Refresh sidebar keys because removing the last element auto-deletes the key in Redis.
                             app.load_redis_keys(cx);
                             if app.redis_browser.selected_key.as_deref() == Some(key.as_str()) {
                                 app.select_redis_key(key, key_type, ttl, window, cx);
                             }
                         }
-                        Ok(Err(e)) => app.show_toast(format!("移除失败：{e}"), cx),
-                        Err(e) => app.show_toast(format!("移除失败：{e}"), cx),
+                        Ok(Err(e)) => {
+                            let msg = e.to_string();
+                            app.data.execution_logs = crate::config::append_execution_log(
+                                log_ctx.build_entry(
+                                    crate::config::ExecutionLogSource::RedisEditor,
+                                    payload_log,
+                                    elapsed_ms,
+                                    None,
+                                    None,
+                                    Some(msg.clone()),
+                                ),
+                            );
+                            app.show_toast(tf!("移除失败：{msg}", "Failed to remove item: {msg}"), cx);
+                        }
+                        Err(e) => {
+                            let msg = e.to_string();
+                            app.data.execution_logs = crate::config::append_execution_log(
+                                log_ctx.build_entry(
+                                    crate::config::ExecutionLogSource::RedisEditor,
+                                    payload_log,
+                                    elapsed_ms,
+                                    None,
+                                    None,
+                                    Some(msg.clone()),
+                                ),
+                            );
+                            app.show_toast(tf!("移除失败：{msg}", "Failed to remove item: {msg}"), cx);
+                        }
                     }
                     cx.notify();
                 });
@@ -2798,7 +3112,10 @@ fn render_redis_kv_table(
                                                         copy_val.clone(),
                                                     ),
                                                 );
-                                                this.show_toast("已复制该字段值", cx);
+                                                this.show_toast(
+                                                    tr("已复制该字段值", "Field value copied"),
+                                                    cx,
+                                                );
                                             }))
                                             .child(
                                                 div()
@@ -2944,7 +3261,10 @@ fn render_redis_list_table(
                                                         copy_val.clone(),
                                                     ),
                                                 );
-                                                this.show_toast("已复制元素值", cx);
+                                                this.show_toast(
+                                                    tr("已复制元素值", "Element copied"),
+                                                    cx,
+                                                );
                                             }))
                                             .child(
                                                 div()

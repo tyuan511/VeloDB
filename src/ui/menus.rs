@@ -1,5 +1,6 @@
 use super::app::VeloDbApp;
 use super::state::{ActiveModal, TabKind};
+use crate::i18n::tr;
 use gpui::{
     actions, prelude::*, App, Context, Div, KeyBinding, Menu, MenuItem, OsAction, Stateful,
     SystemMenuType,
@@ -28,6 +29,7 @@ actions!(
         SqlSnippets,
         CommandPalette,
         GlobalSearch,
+        ExecutionLog,
         Refresh,
         Monitor,
         ErDiagram,
@@ -71,6 +73,7 @@ pub fn init(
         KeyBinding::new("cmd-shift-l", FormatQuery, None),
         KeyBinding::new("cmd-k", CommandPalette, None),
         KeyBinding::new("cmd-shift-f", GlobalSearch, None),
+        KeyBinding::new("cmd-shift-h", ExecutionLog, None),
         KeyBinding::new("cmd-b", ToggleSidebar, None),
         KeyBinding::new("cmd-j", ToggleInspector, None),
         KeyBinding::new("cmd-r", Refresh, None),
@@ -81,64 +84,75 @@ pub fn init(
         KeyBinding::new("cmd-shift-w", CloseWindow, None),
     ]);
 
+    refresh_menus(cx);
+}
+
+pub fn refresh_menus(cx: &mut App) {
     cx.set_menus([
         Menu::new("VeloDB").items([
-            MenuItem::action("偏好设置…", Preferences),
-            MenuItem::action("检查更新…", CheckForUpdates),
+            MenuItem::action(tr("偏好设置…", "Preferences…"), Preferences),
+            MenuItem::action(tr("检查更新…", "Check for Updates…"), CheckForUpdates),
             MenuItem::separator(),
-            MenuItem::os_submenu("服务", SystemMenuType::Services),
+            MenuItem::os_submenu(tr("服务", "Services"), SystemMenuType::Services),
             MenuItem::separator(),
-            MenuItem::action("隐藏 VeloDB", Hide),
-            MenuItem::action("隐藏其他应用", HideOthers),
-            MenuItem::action("全部显示", ShowAll),
+            MenuItem::action(tr("隐藏 VeloDB", "Hide VeloDB"), Hide),
+            MenuItem::action(tr("隐藏其他应用", "Hide Others"), HideOthers),
+            MenuItem::action(tr("全部显示", "Show All"), ShowAll),
             MenuItem::separator(),
-            MenuItem::action("退出 VeloDB", Quit),
+            MenuItem::action(tr("退出 VeloDB", "Quit VeloDB"), Quit),
         ]),
-        Menu::new("连接").items([
-            MenuItem::action("新建数据库连接…", NewConnection),
-            MenuItem::action("管理连接…", ManageConnections),
+        Menu::new(tr("连接", "Connection")).items([
+            MenuItem::action(tr("新建数据库连接…", "New Connection…"), NewConnection),
+            MenuItem::action(tr("管理连接…", "Manage Connections…"), ManageConnections),
             MenuItem::separator(),
-            MenuItem::action("断开当前连接", Disconnect),
+            MenuItem::action(tr("断开当前连接", "Disconnect"), Disconnect),
         ]),
-        Menu::new("编辑").items([
-            MenuItem::os_action("撤销", Undo, OsAction::Undo),
-            MenuItem::os_action("重做", Redo, OsAction::Redo),
+        Menu::new(tr("编辑", "Edit")).items([
+            MenuItem::os_action(tr("撤销", "Undo"), Undo, OsAction::Undo),
+            MenuItem::os_action(tr("重做", "Redo"), Redo, OsAction::Redo),
             MenuItem::separator(),
-            MenuItem::os_action("剪切", Cut, OsAction::Cut),
-            MenuItem::os_action("复制", Copy, OsAction::Copy),
-            MenuItem::os_action("粘贴", Paste, OsAction::Paste),
-            MenuItem::os_action("全选", SelectAll, OsAction::SelectAll),
+            MenuItem::os_action(tr("剪切", "Cut"), Cut, OsAction::Cut),
+            MenuItem::os_action(tr("复制", "Copy"), Copy, OsAction::Copy),
+            MenuItem::os_action(tr("粘贴", "Paste"), Paste, OsAction::Paste),
+            MenuItem::os_action(tr("全选", "Select All"), SelectAll, OsAction::SelectAll),
         ]),
-        Menu::new("查询").items([
-            MenuItem::action("新建 SQL 查询", NewQuery),
-            MenuItem::action("打开 SQL 文件…", OpenSqlFile),
-            MenuItem::action("保存 SQL 文件", SaveSqlFile),
+        Menu::new(tr("查询", "Query")).items([
+            MenuItem::action(tr("新建 SQL 查询", "New SQL Query"), NewQuery),
+            MenuItem::action(tr("打开 SQL 文件…", "Open SQL File…"), OpenSqlFile),
+            MenuItem::action(tr("保存 SQL 文件", "Save SQL File"), SaveSqlFile),
             MenuItem::separator(),
-            MenuItem::action("运行 SQL", RunQuery),
-            MenuItem::action("停止运行", CancelQuery),
-            MenuItem::action("查看执行计划（EXPLAIN）", ExplainQuery),
-            MenuItem::action("格式化 SQL", FormatQuery),
-            MenuItem::action("SQL 片段…", SqlSnippets),
+            MenuItem::action(tr("运行 SQL", "Run SQL"), RunQuery),
+            MenuItem::action(tr("停止运行", "Cancel Query"), CancelQuery),
+            MenuItem::action(
+                tr("查看执行计划（EXPLAIN）", "Explain Query (EXPLAIN)"),
+                ExplainQuery,
+            ),
+            MenuItem::action(tr("格式化 SQL", "Format SQL"), FormatQuery),
+            MenuItem::action(tr("SQL 片段…", "SQL Snippets…"), SqlSnippets),
         ]),
-        Menu::new("显示").items([
-            MenuItem::action("命令面板…", CommandPalette),
-            MenuItem::action("全局跨表搜索…", GlobalSearch),
-            MenuItem::action("刷新当前视图", Refresh),
-            MenuItem::action("数据库监控", Monitor),
-            MenuItem::action("表关系 ER 图", ErDiagram),
+        Menu::new(tr("显示", "View")).items([
+            MenuItem::action(tr("命令面板…", "Command Palette…"), CommandPalette),
+            MenuItem::action(tr("全局跨表搜索…", "Global Cross-Table Search…"), GlobalSearch),
+            MenuItem::action(tr("全局执行日志…", "Global Execution Log…"), ExecutionLog),
+            MenuItem::action(tr("刷新当前视图", "Refresh Current View"), Refresh),
+            MenuItem::action(tr("数据库监控", "Database Monitor"), Monitor),
+            MenuItem::action(tr("表关系 ER 图", "ER Diagram"), ErDiagram),
             MenuItem::separator(),
-            MenuItem::action("显示或隐藏侧栏", ToggleSidebar),
-            MenuItem::action("显示或隐藏检视器", ToggleInspector),
+            MenuItem::action(tr("显示或隐藏侧栏", "Toggle Sidebar"), ToggleSidebar),
+            MenuItem::action(tr("显示或隐藏检视器", "Toggle Inspector"), ToggleInspector),
         ]),
-        Menu::new("窗口").items([
-            MenuItem::action("新建窗口", NewWindow),
-            MenuItem::action("显示主窗口", ShowMainWindow),
-            MenuItem::action("最小化", Minimize),
-            MenuItem::action("切换全屏", FullScreen),
+        Menu::new(tr("窗口", "Window")).items([
+            MenuItem::action(tr("新建窗口", "New Window"), NewWindow),
+            MenuItem::action(tr("显示主窗口", "Show Main Window"), ShowMainWindow),
+            MenuItem::action(tr("最小化", "Minimize"), Minimize),
+            MenuItem::action(tr("切换全屏", "Toggle Full Screen"), FullScreen),
             MenuItem::separator(),
-            MenuItem::action("关闭标签页", CloseTab),
-            MenuItem::action("重新打开关闭的标签页", ReopenClosedTab),
-            MenuItem::action("关闭窗口", CloseWindow),
+            MenuItem::action(tr("关闭标签页", "Close Tab"), CloseTab),
+            MenuItem::action(
+                tr("重新打开关闭的标签页", "Reopen Closed Tab"),
+                ReopenClosedTab,
+            ),
+            MenuItem::action(tr("关闭窗口", "Close Window"), CloseWindow),
         ]),
     ]);
 }
@@ -176,6 +190,9 @@ impl VeloDbApp {
                 this.focus_handle.focus(window, cx);
                 this.data.active_modal = ActiveModal::ConnectionManager;
                 cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &ExecutionLog, window, cx| {
+                this.open_execution_log_modal(window, cx);
             }));
         if !self.data.is_connected {
             return root;

@@ -1,4 +1,5 @@
 use super::{read_text, Entry, Source};
+use crate::i18n::tr;
 use anyhow::{Context, Result};
 use roxmltree::Document;
 use std::{
@@ -9,7 +10,7 @@ use std::{
 
 impl Source {
     pub(crate) fn read_local(self) -> Result<Vec<Entry>> {
-        let home = dirs::home_dir().context("无法定位用户目录")?;
+        let home = dirs::home_dir().context(tr("无法定位用户目录", "Failed to locate home directory"))?;
         let workspace = std::env::var_os("DBEAVER_WORKSPACE").map(PathBuf::from);
         let data = std::env::var_os("DBEAVER_DATA").map(PathBuf::from);
         let workspace = workspace.or_else(|| data.map(|p| p.join("workspace6")));
@@ -208,7 +209,10 @@ impl Scan {
 }
 
 fn recent_projects(text: &str, home: &Path) -> Result<Vec<PathBuf>> {
-    let doc = Document::parse(text).context("无法读取 JetBrains 最近项目列表")?;
+    let doc = Document::parse(text).context(tr(
+        "无法读取 JetBrains 最近项目列表",
+        "Failed to parse JetBrains recent projects list",
+    ))?;
     let mut paths = Vec::new();
     for node in doc.descendants().filter(|n| n.is_element()) {
         let candidate = match (node.tag_name().name(), node.attribute("name")) {

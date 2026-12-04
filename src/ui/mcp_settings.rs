@@ -1,11 +1,18 @@
 use super::app::VeloDbApp;
 use super::icons::hgi;
+use super::settings_modal::{
+    settings_card, settings_pill_badge, settings_row, settings_section, settings_segmented,
+    SettingsPalette,
+};
 use super::state::{ActiveModal, SettingsCategory};
-use super::theme::VeloTheme;
+use super::theme::{with_alpha, VeloTheme};
 use crate::config::save_settings;
+use crate::i18n::tr;
+use crate::tf;
 use gpui::{
     div, prelude::*, px, AnyElement, ClipboardItem, Context, Div, FontWeight, SharedString,
 };
+use gpui_component::ActiveTheme as _;
 use serde_json::json;
 use std::env;
 
@@ -38,19 +45,42 @@ impl Client {
 
     fn destination(self) -> &'static str {
         match self {
-            Self::ClaudeCode => "在项目根目录运行以下命令，然后在 Claude Code 的 /mcp 中查看连接。",
-            Self::ClaudeDesktop => {
-                "将配置合并到 ~/Library/Application Support/Claude/claude_desktop_config.json，然后重启 Claude Desktop。"
-            }
-            Self::Cursor => {
-                "将配置合并到项目的 .cursor/mcp.json，或合并到用户的 ~/.cursor/mcp.json。"
-            }
-            Self::Windsurf => "将配置合并到 ~/.codeium/windsurf/mcp_config.json，然后刷新 MCP 服务。",
-            Self::Zed => "将配置合并到 ~/.config/zed/settings.json 的 context_servers 字段中。",
-            Self::Cline => "在 Cline / Roo Code 的 MCP Servers 设置（cline_mcp_settings.json）中粘贴以下配置。",
-            Self::Codex => "将配置加入 ~/.codex/config.toml，然后重新加载 MCP 工具。",
-            Self::GeminiCli => "将配置合并到 ~/.gemini/settings.json（或项目 .gemini/settings.json）。",
-            Self::OpenCode => "将配置合并到项目根目录的 opencode.jsonc。",
+            Self::ClaudeCode => tr(
+                "在项目根目录运行以下命令，然后在 Claude Code 的 /mcp 中查看连接。",
+                "Run this command in your project root, then check the connection in Claude Code via /mcp.",
+            ),
+            Self::ClaudeDesktop => tr(
+                "将配置合并到 ~/Library/Application Support/Claude/claude_desktop_config.json，然后重启 Claude Desktop。",
+                "Merge this into ~/Library/Application Support/Claude/claude_desktop_config.json, then restart Claude Desktop.",
+            ),
+            Self::Cursor => tr(
+                "将配置合并到项目的 .cursor/mcp.json，或合并到用户的 ~/.cursor/mcp.json。",
+                "Merge this into your project's .cursor/mcp.json or user ~/.cursor/mcp.json.",
+            ),
+            Self::Windsurf => tr(
+                "将配置合并到 ~/.codeium/windsurf/mcp_config.json，然后刷新 MCP 服务。",
+                "Merge this into ~/.codeium/windsurf/mcp_config.json, then refresh MCP servers.",
+            ),
+            Self::Zed => tr(
+                "将配置合并到 ~/.config/zed/settings.json 的 context_servers 字段中。",
+                "Merge this into the context_servers field of ~/.config/zed/settings.json.",
+            ),
+            Self::Cline => tr(
+                "在 Cline / Roo Code 的 MCP Servers 设置（cline_mcp_settings.json）中粘贴以下配置。",
+                "Paste this into Cline / Roo Code MCP Servers settings (cline_mcp_settings.json).",
+            ),
+            Self::Codex => tr(
+                "将配置加入 ~/.codex/config.toml，然后重新加载 MCP 工具。",
+                "Add this to ~/.codex/config.toml, then reload MCP tools.",
+            ),
+            Self::GeminiCli => tr(
+                "将配置合并到 ~/.gemini/settings.json（或项目 .gemini/settings.json）。",
+                "Merge this into ~/.gemini/settings.json (or project .gemini/settings.json).",
+            ),
+            Self::OpenCode => tr(
+                "将配置合并到项目根目录的 opencode.jsonc。",
+                "Merge this into opencode.jsonc in your project root.",
+            ),
         }
     }
 
@@ -129,22 +159,16 @@ fn label(text: impl Into<SharedString>, t: &VeloTheme) -> Div {
 fn note(text: impl Into<SharedString>, t: &VeloTheme) -> Div {
     div()
         .text_size(t.fs_sm())
-        .text_color(t.text_2)
+        .text_color(t.text_3)
         .child(text.into())
 }
 
-fn card(t: &VeloTheme) -> Div {
-    div()
-        .w_full()
-        .min_w_0()
+fn card(p: &SettingsPalette, t: &VeloTheme) -> Div {
+    settings_card(p, t)
         .flex()
         .flex_col()
-        .gap(px(8.0))
-        .p(px(12.0))
-        .rounded(px(8.0))
-        .border_1()
-        .border_color(t.border)
-        .bg(t.surface_1)
+        .gap(px(10.0))
+        .p(px(16.0))
 }
 
 impl VeloDbApp {
@@ -158,7 +182,7 @@ impl VeloDbApp {
         if self.data.settings.mcp_enabled {
             "MCP · stdio"
         } else {
-            "MCP · 已关闭"
+            tr("MCP · 已关闭", "MCP · Off")
         }
     }
 
@@ -170,56 +194,108 @@ impl VeloDbApp {
     }
 
     pub(super) fn render_mcp_settings(&self, t: &VeloTheme, cx: &mut Context<Self>) -> AnyElement {
-        let tabs = [(false, "客户端接入"), (true, "访问与工具")];
-        let switcher = div()
-            .flex()
-            .items_center()
-            .gap(px(4.0))
-            .children(tabs.into_iter().enumerate().map(|(i, (tools, title))| {
-                let active = tools == self.mcp_page.show_tools;
-                div()
-                    .id(("mcp-tab", i))
-                    .px(px(12.0))
-                    .py(px(5.0))
-                    .rounded(px(6.0))
-                    .bg(if active {
-                        t.accent_soft
-                    } else {
-                        gpui::transparent_black()
-                    })
-                    .text_color(if active { t.accent } else { t.text_2 })
-                    .text_size(t.fs_md())
-                    .font_weight(FontWeight::MEDIUM)
-                    .cursor_pointer()
-                    .hover(|d| d.bg(t.surface_2))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.mcp_page.show_tools = tools;
+        let p = SettingsPalette::from_theme(t);
+        let enabled = self.data.settings.mcp_enabled;
+        let read_only = self.data.settings.mcp_read_only;
+
+        let switcher = settings_segmented(
+            vec![
+                (
+                    tr("客户端接入", "Client Setup").into(),
+                    !self.mcp_page.show_tools,
+                    Box::new(cx.listener(|this, _, _, cx| {
+                        this.mcp_page.show_tools = false;
                         this.data.open_dropdown = None;
                         cx.notify();
-                    }))
-                    .child(title)
-            }));
+                    })),
+                ),
+                (
+                    tr("访问与工具", "Access & Tools").into(),
+                    self.mcp_page.show_tools,
+                    Box::new(cx.listener(|this, _, _, cx| {
+                        this.mcp_page.show_tools = true;
+                        this.data.open_dropdown = None;
+                        cx.notify();
+                    })),
+                ),
+            ],
+            "mcp-tab-seg",
+            false,
+            None,
+            &p,
+            t,
+        );
+
+        let status_strip = div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(12.0))
+            .child(switcher)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(settings_pill_badge(
+                        if enabled {
+                            tr("stdio 已启用", "stdio Enabled")
+                        } else {
+                            tr("已暂停接入", "Paused")
+                        },
+                        if enabled { t.green_soft } else { t.surface_2 },
+                        if enabled { t.green } else { t.text_3 },
+                        t,
+                    ))
+                    .when(enabled, |d| {
+                        d.child(settings_pill_badge(
+                            if read_only {
+                                tr("只读模式", "Read-Only")
+                            } else {
+                                tr("可写模式", "Read / Write")
+                            },
+                            if read_only { t.accent_soft } else { t.amber_soft },
+                            if read_only { t.accent } else { t.amber },
+                            t,
+                        ))
+                    }),
+            );
+
         div()
             .flex()
             .flex_col()
-            .gap(px(12.0))
-            .child(switcher)
+            .gap(px(18.0))
+            .child(status_strip)
             .child(if self.mcp_page.show_tools {
-                self.mcp_tools(t, cx)
+                self.mcp_tools(&p, t, cx)
             } else {
-                self.mcp_connect(t, cx)
+                self.mcp_connect(&p, t, cx)
             })
             .into_any_element()
     }
 
-    fn mcp_connect(&self, t: &VeloTheme, cx: &mut Context<Self>) -> AnyElement {
-        let body = div().flex().flex_col().gap(px(12.0));
+    fn mcp_connect(
+        &self,
+        p: &SettingsPalette,
+        t: &VeloTheme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let body = div().flex().flex_col().gap(px(18.0));
         if !self.data.settings.mcp_enabled {
             return body
                 .child(
-                    card(t)
-                        .child(label("已暂停接入新客户端", t))
-                        .child(note("在「访问与工具」中开启接入，再生成客户端配置。", t)),
+                    card(p, t)
+                        .child(label(
+                            tr("已暂停接入新客户端", "New Client Connections Paused"),
+                            t,
+                        ))
+                        .child(note(
+                            tr(
+                                "在「访问与工具」中开启接入，再生成客户端配置。",
+                                "Enable client access in \"Access & Tools\" to generate client configuration.",
+                            ),
+                            t,
+                        )),
                 )
                 .into_any_element();
         }
@@ -229,15 +305,33 @@ impl VeloDbApp {
         else {
             return body
                 .child(
-                    card(t)
-                        .child(label("无法读取 VeloDB 可执行文件的路径", t))
-                        .child(note("请从应用程序目录重新打开 VeloDB，再生成客户端配置。", t)),
+                    card(p, t)
+                        .child(label(
+                            tr(
+                                "无法读取 VeloDB 可执行文件的路径",
+                                "Unable to Read VeloDB Executable Path",
+                            ),
+                            t,
+                        ))
+                        .child(note(
+                            tr(
+                                "请从应用程序目录重新打开 VeloDB，再生成客户端配置。",
+                                "Reopen VeloDB from the Applications folder and try again.",
+                            ),
+                            t,
+                        )),
                 )
                 .into_any_element();
         };
         let read_only = self.data.settings.mcp_read_only;
         let client = self.mcp_page.client;
-        let choices = div().flex().flex_wrap().gap(px(5.0)).children(
+        let client_name = Client::CHOICES
+            .iter()
+            .find(|(k, _)| *k == client)
+            .map(|(_, n)| *n)
+            .unwrap_or("MCP");
+
+        let choices = div().flex().flex_wrap().gap(px(6.0)).children(
             Client::CHOICES
                 .into_iter()
                 .enumerate()
@@ -245,15 +339,23 @@ impl VeloDbApp {
                     let selected = kind == client;
                     div()
                         .id(("mcp-client", i))
-                        .px(px(10.0))
-                        .py(px(4.0))
-                        .rounded(px(5.0))
+                        .h(px(28.0))
+                        .px(px(11.0))
+                        .rounded(px(7.0))
                         .border_1()
-                        .border_color(if selected { t.accent } else { t.border })
-                        .bg(if selected { t.accent_soft } else { t.panel_bg })
-                        .text_size(t.fs_md())
+                        .border_color(if selected { t.accent } else { p.card_border })
+                        .bg(if selected { t.accent_soft } else { p.track_bg })
+                        .text_size(t.fs_sm())
+                        .font_weight(if selected {
+                            FontWeight::SEMIBOLD
+                        } else {
+                            FontWeight::MEDIUM
+                        })
                         .text_color(if selected { t.accent } else { t.text_2 })
+                        .flex()
+                        .items_center()
                         .cursor_pointer()
+                        .when(!selected, |d| d.hover(|s| s.border_color(t.border_strong).text_color(t.text_1)))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.mcp_page.client = kind;
                             cx.notify();
@@ -261,181 +363,18 @@ impl VeloDbApp {
                         .child(name)
                 }),
         );
-        let intro = card(t)
-            .child(label("通过 stdio 接入", t))
-            .child(note(
-                "客户端会把 VeloDB 作为 MCP 服务启动。VeloDB 不需要保持运行，退出应用后客户端仍然可以连接。",
-                t,
-            ));
-        let setup = card(t)
-            .child(label("客户端配置", t))
-            .child(choices)
-            .child(note(client.destination(), t))
-            .child(note(
-                "客户端接入后可以列出已保存的连接，再选择要访问的数据库。",
-                t,
-            ));
-        let config = client.config(&command, read_only);
-        let prompt = format!("请使用以下配置接入 VeloDB 的 stdio MCP 服务。\n\n{config}\n\n接入后调用 list_connections 列出已保存的连接。根据我指定的连接调用 list_databases，然后用 connect_database 连接目标数据库。");
-        let actions = div()
-            .flex()
-            .flex_wrap()
-            .gap(px(8.0))
-            .child(self.mcp_copy("mcp-copy-config", "复制配置", config.clone(), t, cx))
-            .child(self.mcp_copy("mcp-copy-prompt", "复制接入提示词", prompt, t, cx));
-        body.child(intro)
-            .child(
-                setup
-                    .child(
-                        div()
-                            .p(px(10.0))
-                            .rounded(px(6.0))
-                            .bg(t.panel_bg)
-                            .font_family(self.data.settings.font_family.clone())
-                            .text_size(t.fs_sm())
-                            .text_color(t.text_1)
-                            .child(config),
-                    )
-                    .child(actions),
-            )
-            .into_any_element()
-    }
 
-    fn mcp_copy(
-        &self,
-        id: &'static str,
-        title: &'static str,
-        content: String,
-        t: &VeloTheme,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        div()
-            .id(id)
-            .h(px(28.0))
-            .px(px(10.0))
-            .flex()
-            .items_center()
-            .gap(px(5.0))
-            .rounded(px(5.0))
+        let intro = div()
+            .px(px(16.0))
+            .py(px(12.0))
+            .rounded(px(11.0))
             .bg(t.accent_soft)
-            .text_color(t.accent)
-            .text_size(t.fs_md())
-            .cursor_pointer()
-            .hover(|d| d.bg(t.surface_2))
-            .child(hgi("copy", 13.0, t.accent))
-            .child(title)
-            .on_click(cx.listener(move |this, _, _, cx| {
-                cx.write_to_clipboard(ClipboardItem::new_string(content.clone()));
-                this.show_toast(format!("已{title}"), cx);
-            }))
-            .into_any_element()
-    }
-
-    fn mcp_tools(&self, t: &VeloTheme, cx: &mut Context<Self>) -> AnyElement {
-        let controls = card(t)
-            .child(self.mcp_control(
-                "允许新客户端接入",
-                "关闭后，客户端启动 MCP 服务时会被拒绝。已经启动的 MCP 进程不受影响，可在客户端中结束。",
-                self.toggle_pill(
-                    "mcp-enable",
-                    self.data.settings.mcp_enabled,
-                    t,
-                    cx.listener(|this, _, _, cx| {
-                        this.data.settings.mcp_enabled = !this.data.settings.mcp_enabled;
-                        this.save_mcp_settings(cx);
-                    }),
-                ),
-                t,
-            ))
-            .child(self.mcp_control(
-                "只读访问",
-                "写入生成的配置。更改后需重新复制配置，并在客户端中重启 MCP 服务。",
-                self.toggle_pill(
-                    "mcp-readonly",
-                    self.data.settings.mcp_read_only,
-                    t,
-                    cx.listener(|this, _, _, cx| {
-                        this.data.settings.mcp_read_only = !this.data.settings.mcp_read_only;
-                        this.save_mcp_settings(cx);
-                    }),
-                ),
-                t,
-            ));
-        let tools = [
-            (
-                "list_connections",
-                "列出 VeloDB 中已保存的数据库连接。",
-            ),
-            ("list_databases", "查看指定连接上的数据库。"),
-            (
-                "connect_database",
-                "选择连接和数据库，供本次 MCP 会话后续查询使用。",
-            ),
-            (
-                "list_schemas",
-                "列出 schema，或指定 schema 查看其中的表和视图。",
-            ),
-            (
-                "search_objects",
-                "跨 schema 按关键词模糊检索表、视图、函数等数据库对象。",
-            ),
-            ("describe_table", "读取一张表的字段、索引、约束和建表 DDL。"),
-            (
-                "sample_table_rows",
-                "脱敏采样表数据：自动截断超长单元格并对密码、令牌、手机号、邮箱等敏感列做掩码。",
-            ),
-            (
-                "get_server_health",
-                "获取活跃慢查询、连接健康度、缓存命中率与最大表体积排行，辅助线上排障。",
-            ),
-            (
-                "run_read_query",
-                "执行 SQL 并返回行与列。只读配置会启用查询语句检查。",
-            ),
-            (
-                "explain_query",
-                "查看数据库的执行计划。PostgreSQL 会实际执行分析查询。",
-            ),
-        ];
-        let catalog = card(t)
-            .child(label("可用工具", t))
-            .children(tools.map(|(name, desc)| {
-                div()
-                    .border_t_1()
-                    .border_color(t.border)
-                    .pt(px(7.0))
-                    .flex()
-                    .flex_col()
-                    .gap(px(2.0))
-                    .child(
-                        div()
-                            .font_family(self.data.settings.font_family.clone())
-                            .text_size(t.fs_sm())
-                            .text_color(t.text_1)
-                            .child(name),
-                    )
-                    .child(note(desc, t))
-            }));
-        div()
+            .border_1()
+            .border_color(with_alpha(t.accent, 0.22))
             .flex()
-            .flex_col()
-            .gap(px(12.0))
-            .child(controls)
-            .child(catalog)
-            .into_any_element()
-    }
-
-    fn mcp_control(
-        &self,
-        title: &'static str,
-        detail: &'static str,
-        toggle: AnyElement,
-        t: &VeloTheme,
-    ) -> Div {
-        div()
-            .flex()
-            .items_center()
-            .gap(px(12.0))
+            .items_start()
+            .gap(px(10.0))
+            .child(div().pt(px(2.0)).child(hgi("plug", 15.0, t.accent)))
             .child(
                 div()
                     .flex_1()
@@ -443,10 +382,314 @@ impl VeloDbApp {
                     .flex()
                     .flex_col()
                     .gap(px(2.0))
-                    .child(label(title, t))
-                    .child(note(detail, t)),
+                    .child(
+                        div()
+                            .text_size(t.fs_md())
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(t.text_1)
+                            .child(tr("通过 stdio 按需启动接入", "On-Demand stdio Integration")),
+                    )
+                    .child(
+                        div()
+                            .text_size(t.fs_sm())
+                            .text_color(t.text_2)
+                            .child(tr(
+                                "AI 客户端会自动将 VeloDB 作为 MCP 服务启动，无需保持 VeloDB 窗口打开即可查询已保存的连接。",
+                                "AI clients launch VeloDB on demand as an MCP server — VeloDB does not need to stay open.",
+                            )),
+                    ),
+            );
+
+        let config = client.config(&command, read_only);
+        let prompt = tf!(
+            "请使用以下配置接入 VeloDB 的 stdio MCP 服务。\n\n{config}\n\n接入后调用 list_connections 列出已保存的连接。根据我指定的连接调用 list_databases，然后用 connect_database 连接目标数据库。",
+            "Use the following configuration to connect to VeloDB's stdio MCP server.\n\n{config}\n\nAfter connecting, call list_connections to list saved connections, call list_databases for the connection I specify, then use connect_database to connect to the target database."
+        );
+
+        let code_box = div()
+            .w_full()
+            .rounded(px(9.0))
+            .border_1()
+            .border_color(p.card_border)
+            .overflow_hidden()
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .px(px(12.0))
+                    .py(px(8.0))
+                    .bg(p.code_header_bg)
+                    .border_b_1()
+                    .border_color(p.card_divider)
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_size(t.fs_xs())
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(t.text_3)
+                            .child(client_name),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(self.mcp_copy(
+                                "mcp-copy-config",
+                                tr("复制配置", "Copy Config"),
+                                tr("已复制配置", "Config copied"),
+                                config.clone(),
+                                true,
+                                p,
+                                t,
+                                cx,
+                            ))
+                            .child(self.mcp_copy(
+                                "mcp-copy-prompt",
+                                tr("复制接入提示词", "Copy Prompt"),
+                                tr("已复制接入提示词", "Setup prompt copied"),
+                                prompt,
+                                false,
+                                p,
+                                t,
+                                cx,
+                            )),
+                    ),
             )
-            .child(toggle)
+            .child(
+                div()
+                    .p(px(12.0))
+                    .bg(p.code_bg)
+                    .font_family(cx.theme().mono_font_family.clone())
+                    .text_size(t.fs_sm())
+                    .text_color(t.text_1)
+                    .child(config),
+            );
+
+        let setup = settings_section(
+            tr("选择客户端并生成配置", "CLIENT CONFIGURATION"),
+            card(p, t)
+                .child(choices)
+                .child(note(client.destination(), t))
+                .child(code_box),
+            t,
+        );
+
+        body.child(intro).child(setup).into_any_element()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn mcp_copy(
+        &self,
+        id: &'static str,
+        title: &'static str,
+        toast: &'static str,
+        content: String,
+        primary: bool,
+        p: &SettingsPalette,
+        t: &VeloTheme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        div()
+            .id(id)
+            .h(px(25.0))
+            .px(px(10.0))
+            .flex()
+            .items_center()
+            .gap(px(5.0))
+            .rounded(px(6.0))
+            .bg(if primary { t.accent_soft } else { p.card_bg })
+            .border_1()
+            .border_color(if primary {
+                with_alpha(t.accent, 0.26)
+            } else {
+                p.card_border
+            })
+            .text_color(if primary { t.accent } else { t.text_2 })
+            .text_size(t.fs_xs())
+            .font_weight(FontWeight::MEDIUM)
+            .cursor_pointer()
+            .hover(|d| {
+                if primary {
+                    d.bg(with_alpha(t.accent, 0.22))
+                } else {
+                    d.border_color(t.border_strong).text_color(t.text_1)
+                }
+            })
+            .child(hgi("copy", 12.0, if primary { t.accent } else { t.text_3 }))
+            .child(title)
+            .on_click(cx.listener(move |this, _, _, cx| {
+                cx.write_to_clipboard(ClipboardItem::new_string(content.clone()));
+                this.show_toast(toast, cx);
+            }))
+            .into_any_element()
+    }
+
+    fn mcp_tools(
+        &self,
+        p: &SettingsPalette,
+        t: &VeloTheme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let controls = settings_section(
+            tr("访问控制", "ACCESS CONTROL"),
+            settings_card(p, t)
+                .child(settings_row(
+                    tr("允许新客户端接入", "Allow New Clients"),
+                    tr(
+                        "关闭后，客户端启动 MCP 服务时会被拒绝；已运行的进程不受影响",
+                        "When disabled, new MCP launches are rejected; running processes remain active",
+                    ),
+                    self.toggle_pill(
+                        "mcp-enable",
+                        self.data.settings.mcp_enabled,
+                        t,
+                        cx.listener(|this, _, _, cx| {
+                            this.data.settings.mcp_enabled = !this.data.settings.mcp_enabled;
+                            this.save_mcp_settings(cx);
+                        }),
+                    ),
+                    false,
+                    p,
+                    t,
+                ))
+                .child(settings_row(
+                    tr("只读访问", "Read-Only Access"),
+                    tr(
+                        "写入生成的配置。更改后需重新复制配置并在客户端重启 MCP 服务",
+                        "Included in generated config. Re-copy config and restart client MCP server after changing",
+                    ),
+                    self.toggle_pill(
+                        "mcp-readonly",
+                        self.data.settings.mcp_read_only,
+                        t,
+                        cx.listener(|this, _, _, cx| {
+                            this.data.settings.mcp_read_only = !this.data.settings.mcp_read_only;
+                            this.save_mcp_settings(cx);
+                        }),
+                    ),
+                    true,
+                    p,
+                    t,
+                )),
+            t,
+        );
+        let tools = [
+            (
+                "list_connections",
+                tr(
+                    "列出 VeloDB 中已保存的数据库连接。",
+                    "List saved database connections in VeloDB.",
+                ),
+            ),
+            (
+                "list_databases",
+                tr(
+                    "查看指定连接上的数据库。",
+                    "List databases available on a connection.",
+                ),
+            ),
+            (
+                "connect_database",
+                tr(
+                    "选择连接和数据库，供本次 MCP 会话后续查询使用。",
+                    "Select a connection and database for subsequent queries in this MCP session.",
+                ),
+            ),
+            (
+                "list_schemas",
+                tr(
+                    "列出 schema，或指定 schema 查看其中的表和视图。",
+                    "List schemas, or list tables and views within a schema.",
+                ),
+            ),
+            (
+                "search_objects",
+                tr(
+                    "跨 schema 按关键词模糊检索表、视图、函数等数据库对象。",
+                    "Fuzzy-search tables, views, functions, and other objects across schemas.",
+                ),
+            ),
+            (
+                "describe_table",
+                tr(
+                    "读取一张表的字段、索引、约束和建表 DDL。",
+                    "Inspect columns, indexes, constraints, and CREATE TABLE DDL.",
+                ),
+            ),
+            (
+                "sample_table_rows",
+                tr(
+                    "脱敏采样表数据：自动截断超长单元格并对密码、令牌、手机号、邮箱等敏感列做掩码。",
+                    "Sample table rows safely: truncates long cells and masks sensitive columns (passwords, tokens, phones, emails).",
+                ),
+            ),
+            (
+                "get_server_health",
+                tr(
+                    "获取活跃慢查询、连接健康度、缓存命中率与最大表体积排行，辅助线上排障。",
+                    "Fetch active slow queries, connection health, cache hit ratio, and largest tables for diagnostics.",
+                ),
+            ),
+            (
+                "run_read_query",
+                tr(
+                    "执行 SQL 并返回行与列。只读配置会启用查询语句检查。",
+                    "Execute SQL and return rows and columns. Read-only mode enforces query validation.",
+                ),
+            ),
+            (
+                "explain_query",
+                tr(
+                    "查看数据库的执行计划。PostgreSQL 会实际执行分析查询。",
+                    "Inspect the database execution plan. PostgreSQL runs EXPLAIN ANALYZE.",
+                ),
+            ),
+        ];
+        let total = tools.len();
+        let catalog = settings_section(
+            tr("可用 MCP 工具（10 项）", "AVAILABLE MCP TOOLS (10)"),
+            settings_card(p, t).children(tools.into_iter().enumerate().map(|(i, (name, desc))| {
+                let is_last = i + 1 == total;
+                div()
+                    .px(px(16.0))
+                    .py(px(11.0))
+                    .when(!is_last, |d| d.border_b_1().border_color(p.card_divider))
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.0))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .child(
+                                div()
+                                    .px(px(7.0))
+                                    .py(px(2.0))
+                                    .rounded(px(5.0))
+                                    .bg(p.track_bg)
+                                    .border_1()
+                                    .border_color(p.card_border)
+                                    .font_family(cx.theme().mono_font_family.clone())
+                                    .text_size(t.fs_xs())
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(t.accent)
+                                    .child(name),
+                            ),
+                    )
+                    .child(note(desc, t))
+            })),
+            t,
+        );
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(20.0))
+            .child(controls)
+            .child(catalog)
+            .into_any_element()
     }
 }
 

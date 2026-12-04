@@ -1,5 +1,7 @@
 use super::doc_common::{ensure_read_only_sql, require_driver_uri};
 use super::*;
+use crate::i18n::tr;
+use crate::tf;
 use std::collections::BTreeMap;
 use std::time::Instant;
 use tiberius::{AuthMethod, Client, ColumnData, Config, EncryptionLevel, Row};
@@ -20,11 +22,21 @@ pub struct SqlServerAdapter {
 impl SqlServerAdapter {
     pub fn new(config: ConnectionConfig) -> AdapterResult<Self> {
         let raw_uri = require_driver_uri(&config)?;
-        let parsed = url::Url::parse(raw_uri)
-            .map_err(|e| AdapterError::InvalidConfig(format!("无效 SQL Server URI: {e}")))?;
-        let host = parsed
-            .host_str()
-            .ok_or_else(|| AdapterError::InvalidConfig("SQL Server URI 缺少主机地址".into()))?;
+        let parsed = url::Url::parse(raw_uri).map_err(|e| {
+            AdapterError::InvalidConfig(tf!(
+                "无效 SQL Server URI: {e}",
+                "Invalid SQL Server URI: {e}"
+            ))
+        })?;
+        let host = parsed.host_str().ok_or_else(|| {
+            AdapterError::InvalidConfig(
+                tr(
+                    "SQL Server URI 缺少主机地址",
+                    "SQL Server URI is missing a host",
+                )
+                .into(),
+            )
+        })?;
         let port = parsed.port().unwrap_or(1433);
 
         let mut tds = Config::new();
@@ -72,11 +84,21 @@ impl SqlServerAdapter {
     async fn connect_fresh(&self) -> AdapterResult<TdsClient> {
         let tcp = TcpStream::connect(self.tds_config.get_addr())
             .await
-            .map_err(|e| AdapterError::Connection(format!("连接 SQL Server 失败: {e}")))?;
+            .map_err(|e| {
+                AdapterError::Connection(tf!(
+                    "连接 SQL Server 失败: {e}",
+                    "Failed to connect to SQL Server: {e}"
+                ))
+            })?;
         let _ = tcp.set_nodelay(true);
         Client::connect(self.tds_config.clone(), tcp.compat_write())
             .await
-            .map_err(|e| AdapterError::Connection(format!("SQL Server 握手/认证失败: {e}")))
+            .map_err(|e| {
+                AdapterError::Connection(tf!(
+                    "SQL Server 握手/认证失败: {e}",
+                    "SQL Server handshake/authentication failed: {e}"
+                ))
+            })
     }
 
     async fn connect(&self) -> AdapterResult<TdsClient> {
@@ -382,13 +404,17 @@ impl DatabaseAdapter for SqlServerAdapter {
             sql.push_str(" WHERE ");
             sql.push_str(w);
         }
-        let order_by = match &query.sort_col {
-            Some(col) => format!(
-                "{} {}",
-                quote_mssql_ident(col),
-                if query.sort_asc { "ASC" } else { "DESC" }
-            ),
-            None => "(SELECT NULL)".to_string(),
+        let order_terms = build_stable_order_terms(
+            DbDriver::Sqlserver,
+            query.sort_col.as_deref(),
+            query.sort_asc,
+            columns,
+            &[],
+        );
+        let order_by = if order_terms.is_empty() {
+            "(SELECT NULL)".to_string()
+        } else {
+            order_terms.join(", ")
         };
         let fetch = query.limit.saturating_add(1);
         sql.push_str(&format!(
@@ -497,7 +523,10 @@ impl DatabaseAdapter for SqlServerAdapter {
                 rows,
                 affected_rows: count,
                 elapsed_ms,
-                message: format!("✓ 返回 {count} 行 ({elapsed_ms:.1} ms)"),
+                message: tf!(
+                    "✓ 返回 {count} 行 ({elapsed_ms:.1} ms)",
+                    "✓ Returned {count} rows ({elapsed_ms:.1} ms)"
+                ),
             })
         } else {
             Ok(QueryResult {
@@ -506,24 +535,51 @@ impl DatabaseAdapter for SqlServerAdapter {
                 rows: RowStore::new(),
                 affected_rows: 0,
                 elapsed_ms,
-                message: format!("✓ 执行成功 ({elapsed_ms:.1} ms)"),
+                message: tf!(
+                    "✓ 执行成功 ({elapsed_ms:.1} ms)",
+                    "✓ Executed ({elapsed_ms:.1} ms)"
+                ),
             })
         }
     }
 
     async fn explain_sql(&self, _: &str) -> AdapterResult<ExplainPlan> {
-        Err(AdapterError::Query("SQL Server 暂未提供图形化执行计划".into()))
+        Err(AdapterError::Query(
+            tr(
+                "SQL Server 暂未提供图形化执行计划",
+                "Visual execution plans are not yet available for SQL Server",
+            )
+            .into(),
+        ))
     }
 
     async fn commit_staged_changes(&self, _: &[StagedChange]) -> AdapterResult<u64> {
-        Err(AdapterError::Query("SQL Server 网格暂为只读".into()))
+        Err(AdapterError::Query(
+            tr(
+                "SQL Server 网格暂为只读",
+                "SQL Server data grid is currently read-only",
+            )
+            .into(),
+        ))
     }
 
     async fn get_server_metrics(&self) -> AdapterResult<ServerMetrics> {
-        Err(AdapterError::Query("SQL Server 暂未提供会话监控".into()))
+        Err(AdapterError::Query(
+            tr(
+                "SQL Server 暂未提供会话监控",
+                "Session monitoring is not yet available for SQL Server",
+            )
+            .into(),
+        ))
     }
 
     async fn cancel_session(&self, _: i32, _: bool) -> AdapterResult<bool> {
-        Err(AdapterError::Query("SQL Server 暂未提供会话管理".into()))
+        Err(AdapterError::Query(
+            tr(
+                "SQL Server 暂未提供会话管理",
+                "Session management is not yet available for SQL Server",
+            )
+            .into(),
+        ))
     }
 }

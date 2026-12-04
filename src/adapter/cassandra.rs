@@ -3,6 +3,8 @@ use super::doc_common::{
     parse_where_json, require_driver_uri, single_group_objects,
 };
 use super::*;
+use crate::i18n::tr;
+use crate::tf;
 use scylla::client::session::Session;
 use scylla::client::session_builder::SessionBuilder;
 use scylla::client::PoolSize;
@@ -25,11 +27,21 @@ pub struct CassandraAdapter {
 impl CassandraAdapter {
     pub fn new(config: ConnectionConfig) -> AdapterResult<Self> {
         let raw_uri = require_driver_uri(&config)?;
-        let parsed = url::Url::parse(raw_uri)
-            .map_err(|e| AdapterError::InvalidConfig(format!("无效 Cassandra URI: {e}")))?;
-        let host = parsed
-            .host_str()
-            .ok_or_else(|| AdapterError::InvalidConfig("Cassandra URI 缺少主机地址".into()))?;
+        let parsed = url::Url::parse(raw_uri).map_err(|e| {
+            AdapterError::InvalidConfig(tf!(
+                "无效 Cassandra URI: {e}",
+                "Invalid Cassandra URI: {e}"
+            ))
+        })?;
+        let host = parsed.host_str().ok_or_else(|| {
+            AdapterError::InvalidConfig(
+                tr(
+                    "Cassandra URI 缺少主机地址",
+                    "Cassandra URI is missing a host",
+                )
+                .into(),
+            )
+        })?;
         let port = parsed.port().unwrap_or(9042);
         let contact_point = format!("{host}:{port}");
         let username = (!config.username.is_empty()).then(|| config.username.clone());
@@ -59,10 +71,12 @@ impl CassandraAdapter {
                 if let Some(user) = &self.username {
                     builder = builder.user(user, &self.password);
                 }
-                builder
-                    .build()
-                    .await
-                    .map_err(|e| AdapterError::Connection(format!("连接 Cassandra 失败: {e}")))
+                builder.build().await.map_err(|e| {
+                    AdapterError::Connection(tf!(
+                        "连接 Cassandra 失败: {e}",
+                        "Failed to connect to Cassandra: {e}"
+                    ))
+                })
             })
             .await
     }
@@ -104,15 +118,22 @@ impl CassandraAdapter {
         let result = session
             .query_unpaged(cql, &[])
             .await
-            .map_err(|e| AdapterError::Query(format!("CQL 查询失败: {e}")))?
+            .map_err(|e| AdapterError::Query(tf!("CQL 查询失败: {e}", "CQL query failed: {e}")))?
             .into_rows_result()
-            .map_err(|e| AdapterError::Query(format!("解析 CQL 结果失败: {e}")))?;
+            .map_err(|e| {
+                AdapterError::Query(tf!(
+                    "解析 CQL 结果失败: {e}",
+                    "Failed to parse CQL result: {e}"
+                ))
+            })?;
 
         let mut docs = Vec::new();
-        for row in result
-            .rows::<(String,)>()
-            .map_err(|e| AdapterError::Query(format!("读取 JSON 行失败: {e}")))?
-        {
+        for row in result.rows::<(String,)>().map_err(|e| {
+            AdapterError::Query(tf!(
+                "读取 JSON 行失败: {e}",
+                "Failed to read JSON row: {e}"
+            ))
+        })? {
             let (json_str,) = row.map_err(|e| AdapterError::Query(e.to_string()))?;
             docs.push(json_str);
         }
@@ -230,7 +251,12 @@ impl DatabaseAdapter for CassandraAdapter {
         let res = session
             .query_unpaged("SELECT release_version FROM system.local", &[])
             .await
-            .map_err(|e| AdapterError::Connection(format!("Cassandra 连接测试失败: {e}")))?
+            .map_err(|e| {
+                AdapterError::Connection(tf!(
+                    "Cassandra 连接测试失败: {e}",
+                    "Cassandra connection test failed: {e}"
+                ))
+            })?
             .into_rows_result()
             .map_err(|e| AdapterError::Query(e.to_string()))?;
         let rtt_ms = start.elapsed().as_millis() as u64;
@@ -250,7 +276,12 @@ impl DatabaseAdapter for CassandraAdapter {
         let res = session
             .query_unpaged("SELECT keyspace_name FROM system_schema.keyspaces", &[])
             .await
-            .map_err(|e| AdapterError::Query(format!("读取 Keyspace 失败: {e}")))?
+            .map_err(|e| {
+                AdapterError::Query(tf!(
+                    "读取 Keyspace 失败: {e}",
+                    "Failed to list keyspaces: {e}"
+                ))
+            })?
             .into_rows_result()
             .map_err(|e| AdapterError::Query(e.to_string()))?;
         let mut ks: Vec<String> = res
@@ -278,7 +309,12 @@ impl DatabaseAdapter for CassandraAdapter {
                 (&self.keyspace,),
             )
             .await
-            .map_err(|e| AdapterError::Query(format!("读取数据表失败: {e}")))?
+            .map_err(|e| {
+                AdapterError::Query(tf!(
+                    "读取数据表失败: {e}",
+                    "Failed to list tables: {e}"
+                ))
+            })?
             .into_rows_result()
             .map_err(|e| AdapterError::Query(e.to_string()))?;
         let mut items: Vec<(String, String)> = res
@@ -423,7 +459,11 @@ impl DatabaseAdapter for CassandraAdapter {
         let where_map = parse_where_json(query.where_clause.as_deref())?;
         if query.sort_col.as_deref() == Some("document") {
             return Err(AdapterError::Query(
-                "请在 JSON 查询中指定具体排序字段".into(),
+                tr(
+                    "请在 JSON 查询中指定具体排序字段",
+                    "Please specify a concrete sort field in the JSON query",
+                )
+                .into(),
             ));
         }
         let docs = self
@@ -448,7 +488,9 @@ impl DatabaseAdapter for CassandraAdapter {
         let start = Instant::now();
         let trimmed = strip_sql_leading_comments(sql).trim();
         if trimmed.is_empty() {
-            return Err(AdapterError::Query("请输入 CQL 或 JSON 查询".into()));
+            return Err(AdapterError::Query(
+                tr("请输入 CQL 或 JSON 查询", "Please enter a CQL or JSON query").into(),
+            ));
         }
         if trimmed.starts_with('{') {
             let spec = parse_doc_query_spec(sql)?;
@@ -476,7 +518,9 @@ impl DatabaseAdapter for CassandraAdapter {
         let raw_res = session
             .query_unpaged(trimmed, &[])
             .await
-            .map_err(|e| AdapterError::Query(format!("CQL 执行失败: {e}")))?;
+            .map_err(|e| {
+                AdapterError::Query(tf!("CQL 执行失败: {e}", "CQL execution failed: {e}"))
+            })?;
 
         let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
         if let Ok(rows_res) = raw_res.into_rows_result() {
@@ -491,10 +535,12 @@ impl DatabaseAdapter for CassandraAdapter {
                 .map(|s| format!("{:?}", s.typ()))
                 .collect();
             let mut rows = RowStore::new();
-            for row in rows_res
-                .rows::<scylla::value::Row>()
-                .map_err(|e| AdapterError::Query(format!("解析 CQL 行失败: {e}")))?
-            {
+            for row in rows_res.rows::<scylla::value::Row>().map_err(|e| {
+                AdapterError::Query(tf!(
+                    "解析 CQL 行失败: {e}",
+                    "Failed to parse CQL row: {e}"
+                ))
+            })? {
                 let row = row.map_err(|e| AdapterError::Query(e.to_string()))?;
                 rows.push_row_iter(
                     row.columns
@@ -502,7 +548,11 @@ impl DatabaseAdapter for CassandraAdapter {
                         .map(|cell| cell.as_ref().map(format_cql_value)),
                 );
             }
-            let message = format!("CQL 执行成功，返回 {} 行 ({elapsed_ms:.1} ms)", rows.len());
+            let message = tf!(
+                "CQL 执行成功，返回 {} 行 ({elapsed_ms:.1} ms)",
+                "CQL executed, returned {} rows ({elapsed_ms:.1} ms)",
+                rows.len()
+            );
             return Ok(QueryResult {
                 columns,
                 column_types,
@@ -519,24 +569,47 @@ impl DatabaseAdapter for CassandraAdapter {
             rows: RowStore::new(),
             affected_rows: 0,
             elapsed_ms,
-            message: format!("CQL 语句执行成功 ({elapsed_ms:.1} ms)"),
+            message: tf!(
+                "CQL 语句执行成功 ({elapsed_ms:.1} ms)",
+                "CQL statement executed ({elapsed_ms:.1} ms)"
+            ),
         })
     }
 
     async fn explain_sql(&self, _: &str) -> AdapterResult<ExplainPlan> {
-        Err(AdapterError::Query("Cassandra 不支持 SQL EXPLAIN".into()))
+        Err(AdapterError::Query(
+            tr(
+                "Cassandra 不支持 SQL EXPLAIN",
+                "Cassandra does not support SQL EXPLAIN",
+            )
+            .into(),
+        ))
     }
 
     async fn commit_staged_changes(&self, _: &[StagedChange]) -> AdapterResult<u64> {
-        Err(AdapterError::Query("此驱动的网格为只读".into()))
+        Err(AdapterError::Query(
+            tr("此驱动的网格为只读", "Data grid is read-only for this driver").into(),
+        ))
     }
 
     async fn get_server_metrics(&self) -> AdapterResult<ServerMetrics> {
-        Err(AdapterError::Query("此驱动未提供会话监控".into()))
+        Err(AdapterError::Query(
+            tr(
+                "此驱动未提供会话监控",
+                "Session monitoring is not available for this driver",
+            )
+            .into(),
+        ))
     }
 
     async fn cancel_session(&self, _: i32, _: bool) -> AdapterResult<bool> {
-        Err(AdapterError::Query("此驱动未提供会话管理".into()))
+        Err(AdapterError::Query(
+            tr(
+                "此驱动未提供会话管理",
+                "Session management is not available for this driver",
+            )
+            .into(),
+        ))
     }
 }
 

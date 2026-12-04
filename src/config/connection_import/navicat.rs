@@ -1,10 +1,14 @@
 use super::{driver, file_config, server_config, ssl_mode, ConnectionConfig, Entry, SslMode};
+use crate::i18n::tr;
 use anyhow::{ensure, Context, Result};
 use plist::{Dictionary, Value};
 use std::path::Path;
 
 pub(super) fn read(path: &Path) -> Result<Vec<Entry>> {
-    let plist = Value::from_file(path).context("无法读取 Navicat 连接资料库")?;
+    let plist = Value::from_file(path).context(tr(
+        "无法读取 Navicat 连接资料库",
+        "Failed to read Navicat connection store",
+    ))?;
     let edition = path
         .file_stem()
         .and_then(|s| s.to_str())
@@ -99,7 +103,10 @@ fn connection(dict: &Dictionary, kind: &str) -> Result<ConnectionConfig> {
                 !text(nested, &["host", "url", "clientcert", "cacert", "sslmode"]).is_empty();
             ensure!(
                 !enabled.map_or(configured, flag),
-                "请手动配置此连接的隧道或 TLS 参数"
+                tr(
+                    "请手动配置此连接的隧道或 TLS 参数",
+                    "Please manually configure tunnel or TLS parameters for this connection",
+                )
             );
         }
     }
@@ -117,7 +124,10 @@ fn connection(dict: &Dictionary, kind: &str) -> Result<ConnectionConfig> {
         ]
         .iter()
         .any(|key| get(dict, &[key]).is_some_and(flag)),
-        "此连接使用隧道、套接字或加密数据库，请手动配置"
+        tr(
+            "此连接使用隧道、套接字或加密数据库，请手动配置",
+            "This connection uses a tunnel, socket, or encrypted database; please configure manually",
+        )
     );
     let mut config = if kind.is_file_based() {
         file_config(kind, text(dict, FILE), None)?
@@ -126,7 +136,7 @@ fn connection(dict: &Dictionary, kind: &str) -> Result<ConnectionConfig> {
             None => String::new(),
             Some(Value::String(s)) => s.clone(),
             Some(Value::Integer(n)) => n.to_string(),
-            Some(_) => anyhow::bail!("端口无效"),
+            Some(_) => anyhow::bail!(tr("端口无效", "Invalid port")),
         };
         server_config(
             kind,
@@ -150,7 +160,10 @@ fn connection(dict: &Dictionary, kind: &str) -> Result<ConnectionConfig> {
                 ["ssl_clientcert", "ssl_cacert", "ssl_clientkey"]
                     .iter()
                     .all(|key| text(dict, &[key]).is_empty()),
-                "请手动配置此连接的 TLS 证书"
+                tr(
+                    "请手动配置此连接的 TLS 证书",
+                    "Please manually configure TLS certificates for this connection",
+                )
             );
             let mode = text(dict, &["ssl_pgsslmode", "sslmode"]);
             config.ssl_mode = if mode.is_empty() {

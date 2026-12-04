@@ -8,18 +8,22 @@ use crate::config::sync::{
     push_snapshot, save_sync_config, test_sync_connection, SyncConfig, SyncSnapshot,
 };
 use crate::config::{
-    load_connection_groups, load_connections, load_favorites, load_history,
-    load_recent_quick_connections, load_settings, load_snippets, load_sql_drafts_for,
-    normalize_connection_groups, save_connection_groups, save_connections, save_favorites,
-    save_history, save_recent_quick_connections, save_settings, save_snippets,
-    save_sql_drafts_for, sync_recent_quick_connections_on_save, upsert_recent_quick_connection,
-    QueryHistoryEntry, SqlDraftTab,
+    append_execution_log, append_execution_logs, clear_execution_logs, load_connection_groups,
+    load_connections, load_execution_logs, load_favorites, load_recent_quick_connections,
+    load_settings, load_snippets, load_sql_drafts_for, normalize_connection_groups,
+    now_execution_timestamp, save_connection_groups, save_connections, save_favorites,
+    save_recent_quick_connections, save_settings, save_snippets, save_sql_drafts_for,
+    sync_recent_quick_connections_on_save, upsert_recent_quick_connection, ExecutionLogEntry,
+    ExecutionLogSource, SqlDraftTab,
 };
+use crate::i18n::{display_env_label, tr};
+use crate::tf;
 use crate::ui::state::{
-    ActiveModal, AppData, ContextMenuState, DrawerTab, HeaderContextMenu, InspectorViewMode,
-    LauncherGroupFilter, LauncherViewMode, NewConnForm, SettingsCategory, SidebarContextMenu,
-    SqlResultTab, SqlTabState, StructTab, TabContextMenu, TabItem, TabKind, TableDangerAction,
-    TableRead, TableSubview, TableTabState,
+    ActiveModal, AppData, ContextMenuState, DrawerTab, ExecutionLogConnFilter,
+    ExecutionLogSourceFilter, HeaderContextMenu, InspectorViewMode, LauncherGroupFilter,
+    LauncherViewMode, NewConnForm, SettingsCategory, SidebarContextMenu, SqlResultTab, SqlTabState,
+    StructTab, TabContextMenu, TabItem, TabKind, TableDangerAction, TableRead, TableSubview,
+    TableTabState,
 };
 use crate::ui::code_editor::{build_code_editor_state, new_code_editor_state, CodeEditorOptions};
 use crate::ui::icons::hgi;
@@ -27,7 +31,7 @@ use crate::ui::sidebar::{build_sidebar_tooltip, SIDEBAR_TOOLTIP_DELAY};
 use crate::ui::sql_lsp::{SqlLspCatalog, SqlLspProvider};
 use crate::ui::theme::{with_alpha, VeloTheme};
 use gpui::{
-    div, prelude::*, px, AnyElement, App, Context, Entity, FocusHandle, Focusable,
+    deferred, div, prelude::*, px, AnyElement, App, Context, Entity, FocusHandle, Focusable,
     InteractiveElement, KeyDownEvent, MouseButton, MouseMoveEvent, ParentElement, Render, Styled,
     Window,
 };
@@ -37,8 +41,54 @@ use gpui_component::{
 };
 use std::collections::HashSet;
 use std::rc::Rc;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, OnceLock, RwLock};
 use tokio::runtime::Handle as TokioHandle;
+
+pub(crate) fn installed_font_names(cx: &App) -> &'static [String] {
+    static NAMES: OnceLock<Vec<String>> = OnceLock::new();
+    NAMES.get_or_init(|| cx.text_system().all_font_names())
+}
+
+fn apply_settings_to_component_theme(
+    settings: &crate::config::AppSettings,
+    window: &Window,
+    cx: &mut App,
+    blink: Option<gpui_base::input::CursorBlink>,
+) {
+    let is_dark = match settings.theme.as_str() {
+        "dark" => true,
+        "light" => false,
+        _ => matches!(
+            window.appearance(),
+            gpui::WindowAppearance::Dark | gpui::WindowAppearance::VibrantDark
+        ),
+    };
+    let target_mode = if is_dark {
+        ComponentThemeMode::Dark
+    } else {
+        ComponentThemeMode::Light
+    };
+    if cx.theme().mode != target_mode {
+        ComponentTheme::change(target_mode, None, cx);
+    }
+    let installed = installed_font_names(cx);
+    let ui_font: gpui::SharedString = settings.resolve_ui_font_family(installed).into();
+    let mono_font: gpui::SharedString = settings.resolve_mono_font_family(installed).into();
+    let fs = px(settings.effective_font_size());
+    let editor_fs = px(settings.effective_editor_font_size());
+    ComponentTheme::update(cx, |ct| {
+        ct.font_family = ui_font;
+        ct.mono_font_family = mono_font;
+        ct.font_size = fs;
+        ct.mono_font_size = editor_fs;
+        if let Some(blink) = blink {
+            ct.cursor_blink = blink;
+        }
+    });
+    if let Some(blink) = blink {
+        gpui_base::Theme::global_mut(cx).cursor_blink = blink;
+    }
+}
 
 // Animate in a separate view so each frame only invalidates the progress bar.
 pub(super) struct ConnectionProgressBar {
@@ -127,21 +177,39 @@ impl Drop for ConnectionLoad {
     }
 }
 
-/// Cap persisted SQL history entries to 64 KiB so giant bulk INSERT scripts
-/// never bloat `history.json` or every open window's RAM.
-fn cap_history_sql(sql: Arc<str>) -> Arc<str> {
-    const MAX_BYTES: usize = 64 * 1024;
-    if sql.len() <= MAX_BYTES {
-        return sql;
+#[derive(Clone)]
+pub(super) struct ExecutionLogContext {
+    pub conn_id: Option<String>,
+    pub conn_name: Option<String>,
+    pub driver: Option<String>,
+    pub database: Option<String>,
+}
+
+impl ExecutionLogContext {
+    pub(super) fn build_entry(
+        &self,
+        source: ExecutionLogSource,
+        sql: impl Into<Arc<str>>,
+        elapsed_ms: f64,
+        row_count: Option<usize>,
+        affected_rows: Option<u64>,
+        error_message: Option<String>,
+    ) -> ExecutionLogEntry {
+        ExecutionLogEntry {
+            timestamp: now_execution_timestamp(),
+            elapsed_ms: format!("{elapsed_ms:.1} ms"),
+            sql: sql.into(),
+            source,
+            conn_id: self.conn_id.clone(),
+            conn_name: self.conn_name.clone(),
+            driver: self.driver.clone(),
+            database: self.database.clone(),
+            affected_rows,
+            row_count,
+            is_error: error_message.is_some(),
+            error_message,
+        }
     }
-    let mut cut = MAX_BYTES;
-    while cut > 0 && !sql.is_char_boundary(cut) {
-        cut -= 1;
-    }
-    let mut truncated = String::with_capacity(cut + 32);
-    truncated.push_str(&sql[..cut]);
-    truncated.push_str("\n-- [truncated in history]");
-    Arc::from(truncated)
 }
 
 enum TableContent {
@@ -186,11 +254,245 @@ pub fn open_workspace_window(
             }
             app
         });
+        if let Some(bench) = crate::bench::bench_config() {
+            install_bench_driver(bench, app_view.clone(), window, cx);
+        }
         cx.new(|cx| gpui_component::Root::new(app_view, window, cx))
     })?;
 
     cx.activate(true);
     Ok(())
+}
+
+fn install_bench_driver(
+    bench: &'static crate::bench::BenchConfig,
+    app_view: Entity<VeloDbApp>,
+    window: &Window,
+    cx: &App,
+) {
+    match bench.mode {
+        crate::bench::BenchMode::Startup => {
+            let window_create_ms = crate::bench::elapsed_since_start_ms();
+            let runtime_init_ms = crate::bench::runtime_init_ms();
+            window.on_next_frame(move |_window, cx| {
+                let first_frame_ms = crate::bench::elapsed_since_start_ms();
+                crate::bench::emit_bench_json(&serde_json::json!({
+                    "mode": "startup",
+                    "runtime_init_ms": runtime_init_ms,
+                    "window_create_ms": window_create_ms,
+                    "first_frame_ms": first_frame_ms,
+                }));
+                cx.quit();
+            });
+        }
+        crate::bench::BenchMode::Idle => {
+            window.on_next_frame(move |_window, _cx| {
+                println!("VELODB_BENCH_READY");
+                let _ = std::io::Write::flush(&mut std::io::stdout());
+            });
+        }
+        crate::bench::BenchMode::GridScroll => {
+            window
+                .spawn(cx, async move |cx| {
+                    let total_start = std::time::Instant::now();
+                    // Phase 1: Wait for database connection
+                    let connect_start = std::time::Instant::now();
+                    loop {
+                        if total_start.elapsed().as_secs() > 30 {
+                            crate::bench::emit_bench_json(&serde_json::json!({
+                                "mode": "grid_scroll",
+                                "error": "timed out waiting for SQLite connection",
+                            }));
+                            let _ = cx.update(|_, cx| cx.quit());
+                            return;
+                        }
+                        let connected = cx
+                            .update(|_, cx| {
+                                let app = app_view.read(cx);
+                                app.data.is_connected && app.data.adapter.is_some()
+                            })
+                            .unwrap_or(false);
+                        if connected {
+                            break;
+                        }
+                        cx.background_executor()
+                            .timer(std::time::Duration::from_millis(10))
+                            .await;
+                    }
+                    let connect_ms = connect_start.elapsed().as_secs_f64() * 1000.0;
+
+                    // Phase 2: Open target table & load benchmark page
+                    let load_start = std::time::Instant::now();
+                    let _ = cx.update(|window, cx| {
+                        app_view.update(cx, |app, cx| {
+                            app.open_table_tab("main", &bench.table, None, window, cx);
+                            if let Some(ts) =
+                                app.active_tab_mut().and_then(|t| t.table_state.as_mut())
+                            {
+                                if ts.limit != bench.limit {
+                                    ts.limit = bench.limit;
+                                    app.query_active_table(cx);
+                                }
+                            }
+                        });
+                    });
+
+                    let (query_elapsed_ms, rows_loaded, col_count, row_store_heap_bytes) = loop {
+                        if total_start.elapsed().as_secs() > 45 {
+                            crate::bench::emit_bench_json(&serde_json::json!({
+                                "mode": "grid_scroll",
+                                "error": "timed out waiting for table page load",
+                            }));
+                            let _ = cx.update(|_, cx| cx.quit());
+                            return;
+                        }
+                        let polled = cx
+                            .update(|_, cx| {
+                                let app = app_view.read(cx);
+                                app.active_tab()
+                                    .and_then(|t| t.table_state.as_ref())
+                                    .map(|ts| {
+                                        if let Some(err) = ts.load_error() {
+                                            Err(err.clone())
+                                        } else if ts.page_loaded && !ts.is_loading() {
+                                            Ok(Some((
+                                                ts.elapsed_ms,
+                                                ts.rows.len(),
+                                                ts.columns.len(),
+                                                ts.rows.estimated_heap_bytes(),
+                                            )))
+                                        } else {
+                                            Ok(None)
+                                        }
+                                    })
+                            })
+                            .ok()
+                            .flatten();
+                        match polled {
+                            Some(Err(err)) => {
+                                crate::bench::emit_bench_json(&serde_json::json!({
+                                    "mode": "grid_scroll",
+                                    "error": err,
+                                }));
+                                let _ = cx.update(|_, cx| cx.quit());
+                                return;
+                            }
+                            Some(Ok(Some(info))) => break info,
+                            _ => {
+                                cx.background_executor()
+                                    .timer(std::time::Duration::from_millis(10))
+                                    .await;
+                            }
+                        }
+                    };
+                    let table_load_ms = load_start.elapsed().as_secs_f64() * 1000.0;
+                    println!("VELODB_BENCH_PHASE:LOADED");
+                    let _ = std::io::Write::flush(&mut std::io::stdout());
+
+                    // Phase 3: Warmup layout, uniform_list bounds & glyph cache
+                    for _ in 0..8 {
+                        let _ = cx.update(|window, cx| {
+                            app_view.update(cx, |app, cx| app.notify_workspace(cx));
+                            let arena_clear = window.draw(cx);
+                            arena_clear.clear(cx);
+                        });
+                    }
+
+                    // Phase 4: Drive virtual scroll across frames & measure GPUI draw cost
+                    println!("VELODB_BENCH_PHASE:SCROLL_START");
+                    let _ = std::io::Write::flush(&mut std::io::stdout());
+                    let total_steps = bench.scroll_steps.max(1);
+                    let max_row = rows_loaded.saturating_sub(1);
+                    let mut frame_ms = Vec::with_capacity(total_steps);
+
+                    for cur in 0..total_steps {
+                        let target_row = if max_row == 0 {
+                            0
+                        } else {
+                            let phase_len = (total_steps / 3).max(1);
+                            if cur < phase_len {
+                                (cur * (max_row / 2)) / phase_len
+                            } else if cur < phase_len * 2 {
+                                match cur % 4 {
+                                    0 => max_row,
+                                    1 => max_row / 3,
+                                    2 => (max_row * 3) / 4,
+                                    _ => 0,
+                                }
+                            } else {
+                                let k = cur - phase_len * 2;
+                                max_row.saturating_sub(
+                                    (k * max_row) / (total_steps - phase_len * 2).max(1),
+                                )
+                            }
+                        };
+                        let dt_ms = cx
+                            .update(|window, cx| {
+                                let frame_start = std::time::Instant::now();
+                                app_view.update(cx, |app, cx| {
+                                    if let Some(ts) = app
+                                        .active_tab_mut()
+                                        .and_then(|t| t.table_state.as_mut())
+                                    {
+                                        ts.vertical_scroll
+                                            .scroll_to_item(target_row, gpui::ScrollStrategy::Top);
+                                        let h_offset = ((cur % 16) as f32) * 32.0;
+                                        let y = ts.horizontal_scroll.offset().y;
+                                        ts.horizontal_scroll
+                                            .set_offset(gpui::point(px(-h_offset), y));
+                                    }
+                                    app.notify_workspace(cx);
+                                });
+                                let arena_clear = window.draw(cx);
+                                arena_clear.clear(cx);
+                                frame_start.elapsed().as_secs_f64() * 1000.0
+                            })
+                            .unwrap_or(0.0);
+                        frame_ms.push(dt_ms);
+                        if cur % 15 == 0 {
+                            cx.background_executor()
+                                .timer(std::time::Duration::from_millis(1))
+                                .await;
+                        }
+                    }
+
+                    let mut sorted = frame_ms.clone();
+                    sorted.sort_by(|a, b| a.total_cmp(b));
+                    let n = sorted.len().max(1);
+                    let sum: f64 = sorted.iter().sum();
+                    let mean_ms = sum / n as f64;
+                    let p50_ms = sorted[n / 2];
+                    let p95_ms = sorted[((n - 1) * 95) / 100];
+                    let p99_ms = sorted[((n - 1) * 99) / 100];
+                    let max_ms = *sorted.last().unwrap_or(&0.0);
+                    let avg_fps = if mean_ms > 0.0 { 1000.0 / mean_ms } else { 0.0 };
+                    let over_8_33ms = sorted.iter().filter(|&&v| v > 8.333).count();
+                    let over_16_67ms = sorted.iter().filter(|&&v| v > 16.667).count();
+                    crate::bench::emit_bench_json(&serde_json::json!({
+                        "mode": "grid_scroll",
+                        "table": bench.table,
+                        "limit": bench.limit,
+                        "rows_loaded": rows_loaded,
+                        "col_count": col_count,
+                        "row_store_heap_bytes": row_store_heap_bytes,
+                        "connect_ms": connect_ms,
+                        "table_load_ms": table_load_ms,
+                        "query_elapsed_ms": query_elapsed_ms,
+                        "frames": sorted.len(),
+                        "mean_frame_ms": mean_ms,
+                        "p50_frame_ms": p50_ms,
+                        "p95_frame_ms": p95_ms,
+                        "p99_frame_ms": p99_ms,
+                        "max_frame_ms": max_ms,
+                        "avg_fps": avg_fps,
+                        "frames_over_8_33ms": over_8_33ms,
+                        "frames_over_16_67ms": over_16_67ms,
+                    }));
+                    let _ = cx.update(|_, cx| cx.quit());
+                })
+                .detach();
+        }
+    }
 }
 
 /// Lazily allocated New/Edit Connection modal inputs — created only while
@@ -372,6 +674,7 @@ pub struct VeloDbApp {
     pub(super) export_task: Option<tokio::task::AbortHandle>,
     pub(super) recent_drivers: crate::config::recent_drivers::RecentDrivers,
     pub(super) update_state: super::updates::UpdateState,
+    pub(super) crash_notice: Option<crate::crash::CrashNotice>,
     pub(super) mcp_page: super::mcp_settings::McpPage,
     pub(super) window_cx: gpui::AsyncWindowContext,
     pub(super) sidebar_tree: Option<Rc<super::sidebar::SidebarTree>>,
@@ -409,16 +712,18 @@ pub struct VeloDbApp {
     pub db_search_input: Entity<InputState>,
     pub schema_search_input: Entity<InputState>,
     pub columns_search_input: Entity<InputState>,
-    pub history_search_input: Entity<InputState>,
+    pub exec_log_search_input: Entity<InputState>,
     pub grid_search_input: Entity<InputState>,
     pub page_jump_input: Entity<InputState>,
     pub import_new_table_input: Entity<InputState>,
+    pub font_search_input: Entity<InputState>,
 
     // New connection form inputs (lazily created when New/Edit Connection modal opens)
     pub nc_inputs: Option<NewConnInputs>,
 
     // Cloud Sync (S3 / WebDAV) settings inputs (lazily created when Settings -> Sync opens)
     pub sync_inputs: Option<SyncSettingsInputs>,
+    pub(super) last_rendered_language: crate::i18n::Language,
 }
 
 impl Focusable for VeloDbApp {
@@ -438,42 +743,57 @@ pub struct IncomingForeignKey {
 impl VeloDbApp {
     pub fn new(rt: TokioHandle, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let settings = load_settings();
+        let active_language = crate::i18n::init(&settings.language);
         let connections = load_connections();
         let recent_quick_connections = load_recent_quick_connections();
         let connection_groups = load_connection_groups(&connections);
         let launcher_view = LauncherViewMode::from_setting(&settings.launcher_view_mode);
         let snippets = load_snippets();
-        let history = load_history();
+        let execution_logs = load_execution_logs();
         let favorites = load_favorites();
         let sync_config = load_sync_config();
 
         let quick_uri_input = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder("粘贴数据库连接 URI，如 postgresql://user:pass@host:5432/db")
+            InputState::new(window, cx).placeholder(tr(
+                "粘贴数据库连接 URI，如 postgresql://user:pass@host:5432/db",
+                "Paste database URI, e.g. postgresql://user:pass@host:5432/db",
+            ))
         });
         let launcher_search_input = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder("搜索连接名称、地址、标签或数据库类型...")
+            InputState::new(window, cx).placeholder(tr(
+                "搜索连接名称、地址、标签或数据库类型...",
+                "Search connections by name, host, tag, or driver...",
+            ))
         });
         let group_name_input = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder("输入分组名称（例如：生产业务、数据仓库、本地开发）")
+            InputState::new(window, cx).placeholder(tr(
+                "输入分组名称（例如：生产业务、数据仓库、本地开发）",
+                "Enter group name (e.g. Production, Analytics, Local Dev)",
+            ))
         });
         let sidebar_filter_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("搜索表、集合或键名...")
+            InputState::new(window, cx)
+                .placeholder(tr("搜索表、集合或键名...", "Search tables, collections, or keys..."))
         });
         let where_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("输入筛选条件…")
+            InputState::new(window, cx).placeholder(tr("输入筛选条件…", "Enter filter condition…"))
         });
         let sql_lsp_catalog = Arc::new(RwLock::new(SqlLspCatalog::default()));
         let cmd_search_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("搜索表名、打开监控、切换连接或执行命令...")
+            InputState::new(window, cx).placeholder(tr(
+                "搜索表名、打开监控、切换连接或执行命令...",
+                "Search tables, open monitor, switch connections, or run commands...",
+            ))
         });
         let snippet_name_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("输入片段名称（例如：月活用户统计）")
+            InputState::new(window, cx).placeholder(tr(
+                "输入片段名称（例如：月活用户统计）",
+                "Enter snippet name (e.g. Monthly Active Users)",
+            ))
         });
         let snippet_search_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("搜索代码片段名称或 SQL…")
+            InputState::new(window, cx)
+                .placeholder(tr("搜索代码片段名称或 SQL…", "Search snippets by name or SQL…"))
         });
         cx.subscribe(&snippet_search_input, |this, _, ev: &InputEvent, cx| {
             if matches!(ev, InputEvent::Change) {
@@ -482,7 +802,7 @@ impl VeloDbApp {
         })
         .detach();
         let sql_result_search_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("筛选结果…")
+            InputState::new(window, cx).placeholder(tr("筛选结果…", "Filter results…"))
         });
         cx.subscribe(&sql_result_search_input, |this, input, ev: &InputEvent, cx| {
             if matches!(ev, InputEvent::Change) {
@@ -497,33 +817,70 @@ impl VeloDbApp {
         })
         .detach();
         let inline_cell_input = cx.new(|cx| InputState::new(window, cx));
-        cx.subscribe_in(&inline_cell_input, window, |this, _, ev: &InputEvent, window, cx| {
-            if matches!(ev, InputEvent::PressEnter { .. }) {
-                this.commit_inline_cell_edit(window, cx);
+        cx.subscribe_in(&inline_cell_input, window, |this, input, ev: &InputEvent, window, cx| {
+            match ev {
+                InputEvent::PressEnter { .. } => {
+                    this.commit_inline_cell_edit(window, cx);
+                }
+                InputEvent::Blur => {
+                    if !input.focus_handle(cx).is_focused(window) {
+                        this.commit_inline_cell_edit_inner(false, window, cx);
+                    }
+                }
+                _ => {}
             }
         })
         .detach();
         let rename_table_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("输入新的表名...")
+            InputState::new(window, cx).placeholder(tr("输入新的表名...", "Enter new table name..."))
         });
-        let create_db_input = cx.new(|cx| InputState::new(window, cx).placeholder("例如 analytics"));
-        let db_search_input = cx.new(|cx| InputState::new(window, cx).placeholder("搜索数据库…"));
-        let schema_search_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("搜索 Schema…"));
-        let columns_search_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("搜索列名或类型…"));
-        let history_search_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("搜索历史 SQL…"));
-        let row_form_search_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("搜索字段名或值…"));
-        let row_form_edit_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("输入字段值，回车暂存"));
-        let grid_search_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("在当前结果中查找…"));
+        let create_db_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(tr("例如 analytics", "e.g. analytics"))
+        });
+        let db_search_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(tr("搜索数据库…", "Search databases…"))
+        });
+        let schema_search_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(tr("搜索 Schema…", "Search schemas…"))
+        });
+        let columns_search_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(tr("搜索列名或类型…", "Search columns or types…"))
+        });
+        let exec_log_search_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(tr(
+                "搜索 SQL、连接、数据库或错误信息…",
+                "Search SQL, connection, database, or error…",
+            ))
+        });
+        let row_form_search_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(tr("搜索字段名或值…", "Search field name or value…"))
+        });
+        let row_form_edit_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(tr("输入字段值，回车暂存", "Enter value, press Enter to stage"))
+        });
+        let grid_search_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(tr("在当前结果中查找…", "Find in current results…"))
+        });
         let page_jump_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("页码"));
-        let import_new_table_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("输入新表名，例如 imported_orders"));
+            cx.new(|cx| InputState::new(window, cx).placeholder(tr("页码", "Page")));
+        let import_new_table_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(tr(
+                "输入新表名，例如 imported_orders",
+                "Enter new table name, e.g. imported_orders",
+            ))
+        });
+        let font_search_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(tr("搜索已安装字体…", "Search installed fonts…"))
+        });
+        cx.subscribe(&font_search_input, |this, _, ev: &InputEvent, cx| {
+            if matches!(ev, InputEvent::Change) {
+                this.notify_modal(cx);
+            }
+        })
+        .detach();
         cx.subscribe(&import_new_table_input, |this, input, ev: &InputEvent, cx| {
             if matches!(ev, InputEvent::Change) {
                 this.data.import_state.new_table_name = input.read(cx).value().to_string();
@@ -601,9 +958,9 @@ impl VeloDbApp {
             }
         })
         .detach();
-        cx.subscribe(&history_search_input, |this, _, ev: &InputEvent, cx| {
+        cx.subscribe(&exec_log_search_input, |this, _, ev: &InputEvent, cx| {
             if matches!(ev, InputEvent::Change) {
-                this.notify_workspace(cx);
+                this.notify_modal(cx);
             }
         })
         .detach();
@@ -769,32 +1126,9 @@ impl VeloDbApp {
         })
         .detach();
 
-        let is_dark_init = match settings.theme.as_str() {
-            "dark" => true,
-            "light" => false,
-            _ => matches!(
-                window.appearance(),
-                gpui::WindowAppearance::Dark | gpui::WindowAppearance::VibrantDark
-            ),
-        };
-        let target_mode = if is_dark_init {
-            ComponentThemeMode::Dark
-        } else {
-            ComponentThemeMode::Light
-        };
-        if cx.theme().mode != target_mode {
-            ComponentTheme::change(target_mode, None, cx);
-        }
-        {
-            let fs = px(settings.effective_font_size());
-            let blink = gpui_base::input::CursorBlink::default()
-                .with_idle_timeout(std::time::Duration::from_secs(10));
-            let ct = ComponentTheme::global_mut(cx);
-            ct.font_size = fs;
-            ct.mono_font_size = fs;
-            ct.cursor_blink = blink;
-            gpui_base::Theme::global_mut(cx).cursor_blink = blink;
-        }
+        let blink = gpui_base::input::CursorBlink::default()
+            .with_idle_timeout(std::time::Duration::from_secs(10));
+        apply_settings_to_component_theme(&settings, window, cx, Some(blink));
 
         let data = AppData {
             is_connected: false,
@@ -848,9 +1182,11 @@ impl VeloDbApp {
             sync_config,
             sync_busy: false,
             snippets,
-            history,
-            history_filter_scope: crate::ui::state::HistoryFilterScope::All,
-            history_only_errors: false,
+            execution_logs,
+            exec_log_conn_filter: ExecutionLogConnFilter::All,
+            exec_log_source_filter: ExecutionLogSourceFilter::All,
+            exec_log_only_errors: false,
+            exec_log_expanded_idx: None,
             active_modal: ActiveModal::None,
             pending_dangerous_sql: None,
             open_dropdown: None,
@@ -912,6 +1248,7 @@ impl VeloDbApp {
             export_task: None,
             recent_drivers: crate::config::recent_drivers::RecentDrivers::load(),
             update_state: Default::default(),
+            crash_notice: crate::crash::take_pending_crash_notice(),
             rt,
             window_cx: window.to_async(cx),
             sidebar_tree: None,
@@ -947,12 +1284,14 @@ impl VeloDbApp {
             db_search_input,
             schema_search_input,
             columns_search_input,
-            history_search_input,
+            exec_log_search_input,
             grid_search_input,
             page_jump_input,
             import_new_table_input,
+            font_search_input,
             nc_inputs: None,
             sync_inputs: None,
+            last_rendered_language: active_language,
         };
         let mut app = app;
         app.focus_handle.focus(window, cx);
@@ -990,27 +1329,258 @@ impl VeloDbApp {
         self.modal_view.update(cx, |_, cx| cx.notify());
     }
 
-    pub fn sync_component_theme(&self, window: &Window, cx: &mut App) {
-        let is_dark = match self.data.settings.theme.as_str() {
-            "dark" => true,
-            "light" => false,
-            _ => matches!(
-                window.appearance(),
-                gpui::WindowAppearance::Dark | gpui::WindowAppearance::VibrantDark
+    pub fn notify_all_views(&self, cx: &mut Context<Self>) {
+        self.notify_sidebar(cx);
+        self.notify_workspace(cx);
+        self.notify_inspector(cx);
+        self.notify_modal(cx);
+        cx.notify();
+    }
+
+    pub fn refresh_localized_placeholders(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        use crate::i18n::tr;
+        let set_ph = |input: &Entity<InputState>, ph: &'static str, window: &mut Window, cx: &mut Context<Self>| {
+            input.update(cx, |s, cx| s.set_placeholder(ph, window, cx));
+        };
+        set_ph(
+            &self.quick_uri_input,
+            tr(
+                "粘贴数据库连接 URI，如 postgresql://user:pass@host:5432/db",
+                "Paste database URI, e.g. postgresql://user:pass@host:5432/db",
             ),
-        };
-        let target_mode = if is_dark {
-            ComponentThemeMode::Dark
-        } else {
-            ComponentThemeMode::Light
-        };
-        if cx.theme().mode != target_mode {
-            ComponentTheme::change(target_mode, None, cx);
+            window,
+            cx,
+        );
+        set_ph(
+            &self.launcher_search_input,
+            tr(
+                "搜索连接名称、地址、标签或数据库类型...",
+                "Search connections by name, host, tag, or driver...",
+            ),
+            window,
+            cx,
+        );
+        set_ph(
+            &self.group_name_input,
+            tr(
+                "输入分组名称（例如：生产业务、数据仓库、本地开发）",
+                "Enter group name (e.g. Production, Analytics, Local Dev)",
+            ),
+            window,
+            cx,
+        );
+        set_ph(
+            &self.sidebar_filter_input,
+            tr("搜索表、集合或键名...", "Search tables, collections, or keys..."),
+            window,
+            cx,
+        );
+        set_ph(
+            &self.where_input,
+            tr("输入筛选条件…", "Enter filter condition…"),
+            window,
+            cx,
+        );
+        set_ph(
+            &self.cmd_search_input,
+            tr(
+                "搜索表名、打开监控、切换连接或执行命令...",
+                "Search tables, open monitor, switch connections, or run commands...",
+            ),
+            window,
+            cx,
+        );
+        set_ph(
+            &self.snippet_name_input,
+            tr(
+                "输入片段名称（例如：月活用户统计）",
+                "Enter snippet name (e.g. Monthly Active Users)",
+            ),
+            window,
+            cx,
+        );
+        set_ph(
+            &self.snippet_search_input,
+            tr("搜索代码片段名称或 SQL…", "Search snippets by name or SQL…"),
+            window,
+            cx,
+        );
+        set_ph(
+            &self.sql_result_search_input,
+            tr("筛选结果…", "Filter results…"),
+            window,
+            cx,
+        );
+        set_ph(
+            &self.rename_table_input,
+            tr("输入新的表名...", "Enter new table name..."),
+            window,
+            cx,
+        );
+        set_ph(
+            &self.create_db_input,
+            tr("例如 analytics", "e.g. analytics"),
+            window,
+            cx,
+        );
+        set_ph(
+            &self.db_search_input,
+            tr("搜索数据库…", "Search databases…"),
+            window,
+            cx,
+        );
+        set_ph(
+            &self.schema_search_input,
+            tr("搜索 Schema…", "Search schemas…"),
+            window,
+            cx,
+        );
+        set_ph(
+            &self.columns_search_input,
+            tr("搜索列名或类型…", "Search columns or types…"),
+            window,
+            cx,
+        );
+        set_ph(
+            &self.exec_log_search_input,
+            tr(
+                "搜索 SQL、连接、数据库或错误信息…",
+                "Search SQL, connection, database, or error…",
+            ),
+            window,
+            cx,
+        );
+        set_ph(
+            &self.row_form_search_input,
+            tr("搜索字段名或值…", "Search field name or value…"),
+            window,
+            cx,
+        );
+        set_ph(
+            &self.row_form_edit_input,
+            tr("输入字段值，回车暂存", "Enter value, press Enter to stage"),
+            window,
+            cx,
+        );
+        set_ph(
+            &self.grid_search_input,
+            tr("在当前结果中查找…", "Find in current results…"),
+            window,
+            cx,
+        );
+        set_ph(&self.page_jump_input, tr("页码", "Page"), window, cx);
+        set_ph(
+            &self.import_new_table_input,
+            tr(
+                "输入新表名，例如 imported_orders",
+                "Enter new table name, e.g. imported_orders",
+            ),
+            window,
+            cx,
+        );
+        set_ph(
+            &self.font_search_input,
+            tr("搜索已安装字体…", "Search installed fonts…"),
+            window,
+            cx,
+        );
+        if let Some(st) = &self.db_dump_state {
+            st.table_search_input.update(cx, |s, cx| {
+                s.set_placeholder(tr("搜索要导出的表…", "Search tables to export…"), window, cx);
+            });
         }
-        let fs = px(self.data.settings.effective_font_size());
-        let ct = ComponentTheme::global_mut(cx);
-        ct.font_size = fs;
-        ct.mono_font_size = fs;
+        if let Some(st) = &self.er_diagram_state {
+            st.search_input.update(cx, |s, cx| {
+                s.set_placeholder(tr("输入表名筛选…", "Filter tables…"), window, cx);
+            });
+        }
+        if let Some(st) = &self.schema_diff_state {
+            st.search_input.update(cx, |s, cx| {
+                s.set_placeholder(tr("搜索…", "Search…"), window, cx);
+            });
+        }
+        if let Some(st) = &self.global_search_state {
+            st.query_input.update(cx, |s, cx| {
+                s.set_placeholder(
+                    tr(
+                        "输入要跨表查找的值（如订单号、邮箱、ID）…",
+                        "Enter value to search across tables (e.g. order ID, email)…",
+                    ),
+                    window,
+                    cx,
+                );
+            });
+            st.table_filter_input.update(cx, |s, cx| {
+                s.set_placeholder(
+                    tr(
+                        "表名范围过滤（留空扫描当前库全部表）…",
+                        "Filter table names (leave blank to scan all tables)…",
+                    ),
+                    window,
+                    cx,
+                );
+            });
+        }
+        if let Some(st) = &self.sync_inputs {
+            st.s3_endpoint.update(cx, |s, cx| {
+                s.set_placeholder(
+                    tr(
+                        "https://s3.amazonaws.com 或 http://127.0.0.1:9000",
+                        "https://s3.amazonaws.com or http://127.0.0.1:9000",
+                    ),
+                    window,
+                    cx,
+                );
+            });
+            st.s3_region.update(cx, |s, cx| {
+                s.set_placeholder(tr("us-east-1 或 auto", "us-east-1 or auto"), window, cx);
+            });
+            st.s3_token.update(cx, |s, cx| {
+                s.set_placeholder(
+                    tr("可选（临时 STS 凭证）", "Optional (temporary STS token)"),
+                    window,
+                    cx,
+                );
+            });
+            st.dav_endpoint.update(cx, |s, cx| {
+                s.set_placeholder(
+                    tr(
+                        "https://dav.jianguoyun.com/dav/ 或 Nextcloud WebDAV 地址",
+                        "https://dav.example.com/dav/ or Nextcloud WebDAV URL",
+                    ),
+                    window,
+                    cx,
+                );
+            });
+            st.dav_user.update(cx, |s, cx| {
+                s.set_placeholder(tr("用户名 / 邮箱", "Username / Email"), window, cx);
+            });
+            st.dav_pass.update(cx, |s, cx| {
+                s.set_placeholder(tr("密码 / 应用专用密码", "Password / App Password"), window, cx);
+            });
+        }
+    }
+
+    pub fn apply_language_preference(
+        &mut self,
+        pref: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.data.settings.language = pref.to_string();
+        let resolved = crate::i18n::set_preference(pref);
+        self.last_rendered_language = resolved;
+        self.sidebar_tree = None;
+        save_settings(&self.data.settings);
+        self.maybe_auto_push_sync(cx);
+        super::menus::refresh_menus(cx);
+        self.refresh_localized_placeholders(window, cx);
+        self.notify_all_views(cx);
+        cx.refresh_windows();
+    }
+
+    pub fn sync_component_theme(&self, window: &Window, cx: &mut App) {
+        apply_settings_to_component_theme(&self.data.settings, window, cx, None);
     }
 
     pub fn theme(&self, window: &Window) -> VeloTheme {
@@ -1165,7 +1735,7 @@ impl VeloDbApp {
             || self.db_search_input.focus_handle(cx).is_focused(window)
             || self.schema_search_input.focus_handle(cx).is_focused(window)
             || self.columns_search_input.focus_handle(cx).is_focused(window)
-            || self.history_search_input.focus_handle(cx).is_focused(window)
+            || self.exec_log_search_input.focus_handle(cx).is_focused(window)
             || self.row_form_search_input.focus_handle(cx).is_focused(window)
             || self.row_form_edit_input.focus_handle(cx).is_focused(window)
             || self.grid_search_input.focus_handle(cx).is_focused(window)
@@ -1440,7 +2010,7 @@ impl VeloDbApp {
 
     pub fn reopen_last_closed_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(snap) = self.recently_closed_tabs.pop() else {
-            self.show_toast("没有最近关闭的标签页", cx);
+            self.show_toast(tr("没有最近关闭的标签页", "No recently closed tabs"), cx);
             return;
         };
         match snap {
@@ -1476,7 +2046,7 @@ impl VeloDbApp {
                 self.open_er_diagram_tab(window, cx);
             }
         }
-        self.show_toast("已重新打开关闭的标签页", cx);
+        self.show_toast(tr("已重新打开关闭的标签页", "Reopened closed tab"), cx);
     }
 
     pub fn switch_tab_by_index(&mut self, idx: usize, window: &mut Window, cx: &mut Context<Self>) {
@@ -1569,9 +2139,9 @@ impl VeloDbApp {
         self.maybe_auto_push_sync(cx);
         self.sidebar_tree = None;
         if added {
-            self.show_toast(format!("已收藏 {name}"), cx);
+            self.show_toast(tf!("已收藏 {name}", "Favorited {name}"), cx);
         } else {
-            self.show_toast(format!("已取消收藏 {name}"), cx);
+            self.show_toast(tf!("已取消收藏 {name}", "Removed {name} from favorites"), cx);
         }
         cx.notify();
     }
@@ -1630,7 +2200,7 @@ impl VeloDbApp {
             .map(|st| crate::ui::structure_view::format_ddl(&st.ddl, self.data.settings.tab_size))
         {
             cx.write_to_clipboard(gpui::ClipboardItem::new_string(ddl));
-            self.show_toast(format!("已复制 {table} 的 DDL"), cx);
+            self.show_toast(tf!("已复制 {table} 的 DDL", "Copied DDL for {table}"), cx);
             return;
         }
         let Some(adapter) = self.data.adapter.clone() else {
@@ -1653,10 +2223,10 @@ impl VeloDbApp {
                     Ok(Ok(st)) => {
                         let ddl = crate::ui::structure_view::format_ddl(&st.ddl, tab_size);
                         cx.write_to_clipboard(gpui::ClipboardItem::new_string(ddl));
-                        app.show_toast(format!("已复制 {} 的 DDL", st.table), cx);
+                        app.show_toast(tf!("已复制 {} 的 DDL", "Copied DDL for {}", st.table), cx);
                     }
-                    Ok(Err(e)) => app.show_toast(format!("获取 DDL 失败: {e}"), cx),
-                    Err(e) => app.show_toast(format!("获取 DDL 失败: {e}"), cx),
+                    Ok(Err(e)) => app.show_toast(tf!("获取 DDL 失败: {e}", "Failed to get DDL: {e}"), cx),
+                    Err(e) => app.show_toast(tf!("获取 DDL 失败: {e}", "Failed to get DDL: {e}"), cx),
                 }
             });
         })
@@ -1694,7 +2264,13 @@ impl VeloDbApp {
     ) {
         let sql = build_clone_table_sql(self.active_driver(), schema, table);
         self.add_sql_tab_with_sql(sql, window, cx);
-        self.show_toast("已生成克隆表 SQL，请修改目标表名后运行", cx);
+        self.show_toast(
+            tr(
+                "已生成克隆表 SQL，请修改目标表名后运行",
+                "Clone table SQL generated — update the target table name and run",
+            ),
+            cx,
+        );
     }
 
     pub fn open_table_dml_template(
@@ -1742,11 +2318,23 @@ impl VeloDbApp {
                     let cols = match res {
                         Ok(Ok(s)) => s.columns.to_vec(),
                         Ok(Err(e)) => {
-                            app.show_toast(format!("读取表结构失败，已使用占位列模板：{e}"), cx);
+                            app.show_toast(
+                                tf!(
+                                    "读取表结构失败，已使用占位列模板：{e}",
+                                    "Failed to read table structure, using placeholder template: {e}"
+                                ),
+                                cx,
+                            );
                             Vec::new()
                         }
                         Err(e) => {
-                            app.show_toast(format!("读取表结构失败，已使用占位列模板：{e}"), cx);
+                            app.show_toast(
+                                tf!(
+                                    "读取表结构失败，已使用占位列模板：{e}",
+                                    "Failed to read table structure, using placeholder template: {e}"
+                                ),
+                                cx,
+                            );
                             Vec::new()
                         }
                     };
@@ -1759,12 +2347,18 @@ impl VeloDbApp {
 
     pub fn open_create_database_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.data.active_conn.as_ref().is_some_and(|c| c.read_only) {
-            self.show_toast("当前连接为只读模式，无法新建数据库", cx);
+            self.show_toast(
+                tr("当前连接为只读模式，无法新建数据库", "Connection is read-only; cannot create database"),
+                cx,
+            );
             return;
         }
         let driver = self.active_driver();
         if !driver.supports_ddl() || !driver.can_switch_database() {
-            self.show_toast("当前数据库不支持新建库", cx);
+            self.show_toast(
+                tr("当前数据库不支持新建库", "Creating databases is not supported for this driver"),
+                cx,
+            );
             return;
         }
         self.data.db_dropdown_open = false;
@@ -1778,14 +2372,17 @@ impl VeloDbApp {
     pub fn confirm_create_database(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let db_name = self.create_db_input.read(cx).value().trim().to_string();
         if db_name.is_empty() {
-            self.show_toast("请输入数据库名称", cx);
+            self.show_toast(tr("请输入数据库名称", "Please enter a database name"), cx);
             return;
         }
         let Some(adapter) = self.data.adapter.clone() else {
             return;
         };
         if self.data.active_conn.as_ref().is_some_and(|c| c.read_only) {
-            self.show_toast("当前连接为只读模式，已阻止新建数据库", cx);
+            self.show_toast(
+                tr("当前连接为只读模式，已阻止新建数据库", "Blocked in read-only mode"),
+                cx,
+            );
             return;
         }
         let driver = self.active_driver();
@@ -1794,26 +2391,72 @@ impl VeloDbApp {
         self.focus_handle.focus(window, cx);
         cx.notify();
 
+        let log_ctx = self.execution_log_context();
+        let sql_log = sql.clone();
+        let started = std::time::Instant::now();
         let session = self.session_generation;
         let rt = self.rt.clone();
         cx.spawn(async move |this, cx| {
             let res = rt
                 .spawn(async move { adapter.execute_sql(&sql, false).await })
                 .await;
+            let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
             let _ = this.update(cx, |app, cx| {
                 if app.session_generation != session {
                     return;
                 }
                 match res {
-                    Ok(Ok(_)) => {
+                    Ok(Ok(qres)) => {
+                        let entry = log_ctx.build_entry(
+                            ExecutionLogSource::DatabaseAdmin,
+                            sql_log,
+                            elapsed_ms,
+                            None,
+                            Some(qres.affected_rows),
+                            None,
+                        );
+                        app.data.execution_logs = append_execution_log(entry);
                         if !app.data.databases.iter().any(|d| d == &db_name) {
                             app.data.databases.push(db_name.clone());
                         }
                         app.switch_database(db_name.clone(), cx);
-                        app.show_toast(format!("已创建并切换到数据库 {db_name}"), cx);
+                        app.show_toast(
+                            tf!("已创建并切换到数据库 {db_name}", "Created and switched to database {db_name}"),
+                            cx,
+                        );
                     }
-                    Ok(Err(e)) => app.show_toast(format!("新建数据库失败: {e}"), cx),
-                    Err(e) => app.show_toast(format!("新建数据库失败: {e}"), cx),
+                    Ok(Err(e)) => {
+                        let msg = e.to_string();
+                        let entry = log_ctx.build_entry(
+                            ExecutionLogSource::DatabaseAdmin,
+                            sql_log,
+                            elapsed_ms,
+                            None,
+                            None,
+                            Some(msg.clone()),
+                        );
+                        app.data.execution_logs = append_execution_log(entry);
+                        app.show_toast(
+                            tf!("新建数据库失败: {msg}", "Failed to create database: {msg}"),
+                            cx,
+                        );
+                    }
+                    Err(e) => {
+                        let msg = e.to_string();
+                        let entry = log_ctx.build_entry(
+                            ExecutionLogSource::DatabaseAdmin,
+                            sql_log,
+                            elapsed_ms,
+                            None,
+                            None,
+                            Some(msg.clone()),
+                        );
+                        app.data.execution_logs = append_execution_log(entry);
+                        app.show_toast(
+                            tf!("新建数据库失败: {msg}", "Failed to create database: {msg}"),
+                            cx,
+                        );
+                    }
                 }
                 cx.notify();
             });
@@ -1829,7 +2472,10 @@ impl VeloDbApp {
         cx: &mut Context<Self>,
     ) {
         if self.data.active_conn.as_ref().is_some_and(|c| c.read_only) {
-            self.show_toast("当前连接为只读模式，无法重命名表", cx);
+            self.show_toast(
+                tr("当前连接为只读模式，无法重命名表", "Connection is read-only; cannot rename table"),
+                cx,
+            );
             return;
         }
         self.rename_table_input
@@ -1848,7 +2494,7 @@ impl VeloDbApp {
         };
         let new_name = self.rename_table_input.read(cx).value().trim().to_string();
         if new_name.is_empty() {
-            self.show_toast("请输入新的表名", cx);
+            self.show_toast(tr("请输入新的表名", "Please enter a new table name"), cx);
             return;
         }
         if new_name == table {
@@ -1861,7 +2507,10 @@ impl VeloDbApp {
         };
         let read_only = self.data.active_conn.as_ref().is_some_and(|c| c.read_only);
         if read_only {
-            self.show_toast("当前连接为只读模式，已阻止重命名操作", cx);
+            self.show_toast(
+                tr("当前连接为只读模式，已阻止重命名操作", "Rename blocked in read-only mode"),
+                cx,
+            );
             return;
         }
         let sql = build_rename_table_sql(self.active_driver(), &schema, &table, &new_name);
@@ -1869,6 +2518,8 @@ impl VeloDbApp {
         self.focus_handle.focus(window, cx);
         cx.notify();
 
+        let log_ctx = self.execution_log_context();
+        let started = std::time::Instant::now();
         let session = self.session_generation;
         let rt = self.rt.clone();
         let sql_run = sql.clone();
@@ -1876,12 +2527,22 @@ impl VeloDbApp {
             let res = rt
                 .spawn(async move { adapter.execute_sql(&sql_run, false).await })
                 .await;
+            let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
             let _ = this.update(cx, |app, cx| {
                 if app.session_generation != session {
                     return;
                 }
                 match res {
-                    Ok(Ok(_)) => {
+                    Ok(Ok(qres)) => {
+                        let entry = log_ctx.build_entry(
+                            ExecutionLogSource::DatabaseAdmin,
+                            sql,
+                            elapsed_ms,
+                            None,
+                            Some(qres.affected_rows),
+                            None,
+                        );
+                        app.data.execution_logs = append_execution_log(entry);
                         let old_key = app.favorite_key(&schema, &table);
                         if app.data.favorites.remove(&old_key) {
                             let new_key = app.favorite_key(&schema, &new_name);
@@ -1898,10 +2559,37 @@ impl VeloDbApp {
                         }
                         let cur_schema = app.data.current_schema.clone();
                         app.refresh_schema(cur_schema, cx);
-                        app.show_toast(format!("已将表 {table} 重命名为 {new_name}"), cx);
+                        app.show_toast(
+                            tf!("已将表 {table} 重命名为 {new_name}", "Renamed table {table} to {new_name}"),
+                            cx,
+                        );
                     }
-                    Ok(Err(e)) => app.show_toast(format!("重命名失败: {e}"), cx),
-                    Err(e) => app.show_toast(format!("重命名失败: {e}"), cx),
+                    Ok(Err(e)) => {
+                        let msg = e.to_string();
+                        let entry = log_ctx.build_entry(
+                            ExecutionLogSource::DatabaseAdmin,
+                            sql,
+                            elapsed_ms,
+                            None,
+                            None,
+                            Some(msg.clone()),
+                        );
+                        app.data.execution_logs = append_execution_log(entry);
+                        app.show_toast(tf!("重命名失败: {msg}", "Rename failed: {msg}"), cx);
+                    }
+                    Err(e) => {
+                        let msg = e.to_string();
+                        let entry = log_ctx.build_entry(
+                            ExecutionLogSource::DatabaseAdmin,
+                            sql,
+                            elapsed_ms,
+                            None,
+                            None,
+                            Some(msg.clone()),
+                        );
+                        app.data.execution_logs = append_execution_log(entry);
+                        app.show_toast(tf!("重命名失败: {msg}", "Rename failed: {msg}"), cx);
+                    }
                 }
                 cx.notify();
             });
@@ -1917,7 +2605,13 @@ impl VeloDbApp {
         cx: &mut Context<Self>,
     ) {
         if self.data.active_conn.as_ref().is_some_and(|c| c.read_only) {
-            self.show_toast("当前连接为只读模式，无法执行写/DDL 操作", cx);
+            self.show_toast(
+                tr(
+                    "当前连接为只读模式，无法执行写/DDL 操作",
+                    "Connection is read-only; write/DDL operations are disabled",
+                ),
+                cx,
+            );
             return;
         }
         self.data.active_modal = ActiveModal::ConfirmTableAction {
@@ -1939,13 +2633,19 @@ impl VeloDbApp {
             return;
         };
         if self.data.active_conn.as_ref().is_some_and(|c| c.read_only) {
-            self.show_toast("当前连接为只读模式，已阻止该操作", cx);
+            self.show_toast(
+                tr("当前连接为只读模式，已阻止该操作", "Operation blocked in read-only mode"),
+                cx,
+            );
             return;
         }
         let sql = build_danger_table_sql(self.active_driver(), action, &schema, &table);
         self.data.active_modal = ActiveModal::None;
         cx.notify();
 
+        let log_ctx = self.execution_log_context();
+        let sql_log = sql.clone();
+        let started = std::time::Instant::now();
         let session = self.session_generation;
         let rt = self.rt.clone();
         let this = cx.weak_entity();
@@ -1954,49 +2654,85 @@ impl VeloDbApp {
                 let res = rt
                     .spawn(async move { adapter.execute_sql(&sql, false).await })
                     .await;
+                let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
                 let _ = this.update_in(cx, |app, window, cx| {
                     if app.session_generation != session {
                         return;
                     }
                     match res {
-                        Ok(Ok(_)) => match action {
-                            TableDangerAction::Truncate => {
-                                let is_active_table = app
-                                    .active_tab()
-                                    .and_then(|t| t.table_state.as_ref())
-                                    .is_some_and(|ts| ts.schema == schema && ts.table == table);
-                                if is_active_table {
-                                    app.query_active_table(cx);
+                        Ok(Ok(qres)) => {
+                            let entry = log_ctx.build_entry(
+                                ExecutionLogSource::DatabaseAdmin,
+                                sql_log,
+                                elapsed_ms,
+                                None,
+                                Some(qres.affected_rows),
+                                None,
+                            );
+                            app.data.execution_logs = append_execution_log(entry);
+                            match action {
+                                TableDangerAction::Truncate => {
+                                    let is_active_table = app
+                                        .active_tab()
+                                        .and_then(|t| t.table_state.as_ref())
+                                        .is_some_and(|ts| ts.schema == schema && ts.table == table);
+                                    if is_active_table {
+                                        app.query_active_table(cx);
+                                    }
+                                    app.show_toast(tf!("已清空表 {table}", "Truncated table {table}"), cx);
                                 }
-                                app.show_toast(format!("已清空表 {table}"), cx);
-                            }
-                            TableDangerAction::Drop => {
-                                let key = app.favorite_key(&schema, &table);
-                                if app.data.favorites.remove(&key) {
-                                    save_favorites(&app.data.favorites);
-                                }
-                                let tab_ids: Vec<String> = app
-                                    .data
-                                    .tabs
-                                    .iter()
-                                    .filter(|t| {
-                                        t.table_state.as_ref().is_some_and(|ts| {
-                                            ts.schema == schema && ts.table == table
+                                TableDangerAction::Drop => {
+                                    let key = app.favorite_key(&schema, &table);
+                                    if app.data.favorites.remove(&key) {
+                                        save_favorites(&app.data.favorites);
+                                    }
+                                    let tab_ids: Vec<String> = app
+                                        .data
+                                        .tabs
+                                        .iter()
+                                        .filter(|t| {
+                                            t.table_state.as_ref().is_some_and(|ts| {
+                                                ts.schema == schema && ts.table == table
+                                            })
                                         })
-                                    })
-                                    .map(|t| t.id.clone())
-                                    .collect();
-                                for tid in tab_ids {
-                                    app.close_tab_inner(&tid, false, window, cx);
+                                        .map(|t| t.id.clone())
+                                        .collect();
+                                    for tid in tab_ids {
+                                        app.close_tab_inner(&tid, false, window, cx);
+                                    }
+                                    app.purge_closed_table_tabs(&schema, &table);
+                                    let cur_schema = app.data.current_schema.clone();
+                                    app.refresh_schema(cur_schema, cx);
+                                    app.show_toast(tf!("已删除表 {table}", "Dropped table {table}"), cx);
                                 }
-                                app.purge_closed_table_tabs(&schema, &table);
-                                let cur_schema = app.data.current_schema.clone();
-                                app.refresh_schema(cur_schema, cx);
-                                app.show_toast(format!("已删除表 {table}"), cx);
                             }
-                        },
-                        Ok(Err(e)) => app.show_toast(format!("执行失败: {e}"), cx),
-                        Err(e) => app.show_toast(format!("执行失败: {e}"), cx),
+                        }
+                        Ok(Err(e)) => {
+                            let msg = e.to_string();
+                            let entry = log_ctx.build_entry(
+                                ExecutionLogSource::DatabaseAdmin,
+                                sql_log,
+                                elapsed_ms,
+                                None,
+                                None,
+                                Some(msg.clone()),
+                            );
+                            app.data.execution_logs = append_execution_log(entry);
+                            app.show_toast(tf!("执行失败: {msg}", "Execution failed: {msg}"), cx);
+                        }
+                        Err(e) => {
+                            let msg = e.to_string();
+                            let entry = log_ctx.build_entry(
+                                ExecutionLogSource::DatabaseAdmin,
+                                sql_log,
+                                elapsed_ms,
+                                None,
+                                None,
+                                Some(msg.clone()),
+                            );
+                            app.data.execution_logs = append_execution_log(entry);
+                            app.show_toast(tf!("执行失败: {msg}", "Execution failed: {msg}"), cx);
+                        }
                     }
                     cx.notify();
                 });
@@ -2059,7 +2795,7 @@ impl VeloDbApp {
         };
         if let Some(v) = val {
             cx.write_to_clipboard(gpui::ClipboardItem::new_string(v));
-            self.show_toast("已复制单元格值", cx);
+            self.show_toast(tr("已复制单元格值", "Copied cell value"), cx);
         }
     }
 
@@ -2210,8 +2946,14 @@ impl VeloDbApp {
                 };
                 match result {
                     Ok(Ok(value)) => on_success(app, value, cx),
-                    Ok(Err(e)) => app.show_toast(format!("{}失败：{e}", load.label), cx),
-                    Err(e) => app.show_toast(format!("{}失败：{e}", load.label), cx),
+                    Ok(Err(e)) => app.show_toast(
+                        tf!("{}失败：{e}", "{} failed: {e}", load.label),
+                        cx,
+                    ),
+                    Err(e) => app.show_toast(
+                        tf!("{}失败：{e}", "{} failed: {e}", load.label),
+                        cx,
+                    ),
                 }
                 cx.notify();
             });
@@ -2237,8 +2979,15 @@ impl VeloDbApp {
     }
 
     fn open_database(&mut self, cfg: ConnectionConfig, switching: bool, cx: &mut Context<Self>) {
+        crate::crash::record_driver(cfg.driver);
         if !self.data.staged_changes.is_empty() {
-            self.show_toast("请先提交或丢弃当前连接的暂存修改", cx);
+            self.show_toast(
+                tr(
+                    "请先提交或丢弃当前连接的暂存修改",
+                    "Commit or discard staged changes before switching",
+                ),
+                cx,
+            );
             return;
         }
         let (kind, label) = if switching {
@@ -2246,12 +2995,12 @@ impl VeloDbApp {
                 ConnectionLoadKind::SwitchDatabase {
                     target_db: cfg.database.clone(),
                 },
-                format!("切换数据库 {}", cfg.database),
+                tf!("切换数据库 {}", "Switching to database {}", cfg.database),
             )
         } else {
             (
                 ConnectionLoadKind::Connect,
-                format!("连接 {}", cfg.name),
+                tf!("连接 {}", "Connecting to {}", cfg.name),
             )
         };
         let existing_adapter = if switching {
@@ -2307,7 +3056,13 @@ impl VeloDbApp {
             work,
             move |app, (adapter, info, databases, objects), cx| {
                 if !app.data.staged_changes.is_empty() {
-                    app.show_toast("请先提交或丢弃当前连接的暂存修改", cx);
+                    app.show_toast(
+                        tr(
+                            "请先提交或丢弃当前连接的暂存修改",
+                            "Commit or discard staged changes before switching",
+                        ),
+                        cx,
+                    );
                     return;
                 }
                 app.session_generation += 1;
@@ -2329,9 +3084,14 @@ impl VeloDbApp {
                 let message = if let Some(info) = info {
                     app.data.rtt_ms = info.rtt_ms;
                     app.data.server_version = info.server_version;
-                    format!("已连接至 {} ({}ms)", cfg.name, info.rtt_ms)
+                    tf!(
+                        "已连接至 {} ({}ms)",
+                        "Connected to {} ({}ms)",
+                        cfg.name,
+                        info.rtt_ms
+                    )
                 } else {
-                    format!("已切换数据库：{}", app.data.current_db)
+                    tf!("已切换数据库：{}", "Switched database: {}", app.data.current_db)
                 };
                 if !switching {
                     app.record_recent_quick_connection(cfg.clone());
@@ -2558,6 +3318,7 @@ impl VeloDbApp {
     }
 
     pub fn disconnect(&mut self, cx: &mut Context<Self>) {
+        crate::crash::clear_driver();
         self.persist_sql_drafts(cx);
         self.pending_connection.take();
         self.session_generation += 1;
@@ -2603,7 +3364,7 @@ impl VeloDbApp {
         let _ = self
             .window_cx
             .update(|window, _| window.set_window_title("VeloDB"));
-        self.show_toast("已断开连接", cx);
+        self.show_toast(tr("已断开连接", "Disconnected"), cx);
     }
 
     pub fn reconnect_active_connection(&mut self, cx: &mut Context<Self>) {
@@ -2615,7 +3376,13 @@ impl VeloDbApp {
         }
         let session = self.session_generation;
         let rt = self.rt.clone();
-        self.show_toast("正在重建数据库连接与 SSH 隧道…", cx);
+        self.show_toast(
+            tr(
+                "正在重建数据库连接与 SSH 隧道…",
+                "Reconnecting database and SSH tunnel…",
+            ),
+            cx,
+        );
         cx.spawn(async move |this, cx| {
             let res: crate::adapter::AdapterResult<(
                 Arc<dyn crate::adapter::DatabaseAdapter>,
@@ -2647,12 +3414,16 @@ impl VeloDbApp {
                             );
                         }
                         app.show_toast(
-                            format!("连接已重建 ({}ms)，所有标签页均已保留", info.rtt_ms),
+                            tf!(
+                                "连接已重建 ({}ms)，所有标签页均已保留",
+                                "Reconnected ({}ms); all tabs preserved",
+                                info.rtt_ms
+                            ),
                             cx,
                         );
                     }
                     Err(e) => {
-                        app.show_toast(format!("重新连接失败：{e}"), cx);
+                        app.show_toast(tf!("重新连接失败：{e}", "Reconnect failed: {e}"), cx);
                     }
                 }
                 cx.notify();
@@ -2685,11 +3456,11 @@ impl VeloDbApp {
         if self.data.current_db.is_empty() {
             self.load_connection(
                 ConnectionLoadKind::RefreshMetadata,
-                "刷新数据库列表".to_string(),
+                tr("刷新数据库列表", "Refreshing databases").to_string(),
                 async move { adapter.list_databases().await },
                 |app, databases, cx| {
                     app.data.databases = databases;
-                    app.show_toast("数据库列表已刷新", cx);
+                    app.show_toast(tr("数据库列表已刷新", "Database list refreshed"), cx);
                 },
                 cx,
             );
@@ -2698,14 +3469,14 @@ impl VeloDbApp {
         let (kind, label) = if schema == self.data.current_schema {
             (
                 ConnectionLoadKind::RefreshMetadata,
-                format!("刷新 {schema} 的元数据"),
+                tf!("刷新 {schema} 的元数据", "Refreshing metadata for {schema}"),
             )
         } else {
             (
                 ConnectionLoadKind::SwitchSchema {
                     target_schema: schema.clone(),
                 },
-                format!("切换 Schema 至 {schema}"),
+                tf!("切换 Schema 至 {schema}", "Switching schema to {schema}"),
             )
         };
         self.load_connection(
@@ -2718,7 +3489,7 @@ impl VeloDbApp {
             |app, (schema, objects), cx| {
                 let changed = app.data.current_schema != schema;
                 app.set_schema(schema, objects, changed);
-                app.show_toast("元数据已刷新", cx);
+                app.show_toast(tr("元数据已刷新", "Metadata refreshed"), cx);
             },
             cx,
         );
@@ -3021,6 +3792,11 @@ impl VeloDbApp {
                 offset: ts.page.saturating_mul(ts.limit),
             };
             let columns = Arc::clone(&ts.columns);
+            let ctx_preview = match &query.where_clause {
+                Some(w) => format!("BROWSE {}.{} WHERE {}", query.schema, query.table, w),
+                None => format!("BROWSE {}.{}", query.schema, query.table),
+            };
+            crate::crash::record_sql(Some(adapter.driver()), &ctx_preview);
             self.rt.spawn(async move {
                 adapter
                     .query_table_page(&query, &columns)
@@ -3151,14 +3927,18 @@ impl VeloDbApp {
                                 ts.selected_col_idx.min(ts.columns.len().saturating_sub(1));
                             if had_non_insert_staged && preserved_inserts > 0 {
                                 app.show_toast(
-                                    format!(
-                                        "已重新加载页面，未提交的修改/删除已清空（保留 {preserved_inserts} 行待提交新增）"
+                                    tf!(
+                                        "已重新加载页面，未提交的修改/删除已清空（保留 {preserved_inserts} 行待提交新增）",
+                                        "Page reloaded; uncommitted edits/deletes cleared ({preserved_inserts} staged inserts preserved)"
                                     ),
                                     cx,
                                 );
                             } else if had_non_insert_staged {
                                 app.show_toast(
-                                    "已重新加载页面，该标签页未提交的暂存修改已清空",
+                                    tr(
+                                        "已重新加载页面，该标签页未提交的暂存修改已清空",
+                                        "Page reloaded; uncommitted staged changes for this tab were cleared",
+                                    ),
                                     cx,
                                 );
                             }
@@ -3220,10 +4000,75 @@ impl VeloDbApp {
         }
     }
 
-    pub fn clear_sql_history(&mut self, cx: &mut Context<Self>) {
-        self.data.history.clear();
-        save_history(&self.data.history);
-        self.show_toast("已清空 SQL 查询历史", cx);
+    pub(super) fn execution_log_context(&self) -> ExecutionLogContext {
+        let (conn_id, conn_name, driver) = self
+            .data
+            .active_conn
+            .as_ref()
+            .map(|c| {
+                (
+                    Some(c.id.clone()),
+                    Some(c.name.clone()),
+                    Some(c.driver.display_name().to_string()),
+                )
+            })
+            .unwrap_or((None, None, None));
+        let database = (!self.data.current_db.is_empty()).then(|| self.data.current_db.clone());
+        ExecutionLogContext {
+            conn_id,
+            conn_name,
+            driver,
+            database,
+        }
+    }
+
+    pub(super) fn record_execution_log(
+        &mut self,
+        source: ExecutionLogSource,
+        sql: impl Into<Arc<str>>,
+        elapsed_ms: f64,
+        row_count: Option<usize>,
+        affected_rows: Option<u64>,
+        error_message: Option<String>,
+    ) {
+        let ctx = self.execution_log_context();
+        let entry = ctx.build_entry(source, sql, elapsed_ms, row_count, affected_rows, error_message);
+        self.data.execution_logs = append_execution_log(entry);
+    }
+
+    pub(super) fn record_execution_log_batch(&mut self, entries: Vec<ExecutionLogEntry>) {
+        if !entries.is_empty() {
+            self.data.execution_logs = append_execution_logs(entries);
+        }
+    }
+
+    pub fn open_execution_log_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.data.execution_logs = load_execution_logs();
+        self.data.exec_log_conn_filter = if self.data.is_connected {
+            if let Some(conn) = &self.data.active_conn {
+                ExecutionLogConnFilter::Connection {
+                    id: Some(conn.id.clone()),
+                    name: conn.name.clone(),
+                }
+            } else {
+                ExecutionLogConnFilter::All
+            }
+        } else {
+            ExecutionLogConnFilter::All
+        };
+        self.data.exec_log_source_filter = ExecutionLogSourceFilter::All;
+        self.data.exec_log_expanded_idx = None;
+        self.data.open_dropdown = None;
+        self.data.active_modal = ActiveModal::ExecutionLog;
+        self.exec_log_search_input.focus_handle(cx).focus(window, cx);
+        cx.notify();
+    }
+
+    pub fn clear_all_execution_logs(&mut self, cx: &mut Context<Self>) {
+        self.data.execution_logs = clear_execution_logs();
+        self.data.exec_log_source_filter = ExecutionLogSourceFilter::All;
+        self.data.exec_log_expanded_idx = None;
+        self.show_toast(tr("已清空全局执行日志", "Global execution logs cleared"), cx);
         cx.notify();
     }
 
@@ -3351,16 +4196,28 @@ impl VeloDbApp {
                     break;
                 }
             }));
-            self.show_toast(format!("已开启每 {interval} 秒自动刷新监控"), cx);
+            self.show_toast(
+                tf!(
+                    "已开启每 {interval} 秒自动刷新监控",
+                    "Auto-refresh enabled ({interval}s)"
+                ),
+                cx,
+            );
         } else {
-            self.show_toast("已切换为手动刷新监控", cx);
+            self.show_toast(tr("已切换为手动刷新监控", "Switched monitor to manual refresh"), cx);
         }
         cx.notify();
     }
 
     pub fn open_monitor_tab(&mut self, cx: &mut Context<Self>) {
         if !self.active_driver().supports_monitor() {
-            self.show_toast("当前数据库没有服务器会话监控", cx);
+            self.show_toast(
+                tr(
+                    "当前数据库没有服务器会话监控",
+                    "Server session monitor is not available for this driver",
+                ),
+                cx,
+            );
             return;
         }
         if let Some(existing) = self.data.tabs.iter().find(|t| t.kind == TabKind::Monitor) {
@@ -3405,8 +4262,11 @@ impl VeloDbApp {
                         }
                         app.data.monitor_metrics = Some(metrics);
                     }
-                    Ok(Err(e)) => app.show_toast(format!("监控刷新失败: {e}"), cx),
-                    Err(e) => app.show_toast(format!("错误: {e}"), cx),
+                    Ok(Err(e)) => app.show_toast(
+                        tf!("监控刷新失败: {e}", "Failed to refresh monitor: {e}"),
+                        cx,
+                    ),
+                    Err(e) => app.show_toast(tf!("错误: {e}", "Error: {e}"), cx),
                 }
                 cx.notify();
             });
@@ -3416,7 +4276,10 @@ impl VeloDbApp {
 
     pub fn cancel_session(&mut self, pid: i32, terminate: bool, cx: &mut Context<Self>) {
         if self.data.active_conn.as_ref().is_some_and(|c| c.read_only) {
-            self.show_toast("当前连接为只读模式，无法终止会话", cx);
+            self.show_toast(
+                tr("当前连接为只读模式，无法终止会话", "Connection is read-only; cannot terminate session"),
+                cx,
+            );
             return;
         }
         let Some(adapter) = self.data.adapter.clone() else {
@@ -3434,11 +4297,11 @@ impl VeloDbApp {
                 }
                 match res {
                     Ok(Ok(_)) => {
-                        app.show_toast(format!("已终止会话 {pid}"), cx);
+                        app.show_toast(tf!("已终止会话 {pid}", "Terminated session {pid}"), cx);
                         app.refresh_monitor(cx);
                     }
-                    Ok(Err(e)) => app.show_toast(format!("终止失败: {e}"), cx),
-                    Err(e) => app.show_toast(format!("错误: {e}"), cx),
+                    Ok(Err(e)) => app.show_toast(tf!("终止失败: {e}", "Terminate failed: {e}"), cx),
+                    Err(e) => app.show_toast(tf!("错误: {e}", "Error: {e}"), cx),
                 }
             });
         })
@@ -3471,7 +4334,13 @@ impl VeloDbApp {
     pub fn explain_active_sql(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let driver = self.active_driver();
         if !driver.supports_explain() {
-            self.show_toast("当前数据库驱动不支持 EXPLAIN 执行计划分析", cx);
+            self.show_toast(
+                tr(
+                    "当前数据库驱动不支持 EXPLAIN 执行计划分析",
+                    "EXPLAIN is not supported for this driver",
+                ),
+                cx,
+            );
             return;
         }
         let uses_json = driver.uses_json();
@@ -3498,7 +4367,7 @@ impl VeloDbApp {
             backslash_escapes,
         );
         let Some(target) = stmts.into_iter().next() else {
-            self.show_toast("没有可分析的 SQL 语句", cx);
+            self.show_toast(tr("没有可分析的 SQL 语句", "No SQL statement to explain"), cx);
             return;
         };
         if !uses_json {
@@ -3516,7 +4385,7 @@ impl VeloDbApp {
 
     fn request_explain(&mut self, sql: Arc<str>, cx: &mut Context<Self>) {
         let Some(adapter) = self.data.adapter.clone() else {
-            self.show_toast("请先连接数据库", cx);
+            self.show_toast(tr("请先连接数据库", "Please connect to a database first"), cx);
             return;
         };
         let tab_id = self.data.active_tab_id.clone();
@@ -3529,12 +4398,16 @@ impl VeloDbApp {
         ss.result_tab = SqlResultTab::Explain;
         ss.is_loading = true;
         cx.notify();
+        let log_ctx = self.execution_log_context();
+        let sql_log = format!("EXPLAIN {sql}");
+        let started = std::time::Instant::now();
         let session = self.session_generation;
         let rt = self.rt.clone();
         cx.spawn(async move |this, cx| {
             let res = rt
                 .spawn(async move { adapter.explain_sql(&sql).await })
                 .await;
+            let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
             let _ = this.update(cx, |app, cx| {
                 if app.session_generation != session {
                     return;
@@ -3546,15 +4419,48 @@ impl VeloDbApp {
                 }
                 match res {
                     Ok(Ok(plan)) => {
+                        let entry = log_ctx.build_entry(
+                            ExecutionLogSource::SqlWorkbench,
+                            sql_log,
+                            elapsed_ms,
+                            None,
+                            None,
+                            None,
+                        );
+                        app.data.execution_logs = append_execution_log(entry);
                         if let Some(t) = app.data.tabs.iter_mut().find(|t| t.id == tab_id) {
                             if let Some(ss) = t.sql_state.as_mut() {
                                 ss.explain = Some(plan);
                             }
                         }
-                        app.show_toast("执行计划已生成", cx);
+                        app.show_toast(tr("执行计划已生成", "Execution plan generated"), cx);
                     }
-                    Ok(Err(e)) => app.show_toast(format!("EXPLAIN 失败: {e}"), cx),
-                    Err(e) => app.show_toast(format!("错误: {e}"), cx),
+                    Ok(Err(e)) => {
+                        let msg = e.to_string();
+                        let entry = log_ctx.build_entry(
+                            ExecutionLogSource::SqlWorkbench,
+                            sql_log,
+                            elapsed_ms,
+                            None,
+                            None,
+                            Some(msg.clone()),
+                        );
+                        app.data.execution_logs = append_execution_log(entry);
+                        app.show_toast(tf!("EXPLAIN 失败: {msg}", "EXPLAIN failed: {msg}"), cx);
+                    }
+                    Err(e) => {
+                        let msg = e.to_string();
+                        let entry = log_ctx.build_entry(
+                            ExecutionLogSource::SqlWorkbench,
+                            sql_log,
+                            elapsed_ms,
+                            None,
+                            None,
+                            Some(msg.clone()),
+                        );
+                        app.data.execution_logs = append_execution_log(entry);
+                        app.show_toast(tf!("错误: {msg}", "Error: {msg}"), cx);
+                    }
                 }
                 cx.notify();
             });
@@ -3568,7 +4474,7 @@ impl VeloDbApp {
             files: true,
             directories: false,
             multiple: false,
-            prompt: Some("打开 SQL 脚本文件".into()),
+            prompt: Some(tr("打开 SQL 脚本文件", "Open SQL Script File").into()),
         });
         let rt = self.rt.clone();
         cx.spawn(async move |this, cx| {
@@ -3598,17 +4504,17 @@ impl VeloDbApp {
                             ss.file_path = Some(path);
                             tab.title = file_name.clone();
                             app.persist_sql_drafts(cx);
-                            app.show_toast(format!("已打开 {file_name}"), cx);
+                            app.show_toast(tf!("已打开 {file_name}", "Opened {file_name}"), cx);
                             cx.notify();
                             return;
                         }
                     }
                     app.add_sql_tab_inner(Some(file_name.clone()), content, Some(path), window, cx);
                     app.persist_sql_drafts(cx);
-                    app.show_toast(format!("已打开 {file_name}"), cx);
+                    app.show_toast(tf!("已打开 {file_name}", "Opened {file_name}"), cx);
                 }
-                Ok(Err(e)) => app.show_toast(format!("打开文件失败：{e}"), cx),
-                Err(e) => app.show_toast(format!("打开文件失败：{e}"), cx),
+                Ok(Err(e)) => app.show_toast(tf!("打开文件失败：{e}", "Failed to open file: {e}"), cx),
+                Err(e) => app.show_toast(tf!("打开文件失败：{e}", "Failed to open file: {e}"), cx),
             });
         })
         .detach();
@@ -3651,10 +4557,10 @@ impl VeloDbApp {
                             .and_then(|n| n.to_str())
                             .unwrap_or("script.sql");
                         app.persist_sql_drafts(cx);
-                        app.show_toast(format!("已保存到 {name}"), cx);
+                        app.show_toast(tf!("已保存到 {name}", "Saved to {name}"), cx);
                     }
-                    Ok(Err(e)) => app.show_toast(format!("保存失败：{e}"), cx),
-                    Err(e) => app.show_toast(format!("保存失败：{e}"), cx),
+                    Ok(Err(e)) => app.show_toast(tf!("保存失败：{e}", "Save failed: {e}"), cx),
+                    Err(e) => app.show_toast(tf!("保存失败：{e}", "Save failed: {e}"), cx),
                 });
             })
             .detach();
@@ -3689,11 +4595,11 @@ impl VeloDbApp {
                         tab.title = name.clone();
                     }
                     app.persist_sql_drafts(cx);
-                    app.show_toast(format!("已保存为 {name}"), cx);
+                    app.show_toast(tf!("已保存为 {name}", "Saved as {name}"), cx);
                     cx.notify();
                 }
-                Ok(Err(e)) => app.show_toast(format!("保存失败：{e}"), cx),
-                Err(e) => app.show_toast(format!("保存失败：{e}"), cx),
+                Ok(Err(e)) => app.show_toast(tf!("保存失败：{e}", "Save failed: {e}"), cx),
+                Err(e) => app.show_toast(tf!("保存失败：{e}", "Save failed: {e}"), cx),
             });
         })
         .detach();
@@ -3708,7 +4614,7 @@ impl VeloDbApp {
         }
         ss.pending_query = None;
         ss.is_loading = false;
-        ss.messages.push("CANCELLED: 查询已取消".to_string());
+        ss.messages.push(tr("CANCELLED: 查询已取消", "CANCELLED: Query cancelled").to_string());
         if ss.messages.len() > 500 {
             let drain = ss.messages.len() - 500;
             ss.messages.drain(0..drain);
@@ -3718,13 +4624,13 @@ impl VeloDbApp {
                 let _ = adapter.cancel_active_queries().await;
             });
         }
-        self.show_toast("已取消当前查询", cx);
+        self.show_toast(tr("已取消当前查询", "Query cancelled"), cx);
         cx.notify();
     }
 
     pub fn run_active_sql(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.data.adapter.is_none() {
-            self.show_toast("请先连接数据库", cx);
+            self.show_toast(tr("请先连接数据库", "Please connect to a database first"), cx);
             return;
         }
         let tab_id = self.data.active_tab_id.clone();
@@ -3753,7 +4659,7 @@ impl VeloDbApp {
                 backslash_escapes,
             );
             if stmts.is_empty() {
-                self.show_toast("没有可执行的 SQL 语句", cx);
+                self.show_toast(tr("没有可执行的 SQL 语句", "No SQL statement to execute"), cx);
                 return;
             }
             stmts
@@ -3792,7 +4698,10 @@ impl VeloDbApp {
                 .unwrap_or_default();
             let input = cx.new(|cx| {
                 InputState::new(window, cx)
-                    .placeholder(format!("输入 {token} 的值（如 42、text 或 NULL）"))
+                    .placeholder(tf!(
+                        "输入 {token} 的值（如 42、text 或 NULL）",
+                        "Enter value for {token} (e.g. 42, text, or NULL)"
+                    ))
                     .default_value(prev)
             });
             cx.subscribe_in(&input, window, |this, _, ev: &InputEvent, _, cx| {
@@ -3878,7 +4787,7 @@ impl VeloDbApp {
                     .active_conn
                     .as_ref()
                     .map(|c| c.name.clone())
-                    .unwrap_or_else(|| "当前连接".to_string());
+                    .unwrap_or_else(|| tr("当前连接", "Current Connection").to_string());
                 self.data.pending_dangerous_sql = Some(crate::ui::state::PendingDangerousSql {
                     tab_id,
                     statements,
@@ -3913,7 +4822,7 @@ impl VeloDbApp {
         cx: &mut Context<Self>,
     ) {
         let Some(adapter) = self.data.adapter.clone() else {
-            self.show_toast("请先连接数据库", cx);
+            self.show_toast(tr("请先连接数据库", "Please connect to a database first"), cx);
             return;
         };
         self.persist_sql_drafts(cx);
@@ -3943,6 +4852,7 @@ impl VeloDbApp {
         };
 
         let history_sql_for_err = Arc::<str>::from(history_sql.clone());
+        crate::crash::record_sql(Some(adapter.driver()), &history_sql);
         let task_started = std::time::Instant::now();
         let task = rt.spawn(async move {
             let started = std::time::Instant::now();
@@ -3963,8 +4873,9 @@ impl VeloDbApp {
                     Ok(res) => res?,
                     Err(_) => {
                         let _ = adapter.cancel_active_queries().await;
-                        return Err(crate::adapter::AdapterError::Query(format!(
-                            "查询超时（超过 {timeout_secs} 秒）"
+                        return Err(crate::adapter::AdapterError::Query(tf!(
+                            "查询超时（超过 {timeout_secs} 秒）",
+                            "Query timed out (exceeded {timeout_secs}s)"
                         )));
                     }
                 }
@@ -4034,33 +4945,18 @@ impl VeloDbApp {
                 }
                 match res {
                     Ok(Ok((results, msgs, total_elapsed_ms, sql, explainable))) => {
-                        let time_str = chrono::Local::now().format("%H:%M").to_string();
                         let ms_str = format!("{total_elapsed_ms:.1} ms");
                         let explainable_sql = explainable.then(|| Arc::clone(&sql));
                         let total_rows: usize = results.iter().map(|r| r.rows.len()).sum();
-                        let (conn_id, conn_name) = app
-                            .data
-                            .active_conn
-                            .as_ref()
-                            .map(|c| (Some(c.id.clone()), Some(c.name.clone())))
-                            .unwrap_or((None, None));
-                        let db_ctx = (!app.data.current_db.is_empty())
-                            .then(|| app.data.current_db.clone());
-                        app.data.history.insert(
-                            0,
-                            QueryHistoryEntry {
-                                time: time_str,
-                                elapsed_ms: ms_str.clone(),
-                                sql: cap_history_sql(sql),
-                                conn_id,
-                                conn_name,
-                                database: db_ctx,
-                                row_count: Some(total_rows),
-                                is_error: false,
-                            },
+                        let total_affected: u64 = results.iter().map(|r| r.affected_rows).sum();
+                        app.record_execution_log(
+                            ExecutionLogSource::SqlWorkbench,
+                            sql,
+                            total_elapsed_ms,
+                            Some(total_rows),
+                            (total_affected > 0).then_some(total_affected),
+                            None,
                         );
-                        app.data.history.truncate(200);
-                        save_history(&app.data.history);
 
                         if let Some(t) = app.data.tabs.iter_mut().find(|t| t.id == tab_id) {
                             if let Some(ss) = t.sql_state.as_mut() {
@@ -4101,35 +4997,19 @@ impl VeloDbApp {
                                 .update(cx, |s, cx| s.set_value("", window, cx));
                             app.sync_inspector_for_active_cell(window, cx);
                         }
-                        app.show_toast(format!("查询完成 ({ms_str})"), cx);
+                        app.show_toast(tf!("查询完成 ({ms_str})", "Query finished ({ms_str})"), cx);
                     }
                     Ok(Err(e)) => {
-                        let time_str = chrono::Local::now().format("%H:%M").to_string();
-                        let elapsed_ms =
-                            format!("{:.1} ms", task_started.elapsed().as_secs_f64() * 1000.0);
-                        let (conn_id, conn_name) = app
-                            .data
-                            .active_conn
-                            .as_ref()
-                            .map(|c| (Some(c.id.clone()), Some(c.name.clone())))
-                            .unwrap_or((None, None));
-                        let db_ctx = (!app.data.current_db.is_empty())
-                            .then(|| app.data.current_db.clone());
-                        app.data.history.insert(
-                            0,
-                            QueryHistoryEntry {
-                                time: time_str,
-                                elapsed_ms,
-                                sql: cap_history_sql(history_sql_for_err),
-                                conn_id,
-                                conn_name,
-                                database: db_ctx,
-                                row_count: None,
-                                is_error: true,
-                            },
+                        let elapsed_ms = task_started.elapsed().as_secs_f64() * 1000.0;
+                        let err_msg = e.to_string();
+                        app.record_execution_log(
+                            ExecutionLogSource::SqlWorkbench,
+                            history_sql_for_err,
+                            elapsed_ms,
+                            None,
+                            None,
+                            Some(err_msg.clone()),
                         );
-                        app.data.history.truncate(200);
-                        save_history(&app.data.history);
                         if let Some(t) = app.data.tabs.iter_mut().find(|t| t.id == tab_id) {
                             if let Some(ss) = t.sql_state.as_mut() {
                                 let ts_now = chrono::Local::now().format("%H:%M:%S").to_string();
@@ -4141,16 +5021,24 @@ impl VeloDbApp {
                                 ss.result_tab = SqlResultTab::Messages;
                             }
                         }
-                        let err_msg = e.to_string();
                         if crate::adapter::ssh_tunnel::is_likely_disconnect_error(&err_msg) {
-                            app.show_toast("连接似乎已断开，正在自动重建连接与隧道…", cx);
+                            app.show_toast(
+                                tr(
+                                    "连接似乎已断开，正在自动重建连接与隧道…",
+                                    "Connection dropped; automatically reconnecting…",
+                                ),
+                                cx,
+                            );
                             app.reconnect_active_connection(cx);
                         } else {
-                            app.show_toast(format!("SQL 执行失败: {err_msg}"), cx);
+                            app.show_toast(
+                                tf!("SQL 执行失败: {err_msg}", "SQL execution failed: {err_msg}"),
+                                cx,
+                            );
                         }
                     }
                     Err(e) if e.is_cancelled() => {}
-                    Err(e) => app.show_toast(format!("错误: {e}"), cx),
+                    Err(e) => app.show_toast(tf!("错误: {e}", "Error: {e}"), cx),
                 }
                 cx.notify();
             });
@@ -4279,7 +5167,7 @@ impl VeloDbApp {
                             &ts.hidden_cols,
                             Some(values),
                         );
-                        (c, "新增行".to_string(), true)
+                        (c, tr("新增行", "Inserted row").to_string(), true)
                     }
                     StagedChangeKind::Update { col, .. } => {
                         let c = ts
@@ -4287,7 +5175,7 @@ impl VeloDbApp {
                             .iter()
                             .position(|def| def.name == *col)
                             .unwrap_or(0);
-                        (c, format!("修改 · {col}"), false)
+                        (c, tf!("修改 · {col}", "Edit · {col}"), false)
                     }
                     StagedChangeKind::Delete => {
                         let c = ts
@@ -4297,7 +5185,7 @@ impl VeloDbApp {
                             .find(|(_, def)| !ts.hidden_cols.contains(&def.name))
                             .map(|(i, _)| i)
                             .unwrap_or(0);
-                        (c, "待删除行".to_string(), false)
+                        (c, tr("待删除行", "Pending delete").to_string(), false)
                     }
                 };
                 ts.selected_row = change.row_idx;
@@ -4310,7 +5198,10 @@ impl VeloDbApp {
         self.focus_handle.focus(window, cx);
         if let Some(label) = located {
             let pos = idx + 1;
-            self.show_toast(format!("已定位到{label} ({pos}/{total})"), cx);
+            self.show_toast(
+                tf!("已定位到{label} ({pos}/{total})", "Located {label} ({pos}/{total})"),
+                cx,
+            );
         }
         cx.notify();
     }
@@ -4364,7 +5255,13 @@ impl VeloDbApp {
             return;
         };
         if !has_pk {
-            self.show_toast("当前表没有主键，暂不支持网格编辑（请使用 SQL 修改）", cx);
+            self.show_toast(
+                tr(
+                    "当前表没有主键，暂不支持网格编辑（请使用 SQL 修改）",
+                    "Table has no primary key; grid editing is disabled (use SQL instead)",
+                ),
+                cx,
+            );
             return;
         }
         if is_complex {
@@ -4383,14 +5280,14 @@ impl VeloDbApp {
         };
         let placeholder = if unedited_insert {
             if let Some(def) = default_expr.as_deref() {
-                format!("默认: {def}")
+                tf!("默认: {def}", "Default: {def}")
             } else if !nullable {
-                "必填，输入值…".to_string()
+                tr("必填，输入值…", "Required, enter value…").to_string()
             } else {
-                "NULL，输入值…".to_string()
+                tr("NULL，输入值…", "NULL, enter value…").to_string()
             }
         } else {
-            "输入值…".to_string()
+            tr("输入值…", "Enter value…").to_string()
         };
         if let Some(ts) = self.active_tab_mut().and_then(|t| t.table_state.as_mut()) {
             ts.selected_row = row_idx;
@@ -4407,6 +5304,15 @@ impl VeloDbApp {
     }
 
     pub fn commit_inline_cell_edit(&mut self, window: &mut gpui::Window, cx: &mut Context<Self>) {
+        self.commit_inline_cell_edit_inner(true, window, cx);
+    }
+
+    fn commit_inline_cell_edit_inner(
+        &mut self,
+        refocus_grid: bool,
+        window: &mut gpui::Window,
+        cx: &mut Context<Self>,
+    ) {
         let tab_id = self.data.active_tab_id.clone();
         let target = self
             .active_tab_mut()
@@ -4426,12 +5332,16 @@ impl VeloDbApp {
             is_added && self.is_unedited_insert_cell(&tab_id, &schema, &table, row_idx, &col_name);
         // Preserve NULL or DB default when the user opens inline edit without typing.
         if (cur_val.is_none() || unedited_insert) && value.is_empty() {
-            self.focus_handle.focus(window, cx);
+            if refocus_grid {
+                self.focus_handle.focus(window, cx);
+            }
             cx.notify();
             return;
         }
         self.stage_cell_update(row_idx, col_idx, Some(value), cx);
-        self.focus_handle.focus(window, cx);
+        if refocus_grid {
+            self.focus_handle.focus(window, cx);
+        }
         self.sync_inspector_for_active_cell(window, cx);
         cx.notify();
     }
@@ -4449,7 +5359,7 @@ impl VeloDbApp {
         let Some((row_idx, col_idx)) = current else {
             return;
         };
-        self.commit_inline_cell_edit(window, cx);
+        self.commit_inline_cell_edit_inner(false, window, cx);
         let next_col = self
             .active_tab()
             .and_then(|t| t.table_state.as_ref())
@@ -4486,6 +5396,8 @@ impl VeloDbApp {
                 self.focus_handle.focus(window, cx);
                 cx.notify();
             }
+        } else {
+            self.focus_handle.focus(window, cx);
         }
     }
 
@@ -4608,7 +5520,11 @@ impl VeloDbApp {
             });
         let Some(val) = parent_val else {
             self.show_toast(
-                format!("当前行的 {} 为 NULL，无法定位关联子表记录", fk.parent_col),
+                tf!(
+                    "当前行的 {} 为 NULL，无法定位关联子表记录",
+                    "{} is NULL on this row; cannot locate related child records",
+                    fk.parent_col
+                ),
                 cx,
             );
             return;
@@ -4621,9 +5537,12 @@ impl VeloDbApp {
         );
         self.open_table_tab(&fk.child_schema, &fk.child_table, Some(where_expr), window, cx);
         self.show_toast(
-            format!(
+            tf!(
                 "查看子表 {} ({} = {})",
-                fk.child_table, fk.child_col, val
+                "Viewing child table {} ({} = {})",
+                fk.child_table,
+                fk.child_col,
+                val
             ),
             cx,
         );
@@ -4636,7 +5555,10 @@ impl VeloDbApp {
         cx: &mut Context<Self>,
     ) {
         if !self.is_grid_writable() {
-            self.show_toast("当前表或连接为只读，无法批量修改", cx);
+            self.show_toast(
+                tr("当前表或连接为只读，无法批量修改", "Table or connection is read-only; cannot batch edit"),
+                cx,
+            );
             return;
         }
         let target_rows: Vec<usize> = self
@@ -4660,7 +5582,10 @@ impl VeloDbApp {
         for ri in target_rows {
             self.stage_cell_update(ri, col_idx, value.clone(), cx);
         }
-        self.show_toast(format!("已批量暂存更新 {count} 行"), cx);
+        self.show_toast(
+            tf!("已批量暂存更新 {count} 行", "Staged batch update for {count} rows"),
+            cx,
+        );
         cx.notify();
     }
 
@@ -4752,7 +5677,10 @@ impl VeloDbApp {
         }
         self.data.staged_changes.extend(new_staged);
         self.show_toast(
-            format!("已从剪贴板粘贴 {inserted_count} 行到暂存区，审核后点击「提交修改」写入"),
+            tf!(
+                "已从剪贴板粘贴 {inserted_count} 行到暂存区，审核后点击「提交修改」写入",
+                "Pasted {inserted_count} rows to staged changes — review and click Commit to write"
+            ),
             cx,
         );
         cx.notify();
@@ -4761,7 +5689,7 @@ impl VeloDbApp {
 
     pub fn duplicate_table_row(&mut self, row_idx: usize, cx: &mut Context<Self>) {
         if !self.is_grid_writable() {
-            self.show_toast("当前连接为只读，无法克隆行", cx);
+            self.show_toast(tr("当前连接为只读，无法克隆行", "Connection is read-only; cannot duplicate row"), cx);
             return;
         }
         let Some(ts) = self.active_tab_mut().and_then(|t| t.table_state.as_mut()) else {
@@ -4804,7 +5732,13 @@ impl VeloDbApp {
                 values: insert_values,
             },
         });
-        self.show_toast("已克隆该行到暂存区，可修改后提交", cx);
+        self.show_toast(
+            tr(
+                "已克隆该行到暂存区，可修改后提交",
+                "Duplicated row to staged changes — edit and commit",
+            ),
+            cx,
+        );
     }
 
     pub fn stage_cell_update(
@@ -4815,11 +5749,17 @@ impl VeloDbApp {
         cx: &mut Context<Self>,
     ) {
         if self.data.active_conn.as_ref().is_some_and(|c| c.read_only) {
-            self.show_toast("当前连接为只读，无法编辑数据", cx);
+            self.show_toast(
+                tr("当前连接为只读，无法编辑数据", "Connection is read-only; cannot edit data"),
+                cx,
+            );
             return;
         }
         if !self.active_driver().supports_grid_edit() {
-            self.show_toast("当前数据库的网格为只读", cx);
+            self.show_toast(
+                tr("当前数据库的网格为只读", "Data grid is read-only for this driver"),
+                cx,
+            );
             return;
         }
         let (schema, table, col_name, old_val, is_insert, cols_arc, row_snapshot) = {
@@ -4882,7 +5822,13 @@ impl VeloDbApp {
             row_idx,
             &self.data.staged_changes,
         ) else {
-            self.show_toast("当前表没有主键，暂不支持网格编辑（请使用 SQL 修改）", cx);
+            self.show_toast(
+                tr(
+                    "当前表没有主键，暂不支持网格编辑（请使用 SQL 修改）",
+                    "Table has no primary key; grid editing is disabled (use SQL instead)",
+                ),
+                cx,
+            );
             return;
         };
         if let Some(ts) = self.active_tab_mut().and_then(|t| t.table_state.as_mut()) {
@@ -4936,7 +5882,10 @@ impl VeloDbApp {
 
     pub fn commit_staged_changes(&mut self, cx: &mut Context<Self>) {
         if self.data.active_conn.as_ref().is_some_and(|c| c.read_only) {
-            self.show_toast("当前连接为只读，无法提交修改", cx);
+            self.show_toast(
+                tr("当前连接为只读，无法提交修改", "Connection is read-only; cannot commit changes"),
+                cx,
+            );
             return;
         }
         let Some(adapter) = self.data.adapter.clone() else {
@@ -4946,18 +5895,35 @@ impl VeloDbApp {
         if changes.is_empty() {
             return;
         }
+        let sql_log = if self.active_driver().is_mysql_family() {
+            crate::adapter::mysql::generate_mysql_staged_sql(&changes)
+        } else {
+            crate::adapter::postgres::generate_staged_sql(&changes)
+        };
+        let log_ctx = self.execution_log_context();
+        let started = std::time::Instant::now();
         let session = self.session_generation;
         let rt = self.rt.clone();
         cx.spawn(async move |this, cx| {
             let res = rt
                 .spawn(async move { adapter.commit_staged_changes(&changes).await })
                 .await;
+            let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
             let _ = this.update(cx, |app, cx| {
                 if app.session_generation != session {
                     return;
                 }
                 match res {
                     Ok(Ok(n)) => {
+                        let entry = log_ctx.build_entry(
+                            ExecutionLogSource::GridCommit,
+                            sql_log,
+                            elapsed_ms,
+                            None,
+                            Some(n),
+                            None,
+                        );
+                        app.data.execution_logs = append_execution_log(entry);
                         let affected_tabs: std::collections::HashSet<String> = app
                             .data
                             .staged_changes
@@ -4976,7 +5942,10 @@ impl VeloDbApp {
                             }
                         }
                         app.data.active_modal = ActiveModal::None;
-                        app.show_toast(format!("✓ 事务 COMMIT 成功 ({n} 行受影响)"), cx);
+                        app.show_toast(
+                            tf!("✓ 事务 COMMIT 成功 ({n} 行受影响)", "✓ Committed transaction ({n} rows affected)"),
+                            cx,
+                        );
                         for tid in affected_tabs {
                             if app.data.tabs.iter().any(|t| t.id == tid && t.kind == TabKind::Table)
                             {
@@ -4984,8 +5953,32 @@ impl VeloDbApp {
                             }
                         }
                     }
-                    Ok(Err(e)) => app.show_toast(format!("提交失败: {e}"), cx),
-                    Err(e) => app.show_toast(format!("错误: {e}"), cx),
+                    Ok(Err(e)) => {
+                        let msg = e.to_string();
+                        let entry = log_ctx.build_entry(
+                            ExecutionLogSource::GridCommit,
+                            sql_log,
+                            elapsed_ms,
+                            None,
+                            None,
+                            Some(msg.clone()),
+                        );
+                        app.data.execution_logs = append_execution_log(entry);
+                        app.show_toast(tf!("提交失败: {msg}", "Commit failed: {msg}"), cx);
+                    }
+                    Err(e) => {
+                        let msg = e.to_string();
+                        let entry = log_ctx.build_entry(
+                            ExecutionLogSource::GridCommit,
+                            sql_log,
+                            elapsed_ms,
+                            None,
+                            None,
+                            Some(msg.clone()),
+                        );
+                        app.data.execution_logs = append_execution_log(entry);
+                        app.show_toast(tf!("错误: {msg}", "Error: {msg}"), cx);
+                    }
                 }
                 cx.notify();
             });
@@ -5016,7 +6009,7 @@ impl VeloDbApp {
                 self.load_table_content(tid, false, cx);
             }
         }
-        self.show_toast("已丢弃暂存修改", cx);
+        self.show_toast(tr("已丢弃暂存修改", "Discarded staged changes"), cx);
     }
 
     pub fn refresh_ssh_discovery_cache(&mut self) {
@@ -5033,7 +6026,10 @@ impl VeloDbApp {
     ) -> &NewConnInputs {
         if self.nc_inputs.is_none() {
             let driver_search = cx.new(|cx| {
-                InputState::new(window, cx).placeholder("搜索数据库名称、别名或类别")
+                InputState::new(window, cx).placeholder(tr(
+                    "搜索数据库名称、别名或类别",
+                    "Search driver name, alias, or category",
+                ))
             });
             cx.subscribe(&driver_search, |this, _, ev: &InputEvent, cx| {
                 if matches!(ev, InputEvent::Change) {
@@ -5041,7 +6037,10 @@ impl VeloDbApp {
                 }
             })
             .detach();
-            let uri = cx.new(|cx| InputState::new(window, cx).placeholder("粘贴数据库连接 URI"));
+            let uri = cx.new(|cx| {
+                InputState::new(window, cx)
+                    .placeholder(tr("粘贴数据库连接 URI", "Paste database connection URI"))
+            });
             cx.subscribe_in(&uri, window, |this, input, ev: &InputEvent, window, cx| {
                 if matches!(ev, InputEvent::Change) {
                     let val = input.read(cx).value().to_string();
@@ -5080,15 +6079,28 @@ impl VeloDbApp {
             .detach();
             let name = cx.new(|cx| InputState::new(window, cx).default_value("local_postgres"));
             let group = cx.new(|cx| {
-                InputState::new(window, cx).placeholder("留空为未分组，或输入/选择分组名")
+                InputState::new(window, cx).placeholder(tr(
+                    "留空为未分组，或输入/选择分组名",
+                    "Leave blank for ungrouped, or enter/select group",
+                ))
             });
-            let tag = cx.new(|cx| InputState::new(window, cx).default_value("本地"));
+            let tag = cx.new(|cx| {
+                InputState::new(window, cx).default_value(tr("本地", "Local"))
+            });
             let host = cx.new(|cx| InputState::new(window, cx).default_value("127.0.0.1"));
             let port = cx.new(|cx| InputState::new(window, cx).default_value("5432"));
-            let path = cx.new(|cx| InputState::new(window, cx).placeholder("数据库文件的绝对路径"));
+            let path = cx.new(|cx| {
+                InputState::new(window, cx).placeholder(tr(
+                    "数据库文件的绝对路径",
+                    "Absolute path to database file",
+                ))
+            });
             let db = cx.new(|cx| {
                 InputState::new(window, cx)
-                    .placeholder("可选（留空连接整个实例）")
+                    .placeholder(tr(
+                        "可选（留空连接整个实例）",
+                        "Optional (leave blank to connect to instance)",
+                    ))
                     .default_value("postgres")
             });
             let user = cx.new(|cx| InputState::new(window, cx).default_value("postgres"));
@@ -5249,7 +6261,7 @@ impl VeloDbApp {
         let uri = self.quick_uri_input.read(cx).value().to_string();
         let target = uri.trim();
         if target.is_empty() {
-            self.show_toast("请输入数据库连接 URI", cx);
+            self.show_toast(tr("请输入数据库连接 URI", "Please enter a database connection URI"), cx);
             return;
         }
         match ConnectionConfig::from_connection_uri(target, None) {
@@ -5303,7 +6315,7 @@ impl VeloDbApp {
 
     pub fn copy_recent_quick_dsn(&mut self, dsn: &str, cx: &mut Context<Self>) {
         cx.write_to_clipboard(gpui::ClipboardItem::new_string(dsn.to_string()));
-        self.show_toast("已复制连接 DSN", cx);
+        self.show_toast(tr("已复制连接 DSN", "Copied connection DSN"), cx);
     }
 
     pub fn remove_recent_quick_connection(&mut self, dsn: &str, cx: &mut Context<Self>) {
@@ -5311,13 +6323,13 @@ impl VeloDbApp {
             .recent_quick_connections
             .retain(|item| item.key() != dsn);
         save_recent_quick_connections(&self.data.recent_quick_connections);
-        self.show_toast("已移出最近连接", cx);
+        self.show_toast(tr("已移出最近连接", "Removed from recent connections"), cx);
     }
 
     pub fn clear_recent_quick_connections(&mut self, cx: &mut Context<Self>) {
         self.data.recent_quick_connections.clear();
         save_recent_quick_connections(&self.data.recent_quick_connections);
-        self.show_toast("已清空最近连接记录", cx);
+        self.show_toast(tr("已清空最近连接记录", "Cleared recent connections"), cx);
     }
 
     pub fn open_new_group_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -5351,13 +6363,16 @@ impl VeloDbApp {
         };
         let new_name = self.group_name_input.read(cx).value().trim().to_string();
         if new_name.is_empty() {
-            self.show_toast("请输入分组名称", cx);
+            self.show_toast(tr("请输入分组名称", "Please enter a group name"), cx);
             return;
         }
         match renaming {
             None => {
                 if self.data.connection_groups.iter().any(|g| g == &new_name) {
-                    self.show_toast(format!("分组「{new_name}」已存在"), cx);
+                    self.show_toast(
+                        tf!("分组「{new_name}」已存在", "Group \"{new_name}\" already exists"),
+                        cx,
+                    );
                     return;
                 }
                 self.data.connection_groups.push(new_name.clone());
@@ -5365,7 +6380,10 @@ impl VeloDbApp {
                 self.data.launcher_filter = LauncherGroupFilter::Group(new_name.clone());
                 self.data.active_modal = ActiveModal::None;
                 self.maybe_auto_push_sync(cx);
-                self.show_toast(format!("已创建分组「{new_name}」"), cx);
+                self.show_toast(
+                    tf!("已创建分组「{new_name}」", "Created group \"{new_name}\""),
+                    cx,
+                );
             }
             Some(old_name) => {
                 if old_name == new_name {
@@ -5374,7 +6392,10 @@ impl VeloDbApp {
                     return;
                 }
                 if self.data.connection_groups.iter().any(|g| g == &new_name) {
-                    self.show_toast(format!("分组「{new_name}」已存在"), cx);
+                    self.show_toast(
+                        tf!("分组「{new_name}」已存在", "Group \"{new_name}\" already exists"),
+                        cx,
+                    );
                     return;
                 }
                 if let Some(slot) = self
@@ -5407,7 +6428,7 @@ impl VeloDbApp {
                 save_connection_groups(&self.data.connection_groups);
                 self.data.active_modal = ActiveModal::None;
                 self.maybe_auto_push_sync(cx);
-                self.show_toast(format!("已重命名为「{new_name}」"), cx);
+                self.show_toast(tf!("已重命名为「{new_name}」", "Renamed to \"{new_name}\""), cx);
             }
         }
     }
@@ -5434,9 +6455,12 @@ impl VeloDbApp {
         save_connection_groups(&self.data.connection_groups);
         self.maybe_auto_push_sync(cx);
         let msg = if moved > 0 {
-            format!("已删除分组「{name}」，{moved} 个连接已移至未分组")
+            tf!(
+                "已删除分组「{name}」，{moved} 个连接已移至未分组",
+                "Deleted group \"{name}\"; moved {moved} connections to Ungrouped"
+            )
         } else {
-            format!("已删除分组「{name}」")
+            tf!("已删除分组「{name}」", "Deleted group \"{name}\"")
         };
         self.show_toast(msg, cx);
     }
@@ -5467,8 +6491,8 @@ impl VeloDbApp {
         save_connections(&self.data.connections);
         self.maybe_auto_push_sync(cx);
         let msg = match clean_group {
-            Some(g) => format!("已移至分组「{g}」"),
-            None => "已移至未分组".to_string(),
+            Some(g) => tf!("已移至分组「{g}」", "Moved to group \"{g}\""),
+            None => tr("已移至未分组", "Moved to Ungrouped").to_string(),
         };
         self.show_toast(msg, cx);
     }
@@ -5488,9 +6512,9 @@ impl VeloDbApp {
         self.maybe_auto_push_sync(cx);
         self.show_toast(
             if now_pinned {
-                "已添加到星标置顶"
+                tr("已添加到星标置顶", "Pinned connection")
             } else {
-                "已取消星标置顶"
+                tr("已取消星标置顶", "Unpinned connection")
             },
             cx,
         );
@@ -5502,7 +6526,7 @@ impl VeloDbApp {
         };
         let dsn = cfg.to_dsn();
         cx.write_to_clipboard(gpui::ClipboardItem::new_string(dsn));
-        self.show_toast("已复制连接 DSN", cx);
+        self.show_toast(tr("已复制连接 DSN", "Copied connection DSN"), cx);
     }
 
     pub fn duplicate_connection(&mut self, conn_id: &str, cx: &mut Context<Self>) {
@@ -5511,12 +6535,12 @@ impl VeloDbApp {
         };
         let mut cloned = self.data.connections[pos].clone();
         cloned.id = format!("conn-{}", uuid::Uuid::new_v4().simple());
-        cloned.name = format!("{} (副本)", cloned.name);
+        cloned.name = tf!("{} (副本)", "{} (Copy)", cloned.name);
         cloned.pinned = false;
         self.data.connections.insert(pos + 1, cloned);
         save_connections(&self.data.connections);
         self.maybe_auto_push_sync(cx);
-        self.show_toast("已复制连接配置", cx);
+        self.show_toast(tr("已复制连接配置", "Duplicated connection"), cx);
     }
 
     pub fn delete_connection(&mut self, conn_id: &str, cx: &mut Context<Self>) {
@@ -5531,7 +6555,7 @@ impl VeloDbApp {
         }
         save_connections(&self.data.connections);
         self.maybe_auto_push_sync(cx);
-        self.show_toast("已删除连接", cx);
+        self.show_toast(tr("已删除连接", "Deleted connection"), cx);
     }
 
     pub fn set_launcher_view_mode(&mut self, mode: LauncherViewMode, cx: &mut Context<Self>) {
@@ -5657,7 +6681,10 @@ impl VeloDbApp {
             Err(e) => { self.show_toast(e.to_string(), cx); return; }
         };
         if cfg.driver.is_file_based() && !cfg.file_path.as_deref().is_some_and(|p| std::path::Path::new(p).is_absolute()) {
-            self.show_toast("请选择数据库文件或输入绝对路径", cx);
+            self.show_toast(
+                tr("请选择数据库文件或输入绝对路径", "Select a database file or enter an absolute path"),
+                cx,
+            );
             return;
         }
         let prev_dsn = self.edited_connection().map(|c| c.to_dsn());
@@ -5731,9 +6758,15 @@ impl VeloDbApp {
         };
         self.nc_inputs = None;
         if needs_reconnect_hint {
-            self.show_toast("连接配置已保存（重新连接后生效）", cx);
+            self.show_toast(
+                tr(
+                    "连接配置已保存（重新连接后生效）",
+                    "Connection saved (reconnect to apply changes)",
+                ),
+                cx,
+            );
         } else {
-            self.show_toast("连接配置已保存", cx);
+            self.show_toast(tr("连接配置已保存", "Connection saved"), cx);
         }
     }
 
@@ -5748,7 +6781,9 @@ impl VeloDbApp {
         let existing_driver = existing.map(|conn| conn.driver);
         nc.driver.check_connection_availability(existing_driver)?;
         let Some(ni) = self.nc_inputs.as_ref() else {
-            return Err(AdapterError::InvalidConfig("连接表单未初始化".into()));
+            return Err(AdapterError::InvalidConfig(
+                tr("连接表单未初始化", "Connection form not initialized").into(),
+            ));
         };
         let uri = ni.uri.read(cx).value();
         let parsed_uri = match (!uri.trim().is_empty())
@@ -5813,11 +6848,12 @@ impl VeloDbApp {
             None
         };
 
-        let env = if tag.contains("生产") || tag.eq_ignore_ascii_case("prod") {
+        let tag_lower = tag.to_ascii_lowercase();
+        let env = if tag.contains("生产") || tag_lower == "prod" || tag_lower.contains("production") {
             "prod"
-        } else if tag.contains("预发") || tag.eq_ignore_ascii_case("staging") {
+        } else if tag.contains("预发") || tag_lower == "staging" || tag_lower.contains("stage") {
             "staging"
-        } else if tag.contains("本地") || tag.eq_ignore_ascii_case("local") {
+        } else if tag.contains("本地") || tag_lower == "local" {
             "local"
         } else {
             "custom"
@@ -5836,7 +6872,7 @@ impl VeloDbApp {
             },
             env: env.to_string(),
             label: if tag.trim().is_empty() {
-                "自定义".to_string()
+                tr("自定义", "Custom").to_string()
             } else {
                 tag
             },
@@ -5865,11 +6901,17 @@ impl VeloDbApp {
         };
         if nc.driver.uses_uri_form() && !file_based {
             let Some(parsed) = parsed_uri else {
-                return Err(crate::adapter::AdapterError::InvalidConfig(format!("请输入 {} 连接 URI", nc.driver.display_name())));
+                return Err(crate::adapter::AdapterError::InvalidConfig(tf!(
+                    "请输入 {} 连接 URI",
+                    "Please enter a {} connection URI",
+                    nc.driver.display_name()
+                )));
             };
             let parsed = parsed?;
             if parsed.driver != nc.driver {
-                return Err(crate::adapter::AdapterError::InvalidConfig("URI 与数据库类型不匹配".into()));
+                return Err(crate::adapter::AdapterError::InvalidConfig(
+                    tr("URI 与数据库类型不匹配", "URI does not match selected driver").into(),
+                ));
             }
             cfg = ConnectionConfig {
                 id: cfg.id,
@@ -5895,13 +6937,15 @@ impl VeloDbApp {
         };
         self.load_connection(
             ConnectionLoadKind::TestConnection,
-            format!("测试连接 {}", cfg.name),
+            tf!("测试连接 {}", "Testing connection {}", cfg.name),
             async move { create_adapter_async(cfg).await?.test_connection().await },
             |app, info, cx| {
                 app.show_toast(
-                    format!(
+                    tf!(
                         "✓ 连接测试成功 ({} · {}ms)",
-                        info.server_version, info.rtt_ms
+                        "✓ Connection succeeded ({} · {}ms)",
+                        info.server_version,
+                        info.rtt_ms
                     ),
                     cx,
                 );
@@ -5921,7 +6965,7 @@ impl VeloDbApp {
         let ed = new_code_editor_state(
             CodeEditorOptions::json(self.data.settings.show_line_numbers)
                 .soft_wrap(self.data.inspector_soft_wrap)
-                .placeholder("输入文本或 JSON 内容..."),
+                .placeholder(tr("输入文本或 JSON 内容...", "Enter text or JSON...")),
             window,
             cx,
         );
@@ -5950,12 +6994,15 @@ impl VeloDbApp {
             self.sync_inputs = Some(SyncSettingsInputs {
                 s3_endpoint: cx.new(|cx| {
                     InputState::new(window, cx)
-                        .placeholder("https://s3.amazonaws.com 或 http://127.0.0.1:9000")
+                        .placeholder(tr(
+                            "https://s3.amazonaws.com 或 http://127.0.0.1:9000",
+                            "https://s3.amazonaws.com or http://127.0.0.1:9000",
+                        ))
                         .default_value(s3_init.endpoint)
                 }),
                 s3_region: cx.new(|cx| {
                     InputState::new(window, cx)
-                        .placeholder("us-east-1 或 auto")
+                        .placeholder(tr("us-east-1 或 auto", "us-east-1 or auto"))
                         .default_value(s3_init.region)
                 }),
                 s3_bucket: cx.new(|cx| {
@@ -5980,22 +7027,25 @@ impl VeloDbApp {
                 }),
                 s3_token: cx.new(|cx| {
                     InputState::new(window, cx)
-                        .placeholder("可选（临时 STS 凭证）")
+                        .placeholder(tr("可选（临时 STS 凭证）", "Optional (temporary STS token)"))
                         .default_value(s3_init.session_token)
                 }),
                 dav_endpoint: cx.new(|cx| {
                     InputState::new(window, cx)
-                        .placeholder("https://dav.jianguoyun.com/dav/ 或 Nextcloud WebDAV 地址")
+                        .placeholder(tr(
+                            "https://dav.jianguoyun.com/dav/ 或 Nextcloud WebDAV 地址",
+                            "https://dav.example.com/dav/ or Nextcloud WebDAV URL",
+                        ))
                         .default_value(dav_init.endpoint)
                 }),
                 dav_user: cx.new(|cx| {
                     InputState::new(window, cx)
-                        .placeholder("用户名 / 邮箱")
+                        .placeholder(tr("用户名 / 邮箱", "Username / Email"))
                         .default_value(dav_init.username)
                 }),
                 dav_pass: cx.new(|cx| {
                     InputState::new(window, cx)
-                        .placeholder("密码 / 应用专用密码")
+                        .placeholder(tr("密码 / 应用专用密码", "Password / App Password"))
                         .default_value(dav_init.password)
                 }),
                 dav_path: cx.new(|cx| {
@@ -6040,7 +7090,7 @@ impl VeloDbApp {
     pub fn save_sync_settings_from_inputs(&mut self, cx: &mut Context<Self>) {
         self.data.sync_config = self.build_sync_config_from_inputs(cx);
         save_sync_config(&self.data.sync_config);
-        self.show_toast("同步配置已保存", cx);
+        self.show_toast(tr("同步配置已保存", "Sync settings saved"), cx);
         cx.notify();
     }
 
@@ -6052,7 +7102,8 @@ impl VeloDbApp {
         self.data.sync_config = cfg.clone();
         save_sync_config(&self.data.sync_config);
         self.data.sync_busy = true;
-        self.data.sync_status_msg = Some("正在测试远端连接…".to_string());
+        self.data.sync_status_msg =
+            Some(tr("正在测试远端连接…", "Testing remote connection…").to_string());
         cx.notify();
 
         let rt = self.rt.clone();
@@ -6069,12 +7120,12 @@ impl VeloDbApp {
                             app.show_toast(msg, cx);
                         }
                         Ok(Err(e)) => {
-                            let msg = format!("连接测试失败：{e}");
+                            let msg = tf!("连接测试失败：{e}", "Connection test failed: {e}");
                             app.data.sync_status_msg = Some(msg.clone());
                             app.show_toast(msg, cx);
                         }
                         Err(e) => {
-                            let msg = format!("连接测试异常：{e}");
+                            let msg = tf!("连接测试异常：{e}", "Connection test error: {e}");
                             app.data.sync_status_msg = Some(msg.clone());
                             app.show_toast(msg, cx);
                         }
@@ -6092,7 +7143,13 @@ impl VeloDbApp {
         let cfg = self.build_sync_config_from_inputs(cx);
         if !cfg.is_configured() {
             if !silent {
-                self.show_toast("请先填写完整的 S3 或 WebDAV 同步配置", cx);
+                self.show_toast(
+                    tr(
+                        "请先填写完整的 S3 或 WebDAV 同步配置",
+                        "Please complete S3 or WebDAV sync configuration first",
+                    ),
+                    cx,
+                );
             }
             return;
         }
@@ -6121,7 +7178,10 @@ impl VeloDbApp {
 
         self.data.sync_busy = true;
         if !silent {
-            self.data.sync_status_msg = Some("正在上传全部主机配置与设置…".to_string());
+            self.data.sync_status_msg = Some(
+                tr("正在上传全部主机配置与设置…", "Uploading all connections and settings…")
+                    .to_string(),
+            );
         }
         cx.notify();
 
@@ -6141,8 +7201,9 @@ impl VeloDbApp {
                                 .with_timezone(&chrono::Local)
                                 .format("%Y-%m-%d %H:%M:%S")
                                 .to_string();
-                            let msg = format!(
-                                "✓ 已上传 {conn_count} 个主机连接与全部设置 ({local_str})"
+                            let msg = tf!(
+                                "✓ 已上传 {conn_count} 个主机连接与全部设置 ({local_str})",
+                                "✓ Uploaded {conn_count} connections and settings ({local_str})"
                             );
                             app.data.sync_config.last_sync_at = Some(now);
                             app.data.sync_config.last_sync_status = Some(msg.clone());
@@ -6153,7 +7214,7 @@ impl VeloDbApp {
                             }
                         }
                         Ok(Err(e)) => {
-                            let msg = format!("上传配置失败：{e}");
+                            let msg = tf!("上传配置失败：{e}", "Upload failed: {e}");
                             app.data.sync_config.last_sync_status = Some(msg.clone());
                             app.data.sync_status_msg = Some(msg.clone());
                             save_sync_config(&app.data.sync_config);
@@ -6162,7 +7223,7 @@ impl VeloDbApp {
                             }
                         }
                         Err(e) => {
-                            let msg = format!("上传任务异常：{e}");
+                            let msg = tf!("上传任务异常：{e}", "Upload task error: {e}");
                             app.data.sync_status_msg = Some(msg.clone());
                             if !silent {
                                 app.show_toast(msg, cx);
@@ -6182,7 +7243,13 @@ impl VeloDbApp {
         let cfg = self.build_sync_config_from_inputs(cx);
         if !cfg.is_configured() {
             if !silent {
-                self.show_toast("请先填写完整的 S3 或 WebDAV 同步配置", cx);
+                self.show_toast(
+                    tr(
+                        "请先填写完整的 S3 或 WebDAV 同步配置",
+                        "Please complete S3 or WebDAV sync configuration first",
+                    ),
+                    cx,
+                );
             }
             return;
         }
@@ -6191,7 +7258,8 @@ impl VeloDbApp {
 
         self.data.sync_busy = true;
         if !silent {
-            self.data.sync_status_msg = Some("正在从远端拉取配置…".to_string());
+            self.data.sync_status_msg =
+                Some(tr("正在从远端拉取配置…", "Pulling configuration from remote…").to_string());
         }
         cx.notify();
 
@@ -6210,8 +7278,9 @@ impl VeloDbApp {
                                 .with_timezone(&chrono::Local)
                                 .format("%Y-%m-%d %H:%M:%S")
                                 .to_string();
-                            let msg = format!(
-                                "✓ 已同步 {count} 个主机连接与全部设置 ({local_str})"
+                            let msg = tf!(
+                                "✓ 已同步 {count} 个主机连接与全部设置 ({local_str})",
+                                "✓ Synced {count} connections and settings ({local_str})"
                             );
                             app.data.sync_config.last_sync_at = Some(now);
                             app.data.sync_config.last_sync_status = Some(msg.clone());
@@ -6222,14 +7291,18 @@ impl VeloDbApp {
                             }
                         }
                         Ok(Ok(None)) => {
-                            let msg = "远端尚无同步配置文件，可先点击「上传到云端」".to_string();
+                            let msg = tr(
+                                "远端尚无同步配置文件，可先点击「上传到云端」",
+                                "No remote sync snapshot found yet — click \"Upload to Cloud\" first",
+                            )
+                            .to_string();
                             app.data.sync_status_msg = Some(msg.clone());
                             if !silent {
                                 app.show_toast(msg, cx);
                             }
                         }
                         Ok(Err(e)) => {
-                            let msg = format!("拉取配置失败：{e}");
+                            let msg = tf!("拉取配置失败：{e}", "Pull failed: {e}");
                             app.data.sync_config.last_sync_status = Some(msg.clone());
                             app.data.sync_status_msg = Some(msg.clone());
                             save_sync_config(&app.data.sync_config);
@@ -6238,7 +7311,7 @@ impl VeloDbApp {
                             }
                         }
                         Err(e) => {
-                            let msg = format!("拉取任务异常：{e}");
+                            let msg = tf!("拉取任务异常：{e}", "Pull task error: {e}");
                             app.data.sync_status_msg = Some(msg.clone());
                             if !silent {
                                 app.show_toast(msg, cx);
@@ -6294,9 +7367,16 @@ impl VeloDbApp {
         self.data.settings = snapshot.settings;
         self.data.launcher_view =
             LauncherViewMode::from_setting(&self.data.settings.launcher_view_mode);
+        let resolved_lang = crate::i18n::set_preference(&self.data.settings.language);
+        self.last_rendered_language = resolved_lang;
+        self.sidebar_tree = None;
         save_settings(&self.data.settings);
+        super::menus::refresh_menus(cx);
+        self.refresh_localized_placeholders(window, cx);
         self.sync_component_theme(window, cx);
         self.sync_all_editor_line_numbers(window, cx);
+        self.notify_all_views(cx);
+        cx.refresh_windows();
 
         // 3. Snippets
         if self.data.sync_config.sync_snippets {
@@ -6634,7 +7714,10 @@ impl VeloDbApp {
                         let label = next.as_deref().unwrap_or("NULL").to_string();
                         self.stage_cell_update(r, c, next, cx);
                         self.sync_inspector_for_active_cell(window, cx);
-                        self.show_toast(format!("已切换为 {label}（已暂存）"), cx);
+                        self.show_toast(
+                            tf!("已切换为 {label}（已暂存）", "Toggled to {label} (staged)"),
+                            cx,
+                        );
                         cx.notify();
                     } else if matches!(
                         self.active_tab().map(|t| t.kind),
@@ -6655,12 +7738,224 @@ impl VeloDbApp {
         }
     }
 
+    fn render_titlebar_tool_item(
+        &self,
+        id: &'static str,
+        icon: &'static str,
+        label: &'static str,
+        shortcut: Option<&'static str>,
+        t: &VeloTheme,
+        on_select: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        div()
+            .id(id)
+            .px(px(8.0))
+            .py(px(6.0))
+            .rounded(px(5.0))
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(10.0))
+            .text_size(t.fs_md())
+            .text_color(t.text_1)
+            .cursor_pointer()
+            .hover(|s| s.bg(t.surface_2))
+            .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                window.prevent_default();
+                cx.stop_propagation();
+            })
+            .on_click(cx.listener(move |this, _, window, cx| {
+                cx.stop_propagation();
+                this.data.open_dropdown = None;
+                on_select(this, window, cx);
+            }))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(div().flex_shrink_0().child(hgi(icon, 14.0, t.text_2)))
+                    .child(div().min_w_0().truncate().child(label)),
+            )
+            .when_some(shortcut, |row, kbd| {
+                row.child(
+                    div()
+                        .flex_shrink_0()
+                        .px(px(5.0))
+                        .py(px(1.0))
+                        .rounded(px(4.0))
+                        .bg(t.surface_2)
+                        .border_1()
+                        .border_color(t.border)
+                        .text_size(t.fs_xs())
+                        .text_color(t.text_3)
+                        .child(kbd),
+                )
+            })
+            .into_any_element()
+    }
+
+    fn render_titlebar_tools_menu(&self, t: &VeloTheme, cx: &mut Context<Self>) -> AnyElement {
+        const TOOLS_DROPDOWN_ID: &str = "titlebar-tools";
+        let is_open = self.data.open_dropdown == Some(TOOLS_DROPDOWN_ID);
+        let supports_monitor = self.active_driver().supports_monitor();
+        let supports_sql_tools = !self.active_driver().uses_json();
+        let tools_tip_theme = *t;
+
+        div()
+            .relative()
+            .flex_shrink_0()
+            .child(
+                div()
+                    .id("titlebar-tools-btn")
+                    .h(px(28.0))
+                    .px(px(7.0))
+                    .rounded(px(6.0))
+                    .flex()
+                    .items_center()
+                    .gap(px(5.0))
+                    .cursor_pointer()
+                    .bg(if is_open {
+                        t.surface_2
+                    } else {
+                        gpui::transparent_black()
+                    })
+                    .border_1()
+                    .border_color(if is_open {
+                        t.border_strong
+                    } else {
+                        gpui::transparent_black()
+                    })
+                    .text_size(t.fs_sm())
+                    .font_weight(gpui::FontWeight::MEDIUM)
+                    .text_color(if is_open { t.text_1 } else { t.text_2 })
+                    .hover(|s| s.bg(t.surface_2).text_color(t.text_1))
+                    .tooltip_show_delay(SIDEBAR_TOOLTIP_DELAY)
+                    .tooltip(move |window, cx| {
+                        build_sidebar_tooltip(
+                            tr("工作区工具", "Workspace Tools").to_string(),
+                            tools_tip_theme,
+                            window,
+                            cx,
+                        )
+                    })
+                    .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                        window.prevent_default();
+                        cx.stop_propagation();
+                    })
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.data.open_dropdown =
+                            if this.data.open_dropdown == Some(TOOLS_DROPDOWN_ID) {
+                                None
+                            } else {
+                                Some(TOOLS_DROPDOWN_ID)
+                            };
+                        cx.notify();
+                    }))
+                    .child(hgi("grid", 14.0, if is_open { t.text_1 } else { t.text_2 }))
+                    .child(tr("工具", "Tools"))
+                    .child(hgi("arrow-down", 11.0, t.text_3)),
+            )
+            .when(is_open, |d| {
+                d.child(
+                    deferred(
+                        div()
+                            .id("titlebar-tools-menu")
+                            .absolute()
+                            .top(px(34.0))
+                            .right_0()
+                            .w(px(252.0))
+                            .occlude()
+                            .rounded(px(8.0))
+                            .bg(t.panel_bg)
+                            .border_1()
+                            .border_color(t.border_strong)
+                            .shadow_lg()
+                            .p(px(5.0))
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                                window.prevent_default();
+                                cx.stop_propagation();
+                            })
+                            .when(supports_monitor, |menu| {
+                                menu.child(self.render_titlebar_tool_item(
+                                    "tools-menu-monitor",
+                                    "activity",
+                                    tr("实时监控", "Live Monitor"),
+                                    None,
+                                    t,
+                                    |this, _, cx| this.open_monitor_tab(cx),
+                                    cx,
+                                ))
+                            })
+                            .when(supports_sql_tools, |menu| {
+                                menu.child(self.render_titlebar_tool_item(
+                                    "tools-menu-global-search",
+                                    "search",
+                                    tr("全局跨表搜索", "Global Cross-Table Search"),
+                                    Some("⌘⇧F"),
+                                    t,
+                                    |this, window, cx| this.open_global_search_modal(window, cx),
+                                    cx,
+                                ))
+                                .child(self.render_titlebar_tool_item(
+                                    "tools-menu-schema-diff",
+                                    "columns",
+                                    tr("表结构对比 (Schema Diff)", "Schema Diff"),
+                                    None,
+                                    t,
+                                    |this, window, cx| {
+                                        this.open_schema_diff_modal(None, window, cx)
+                                    },
+                                    cx,
+                                ))
+                                .child(self.render_titlebar_tool_item(
+                                    "tools-menu-er-diagram",
+                                    "layers",
+                                    tr("表关系 ER 图", "ER Diagram"),
+                                    None,
+                                    t,
+                                    |this, window, cx| this.open_er_diagram_tab(window, cx),
+                                    cx,
+                                ))
+                            })
+                            .when(supports_monitor || supports_sql_tools, |menu| {
+                                menu.child(div().h(px(1.0)).bg(t.border).my(px(3.0)).mx(px(4.0)))
+                            })
+                            .child(self.render_titlebar_tool_item(
+                                "tools-menu-new-window",
+                                "new-window",
+                                tr("新建独立窗口", "New Window"),
+                                Some("⌘N"),
+                                t,
+                                |this, _, cx| this.open_new_window(None, cx),
+                                cx,
+                            )),
+                    )
+                    .with_priority(20),
+                )
+            })
+            .into_any_element()
+    }
+
     pub fn render_titlebar(&self, t: &VeloTheme, cx: &mut Context<Self>) -> AnyElement {
         let conn = self.data.active_conn.as_ref();
         let conn_label = conn.map_or(Some("DB"), ConnectionConfig::display_label);
         let conn_color = conn
             .and_then(|c| crate::ui::theme::parse_hex(&c.color))
             .unwrap_or(t.accent);
+        let conn_name = conn
+            .map(|c| c.name.clone())
+            .unwrap_or_else(|| "velodb".into());
+        let conn_tip = conn
+            .map(|c| format!("{} · {}", c.name, c.display_host()))
+            .unwrap_or_else(|| tr("切换或管理连接", "Switch or Manage Connections").to_string());
 
         TitleBar::new()
             .h(px(44.0))
@@ -6679,6 +7974,7 @@ impl VeloDbApp {
                         div()
                             .flex_1()
                             .min_w_0()
+                            .overflow_hidden()
                             .flex()
                             .items_center()
                             .gap(px(8.0))
@@ -6688,11 +7984,12 @@ impl VeloDbApp {
                                 } else {
                                     t.text_2
                                 };
-                                let monitor_tip_theme = *t;
-                                let new_query_tip_theme = *t;
+                                let sidebar_tip_theme = *t;
+                                let conn_tip_theme = *t;
                                 d.child(
                                     div()
                                         .id("toggle-sidebar-btn")
+                                        .flex_shrink_0()
                                         .h(px(28.0))
                                         .w(px(28.0))
                                         .rounded(px(6.0))
@@ -6706,11 +8003,22 @@ impl VeloDbApp {
                                             gpui::transparent_black()
                                         })
                                         .hover(|s| s.bg(t.surface_2))
+                                        .tooltip_show_delay(SIDEBAR_TOOLTIP_DELAY)
+                                        .tooltip(move |window, cx| {
+                                            build_sidebar_tooltip(
+                                                tr("切换左侧栏 (⌘B)", "Toggle Sidebar (⌘B)")
+                                                    .to_string(),
+                                                sidebar_tip_theme,
+                                                window,
+                                                cx,
+                                            )
+                                        })
                                         .on_mouse_down(MouseButton::Left, |_, window, _| {
                                             window.prevent_default();
                                         })
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             cx.stop_propagation();
+                                            this.data.open_dropdown = None;
                                             this.toggle_sidebar(cx);
                                         }))
                                         .child(hgi("sidebar-left", 15.0, sidebar_icon_color)),
@@ -6718,6 +8026,8 @@ impl VeloDbApp {
                                 .child(
                                     div()
                                         .id("conn-pill-btn")
+                                        .min_w_0()
+                                        .max_w_full()
                                         .h(px(28.0))
                                         .px(px(9.0))
                                         .rounded(px(6.0))
@@ -6729,30 +8039,46 @@ impl VeloDbApp {
                                         .gap(px(7.0))
                                         .cursor_pointer()
                                         .hover(|s| s.bg(t.surface_2).border_color(t.border_strong))
+                                        .tooltip_show_delay(SIDEBAR_TOOLTIP_DELAY)
+                                        .tooltip(move |window, cx| {
+                                            build_sidebar_tooltip(
+                                                conn_tip.clone(),
+                                                conn_tip_theme,
+                                                window,
+                                                cx,
+                                            )
+                                        })
                                         .on_mouse_down(MouseButton::Left, |_, window, _| {
                                             window.prevent_default();
                                         })
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             cx.stop_propagation();
+                                            this.data.open_dropdown = None;
                                             this.data.active_modal = ActiveModal::ConnectionManager;
                                             cx.notify();
                                         }))
                                         .child(
-                                            div().w(px(7.0)).h(px(7.0)).rounded_full().bg(conn_color),
+                                            div()
+                                                .flex_shrink_0()
+                                                .w(px(7.0))
+                                                .h(px(7.0))
+                                                .rounded_full()
+                                                .bg(conn_color),
                                         )
                                         .child(
                                             div()
+                                                .flex_initial()
+                                                .min_w_0()
+                                                .truncate()
                                                 .text_size(t.fs_md())
                                                 .font_weight(gpui::FontWeight::MEDIUM)
                                                 .text_color(t.text_1)
-                                                .child(
-                                                    conn.map(|c| c.name.clone())
-                                                        .unwrap_or_else(|| "velodb".into()),
-                                                ),
+                                                .child(conn_name),
                                         )
                                         .when_some(conn_label, |row, label| {
                                             row.child(
                                                 div()
+                                                    .flex_shrink_0()
                                                     .px(px(5.0))
                                                     .py(px(1.0))
                                                     .rounded(px(4.0))
@@ -6760,220 +8086,23 @@ impl VeloDbApp {
                                                     .text_color(conn_color)
                                                     .text_size(t.fs_xs())
                                                     .font_weight(gpui::FontWeight::SEMIBOLD)
-                                                    .child(label.to_owned()),
+                                                    .child(display_env_label(label).to_owned()),
                                             )
                                         })
-                                        .child(hgi("arrow-down", 12.0, t.text_3)),
-                                )
-                                .child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(4.0))
-                                        .flex_shrink_0()
-                                        .when(self.active_driver().supports_monitor(), |d| d.child(
-                                            div()
-                                                .id("open-monitor-btn")
-                                                .h(px(28.0))
-                                                .w(px(28.0))
-                                                .rounded(px(6.0))
-                                                .flex()
-                                                .items_center()
-                                                .justify_center()
-                                                .cursor_pointer()
-                                                .hover(|s| s.bg(t.surface_2))
-                                                .tooltip_show_delay(SIDEBAR_TOOLTIP_DELAY)
-                                                .tooltip(move |window, cx| {
-                                                    build_sidebar_tooltip(
-                                                        "实时监控".to_string(),
-                                                        monitor_tip_theme,
-                                                        window,
-                                                        cx,
-                                                    )
-                                                })
-                                                .on_mouse_down(MouseButton::Left, |_, window, _| {
-                                                    window.prevent_default();
-                                                })
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    cx.stop_propagation();
-                                                    this.open_monitor_tab(cx);
-                                                }))
-                                                .child(hgi("activity", 15.0, t.text_2)),
-                                        ))
                                         .child(
                                             div()
-                                                .id("new-sql-tab-btn")
-                                                .h(px(28.0))
-                                                .w(px(28.0))
-                                                .rounded(px(6.0))
-                                                .flex()
-                                                .items_center()
-                                                .justify_center()
-                                                .cursor_pointer()
-                                                .hover(|s| s.bg(t.surface_2))
-                                                .tooltip_show_delay(SIDEBAR_TOOLTIP_DELAY)
-                                                .tooltip(move |window, cx| {
-                                                    build_sidebar_tooltip(
-                                                        "新建 SQL 查询 (⌘T)".to_string(),
-                                                        new_query_tip_theme,
-                                                        window,
-                                                        cx,
-                                                    )
-                                                })
-                                                .on_mouse_down(MouseButton::Left, |_, window, _| {
-                                                    window.prevent_default();
-                                                })
-                                                .on_click(cx.listener(|this, _, window, cx| {
-                                                    cx.stop_propagation();
-                                                    this.add_sql_tab(window, cx);
-                                                }))
-                                                .child(hgi("file-code", 15.0, t.text_2)),
-                                        )
-                                        .when(!self.active_driver().uses_json(), |d2| {
-                                            let gs_tip_theme = *t;
-                                            let sd_tip_theme = *t;
-                                            let er_tip_theme = *t;
-                                            d2.child(
-                                                div()
-                                                    .id("global-search-titlebar-btn")
-                                                    .h(px(28.0))
-                                                    .w(px(28.0))
-                                                    .rounded(px(6.0))
-                                                    .flex()
-                                                    .items_center()
-                                                    .justify_center()
-                                                    .cursor_pointer()
-                                                    .hover(|s| s.bg(t.surface_2))
-                                                    .tooltip_show_delay(SIDEBAR_TOOLTIP_DELAY)
-                                                    .tooltip(move |window, cx| {
-                                                        build_sidebar_tooltip(
-                                                            "全局跨表数据搜索".to_string(),
-                                                            gs_tip_theme,
-                                                            window,
-                                                            cx,
-                                                        )
-                                                    })
-                                                    .on_mouse_down(
-                                                        MouseButton::Left,
-                                                        |_, window, _| {
-                                                            window.prevent_default();
-                                                        },
-                                                    )
-                                                    .on_click(cx.listener(|this, _, window, cx| {
-                                                        cx.stop_propagation();
-                                                        this.open_global_search_modal(window, cx);
-                                                    }))
-                                                    .child(hgi("search", 15.0, t.text_2)),
-                                            )
-                                            .child(
-                                                div()
-                                                    .id("schema-diff-titlebar-btn")
-                                                    .h(px(28.0))
-                                                    .w(px(28.0))
-                                                    .rounded(px(6.0))
-                                                    .flex()
-                                                    .items_center()
-                                                    .justify_center()
-                                                    .cursor_pointer()
-                                                    .hover(|s| s.bg(t.surface_2))
-                                                    .tooltip_show_delay(SIDEBAR_TOOLTIP_DELAY)
-                                                    .tooltip(move |window, cx| {
-                                                        build_sidebar_tooltip(
-                                                            "表结构差异对比 (Schema Diff)"
-                                                                .to_string(),
-                                                            sd_tip_theme,
-                                                            window,
-                                                            cx,
-                                                        )
-                                                    })
-                                                    .on_mouse_down(
-                                                        MouseButton::Left,
-                                                        |_, window, _| {
-                                                            window.prevent_default();
-                                                        },
-                                                    )
-                                                    .on_click(cx.listener(|this, _, window, cx| {
-                                                        cx.stop_propagation();
-                                                        this.open_schema_diff_modal(
-                                                            None, window, cx,
-                                                        );
-                                                    }))
-                                                    .child(hgi("columns", 15.0, t.text_2)),
-                                            )
-                                            .child(
-                                                div()
-                                                    .id("er-diagram-titlebar-btn")
-                                                    .h(px(28.0))
-                                                    .w(px(28.0))
-                                                    .rounded(px(6.0))
-                                                    .flex()
-                                                    .items_center()
-                                                    .justify_center()
-                                                    .cursor_pointer()
-                                                    .hover(|s| s.bg(t.surface_2))
-                                                    .tooltip_show_delay(SIDEBAR_TOOLTIP_DELAY)
-                                                    .tooltip(move |window, cx| {
-                                                        build_sidebar_tooltip(
-                                                            "表关系 ER 图 (Schema Visualizer)"
-                                                                .to_string(),
-                                                            er_tip_theme,
-                                                            window,
-                                                            cx,
-                                                        )
-                                                    })
-                                                    .on_mouse_down(
-                                                        MouseButton::Left,
-                                                        |_, window, _| {
-                                                            window.prevent_default();
-                                                        },
-                                                    )
-                                                    .on_click(cx.listener(|this, _, window, cx| {
-                                                        cx.stop_propagation();
-                                                        this.open_er_diagram_tab(window, cx);
-                                                    }))
-                                                    .child(hgi("layers", 15.0, t.text_2)),
-                                            )
-                                        })
-                                        .child({
-                                            let nw_tip_theme = *t;
-                                            div()
-                                                .id("new-window-titlebar-btn")
-                                                .h(px(28.0))
-                                                .w(px(28.0))
-                                                .rounded(px(6.0))
-                                                .flex()
-                                                .items_center()
-                                                .justify_center()
-                                                .cursor_pointer()
-                                                .hover(|s| s.bg(t.surface_2))
-                                                .tooltip_show_delay(SIDEBAR_TOOLTIP_DELAY)
-                                                .tooltip(move |window, cx| {
-                                                    build_sidebar_tooltip(
-                                                        "新建独立窗口 (⌘N)".to_string(),
-                                                        nw_tip_theme,
-                                                        window,
-                                                        cx,
-                                                    )
-                                                })
-                                                .on_mouse_down(
-                                                    MouseButton::Left,
-                                                    |_, window, _| {
-                                                        window.prevent_default();
-                                                    },
-                                                )
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    cx.stop_propagation();
-                                                    this.open_new_window(None, cx);
-                                                }))
-                                                .child(hgi("new-window", 15.0, t.text_2))
-                                        }),
+                                                .flex_shrink_0()
+                                                .child(hgi("arrow-down", 12.0, t.text_3)),
+                                        ),
                                 )
                             }),
                     )
                     .child(
                         div()
                             .id("cmd-trigger-btn")
-                            .w(px(440.0))
+                            .flex_1()
+                            .min_w(px(180.0))
+                            .max_w(px(440.0))
                             .h(t.control_h())
                             .px(px(12.0))
                             .rounded(px(6.0))
@@ -6991,20 +8120,37 @@ impl VeloDbApp {
                             })
                             .on_click(cx.listener(|this, _, window, cx| {
                                 cx.stop_propagation();
+                                this.data.open_dropdown = None;
                                 this.open_command_palette(window, cx);
                             }))
                             .child(
                                 div()
+                                    .flex_1()
+                                    .min_w_0()
                                     .flex()
                                     .items_center()
                                     .gap(px(8.0))
                                     .text_size(t.fs_md())
                                     .text_color(t.text_3)
-                                    .child(hgi("search", 13.0, t.text_3))
-                                    .child("搜索表、命令或切换连接..."),
+                                    .child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .child(hgi("search", 13.0, t.text_3)),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .truncate()
+                                            .child(tr(
+                                                "搜索表、命令或切换连接...",
+                                                "Search tables, commands, or connections...",
+                                            )),
+                                    ),
                             )
                             .child(
                                 div()
+                                    .flex_shrink_0()
                                     .px(px(5.0))
                                     .py(px(1.0))
                                     .rounded(px(4.0))
@@ -7019,6 +8165,7 @@ impl VeloDbApp {
                     .child(
                         div()
                             .flex_1()
+                            .min_w_0()
                             .flex()
                             .items_center()
                             .justify_end()
@@ -7029,50 +8176,93 @@ impl VeloDbApp {
                                 } else {
                                     t.text_2
                                 };
-                                d.child(
-                                    div()
-                                        .id("toggle-inspector-btn")
-                                        .h(px(28.0))
-                                        .w(px(28.0))
-                                        .rounded(px(6.0))
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .cursor_pointer()
-                                        .bg(if self.data.drawer_open {
-                                            t.accent_soft
-                                        } else {
-                                            gpui::transparent_black()
-                                        })
-                                        .hover(|s| s.bg(t.surface_2))
-                                        .on_mouse_down(MouseButton::Left, |_, window, _| {
-                                            window.prevent_default();
-                                        })
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            cx.stop_propagation();
-                                            this.toggle_inspector(window, cx);
-                                        }))
-                                        .child(hgi("sidebar-right", 15.0, inspector_icon_color)),
-                                )
-                                .child(div().w(px(1.0)).h(px(16.0)).bg(t.border_strong).mx(px(4.0)))
+                                let inspector_tip_theme = *t;
+                                d.child(self.render_titlebar_tools_menu(t, cx))
+                                    .child(
+                                        div()
+                                            .id("toggle-inspector-btn")
+                                            .flex_shrink_0()
+                                            .h(px(28.0))
+                                            .w(px(28.0))
+                                            .rounded(px(6.0))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .cursor_pointer()
+                                            .bg(if self.data.drawer_open {
+                                                t.accent_soft
+                                            } else {
+                                                gpui::transparent_black()
+                                            })
+                                            .hover(|s| s.bg(t.surface_2))
+                                            .tooltip_show_delay(SIDEBAR_TOOLTIP_DELAY)
+                                            .tooltip(move |window, cx| {
+                                                build_sidebar_tooltip(
+                                                    tr(
+                                                        "切换右侧检视器 (⌘J)",
+                                                        "Toggle Inspector (⌘J)",
+                                                    )
+                                                    .to_string(),
+                                                    inspector_tip_theme,
+                                                    window,
+                                                    cx,
+                                                )
+                                            })
+                                            .on_mouse_down(MouseButton::Left, |_, window, _| {
+                                                window.prevent_default();
+                                            })
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                cx.stop_propagation();
+                                                this.data.open_dropdown = None;
+                                                this.toggle_inspector(window, cx);
+                                            }))
+                                            .child(hgi(
+                                                "sidebar-right",
+                                                15.0,
+                                                inspector_icon_color,
+                                            )),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .w(px(1.0))
+                                            .h(px(16.0))
+                                            .bg(t.border_strong)
+                                            .mx(px(2.0)),
+                                    )
                             })
                             .when_some(self.update_state.badge(), |d, label| {
                                 d.child(
-                                    div().id("titlebar-update").h(px(28.0)).px(px(8.0))
-                                        .flex().items_center().gap(px(4.0)).rounded(px(6.0))
-                                        .text_size(t.fs_sm()).text_color(t.accent).bg(t.accent_soft)
+                                    div()
+                                        .id("titlebar-update")
+                                        .flex_shrink_0()
+                                        .h(px(28.0))
+                                        .px(px(8.0))
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(4.0))
+                                        .rounded(px(6.0))
+                                        .text_size(t.fs_sm())
+                                        .text_color(t.accent)
+                                        .bg(t.accent_soft)
                                         .cursor_pointer()
-                                        .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
+                                        .on_mouse_down(MouseButton::Left, |_, window, _| {
+                                            window.prevent_default();
+                                        })
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             cx.stop_propagation();
+                                            this.data.open_dropdown = None;
                                             this.open_updates(cx);
                                         }))
-                                        .child(hgi("download", 13.0, t.accent)).child(label),
+                                        .child(hgi("download", 13.0, t.accent))
+                                        .child(label),
                                 )
                             })
-                            .child(
+                            .child({
+                                let log_tip_theme = *t;
                                 div()
-                                    .id("open-settings-btn")
+                                    .id("open-exec-log-btn")
+                                    .flex_shrink_0()
                                     .h(px(28.0))
                                     .w(px(28.0))
                                     .rounded(px(6.0))
@@ -7081,16 +8271,59 @@ impl VeloDbApp {
                                     .justify_center()
                                     .cursor_pointer()
                                     .hover(|s| s.bg(t.surface_2))
+                                    .tooltip_show_delay(SIDEBAR_TOOLTIP_DELAY)
+                                    .tooltip(move |window, cx| {
+                                        build_sidebar_tooltip(
+                                            tr("全局执行日志 (⌘⇧H)", "Global Execution Log (⌘⇧H)")
+                                                .to_string(),
+                                            log_tip_theme,
+                                            window,
+                                            cx,
+                                        )
+                                    })
+                                    .on_mouse_down(MouseButton::Left, |_, window, _| {
+                                        window.prevent_default();
+                                    })
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        cx.stop_propagation();
+                                        this.data.open_dropdown = None;
+                                        this.open_execution_log_modal(window, cx);
+                                    }))
+                                    .child(hgi("clock", 15.0, t.text_2))
+                            })
+                            .child({
+                                let settings_tip_theme = *t;
+                                div()
+                                    .id("open-settings-btn")
+                                    .flex_shrink_0()
+                                    .h(px(28.0))
+                                    .w(px(28.0))
+                                    .rounded(px(6.0))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(t.surface_2))
+                                    .tooltip_show_delay(SIDEBAR_TOOLTIP_DELAY)
+                                    .tooltip(move |window, cx| {
+                                        build_sidebar_tooltip(
+                                            tr("偏好设置 (⌘,)", "Preferences (⌘,)").to_string(),
+                                            settings_tip_theme,
+                                            window,
+                                            cx,
+                                        )
+                                    })
                                     .on_mouse_down(MouseButton::Left, |_, window, _| {
                                         window.prevent_default();
                                     })
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         cx.stop_propagation();
+                                        this.data.open_dropdown = None;
                                         this.data.active_modal = ActiveModal::Settings;
                                         cx.notify();
                                     }))
-                                    .child(hgi("settings", 15.0, t.text_2)),
-                            ),
+                                    .child(hgi("settings", 15.0, t.text_2))
+                            }),
                     ),
             )
             .into_any_element()
@@ -7114,7 +8347,7 @@ impl VeloDbApp {
         let ssh_label = if is_ssh {
             "SSH"
         } else if self.active_driver().is_file_based() {
-            "本地文件"
+            tr("本地文件", "Local File")
         } else {
             "Direct"
         };
@@ -7125,7 +8358,7 @@ impl VeloDbApp {
             .map(|ts| format!("{}.{}", ts.schema, ts.table))
             .unwrap_or_else(|| {
                 if self.data.current_db.is_empty() {
-                    "未选择数据库".to_string()
+                    tr("未选择数据库", "No database selected").to_string()
                 } else if self.active_driver().is_mysql_family()
                     || self.active_driver().is_file_based()
                     || self.active_driver().uses_json()
@@ -7142,16 +8375,25 @@ impl VeloDbApp {
         let selection_info = self.active_tab().and_then(|tab| {
             if let Some(ts) = tab.table_state.as_ref() {
                 if !ts.rows.is_empty() {
-                    let mut s = format!("行 {} · 列 {}", ts.selected_row + 1, ts.selected_col_idx + 1);
+                    let mut s = tf!(
+                        "行 {} · 列 {}",
+                        "Row {} · Col {}",
+                        ts.selected_row + 1,
+                        ts.selected_col_idx + 1
+                    );
                     if !ts.checked_rows.is_empty() {
-                        s.push_str(&format!(" · 已选 {} 行", ts.checked_rows.len()));
+                        s.push_str(&tf!(
+                            " · 已选 {} 行",
+                            " · {} selected",
+                            ts.checked_rows.len()
+                        ));
                     }
                     return Some(s);
                 }
             } else if let Some(ss) = tab.sql_state.as_ref() {
                 if let Some(r) = ss.selected_row {
                     let c = ss.selected_col_idx.map(|i| i + 1).unwrap_or(1);
-                    return Some(format!("行 {} · 列 {}", r + 1, c));
+                    return Some(tf!("行 {} · 列 {}", "Row {} · Col {}", r + 1, c));
                 }
             }
             None
@@ -7207,7 +8449,7 @@ impl VeloDbApp {
                                 .text_color(t.amber)
                                 .text_size(t.fs_xs())
                                 .font_weight(gpui::FontWeight::MEDIUM)
-                                .child("只读"),
+                                .child(tr("只读", "Read-only")),
                         )
                     })
                     .child(div().w(px(1.0)).h(px(11.0)).bg(t.border_strong))
@@ -7222,6 +8464,25 @@ impl VeloDbApp {
                     .flex()
                     .items_center()
                     .gap(px(8.0))
+                    .child(
+                        div()
+                            .id("statusbar-exec-log-btn")
+                            .px(px(6.0))
+                            .py(px(2.0))
+                            .rounded(px(4.0))
+                            .flex()
+                            .items_center()
+                            .gap(px(4.0))
+                            .cursor_pointer()
+                            .text_color(t.text_2)
+                            .hover(|s| s.bg(t.surface_2).text_color(t.text_1))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.open_execution_log_modal(window, cx);
+                            }))
+                            .child(hgi("clock", 12.0, t.text_2))
+                            .child(tr("执行日志", "Logs")),
+                    )
+                    .child(div().w(px(1.0)).h(px(11.0)).bg(t.border_strong))
                     .child(
                         div()
                             .id("safe-mode-btn")
@@ -7242,9 +8503,9 @@ impl VeloDbApp {
                                 this.data.settings.safe_mode = !this.data.settings.safe_mode;
                                 save_settings(&this.data.settings);
                                 let msg = if this.data.settings.safe_mode {
-                                    "Safe Mode 已开启"
+                                    tr("Safe Mode 已开启", "Safe Mode enabled")
                                 } else {
-                                    "已切换为直接执行模式"
+                                    tr("已切换为直接执行模式", "Switched to Direct Mode")
                                 };
                                 this.show_toast(msg, cx);
                             }))
@@ -7262,9 +8523,9 @@ impl VeloDbApp {
                                 },
                             ))
                             .child(if self.data.settings.safe_mode {
-                                "安全模式"
+                                tr("安全模式", "Safe Mode")
                             } else {
-                                "直连模式"
+                                tr("直连模式", "Direct Mode")
                             }),
                     )
                     .child(div().w(px(1.0)).h(px(11.0)).bg(t.border_strong))
@@ -7344,9 +8605,15 @@ impl VeloDbApp {
                         .text_size(t.fs_md())
                         .text_color(t.text_2)
                         .child(if self.data.current_db.is_empty() {
-                            "请先在左侧选择数据库，或新建一条查询开始探索"
+                            tr(
+                                "请先在左侧选择数据库，或新建一条查询开始探索",
+                                "Select a database on the left, or open a new query to start",
+                            )
                         } else {
-                            "从左侧对象树选择数据表，或使用下方快捷入口"
+                            tr(
+                                "从左侧对象树选择数据表，或使用下方快捷入口",
+                                "Select a table from the sidebar, or use the quick actions below",
+                            )
                         }),
                 )
                 .child(
@@ -7375,7 +8642,7 @@ impl VeloDbApp {
                                     this.add_sql_tab(window, cx);
                                 }))
                                 .child(hgi("terminal", 13.0, t.accent))
-                                .child("新建查询")
+                                .child(tr("新建查询", "New Query"))
                                 .child(
                                     div()
                                         .px(px(4.0))
@@ -7406,7 +8673,7 @@ impl VeloDbApp {
                                     this.open_command_palette(window, cx);
                                 }))
                                 .child(hgi("search", 13.0, t.text_2))
-                                .child("快速搜索")
+                                .child(tr("快速搜索", "Quick Search"))
                                 .child(
                                     div()
                                         .px(px(4.0))
@@ -7425,6 +8692,14 @@ impl VeloDbApp {
 
 impl Render for VeloDbApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let current_lang = crate::i18n::current();
+        if self.last_rendered_language != current_lang {
+            self.last_rendered_language = current_lang;
+            self.data.settings.language = load_settings().language;
+            self.sidebar_tree = None;
+            self.refresh_localized_placeholders(window, cx);
+            self.notify_all_views(cx);
+        }
         if !self.data.drawer_open || !self.data.is_connected {
             self.release_inspector_cache();
         }
@@ -7693,6 +8968,7 @@ impl Render for VeloDbApp {
             .size_full()
             .flex()
             .flex_col()
+            .font_family(cx.theme().font_family.clone())
             .bg(t.window_bg)
             .text_color(t.text_1)
             .text_size(t.fs_md())
@@ -7722,6 +8998,7 @@ impl Render for VeloDbApp {
                 self.pending_connection
                     .as_ref()
                     .is_some_and(|load| !load.kind.is_sidebar_inline())
+                    || self.crash_notice.is_some()
                     || self.data.toast.is_some(),
                 |d| {
                     d.child(
@@ -7733,6 +9010,113 @@ impl Render for VeloDbApp {
                             .flex_col()
                             .items_end()
                             .gap(px(8.0))
+                            .when_some(self.crash_notice.clone(), |d, notice| {
+                                use gpui_component::{
+                                    button::{Button, ButtonVariants as _},
+                                    Sizable as _,
+                                };
+                                let open_path = notice.log_path.clone();
+                                let copy_path = notice.log_path.clone();
+                                d.child(
+                                    div()
+                                        .id("crash-notice")
+                                        .w(px(340.0))
+                                        .px(px(14.0))
+                                        .py(px(11.0))
+                                        .rounded(px(9.0))
+                                        .bg(t.panel_bg)
+                                        .border_1()
+                                        .border_color(t.amber)
+                                        .shadow_lg()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(6.0))
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(6.0))
+                                                .child(
+                                                    div()
+                                                        .w(px(7.0))
+                                                        .h(px(7.0))
+                                                        .rounded_full()
+                                                        .bg(t.amber),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_size(t.fs_md())
+                                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                        .text_color(t.text_1)
+                                                        .child(tr(
+                                                            "上次会话异常退出",
+                                                            "Previous session exited unexpectedly",
+                                                        )),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(t.fs_sm())
+                                                .text_color(t.text_2)
+                                                .truncate()
+                                                .child(notice.summary),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(t.fs_xs())
+                                                .text_color(t.text_3)
+                                                .truncate()
+                                                .child(notice.log_path.display().to_string()),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .justify_end()
+                                                .gap(px(6.0))
+                                                .pt(px(2.0))
+                                                .child(
+                                                    Button::new("crash-open-log")
+                                                        .xsmall()
+                                                        .ghost()
+                                                        .label(tr("打开日志", "Open Log"))
+                                                        .on_click(cx.listener(move |_, _, _, _| {
+                                                            crate::crash::open_crash_log(&open_path);
+                                                        })),
+                                                )
+                                                .child(
+                                                    Button::new("crash-copy-path")
+                                                        .xsmall()
+                                                        .ghost()
+                                                        .label(tr("复制路径", "Copy Path"))
+                                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                                            cx.write_to_clipboard(
+                                                                gpui::ClipboardItem::new_string(
+                                                                    copy_path.display().to_string(),
+                                                                ),
+                                                            );
+                                                            this.show_toast(
+                                                                tr(
+                                                                    "已复制日志路径",
+                                                                    "Copied crash log path",
+                                                                ),
+                                                                cx,
+                                                            );
+                                                        })),
+                                                )
+                                                .child(
+                                                    Button::new("crash-dismiss")
+                                                        .xsmall()
+                                                        .ghost()
+                                                        .label(tr("关闭", "Dismiss"))
+                                                        .on_click(cx.listener(|this, _, _, cx| {
+                                                            this.crash_notice = None;
+                                                            cx.notify();
+                                                        })),
+                                                ),
+                                        ),
+                                )
+                            })
                             .when_some(
                                 self.pending_connection
                                     .as_ref()
@@ -7757,7 +9141,7 @@ impl Render for VeloDbApp {
                                                     .text_size(t.fs_md())
                                                     .font_weight(gpui::FontWeight::MEDIUM)
                                                     .text_color(t.text_1)
-                                                    .child(format!("正在{}…", load.label)),
+                                                    .child(tf!("正在{}…", "{}…", load.label)),
                                             )
                                             .child(load.bar.clone()),
                                     )
@@ -7939,17 +9323,21 @@ pub(crate) fn build_clone_table_sql(driver: DbDriver, schema: &str, table: &str)
     let src = build_qualified_table_sql(driver, schema, table);
     let dst = build_qualified_table_sql(driver, schema, &copy_name);
     match driver {
-        DbDriver::Mysql | DbDriver::Mariadb => format!(
-            "-- 方式一：仅复制表结构（含索引/自增）\nCREATE TABLE {dst} LIKE {src};\n-- 方式二：复制结构与全部数据\n-- INSERT INTO {dst} SELECT * FROM {src};"
+        DbDriver::Mysql | DbDriver::Mariadb => tf!(
+            "-- 方式一：仅复制表结构（含索引/自增）\nCREATE TABLE {dst} LIKE {src};\n-- 方式二：复制结构与全部数据\n-- INSERT INTO {dst} SELECT * FROM {src};",
+            "-- Option 1: Copy structure only (including indexes & auto-increment)\nCREATE TABLE {dst} LIKE {src};\n-- Option 2: Copy structure and all data\n-- INSERT INTO {dst} SELECT * FROM {src};"
         ),
-        DbDriver::Clickhouse => format!(
-            "-- 方式一：仅复制表结构（沿用原表引擎）\nCREATE TABLE {dst} AS {src};\n-- 方式二：复制结构与全部数据\n-- INSERT INTO {dst} SELECT * FROM {src};"
+        DbDriver::Clickhouse => tf!(
+            "-- 方式一：仅复制表结构（沿用原表引擎）\nCREATE TABLE {dst} AS {src};\n-- 方式二：复制结构与全部数据\n-- INSERT INTO {dst} SELECT * FROM {src};",
+            "-- Option 1: Copy structure only (preserving table engine)\nCREATE TABLE {dst} AS {src};\n-- Option 2: Copy structure and all data\n-- INSERT INTO {dst} SELECT * FROM {src};"
         ),
-        DbDriver::Sqlserver => format!(
-            "-- 复制表结构与全部数据（仅复制结构请追加 WHERE 1 = 0）\nSELECT * INTO {dst}\nFROM {src};"
+        DbDriver::Sqlserver => tf!(
+            "-- 复制表结构与全部数据（仅复制结构请追加 WHERE 1 = 0）\nSELECT * INTO {dst}\nFROM {src};",
+            "-- Copy structure and all data (append WHERE 1 = 0 for structure only)\nSELECT * INTO {dst}\nFROM {src};"
         ),
-        _ => format!(
-            "-- 复制表结构与全部数据（仅复制结构请使用 WITH NO DATA 或 WHERE 1 = 0）\nCREATE TABLE {dst} AS\nSELECT * FROM {src};"
+        _ => tf!(
+            "-- 复制表结构与全部数据（仅复制结构请使用 WITH NO DATA 或 WHERE 1 = 0）\nCREATE TABLE {dst} AS\nSELECT * FROM {src};",
+            "-- Copy structure and all data (use WITH NO DATA or WHERE 1 = 0 for structure only)\nCREATE TABLE {dst} AS\nSELECT * FROM {src};"
         ),
     }
 }

@@ -6,6 +6,8 @@ use crate::config::{
     config_dir,
     connection_import::{import_choices, save_selected, ImportChoice, Source},
 };
+use crate::i18n::tr;
+use crate::tf;
 use gpui::{div, img, prelude::*, px, Anchor, AnyElement, Context, Image, ImageFormat, Task};
 use gpui_component::{
     button::Button,
@@ -29,7 +31,7 @@ impl VeloDbApp {
         t: &VeloTheme,
         cx: &Context<Self>,
     ) -> AnyElement {
-        self.import_menu_sized(id, px(t.font_size + 23.0), t, cx)
+        self.import_menu_with_style(id, px(t.font_size + 23.0), t.fs_lg(), px(8.0), px(14.0), t, cx)
     }
 
     pub(super) fn import_menu_sized(
@@ -39,20 +41,44 @@ impl VeloDbApp {
         t: &VeloTheme,
         cx: &Context<Self>,
     ) -> AnyElement {
+        self.import_menu_with_style(id, height, t.fs_md(), px(7.0), px(10.0), t, cx)
+    }
+
+    fn import_menu_with_style(
+        &self,
+        id: &'static str,
+        height: gpui::Pixels,
+        font_size: gpui::Pixels,
+        radius: gpui::Pixels,
+        pad_x: gpui::Pixels,
+        t: &VeloTheme,
+        cx: &Context<Self>,
+    ) -> AnyElement {
         let app = cx.weak_entity();
         let reading = self.connection_import.reading.is_some();
+        let label: gpui::SharedString = if reading {
+            tr("正在读取…", "Reading…")
+        } else {
+            tr("导入连接", "Import")
+        }
+        .into();
+        let item_fs = t.fs_md();
+        let text_color = t.text_1;
         Button::new(id)
             .accessibility_id(id)
+            .accessibility_label(label.clone())
             .outline()
-            .label(if reading {
-                "正在读取…"
-            } else {
-                "导入连接"
-            })
-            .child(hgi("arrow-down", 13.0, t.text_2))
+            .child(
+                div()
+                    .text_size(font_size)
+                    .font_weight(gpui::FontWeight::MEDIUM)
+                    .text_color(text_color)
+                    .child(label),
+            )
+            .child(hgi("arrow-down", 12.0, t.text_2))
             .h(height)
-            .px(px(12.0))
-            .rounded(px(8.0))
+            .px(pad_x)
+            .rounded(radius)
             .disabled(reading)
             .dropdown_menu_with_anchor(Anchor::TopRight, move |mut menu, _, _| {
                 menu = menu.min_w(px(224.0)).scrollable(true);
@@ -77,6 +103,8 @@ impl VeloDbApp {
                                 .flex()
                                 .items_center()
                                 .gap(px(10.0))
+                                .text_size(item_fs)
+                                .text_color(text_color)
                                 .child(img(source_icon(source)).size(px(22.0)))
                                 .child(source.name())
                         })
@@ -110,24 +138,40 @@ impl VeloDbApp {
                     cx.notify();
                     return;
                 }
+                let src_name = source.name();
                 match result {
                     Ok(entries) if entries.is_empty() => {
                         app.show_toast(
-                            format!("在这台 Mac 上没有找到 {} 的已保存连接", source.name()),
+                            tf!(
+                                "在这台 Mac 上没有找到 {src_name} 的已保存连接",
+                                "No saved {src_name} connections found on this Mac"
+                            ),
                             cx,
                         );
                     }
                     Ok(entries) => {
                         let choices = import_choices(entries, &app.data.connections);
                         if choices.is_empty() {
-                            app.show_toast(format!("{} 没有可导入的新连接", source.name()), cx);
+                            app.show_toast(
+                                tf!(
+                                    "{src_name} 没有可导入的新连接",
+                                    "No new connections to import from {src_name}"
+                                ),
+                                cx,
+                            );
                             return;
                         }
                         app.connection_import.preview = Some((source, choices));
                         app.data.active_modal = ActiveModal::ImportConnections;
                         cx.notify();
                     }
-                    Err(e) => app.show_toast(format!("读取 {} 连接失败：{e:#}", source.name()), cx),
+                    Err(e) => app.show_toast(
+                        tf!(
+                            "读取 {src_name} 连接失败：{e:#}",
+                            "Failed to read {src_name} connections: {e:#}"
+                        ),
+                        cx,
+                    ),
                 }
             });
         }));
@@ -192,7 +236,8 @@ impl VeloDbApp {
         let (saved, count) = match save_selected(&config_dir(), entries) {
             Ok(result) => result,
             Err(err) => {
-                self.connection_import.error = Some(format!("保存连接失败：{err}"));
+                self.connection_import.error =
+                    Some(tf!("保存连接失败：{err}", "Failed to save connections: {err}"));
                 cx.notify();
                 return;
             }
@@ -202,7 +247,10 @@ impl VeloDbApp {
             self.maybe_auto_push_sync(cx);
         }
         self.dismiss_active_modal(cx);
-        self.show_toast(format!("已导入 {count} 个连接"), cx);
+        self.show_toast(
+            tf!("已导入 {count} 个连接", "Imported {count} connection(s)"),
+            cx,
+        );
     }
 
     fn import_row(
@@ -219,9 +267,10 @@ impl VeloDbApp {
             config.display_host()
         );
         let size = (t.font_size + 4.0).clamp(16.0, 20.0);
+        let cfg_name = &config.name;
         checkbox_row(
             ("import-select", index),
-            format!("{}，{detail}", config.name),
+            tf!("{cfg_name}，{detail}", "{cfg_name}, {detail}"),
             entry.selected,
             size,
             t,
@@ -282,7 +331,10 @@ impl VeloDbApp {
                 div()
                     .text_size(t.fs_md())
                     .text_color(t.text_2)
-                    .child("勾选要导入的连接。需要密码的连接可在导入后补填。"),
+                    .child(tr(
+                        "勾选要导入的连接。需要密码的连接可在导入后补填。",
+                        "Select connections to import. Passwords can be added afterward.",
+                    )),
             )
             .child(
                 div().flex().flex_col().gap(px(3.0)).children(
@@ -292,9 +344,14 @@ impl VeloDbApp {
                         .map(|(i, e)| self.import_row(i, e, t, cx)),
                 ),
             );
-        let cancel = dialog_button("import-cancel", "取消", false, t)
+        let cancel = dialog_button("import-cancel", tr("取消", "Cancel"), false, t)
             .on_click(cx.listener(|app, _, _, cx| app.dismiss_active_modal(cx)));
-        let save = dialog_button("import-save", format!("导入 {selected} 个连接"), true, t)
+        let save = dialog_button(
+            "import-save",
+            tf!("导入 {selected} 个连接", "Import {selected}"),
+            true,
+            t,
+        )
             .disabled(selected == 0)
             .on_click(cx.listener(|app, _, _, cx| app.save_import_selection(cx)));
         let select_all = selected < entries.len();
@@ -306,7 +363,11 @@ impl VeloDbApp {
             .child(
                 dialog_button(
                     "import-select-all",
-                    if select_all { "全选" } else { "取消全选" },
+                    if select_all {
+                        tr("全选", "Select All")
+                    } else {
+                        tr("取消全选", "Deselect All")
+                    },
                     false,
                     t,
                 )
@@ -328,10 +389,11 @@ impl VeloDbApp {
                     .child(error.clone()),
             );
         }
+        let src_name = source.name();
         self.modal_shell(
             "connection-import",
             600.0,
-            format!("从 {} 导入连接", source.name()),
+            tf!("从 {src_name} 导入连接", "Import from {src_name}"),
             body.into_any_element(),
             Some(footer.into_any_element()),
             t,

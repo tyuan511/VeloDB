@@ -202,6 +202,18 @@ pub fn macos_icon(top_hex: u32, bottom_hex: u32, icon_name: &str) -> AnyElement 
         .into_any_element()
 }
 
+/// Returns the cached VeloDB application icon (256x256 PNG).
+pub fn app_icon() -> Arc<Image> {
+    static ICON: OnceLock<Arc<Image>> = OnceLock::new();
+    ICON.get_or_init(|| {
+        Arc::new(Image::from_bytes(
+            ImageFormat::Png,
+            include_bytes!("../../assets/app_icon_256.png").to_vec(),
+        ))
+    })
+    .clone()
+}
+
 fn db_driver_image(driver: DbDriver) -> Arc<Image> {
     macro_rules! brand_image {
         ($format:ident, $filename:literal) => {{

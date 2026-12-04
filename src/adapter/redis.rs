@@ -2,6 +2,8 @@ use super::doc_common::{
     parse_doc_query_spec, parse_where_json, require_driver_uri, single_group_objects,
 };
 use super::*;
+use crate::i18n::tr;
+use crate::tf;
 use ::redis as redis_rs;
 use ::redis::aio::MultiplexedConnection;
 use serde_json::{json, Map, Value};
@@ -19,8 +21,9 @@ pub struct RedisAdapter {
 impl RedisAdapter {
     pub fn new(config: ConnectionConfig) -> AdapterResult<Self> {
         let raw_uri = require_driver_uri(&config)?;
-        let parsed = url::Url::parse(raw_uri)
-            .map_err(|e| AdapterError::InvalidConfig(format!("无效 Redis URI: {e}")))?;
+        let parsed = url::Url::parse(raw_uri).map_err(|e| {
+            AdapterError::InvalidConfig(tf!("无效 Redis URI: {e}", "Invalid Redis URI: {e}"))
+        })?;
         let scheme = match parsed.scheme().to_ascii_lowercase().as_str() {
             "rediss" | "valkeys" => "rediss",
             _ => "redis",
@@ -28,7 +31,11 @@ impl RedisAdapter {
         let rest = raw_uri
             .split_once("://")
             .map(|(_, r)| r)
-            .ok_or_else(|| AdapterError::InvalidConfig("Redis URI 缺少 ://".into()))?;
+            .ok_or_else(|| {
+                AdapterError::InvalidConfig(
+                    tr("Redis URI 缺少 ://", "Redis URI is missing ://").into(),
+                )
+            })?;
         let mut redis_url = format!("{scheme}://{rest}");
         // Ensure active database index from config is reflected when switched.
         if let Ok(mut u) = url::Url::parse(&redis_url) {
@@ -50,12 +57,21 @@ impl RedisAdapter {
         if let Some(c) = guard.as_ref() {
             return Ok(c.clone());
         }
-        let client = redis_rs::Client::open(self.redis_url.as_str())
-            .map_err(|e| AdapterError::Connection(format!("Redis 客户端配置错误: {e}")))?;
+        let client = redis_rs::Client::open(self.redis_url.as_str()).map_err(|e| {
+            AdapterError::Connection(tf!(
+                "Redis 客户端配置错误: {e}",
+                "Invalid Redis client configuration: {e}"
+            ))
+        })?;
         let conn = client
             .get_multiplexed_async_connection()
             .await
-            .map_err(|e| AdapterError::Connection(format!("连接 Redis 失败: {e}")))?;
+            .map_err(|e| {
+                AdapterError::Connection(tf!(
+                    "连接 Redis 失败: {e}",
+                    "Failed to connect to Redis: {e}"
+                ))
+            })?;
         *guard = Some(conn.clone());
         Ok(conn)
     }
@@ -70,13 +86,21 @@ impl RedisAdapter {
     ) -> AdapterResult<Vec<(String, String, String, i64)>> {
         if table != "keys" || sort.is_some() {
             return Err(AdapterError::Query(
-                r#"键浏览支持 {"match":"prefix:*","type":"string"}"#.into(),
+                tr(
+                    r#"键浏览支持 {"match":"prefix:*","type":"string"}"#,
+                    r#"Key browsing supports {"match":"prefix:*","type":"string"}"#,
+                )
+                .into(),
             ));
         }
         for key in where_map.keys() {
             if key != "match" && key != "type" {
                 return Err(AdapterError::Query(
-                    r#"键浏览支持 {"match":"prefix:*","type":"string"}"#.into(),
+                    tr(
+                        r#"键浏览支持 {"match":"prefix:*","type":"string"}"#,
+                        r#"Key browsing supports {"match":"prefix:*","type":"string"}"#,
+                    )
+                    .into(),
                 ));
             }
         }
@@ -107,7 +131,7 @@ impl RedisAdapter {
             let (next_cursor, batch): (u64, Vec<Vec<u8>>) = cmd
                 .query_async(&mut conn)
                 .await
-                .map_err(|e| AdapterError::Query(format!("SCAN 失败: {e}")))?;
+                .map_err(|e| AdapterError::Query(tf!("SCAN 失败: {e}", "SCAN failed: {e}")))?;
             for k in batch {
                 if seen.insert(k.clone()) {
                     matched.push(k);
@@ -129,10 +153,12 @@ impl RedisAdapter {
         for key in &slice {
             pipe.cmd("TYPE").arg(key).cmd("TTL").arg(key);
         }
-        let attrs: Vec<redis_rs::Value> = pipe
-            .query_async(&mut conn)
-            .await
-            .map_err(|e| AdapterError::Query(format!("读取键属性失败: {e}")))?;
+        let attrs: Vec<redis_rs::Value> = pipe.query_async(&mut conn).await.map_err(|e| {
+            AdapterError::Query(tf!(
+                "读取键属性失败: {e}",
+                "Failed to read key metadata: {e}"
+            ))
+        })?;
 
         let mut types_and_ttls: Vec<(String, String, i64)> = Vec::with_capacity(slice.len());
         for (idx, key) in slice.iter().enumerate() {
@@ -208,7 +234,13 @@ impl RedisAdapter {
         read_only_override: bool,
     ) -> AdapterResult<(String, Vec<String>)> {
         if argv.is_empty() {
-            return Err(AdapterError::Query(r#"示例：{"command":["GET","key"]}"#.into()));
+            return Err(AdapterError::Query(
+                tr(
+                    r#"示例：{"command":["GET","key"]}"#,
+                    r#"Example: {"command":["GET","key"]}"#,
+                )
+                .into(),
+            ));
         }
         let mut args = Vec::with_capacity(argv.len());
         for v in argv {
@@ -218,7 +250,11 @@ impl RedisAdapter {
                 Value::Bool(b) => args.push(b.to_string()),
                 _ => {
                     return Err(AdapterError::Query(
-                        r#"示例：{"command":["GET","key"]}"#.into(),
+                        tr(
+                            r#"示例：{"command":["GET","key"]}"#,
+                            r#"Example: {"command":["GET","key"]}"#,
+                        )
+                        .into(),
                     ))
                 }
             }
@@ -229,14 +265,18 @@ impl RedisAdapter {
             return Err(AdapterError::ReadOnlyViolation);
         }
         if matches!(name.as_str(), "SHUTDOWN" | "DEBUG" | "SLAVEOF" | "REPLICAOF") {
-            return Err(AdapterError::Query(format!("已阻止危险管理命令 {name}")));
+            return Err(AdapterError::Query(tf!(
+                "已阻止危险管理命令 {name}",
+                "Blocked dangerous admin command: {name}"
+            )));
         }
         if matches!(
             name.as_str(),
             "MULTI" | "EXEC" | "DISCARD" | "WATCH" | "UNWATCH"
         ) {
-            return Err(AdapterError::Query(format!(
-                "共享连接不支持裸 {name}，请使用 JSON 事务格式 {{\"commands\":[...]}}"
+            return Err(AdapterError::Query(tf!(
+                "共享连接不支持裸 {name}，请使用 JSON 事务格式 {{\"commands\":[...]}}",
+                "Bare {name} is not supported on a shared connection; use JSON transaction format {{\"commands\":[...]}}"
             )));
         }
         Ok((name, args))
@@ -254,10 +294,12 @@ impl RedisAdapter {
         for arg in &args[1..] {
             cmd.arg(arg);
         }
-        let val: redis_rs::Value = cmd
-            .query_async(&mut conn)
-            .await
-            .map_err(|e| AdapterError::Query(format!("命令执行失败: {e}")))?;
+        let val: redis_rs::Value = cmd.query_async(&mut conn).await.map_err(|e| {
+            AdapterError::Query(tf!(
+                "命令执行失败: {e}",
+                "Command execution failed: {e}"
+            ))
+        })?;
         let rendered = redis_value_to_json(&val).to_string();
         let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
         let mut rows = RowStore::new();
@@ -268,7 +310,10 @@ impl RedisAdapter {
             rows,
             affected_rows: 1,
             elapsed_ms,
-            message: format!("✓ 命令 {name} 执行完成 ({elapsed_ms:.1} ms)"),
+            message: tf!(
+                "✓ 命令 {name} 执行完成 ({elapsed_ms:.1} ms)",
+                "✓ Command {name} completed ({elapsed_ms:.1} ms)"
+            ),
         })
     }
 
@@ -279,13 +324,21 @@ impl RedisAdapter {
         start: Instant,
     ) -> AdapterResult<QueryResult> {
         if commands.is_empty() {
-            return Err(AdapterError::Query("命令列表不能为空".into()));
+            return Err(AdapterError::Query(
+                tr("命令列表不能为空", "Command list cannot be empty").into(),
+            ));
         }
         let mut parsed = Vec::with_capacity(commands.len());
         for item in commands {
-            let argv = item
-                .as_array()
-                .ok_or_else(|| AdapterError::Query("commands 数组中每项必须是命令数组".into()))?;
+            let argv = item.as_array().ok_or_else(|| {
+                AdapterError::Query(
+                    tr(
+                        "commands 数组中每项必须是命令数组",
+                        "Each entry in 'commands' must be a command array",
+                    )
+                    .into(),
+                )
+            })?;
             parsed.push(self.validate_and_parse_command(argv, read_only_override)?);
         }
         let mut conn = self.get_conn().await?;
@@ -298,10 +351,12 @@ impl RedisAdapter {
             }
             pipe.add_command(cmd);
         }
-        let results: Vec<redis_rs::Value> = pipe
-            .query_async(&mut conn)
-            .await
-            .map_err(|e| AdapterError::Query(format!("事务执行失败: {e}")))?;
+        let results: Vec<redis_rs::Value> = pipe.query_async(&mut conn).await.map_err(|e| {
+            AdapterError::Query(tf!(
+                "事务执行失败: {e}",
+                "Transaction execution failed: {e}"
+            ))
+        })?;
         let rendered = Value::Array(results.iter().map(redis_value_to_json).collect()).to_string();
         let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
         let count = parsed.len() as u64;
@@ -313,7 +368,10 @@ impl RedisAdapter {
             rows,
             affected_rows: count,
             elapsed_ms,
-            message: format!("✓ 事务 {count} 条命令执行完成 ({elapsed_ms:.1} ms)"),
+            message: tf!(
+                "✓ 事务 {count} 条命令执行完成 ({elapsed_ms:.1} ms)",
+                "✓ Transaction completed ({count} commands, {elapsed_ms:.1} ms)"
+            ),
         })
     }
 }
@@ -367,7 +425,7 @@ impl DatabaseAdapter for RedisAdapter {
         let _: String = redis_rs::cmd("PING")
             .query_async(&mut conn)
             .await
-            .map_err(|e| AdapterError::Connection(format!("PING 失败: {e}")))?;
+            .map_err(|e| AdapterError::Connection(tf!("PING 失败: {e}", "PING failed: {e}")))?;
         let rtt_ms = start.elapsed().as_millis() as u64;
         let info: String = redis_rs::cmd("INFO")
             .arg("server")
@@ -503,14 +561,21 @@ impl DatabaseAdapter for RedisAdapter {
         let trimmed = sql.trim();
         if trimmed.is_empty() {
             return Err(AdapterError::Query(
-                "请输入 Redis 命令（如 GET mykey）或 JSON（如 {\"command\":[\"GET\",\"mykey\"]}）"
-                    .into(),
+                tr(
+                    "请输入 Redis 命令（如 GET mykey）或 JSON（如 {\"command\":[\"GET\",\"mykey\"]}）",
+                    "Please enter a Redis command (e.g. GET mykey) or JSON (e.g. {\"command\":[\"GET\",\"mykey\"]})",
+                )
+                .into(),
             ));
         }
         let effective_json = strip_redis_leading_comments(trimmed);
         if !effective_json.starts_with('{') {
-            let cli_cmds = parse_redis_cli_commands(trimmed)
-                .map_err(|e| AdapterError::Query(format!("Redis 命令解析失败：{e}")))?;
+            let cli_cmds = parse_redis_cli_commands(trimmed).map_err(|e| {
+                AdapterError::Query(tf!(
+                    "Redis 命令解析失败：{e}",
+                    "Failed to parse Redis command: {e}"
+                ))
+            })?;
             // Pre-validate every command before executing any of them so a blocked or
             // read-only command on a later line never leaves partial mutations behind.
             let mut validated = Vec::with_capacity(cli_cmds.len());
@@ -534,10 +599,13 @@ impl DatabaseAdapter for RedisAdapter {
                     }
                     pipe.add_command(cmd);
                 }
-                let values: Vec<redis_rs::Value> = pipe
-                    .query_async(&mut conn)
-                    .await
-                    .map_err(|e| AdapterError::Query(format!("Redis 批量命令执行失败: {e}")))?;
+                let values: Vec<redis_rs::Value> =
+                    pipe.query_async(&mut conn).await.map_err(|e| {
+                        AdapterError::Query(tf!(
+                            "Redis 批量命令执行失败: {e}",
+                            "Redis batch execution failed: {e}"
+                        ))
+                    })?;
                 for ((_, args), val) in validated.iter().zip(values.iter()) {
                     let cmd_str = args.join(" ");
                     let res_str = redis_value_to_json(val).to_string();
@@ -551,10 +619,12 @@ impl DatabaseAdapter for RedisAdapter {
                     for arg in &args[1..] {
                         cmd.arg(arg);
                     }
-                    let val: redis_rs::Value = cmd
-                        .query_async(&mut conn)
-                        .await
-                        .map_err(|e| AdapterError::Query(format!("命令 {name} 执行失败: {e}")))?;
+                    let val: redis_rs::Value = cmd.query_async(&mut conn).await.map_err(|e| {
+                        AdapterError::Query(tf!(
+                            "命令 {name} 执行失败: {e}",
+                            "Command {name} failed: {e}"
+                        ))
+                    })?;
                     let cmd_str = args.join(" ");
                     let res_str = redis_value_to_json(&val).to_string();
                     rows.push_row_iter([Some(cmd_str), Some(res_str)]);
@@ -568,11 +638,15 @@ impl DatabaseAdapter for RedisAdapter {
                 rows,
                 affected_rows: count,
                 elapsed_ms,
-                message: format!("✓ 已依次执行 {count} 条 Redis 命令 ({elapsed_ms:.1} ms)"),
+                message: tf!(
+                    "✓ 已依次执行 {count} 条 Redis 命令 ({elapsed_ms:.1} ms)",
+                    "✓ Executed {count} Redis commands ({elapsed_ms:.1} ms)"
+                ),
             });
         }
-        let val: Value = serde_json::from_str(effective_json)
-            .map_err(|e| AdapterError::Query(format!("JSON 解析失败：{e}")))?;
+        let val: Value = serde_json::from_str(effective_json).map_err(|e| {
+            AdapterError::Query(tf!("JSON 解析失败：{e}", "Failed to parse JSON: {e}"))
+        })?;
         if let Some(cmd) = val.get("command").and_then(Value::as_array) {
             return self.run_command(cmd, read_only_override, start).await;
         }
@@ -611,16 +685,27 @@ impl DatabaseAdapter for RedisAdapter {
             rows,
             affected_rows: count,
             elapsed_ms,
-            message: format!("✓ 返回 {count} 条记录 ({elapsed_ms:.1} ms)"),
+            message: tf!(
+                "✓ 返回 {count} 条记录 ({elapsed_ms:.1} ms)",
+                "✓ Returned {count} records ({elapsed_ms:.1} ms)"
+            ),
         })
     }
 
     async fn explain_sql(&self, _: &str) -> AdapterResult<ExplainPlan> {
-        Err(AdapterError::Query("Redis / Valkey 不支持 EXPLAIN".into()))
+        Err(AdapterError::Query(
+            tr(
+                "Redis / Valkey 不支持 EXPLAIN",
+                "Redis / Valkey does not support EXPLAIN",
+            )
+            .into(),
+        ))
     }
 
     async fn commit_staged_changes(&self, _: &[StagedChange]) -> AdapterResult<u64> {
-        Err(AdapterError::Query("此驱动的网格为只读".into()))
+        Err(AdapterError::Query(
+            tr("此驱动的网格为只读", "Data grid is read-only for this driver").into(),
+        ))
     }
 
     async fn get_server_metrics(&self) -> AdapterResult<ServerMetrics> {
@@ -629,11 +714,18 @@ impl DatabaseAdapter for RedisAdapter {
         let mut pipe = redis_rs::pipe();
         pipe.ignore_errors().cmd("INFO").cmd("CLIENT").arg("LIST");
         let (info_res, clients_res): (redis_rs::RedisResult<String>, redis_rs::RedisResult<String>) =
-            pipe.query_async(&mut conn)
-                .await
-                .map_err(|e| AdapterError::Query(format!("获取 Redis INFO 失败: {e}")))?;
-        let info_text =
-            info_res.map_err(|e| AdapterError::Query(format!("获取 Redis INFO 失败: {e}")))?;
+            pipe.query_async(&mut conn).await.map_err(|e| {
+                AdapterError::Query(tf!(
+                    "获取 Redis INFO 失败: {e}",
+                    "Failed to fetch Redis INFO: {e}"
+                ))
+            })?;
+        let info_text = info_res.map_err(|e| {
+            AdapterError::Query(tf!(
+                "获取 Redis INFO 失败: {e}",
+                "Failed to fetch Redis INFO: {e}"
+            ))
+        })?;
         let clients_text = clients_res.unwrap_or_default();
         let rtt_ms = start.elapsed().as_secs_f64() * 1000.0;
         let (metrics, id_map) = parse_redis_metrics(&info_text, &clients_text, rtt_ms);
@@ -649,7 +741,11 @@ impl DatabaseAdapter for RedisAdapter {
         }
         if !terminate {
             return Err(AdapterError::Query(
-                "Redis / Valkey 仅支持断开客户端连接，请使用“断开”操作".into(),
+                tr(
+                    "Redis / Valkey 仅支持断开客户端连接，请使用“断开”操作",
+                    "Redis / Valkey only supports disconnecting clients; use the Disconnect action",
+                )
+                .into(),
             ));
         }
         let real_id: u64 = self
@@ -665,7 +761,12 @@ impl DatabaseAdapter for RedisAdapter {
             .arg(real_id)
             .query_async(&mut conn)
             .await
-            .map_err(|e| AdapterError::Query(format!("终止客户端连接失败: {e}")))?;
+            .map_err(|e| {
+                AdapterError::Query(tf!(
+                    "终止客户端连接失败: {e}",
+                    "Failed to disconnect client: {e}"
+                ))
+            })?;
         Ok(killed > 0)
     }
 }
@@ -861,7 +962,11 @@ pub fn parse_redis_cli_commands(input: &str) -> Result<Vec<Vec<Value>>, String> 
             }
         }
         if quote.is_some() {
-            return Err(format!("第 {} 行引号未闭合", line_no + 1));
+            return Err(tf!(
+                "第 {} 行引号未闭合",
+                "Unterminated quote on line {}",
+                line_no + 1
+            ));
         }
         if in_token {
             tokens.push(Value::String(cur));
@@ -871,7 +976,7 @@ pub fn parse_redis_cli_commands(input: &str) -> Result<Vec<Vec<Value>>, String> 
         }
     }
     if commands.is_empty() {
-        return Err("没有可执行的 Redis 命令".into());
+        return Err(tr("没有可执行的 Redis 命令", "No executable Redis command").into());
     }
     Ok(commands)
 }

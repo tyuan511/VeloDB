@@ -1,4 +1,5 @@
 use crate::adapter::{ConnectionConfig, DbDriver, SslMode};
+use crate::i18n::tr;
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use roxmltree::Node;
 use std::path::{Path, PathBuf};
@@ -56,7 +57,12 @@ impl Source {
                     match read_text(&sibling) {
                         Ok(text) => local = Some(text),
                         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                        Err(e) => return Err(e).context("无法读取 DataGrip 的本地连接设置"),
+                        Err(e) => {
+                            return Err(e).context(tr(
+                                "无法读取 DataGrip 的本地连接设置",
+                                "Failed to read DataGrip local connection settings",
+                            ))
+                        }
                     }
                 }
                 sources::datagrip(&data, local.as_deref(), project_dir(parent, ".idea"))
@@ -78,7 +84,10 @@ fn read_text(path: &Path) -> std::io::Result<String> {
         let little = data[0] == 0xff;
         let words = data[2..].chunks_exact(2);
         if !words.remainder().is_empty() {
-            return Err(Error::new(ErrorKind::InvalidData, "UTF-16 文件不完整"));
+            return Err(Error::new(
+                ErrorKind::InvalidData,
+                tr("UTF-16 文件不完整", "Incomplete UTF-16 file"),
+            ));
         }
         let words = words.map(|p| {
             if little {
@@ -101,7 +110,7 @@ pub(crate) struct Entry {
 impl Entry {
     fn new(name: &str, result: Result<ConnectionConfig>) -> Self {
         let name = if name.trim().is_empty() {
-            "未命名连接"
+            tr("未命名连接", "Untitled Connection")
         } else {
             name
         }
@@ -162,7 +171,7 @@ pub(crate) fn save_selected(
 ) -> Result<(Vec<ConnectionConfig>, usize)> {
     let mut saved: Vec<ConnectionConfig> = match std::fs::File::open(dir.join("connections.json")) {
         Ok(file) => serde_json::from_reader(std::io::BufReader::new(file))
-            .context("现有连接文件格式无效")?,
+            .context(tr("现有连接文件格式无效", "Invalid existing connections file format"))?,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
         Err(e) => return Err(e.into()),
     };
@@ -201,7 +210,7 @@ fn driver(id: &str) -> Result<DbDriver> {
         "mongo" | "mongodb" => Ok(DbDriver::Mongodb),
         "redis" => Ok(DbDriver::Redis),
         "valkey" => Ok(DbDriver::Valkey),
-        _ => bail!("暂不支持此数据库类型"),
+        _ => bail!(tr("暂不支持此数据库类型", "Unsupported database type")),
     }
 }
 
@@ -210,12 +219,20 @@ fn file_config(kind: DbDriver, path: &str, project: Option<&Path>) -> Result<Con
     for prefix in ["$PROJECT_DIR$/", "$ProjectFileDir$/", "${project.path}/"] {
         if let Some(relative) = path.strip_prefix(prefix) {
             file = project
-                .context("缺少原项目目录，无法解析数据库路径")?
+                .context(tr(
+                    "缺少原项目目录，无法解析数据库路径",
+                    "Missing source project directory; cannot resolve database path",
+                ))?
                 .join(relative);
             break;
         }
     }
-    let url = Url::from_file_path(&file).map_err(|_| anyhow!("需要本地数据库文件的绝对路径"))?;
+    let url = Url::from_file_path(&file).map_err(|_| {
+        anyhow!(tr(
+            "需要本地数据库文件的绝对路径",
+            "Absolute path to local database file is required",
+        ))
+    })?;
     ConnectionConfig::from_file_uri(kind, &url).map_err(Into::into)
 }
 
@@ -230,7 +247,7 @@ fn server_config(
         !host.is_empty()
             && !host.contains(char::is_whitespace)
             && !host.contains(['$', '{', '}', ',', '/', '@', '?', '#']),
-        "缺少有效的单主机地址"
+        tr("缺少有效的单主机地址", "Missing valid single-host address")
     );
     let host = host.trim_matches(['[', ']']);
     let host = if host.contains(':') {
@@ -244,7 +261,7 @@ fn server_config(
         port.parse()
             .ok()
             .filter(|p: &u16| *p > 0)
-            .context("端口无效")?
+            .context(tr("端口无效", "Invalid port"))?
     };
     let scheme = kind.uri_placeholder().split(':').next().unwrap();
     let mut config = ConnectionConfig::from_uri(&format!("{scheme}://{host}:{port}"))?;
@@ -255,27 +272,42 @@ fn server_config(
 }
 
 fn jdbc(raw: &str, user: &str, project: Option<&Path>) -> Result<ConnectionConfig> {
-    let uri = raw.strip_prefix("jdbc:").context("需要 JDBC 连接地址")?;
-    let (scheme, rest) = uri.split_once(':').context("JDBC 地址格式无效")?;
+    let uri = raw
+        .strip_prefix("jdbc:")
+        .context(tr("需要 JDBC 连接地址", "JDBC connection URL required"))?;
+    let (scheme, rest) = uri
+        .split_once(':')
+        .context(tr("JDBC 地址格式无效", "Invalid JDBC URL format"))?;
     let kind = driver(scheme)?;
     if kind.is_file_based() {
         if rest.starts_with("file:") {
-            let file = Url::parse(rest).context("数据库文件 URI 无效")?;
-            return ConnectionConfig::from_file_uri(kind, &file)
-                .map_err(|_| anyhow!("需要本地文件 URI，仅支持 mode=ro 或 mode=rw"));
+            let file = Url::parse(rest)
+                .context(tr("数据库文件 URI 无效", "Invalid database file URI"))?;
+            return ConnectionConfig::from_file_uri(kind, &file).map_err(|_| {
+                anyhow!(tr(
+                    "需要本地文件 URI，仅支持 mode=ro 或 mode=rw",
+                    "Local file URI required; only mode=ro or mode=rw is supported",
+                ))
+            });
         }
-        ensure!(!rest.contains('?'), "请手动配置此数据库文件 URI 的选项");
+        ensure!(
+            !rest.contains('?'),
+            tr(
+                "请手动配置此数据库文件 URI 的选项",
+                "Please manually configure options for this database file URI",
+            )
+        );
         return file_config(kind, rest, project);
     }
-    let url = Url::parse(uri).map_err(|_| anyhow!("JDBC 地址无效"))?;
+    let url = Url::parse(uri).map_err(|_| anyhow!(tr("JDBC 地址无效", "Invalid JDBC URL")))?;
     ensure!(
         url.host_str().is_some() && url.fragment().is_none() && !uri.contains(['{', '}', ';']),
-        "需要标准单主机 JDBC 地址"
+        tr("需要标准单主机 JDBC 地址", "Standard single-host JDBC URL required")
     );
     let mut cfg = ConnectionConfig::from_uri(uri)?;
     ensure!(
         !cfg.host.contains([',', '$']) && cfg.port > 0,
-        "需要有效的单主机 JDBC 地址"
+        tr("需要有效的单主机 JDBC 地址", "Valid single-host JDBC URL required")
     );
     cfg.host = cfg.host.trim_matches(['[', ']']).into();
     cfg.password.clear();
@@ -294,7 +326,10 @@ fn ssl_mode(value: &str) -> Result<SslMode> {
         "prefer" | "preferred" => Ok(SslMode::Prefer),
         "require" | "required" => Ok(SslMode::Require),
         "verify-full" | "verify_identity" => Ok(SslMode::VerifyFull),
-        _ => bail!("请手动配置此 SSL 校验模式"),
+        _ => bail!(tr(
+            "请手动配置此 SSL 校验模式",
+            "Please manually configure this SSL verification mode",
+        )),
     }
 }
 
@@ -315,7 +350,10 @@ fn apply_property(cfg: &mut ConnectionConfig, key: &str, value: &str) -> Result<
         // These tune JDBC client behavior and don't change the target or authentication.
         "connecttimeout" | "logintimeout" | "sockettimeout" | "applicationname" | "useunicode"
         | "characterencoding" => {}
-        _ => bail!("含有需要手动配置的驱动参数"),
+        _ => bail!(tr(
+            "含有需要手动配置的驱动参数",
+            "Contains driver parameters that require manual configuration",
+        )),
     }
     Ok(())
 }

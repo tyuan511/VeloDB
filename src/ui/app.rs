@@ -829,6 +829,7 @@ impl VeloDbApp {
             tabs: Vec::new(),
             active_tab_id: String::new(),
             staged_changes: Vec::new(),
+            staged_nav_idx: 0,
             drawer_open: false,
             drawer_tab: DrawerTab::Cell,
             inspector_view_mode: InspectorViewMode::Editor,
@@ -2905,6 +2906,7 @@ impl VeloDbApp {
                 selected_col_idx: 0,
                 checked_rows: HashSet::new(),
                 added_rows: HashSet::new(),
+                cancelled_added_rows: HashSet::new(),
                 deleted_rows: HashSet::new(),
                 editing_cell: None,
                 col_widths: std::collections::HashMap::new(),
@@ -3115,27 +3117,50 @@ impl VeloDbApp {
                             }
                         }
                         Ok(TableContent::Page(page)) => {
+                            let was_on_added = ts.added_rows.contains(&ts.selected_row);
                             ts.rows = page.rows;
                             ts.data_revision = ts.data_revision.wrapping_add(1);
                             ts.has_next_page = page.has_more;
                             ts.checked_rows.clear();
                             ts.added_rows.clear();
+                            ts.cancelled_added_rows.clear();
                             ts.deleted_rows.clear();
                             ts.editing_cell = None;
                             ts.total_estimate = page.total_estimate;
                             ts.elapsed_ms = page.elapsed_ms;
                             ts.page_loaded = true;
-                            ts.selected_row = ts.selected_row.min(ts.rows.len().saturating_sub(1));
+                            let (preserved_inserts, had_non_insert_staged) =
+                                super::data_grid::rebind_preserved_inserts(
+                                    &tab_id,
+                                    &ts.schema,
+                                    &ts.table,
+                                    &ts.columns,
+                                    &mut ts.rows,
+                                    &mut ts.added_rows,
+                                    &mut app.data.staged_changes,
+                                );
+                            if was_on_added && preserved_inserts > 0 {
+                                if let Some(&first_added) = ts.added_rows.iter().min() {
+                                    ts.selected_row = first_added;
+                                }
+                            } else {
+                                ts.selected_row =
+                                    ts.selected_row.min(ts.rows.len().saturating_sub(1));
+                            }
                             ts.selected_col_idx =
                                 ts.selected_col_idx.min(ts.columns.len().saturating_sub(1));
-                            let had_tab_staged = app
-                                .data
-                                .staged_changes
-                                .iter()
-                                .any(|c| c.tab_id == tab_id);
-                            if had_tab_staged {
-                                app.data.staged_changes.retain(|c| c.tab_id != tab_id);
-                                app.show_toast("已重新加载页面，该标签页未提交的暂存修改已清空", cx);
+                            if had_non_insert_staged && preserved_inserts > 0 {
+                                app.show_toast(
+                                    format!(
+                                        "已重新加载页面，未提交的修改/删除已清空（保留 {preserved_inserts} 行待提交新增）"
+                                    ),
+                                    cx,
+                                );
+                            } else if had_non_insert_staged {
+                                app.show_toast(
+                                    "已重新加载页面，该标签页未提交的暂存修改已清空",
+                                    cx,
+                                );
                             }
                             if app.data.active_tab_id == tab_id {
                                 app.sync_inspector_for_active_cell(window, cx);
@@ -4138,6 +4163,158 @@ impl VeloDbApp {
             && !self.data.active_conn.as_ref().is_some_and(|c| c.read_only)
     }
 
+    fn is_unedited_insert_cell(
+        &self,
+        tab_id: &str,
+        schema: &str,
+        table: &str,
+        row_idx: usize,
+        col_name: &str,
+    ) -> bool {
+        self.data.staged_changes.iter().any(|c| {
+            c.tab_id == tab_id
+                && c.schema == schema
+                && c.table == table
+                && c.row_idx == row_idx
+                && matches!(&c.kind, StagedChangeKind::Insert { values } if !values.contains_key(col_name))
+        })
+    }
+
+    pub fn add_new_table_row(&mut self, window: &mut gpui::Window, cx: &mut Context<Self>) {
+        if !self.is_grid_writable() {
+            return;
+        }
+        self.commit_inline_cell_edit(window, cx);
+        let Some(tab) = self.active_tab_mut() else {
+            return;
+        };
+        let tab_id = tab.id.clone();
+        let Some(ts) = tab.table_state.as_mut() else {
+            return;
+        };
+        ts.subview = TableSubview::Data;
+        let new_row: Vec<Option<String>> = ts
+            .columns
+            .iter()
+            .map(|c| c.default_expr.clone())
+            .collect();
+        let row_idx = ts.rows.len();
+        let schema = ts.schema.clone();
+        let table = ts.table.clone();
+        let pk_col = ts
+            .columns
+            .iter()
+            .find(|c| c.is_pk)
+            .map(|c| c.name.clone())
+            .unwrap_or_else(|| "id".into());
+        let target_col =
+            super::data_grid::pick_initial_insert_col(&ts.columns, &ts.hidden_cols, None);
+        let can_inline_edit = ts
+            .columns
+            .get(target_col)
+            .is_some_and(super::data_grid::is_inline_editable_col);
+        ts.rows.push(new_row);
+        ts.data_revision = ts.data_revision.wrapping_add(1);
+        ts.added_rows.insert(row_idx);
+        ts.selected_row = row_idx;
+        ts.selected_col_idx = target_col;
+        super::data_grid::reveal_table_cell(ts, row_idx, target_col, true);
+        self.data.staged_changes.push(StagedChange {
+            tab_id,
+            schema,
+            table,
+            row_idx,
+            pk_col,
+            pk_val: None,
+            extra_pk: Vec::new(),
+            kind: StagedChangeKind::Insert {
+                values: std::collections::BTreeMap::new(),
+            },
+        });
+        self.sync_inspector_for_active_cell(window, cx);
+        if can_inline_edit {
+            self.start_inline_cell_edit(row_idx, target_col, window, cx);
+        } else {
+            self.focus_handle.focus(window, cx);
+            cx.notify();
+        }
+    }
+
+    pub fn locate_next_staged_change(
+        &mut self,
+        window: &mut gpui::Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.commit_inline_cell_edit(window, cx);
+        let total = self.data.staged_changes.len();
+        if total == 0 {
+            return;
+        }
+        let idx = self.data.staged_nav_idx % total;
+        self.data.staged_nav_idx = (idx + 1) % total;
+        let change = self.data.staged_changes[idx].clone();
+
+        if self.data.active_tab_id != change.tab_id
+            && self.data.tabs.iter().any(|t| t.id == change.tab_id)
+        {
+            self.data.active_tab_id = change.tab_id.clone();
+            self.sync_inputs_for_active_tab(window, cx);
+        }
+
+        let located = self
+            .active_tab_mut()
+            .and_then(|t| t.table_state.as_mut())
+            .filter(|ts| ts.schema == change.schema && ts.table == change.table)
+            .and_then(|ts| {
+                if change.row_idx >= ts.rows.len()
+                    || ts.cancelled_added_rows.contains(&change.row_idx)
+                {
+                    return None;
+                }
+                ts.subview = TableSubview::Data;
+                let (col_idx, label, pin_top) = match &change.kind {
+                    StagedChangeKind::Insert { values } => {
+                        let c = super::data_grid::pick_initial_insert_col(
+                            &ts.columns,
+                            &ts.hidden_cols,
+                            Some(values),
+                        );
+                        (c, "新增行".to_string(), true)
+                    }
+                    StagedChangeKind::Update { col, .. } => {
+                        let c = ts
+                            .columns
+                            .iter()
+                            .position(|def| def.name == *col)
+                            .unwrap_or(0);
+                        (c, format!("修改 · {col}"), false)
+                    }
+                    StagedChangeKind::Delete => {
+                        let c = ts
+                            .columns
+                            .iter()
+                            .enumerate()
+                            .find(|(_, def)| !ts.hidden_cols.contains(&def.name))
+                            .map(|(i, _)| i)
+                            .unwrap_or(0);
+                        (c, "待删除行".to_string(), false)
+                    }
+                };
+                ts.selected_row = change.row_idx;
+                ts.selected_col_idx = col_idx;
+                super::data_grid::reveal_table_cell(ts, change.row_idx, col_idx, pin_top);
+                Some(label)
+            });
+
+        self.sync_inspector_for_active_cell(window, cx);
+        self.focus_handle.focus(window, cx);
+        if let Some(label) = located {
+            let pos = idx + 1;
+            self.show_toast(format!("已定位到{label} ({pos}/{total})"), cx);
+        }
+        cx.notify();
+    }
+
     pub fn start_inline_cell_edit(
         &mut self,
         row_idx: usize,
@@ -4152,8 +4329,9 @@ impl VeloDbApp {
             cx.notify();
             return;
         }
+        let tab_id = self.data.active_tab_id.clone();
         let info = self.active_tab().and_then(|tab| tab.table_state.as_ref()).and_then(|ts| {
-            if ts.deleted_rows.contains(&row_idx) {
+            if ts.deleted_rows.contains(&row_idx) || ts.cancelled_added_rows.contains(&row_idx) {
                 return None;
             }
             let col = ts.columns.get(col_idx)?;
@@ -4161,15 +4339,28 @@ impl VeloDbApp {
                 return None;
             }
             let val = ts.rows.cell(row_idx, col_idx).map(str::to_owned);
-            let has_pk = ts.columns.iter().any(|c| c.is_pk) || ts.added_rows.contains(&row_idx);
+            let is_added = ts.added_rows.contains(&row_idx);
+            let has_pk = ts.columns.iter().any(|c| c.is_pk) || is_added;
             let dt = col.data_type.trim().to_ascii_lowercase();
             let is_complex = matches!(dt.as_str(), "json" | "jsonb" | "array")
                 || val
                     .as_deref()
                     .is_some_and(|s| s.contains('\n') || s.contains('\r') || s.chars().count() > 120);
-            Some((val, has_pk, is_complex))
+            Some((
+                ts.schema.clone(),
+                ts.table.clone(),
+                col.name.clone(),
+                col.default_expr.clone(),
+                col.nullable,
+                val,
+                is_added,
+                has_pk,
+                is_complex,
+            ))
         });
-        let Some((val, has_pk, is_complex)) = info else {
+        let Some((schema, table, col_name, default_expr, nullable, val, is_added, has_pk, is_complex)) =
+            info
+        else {
             return;
         };
         if !has_pk {
@@ -4183,32 +4374,58 @@ impl VeloDbApp {
             cx.notify();
             return;
         }
+        let unedited_insert =
+            is_added && self.is_unedited_insert_cell(&tab_id, &schema, &table, row_idx, &col_name);
+        let initial_value = if unedited_insert {
+            String::new()
+        } else {
+            val.unwrap_or_default()
+        };
+        let placeholder = if unedited_insert {
+            if let Some(def) = default_expr.as_deref() {
+                format!("默认: {def}")
+            } else if !nullable {
+                "必填，输入值…".to_string()
+            } else {
+                "NULL，输入值…".to_string()
+            }
+        } else {
+            "输入值…".to_string()
+        };
         if let Some(ts) = self.active_tab_mut().and_then(|t| t.table_state.as_mut()) {
             ts.selected_row = row_idx;
             ts.selected_col_idx = col_idx;
             ts.editing_cell = Some((row_idx, col_idx));
+            super::data_grid::reveal_table_cell(ts, row_idx, col_idx, false);
         }
-        self.inline_cell_input
-            .update(cx, |s, cx| s.set_value(val.unwrap_or_default(), window, cx));
+        self.inline_cell_input.update(cx, |s, cx| {
+            s.set_placeholder(placeholder, window, cx);
+            s.set_value(initial_value, window, cx);
+        });
         self.inline_cell_input.focus_handle(cx).focus(window, cx);
         cx.notify();
     }
 
     pub fn commit_inline_cell_edit(&mut self, window: &mut gpui::Window, cx: &mut Context<Self>) {
+        let tab_id = self.data.active_tab_id.clone();
         let target = self
             .active_tab_mut()
             .and_then(|t| t.table_state.as_mut())
             .and_then(|ts| {
                 let (r, c) = ts.editing_cell.take()?;
                 let cur = ts.rows.cell(r, c).map(str::to_owned);
-                Some((r, c, cur))
+                let col_name = ts.columns.get(c)?.name.clone();
+                let is_added = ts.added_rows.contains(&r);
+                Some((r, c, cur, ts.schema.clone(), ts.table.clone(), col_name, is_added))
             });
-        let Some((row_idx, col_idx, cur_val)) = target else {
+        let Some((row_idx, col_idx, cur_val, schema, table, col_name, is_added)) = target else {
             return;
         };
         let value = self.inline_cell_input.read(cx).value().to_string();
-        // Preserve NULL when the user opens inline edit on a NULL cell and presses Enter without typing.
-        if cur_val.is_none() && value.is_empty() {
+        let unedited_insert =
+            is_added && self.is_unedited_insert_cell(&tab_id, &schema, &table, row_idx, &col_name);
+        // Preserve NULL or DB default when the user opens inline edit without typing.
+        if (cur_val.is_none() || unedited_insert) && value.is_empty() {
             self.focus_handle.focus(window, cx);
             cx.notify();
             return;
@@ -4217,6 +4434,59 @@ impl VeloDbApp {
         self.focus_handle.focus(window, cx);
         self.sync_inspector_for_active_cell(window, cx);
         cx.notify();
+    }
+
+    pub fn commit_inline_cell_edit_and_step(
+        &mut self,
+        delta: isize,
+        window: &mut gpui::Window,
+        cx: &mut Context<Self>,
+    ) {
+        let current = self
+            .active_tab()
+            .and_then(|t| t.table_state.as_ref())
+            .and_then(|ts| ts.editing_cell);
+        let Some((row_idx, col_idx)) = current else {
+            return;
+        };
+        self.commit_inline_cell_edit(window, cx);
+        let next_col = self
+            .active_tab()
+            .and_then(|t| t.table_state.as_ref())
+            .and_then(|ts| {
+                let visible: Vec<usize> = ts
+                    .columns
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, c)| !ts.hidden_cols.contains(&c.name))
+                    .map(|(i, _)| i)
+                    .collect();
+                let cur_pos = visible.iter().position(|&i| i == col_idx)?;
+                let next_pos = cur_pos as isize + delta;
+                if next_pos < 0 || next_pos >= visible.len() as isize {
+                    return None;
+                }
+                let nc = visible[next_pos as usize];
+                let can_edit = ts
+                    .columns
+                    .get(nc)
+                    .is_some_and(super::data_grid::is_inline_editable_col);
+                Some((nc, can_edit))
+            });
+        if let Some((next_c, can_edit)) = next_col {
+            if let Some(ts) = self.active_tab_mut().and_then(|t| t.table_state.as_mut()) {
+                ts.selected_row = row_idx;
+                ts.selected_col_idx = next_c;
+                super::data_grid::reveal_table_cell(ts, row_idx, next_c, false);
+            }
+            self.sync_inspector_for_active_cell(window, cx);
+            if can_edit {
+                self.start_inline_cell_edit(row_idx, next_c, window, cx);
+            } else {
+                self.focus_handle.focus(window, cx);
+                cx.notify();
+            }
+        }
     }
 
     pub fn cancel_inline_cell_edit(
@@ -4439,6 +4709,7 @@ impl VeloDbApp {
         let inserted_count = parsed.len();
         let mut new_staged = Vec::with_capacity(inserted_count);
         if let Some(ts) = self.active_tab_mut().and_then(|t| t.table_state.as_mut()) {
+            let mut first_new_idx = None;
             for pasted_row in parsed {
                 let mut full_row = vec![None; columns.len()];
                 let mut insert_values = std::collections::BTreeMap::new();
@@ -4452,6 +4723,9 @@ impl VeloDbApp {
                     }
                 }
                 let new_idx = ts.rows.len();
+                if first_new_idx.is_none() {
+                    first_new_idx = Some(new_idx);
+                }
                 ts.rows.push(full_row);
                 ts.data_revision = ts.data_revision.wrapping_add(1);
                 ts.added_rows.insert(new_idx);
@@ -4468,6 +4742,12 @@ impl VeloDbApp {
                         values: insert_values,
                     },
                 });
+            }
+            if let Some(first_idx) = first_new_idx {
+                let target_col = visible_indices.first().copied().unwrap_or(0);
+                ts.selected_row = first_idx;
+                ts.selected_col_idx = target_col;
+                super::data_grid::reveal_table_cell(ts, first_idx, target_col, true);
             }
         }
         self.data.staged_changes.extend(new_staged);
@@ -4500,16 +4780,17 @@ impl VeloDbApp {
             .find(|c| c.is_pk)
             .map(|c| c.name.clone())
             .unwrap_or_else(|| "id".into());
+        let target_col = super::data_grid::pick_initial_insert_col(
+            &ts.columns,
+            &ts.hidden_cols,
+            Some(&insert_values),
+        );
         ts.rows.push(new_row);
         ts.data_revision = ts.data_revision.wrapping_add(1);
         ts.added_rows.insert(new_idx);
         ts.selected_row = new_idx;
-        let vis_idx = super::data_grid::compute_displayed_table_rows(ts)
-            .iter()
-            .position(|&r| r == new_idx)
-            .unwrap_or(0);
-        ts.vertical_scroll
-            .scroll_to_item(vis_idx, gpui::ScrollStrategy::Nearest);
+        ts.selected_col_idx = target_col;
+        super::data_grid::reveal_table_cell(ts, new_idx, target_col, true);
         let tab_id = self.data.active_tab_id.clone();
         self.data.staged_changes.push(StagedChange {
             tab_id,
@@ -4687,6 +4968,7 @@ impl VeloDbApp {
                         for tab in &mut app.data.tabs {
                             if let Some(ts) = tab.table_state.as_mut() {
                                 ts.added_rows.clear();
+                                ts.cancelled_added_rows.clear();
                                 ts.deleted_rows.clear();
                                 if affected_tabs.contains(&tab.id) {
                                     ts.editing_cell = None;
@@ -4722,6 +5004,7 @@ impl VeloDbApp {
         for tab in &mut self.data.tabs {
             if let Some(ts) = tab.table_state.as_mut() {
                 ts.added_rows.clear();
+                ts.cancelled_added_rows.clear();
                 ts.deleted_rows.clear();
                 if affected_tabs.contains(&tab.id) {
                     ts.editing_cell = None;
@@ -7194,7 +7477,9 @@ impl Render for VeloDbApp {
                                         .cached(gpui::StyleRefinement::default().absolute().size_full()),
                                 ),
                         )
-                        .child(self.render_staged_bar(&t, cx)),
+                        .when(!self.data.staged_changes.is_empty(), |d| {
+                            d.child(self.render_staged_bar(&t, cx))
+                        }),
                 )
                 .when(
                     self.data.drawer_open

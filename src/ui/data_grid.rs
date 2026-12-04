@@ -31,6 +31,43 @@ fn hash_visible_cols(visible_cols: &[usize]) -> u64 {
     h.finish()
 }
 
+pub(super) fn build_displayed_table_rows(
+    rows_len: usize,
+    added_rows: &HashSet<usize>,
+    cancelled_added_rows: &HashSet<usize>,
+    matched_rows: Option<&[usize]>,
+) -> Vec<usize> {
+    let mut added: Vec<usize> = added_rows
+        .iter()
+        .copied()
+        .filter(|&ri| ri < rows_len && !cancelled_added_rows.contains(&ri))
+        .collect();
+    added.sort_unstable();
+
+    let mut out = Vec::with_capacity(rows_len);
+    out.extend_from_slice(&added);
+
+    if let Some(matched) = matched_rows {
+        let mut rest: Vec<usize> = matched
+            .iter()
+            .copied()
+            .filter(|&ri| {
+                ri < rows_len && !added_rows.contains(&ri) && !cancelled_added_rows.contains(&ri)
+            })
+            .collect();
+        rest.sort_unstable();
+        rest.dedup();
+        out.extend(rest);
+    } else {
+        for ri in 0..rows_len {
+            if !added_rows.contains(&ri) && !cancelled_added_rows.contains(&ri) {
+                out.push(ri);
+            }
+        }
+    }
+    out
+}
+
 fn cached_grid_search_and_rows(
     ts: &TableTabState,
     visible_cols: &[usize],
@@ -38,6 +75,7 @@ fn cached_grid_search_and_rows(
     let rows_ptr = ts.rows.cache_ptr();
     let rows_len = ts.rows.len();
     let added_len = ts.added_rows.len();
+    let cancelled_len = ts.cancelled_added_rows.len();
     let cols_hash = hash_visible_cols(visible_cols);
     let mut cache = ts.render_cache.borrow_mut();
     if !cache.search_valid
@@ -45,34 +83,37 @@ fn cached_grid_search_and_rows(
         || cache.search_rows_ptr != rows_ptr
         || cache.search_rows_len != rows_len
         || cache.search_added_len != added_len
+        || cache.search_cancelled_len != cancelled_len
         || cache.search_open != ts.grid_search_open
         || cache.search_query != ts.grid_search_query
         || cache.search_filter_rows != ts.grid_search_filter_rows
         || cache.hidden_cols_hash != cols_hash
     {
         let needle = ts.grid_search_query.trim();
-        let matches = if ts.grid_search_open && !needle.is_empty() {
+        let matches: Vec<(usize, usize)> = if ts.grid_search_open && !needle.is_empty() {
             collect_grid_search_matches(&ts.rows, visible_cols, needle)
+                .into_iter()
+                .filter(|(r, _)| !ts.cancelled_added_rows.contains(r))
+                .collect()
         } else {
             Vec::new()
         };
         let displayed = if ts.grid_search_open && ts.grid_search_filter_rows && !needle.is_empty() {
-            let mut rows_out: Vec<usize> = matches.iter().map(|(r, _)| *r).collect();
-            for &added_ri in &ts.added_rows {
-                if added_ri < rows_len {
-                    rows_out.push(added_ri);
-                }
-            }
-            rows_out.sort_unstable();
-            rows_out.dedup();
-            rows_out
+            let matched_rows: Vec<usize> = matches.iter().map(|(r, _)| *r).collect();
+            build_displayed_table_rows(
+                rows_len,
+                &ts.added_rows,
+                &ts.cancelled_added_rows,
+                Some(&matched_rows),
+            )
         } else {
-            (0..rows_len).collect()
+            build_displayed_table_rows(rows_len, &ts.added_rows, &ts.cancelled_added_rows, None)
         };
         cache.search_data_revision = ts.data_revision;
         cache.search_rows_ptr = rows_ptr;
         cache.search_rows_len = rows_len;
         cache.search_added_len = added_len;
+        cache.search_cancelled_len = cancelled_len;
         cache.search_valid = true;
         cache.search_open = ts.grid_search_open;
         cache.search_query.clone_from(&ts.grid_search_query);
@@ -128,6 +169,7 @@ struct TableRowLayout {
     height: Pixels,
     font_size: Pixels,
     updated_columns: HashMap<usize, HashSet<String>>,
+    inserted_columns: HashMap<usize, HashSet<String>>,
     search_needle: Option<String>,
     active_search_cell: Option<(usize, usize)>,
 }
@@ -1111,7 +1153,8 @@ impl VeloDbApp {
                                         cx,
                                     )
                                 })
-                                .on_click(cx.listener(|this, _, _, cx| {
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.commit_inline_cell_edit(window, cx);
                                     this.reload_active_table(cx);
                                 }))
                                 .child(hgi("refresh", 13.0, t.text_2)),
@@ -1180,37 +1223,8 @@ impl VeloDbApp {
                             "add-row-btn",
                             "+ 新增行",
                             t,
-                            cx.listener(|this, _, _, cx| {
-                                let Some(tab) = this.active_tab_mut() else {
-                                    return;
-                                };
-                                let tab_id = tab.id.clone();
-                                let Some(ts) = tab.table_state.as_mut() else {
-                                    return;
-                                };
-                                let new_row: Vec<Option<String>> = ts
-                                    .columns
-                                    .iter()
-                                    .map(|c| c.default_expr.clone())
-                                    .collect();
-                                let row_idx = ts.rows.len();
-                                let schema = ts.schema.clone();
-                                let table = ts.table.clone();
-                                ts.rows.push(new_row);
-                                ts.data_revision = ts.data_revision.wrapping_add(1);
-                                ts.added_rows.insert(row_idx);
-                                ts.selected_row = row_idx;
-                                this.data.staged_changes.push(StagedChange {
-                                    tab_id,
-                                    schema,
-                                    table,
-                                    row_idx,
-                                    pk_col: "id".into(),
-                                    pk_val: None,
-                                    extra_pk: Vec::new(),
-                                    kind: StagedChangeKind::Insert { values: BTreeMap::new() },
-                                });
-                                cx.notify();
+                            cx.listener(|this, _, window, cx| {
+                                this.add_new_table_row(window, cx);
                             }),
                         ))
                         .child(
@@ -1244,20 +1258,28 @@ impl VeloDbApp {
                                     };
                                     let schema = ts.schema.clone();
                                     let table = ts.table.clone();
-                                    if !ts.columns.iter().any(|c| c.is_pk) {
+                                    let has_non_added =
+                                        targets.iter().any(|i| !ts.added_rows.contains(i));
+                                    if has_non_added && !ts.columns.iter().any(|c| c.is_pk) {
                                         this.show_toast("当前表没有主键，暂不支持网格删除（请使用 SQL 删除）", cx);
                                         return;
                                     }
                                     let mut new_changes = Vec::new();
                                     let mut cancelled_inserts = std::collections::HashSet::new();
-                                    let mut count = 0;
+                                    let mut deleted_count = 0usize;
                                     let mut missing_pk = false;
                                     for i in targets {
-                                        if i < ts.rows.len() && !ts.deleted_rows.contains(&i) {
+                                        if i < ts.rows.len()
+                                            && !ts.deleted_rows.contains(&i)
+                                            && !ts.cancelled_added_rows.contains(&i)
+                                        {
                                             if ts.added_rows.remove(&i) {
                                                 cancelled_inserts.insert(i);
-                                                ts.deleted_rows.insert(i);
-                                                count += 1;
+                                                ts.cancelled_added_rows.insert(i);
+                                                ts.data_revision = ts.data_revision.wrapping_add(1);
+                                                if ts.editing_cell.is_some_and(|(r, _)| r == i) {
+                                                    ts.editing_cell = None;
+                                                }
                                                 continue;
                                             }
                                             let row_vec = ts
@@ -1287,7 +1309,7 @@ impl VeloDbApp {
                                                     extra_pk,
                                                     kind: StagedChangeKind::Delete,
                                                 });
-                                                count += 1;
+                                                deleted_count += 1;
                                             } else {
                                                 missing_pk = true;
                                             }
@@ -1295,6 +1317,13 @@ impl VeloDbApp {
                                     }
                                     ts.checked_rows.clear();
                                     if !cancelled_inserts.is_empty() {
+                                        if cancelled_inserts.contains(&ts.selected_row) {
+                                            if let Some(&first_vis) =
+                                                compute_displayed_table_rows(ts).first()
+                                            {
+                                                ts.selected_row = first_vis;
+                                            }
+                                        }
                                         this.data.staged_changes.retain(|c| {
                                             !(c.tab_id == tab_id
                                                 && c.schema == schema
@@ -1304,8 +1333,22 @@ impl VeloDbApp {
                                         });
                                     }
                                     this.data.staged_changes.extend(new_changes);
-                                    if count > 0 {
-                                        this.show_toast(format!("已标记删除 {count} 行"), cx);
+                                    if deleted_count > 0 && !cancelled_inserts.is_empty() {
+                                        this.show_toast(
+                                            format!(
+                                                "已取消 {} 条新增行，并标记删除 {} 行",
+                                                cancelled_inserts.len(),
+                                                deleted_count
+                                            ),
+                                            cx,
+                                        );
+                                    } else if !cancelled_inserts.is_empty() {
+                                        this.show_toast(
+                                            format!("已取消 {} 条新增行", cancelled_inserts.len()),
+                                            cx,
+                                        );
+                                    } else if deleted_count > 0 {
+                                        this.show_toast(format!("已标记删除 {deleted_count} 行"), cx);
                                     } else if missing_pk {
                                         this.show_toast("当前表没有主键，暂不支持网格删除（请使用 SQL 删除）", cx);
                                     }
@@ -2693,6 +2736,7 @@ impl VeloDbApp {
             height: t.table_row_h(&self.data.settings.row_density),
             font_size: t.fs_md(),
             updated_columns: HashMap::new(),
+            inserted_columns: HashMap::new(),
             search_needle,
             active_search_cell,
         };
@@ -2701,12 +2745,21 @@ impl VeloDbApp {
                 && change.schema == ts.schema
                 && change.table == ts.table
             {
-                if let StagedChangeKind::Update { col, .. } = &change.kind {
-                    layout
-                        .updated_columns
-                        .entry(change.row_idx)
-                        .or_default()
-                        .insert(col.clone());
+                match &change.kind {
+                    StagedChangeKind::Update { col, .. } => {
+                        layout
+                            .updated_columns
+                            .entry(change.row_idx)
+                            .or_default()
+                            .insert(col.clone());
+                    }
+                    StagedChangeKind::Insert { values } => {
+                        let set = layout.inserted_columns.entry(change.row_idx).or_default();
+                        for col_name in values.keys() {
+                            set.insert(col_name.clone());
+                        }
+                    }
+                    StagedChangeKind::Delete => {}
                 }
             }
         }
@@ -2748,13 +2801,18 @@ impl VeloDbApp {
 
         let col_stats = cached_table_col_summary(ts);
 
+        let loaded_row_count = ts
+            .rows
+            .len()
+            .saturating_sub(ts.added_rows.len() + ts.cancelled_added_rows.len());
+        let added_row_count = ts.added_rows.len();
         let row_summary = if ts.is_loading() {
             format!("正在加载第 {} 页…", ts.page + 1)
         } else if ts.load_error().is_some() {
             if ts.rows.is_empty() { "查询失败" } else { "查询失败 · 保留上次结果" }.to_string()
         } else if ts.checked_rows.is_empty() {
             let base = format_loaded_row_summary(
-                ts.rows.len(),
+                loaded_row_count,
                 ts.page,
                 ts.limit,
                 ts.has_next_page,
@@ -2762,16 +2820,25 @@ impl VeloDbApp {
                 ts.total_estimate,
                 ts.elapsed_ms,
             );
-            if ts.grid_search_filter_rows && !ts.grid_search_query.trim().is_empty() {
-                format!("匹配 {}/{} 行 · {base}", displayed_rows.len(), ts.rows.len())
+            let with_added = if added_row_count > 0 {
+                format!("{base} · +{added_row_count} 新增")
             } else {
                 base
+            };
+            if ts.grid_search_filter_rows && !ts.grid_search_query.trim().is_empty() {
+                format!(
+                    "匹配 {}/{} 行 · {with_added}",
+                    displayed_rows.len(),
+                    loaded_row_count + added_row_count
+                )
+            } else {
+                with_added
             }
         } else {
             format!(
                 "已选 {} 行 / 共 {} 行",
                 ts.checked_rows.len(),
-                ts.rows.len()
+                loaded_row_count + added_row_count
             )
         };
         let ready = !ts.is_loading() && ts.load_error().is_none();
@@ -3192,7 +3259,8 @@ impl VeloDbApp {
                     .tooltip(move |window, cx| {
                         build_sidebar_tooltip(th_tip.clone(), th_tip_theme, window, cx)
                     })
-                    .on_click(cx.listener(move |this, _, _, cx| {
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.commit_inline_cell_edit(window, cx);
                         if let Some(ts) = this.active_tab_mut().and_then(|t| t.table_state.as_mut())
                         {
                             ts.page = 0;
@@ -3207,13 +3275,9 @@ impl VeloDbApp {
                     }))
                     .on_mouse_down(
                         MouseButton::Right,
-                        cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
+                        cx.listener(move |this, ev: &gpui::MouseDownEvent, window, cx| {
                             cx.stop_propagation();
-                            if let Some(ts) =
-                                this.active_tab_mut().and_then(|t| t.table_state.as_mut())
-                            {
-                                ts.editing_cell = None;
-                            }
+                            this.commit_inline_cell_edit(window, cx);
                             this.data.ctx_menu.open = false;
                             this.data.sidebar_ctx_menu.open = false;
                             this.data.tab_ctx_menu.open = false;
@@ -3330,6 +3394,7 @@ impl VeloDbApp {
             return div().into_any_element();
         };
         let updated_columns = layout.updated_columns.get(&ri);
+        let inserted_columns = layout.inserted_columns.get(&ri);
         let is_sel_row = ts.selected_row == ri;
         let is_checked = ts.checked_rows.contains(&ri);
         let is_added = ts.added_rows.contains(&ri);
@@ -3368,7 +3433,11 @@ impl VeloDbApp {
         let mut cells: Vec<AnyElement> = vec![div()
             .id(("rn", ri))
             .role(gpui::Role::CheckBox)
-            .aria_label(format!("选择第 {} 行", ri + 1))
+            .aria_label(if is_added {
+                "选择新增行".to_string()
+            } else {
+                format!("选择第 {} 行", ri + 1)
+            })
             .aria_toggled(is_checked.into())
             .relative()
             .w(px(ROW_NUMBER_WIDTH))
@@ -3377,7 +3446,12 @@ impl VeloDbApp {
             .px(px(6.0))
             .border_r_1()
             .border_color(t.border)
-            .bg(t.surface_1)
+            .when(is_added, |d| {
+                d.border_l_2()
+                    .border_color(t.green)
+                    .bg(with_alpha(t.green, 0.14))
+            })
+            .when(!is_added, |d| d.bg(t.surface_1))
             .flex()
             .items_center()
             .justify_center()
@@ -3404,7 +3478,20 @@ impl VeloDbApp {
                         .items_center()
                         .justify_center()
                         .group_hover("table-data-row", |s| s.opacity(0.0))
-                        .child((ri + 1).to_string()),
+                        .child(if is_added {
+                            div()
+                                .px(px(5.0))
+                                .py(px(1.0))
+                                .rounded(px(4.0))
+                                .bg(with_alpha(t.green, 0.2))
+                                .text_size(t.fs_xs())
+                                .font_weight(gpui::FontWeight::BOLD)
+                                .text_color(t.green)
+                                .child("+")
+                                .into_any_element()
+                        } else {
+                            div().child((ri + 1).to_string()).into_any_element()
+                        }),
                 )
             })
             .into_any_element()];
@@ -3420,6 +3507,8 @@ impl VeloDbApp {
             let is_sel_cell = ts.selected_row == ri && ts.selected_col_idx == col_idx;
             let is_editing = ts.editing_cell == Some((ri, col_idx));
             let is_dirty = updated_columns.is_some_and(|cols| cols.contains(&col.name));
+            let is_insert_edited =
+                is_added && inserted_columns.is_some_and(|cols| cols.contains(&col.name));
             let is_search_hit = layout
                 .search_needle
                 .as_deref()
@@ -3435,6 +3524,18 @@ impl VeloDbApp {
                     .min_w_0()
                     .px(px(6.0))
                     .bg(t.panel_bg)
+                    .capture_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
+                        if ev.keystroke.key == "tab"
+                            && !ev.keystroke.modifiers.control
+                            && !ev.keystroke.modifiers.platform
+                            && !ev.keystroke.modifiers.alt
+                        {
+                            let step = if ev.keystroke.modifiers.shift { -1 } else { 1 };
+                            this.commit_inline_cell_edit_and_step(step, window, cx);
+                            window.prevent_default();
+                            cx.stop_propagation();
+                        }
+                    }))
                     .child(
                         div()
                             .flex_1()
@@ -3492,12 +3593,51 @@ impl VeloDbApp {
                     .hover(|s| s.border_color(t.accent))
                     .on_click(cx.listener(move |this, _, window, cx| {
                         cx.stop_propagation();
+                        this.commit_inline_cell_edit(window, cx);
                         let next = next_boolean_value(cur_opt.as_deref(), nullable);
                         this.stage_cell_update(ri, col_idx, next, cx);
                         this.sync_inspector_for_active_cell(window, cx);
                     }))
                     .child(badge_text.to_string())
                     .into_any_element()
+            } else if is_added && !is_insert_edited {
+                if let Some(def) = col.default_expr.as_deref() {
+                    div()
+                        .max_w_full()
+                        .min_w_0()
+                        .truncate()
+                        .italic()
+                        .text_color(t.text_3)
+                        .child(compact_cell_preview(def, 80))
+                        .into_any_element()
+                } else if !col.nullable && !is_auto_generated_pk(col) {
+                    div()
+                        .max_w_full()
+                        .min_w_0()
+                        .truncate()
+                        .italic()
+                        .text_color(with_alpha(t.amber, 0.85))
+                        .child("必填")
+                        .into_any_element()
+                } else if is_auto_generated_pk(col) {
+                    div()
+                        .max_w_full()
+                        .min_w_0()
+                        .truncate()
+                        .italic()
+                        .text_color(t.text_3)
+                        .child("AUTO")
+                        .into_any_element()
+                } else {
+                    div()
+                        .max_w_full()
+                        .min_w_0()
+                        .truncate()
+                        .italic()
+                        .text_color(t.text_3)
+                        .child(self.data.settings.null_label.clone())
+                        .into_any_element()
+                }
             } else if let Some(s) = val.filter(|_| col.fk_table.is_some() && self.data.settings.show_fk_jump) {
                 let target = col.fk_table.clone().unwrap_or_default();
                 let fk_col = col.fk_column.clone().unwrap_or_else(|| "id".into());
@@ -3551,13 +3691,21 @@ impl VeloDbApp {
                     .items_center()
                     .px(if is_editing { px(0.0) } else { px(10.0) })
                     .border_r_1()
-                    .border_color(if is_dirty { t.amber } else { t.border })
+                    .border_color(if is_dirty {
+                        t.amber
+                    } else if is_insert_edited {
+                        with_alpha(t.green, 0.5)
+                    } else {
+                        t.border
+                    })
                     .bg(if is_dirty {
                         t.amber_soft
                     } else if is_active_search_hit {
                         with_alpha(t.amber, 0.30)
                     } else if is_search_hit {
                         with_alpha(t.amber, 0.14)
+                    } else if is_insert_edited {
+                        with_alpha(t.green, 0.12)
                     } else {
                         gpui::transparent_black()
                     })
@@ -3568,12 +3716,12 @@ impl VeloDbApp {
                         if is_editing {
                             return;
                         }
+                        this.commit_inline_cell_edit(window, cx);
                         this.focus_handle.focus(window, cx);
                         if let Some(ts) = this.active_tab_mut().and_then(|t| t.table_state.as_mut())
                         {
                             ts.selected_row = ri;
                             ts.selected_col_idx = col_idx;
-                            ts.editing_cell = None;
                         }
                         if ev.click_count() >= 2 {
                             let is_writable_redis = matches!(
@@ -3602,14 +3750,14 @@ impl VeloDbApp {
                     }))
                     .on_mouse_down(
                         MouseButton::Right,
-                        cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
+                        cx.listener(move |this, ev: &gpui::MouseDownEvent, window, cx| {
                             cx.stop_propagation();
+                            this.commit_inline_cell_edit(window, cx);
                             if let Some(ts) =
                                 this.active_tab_mut().and_then(|t| t.table_state.as_mut())
                             {
                                 ts.selected_row = ri;
                                 ts.selected_col_idx = col_idx;
-                                ts.editing_cell = None;
                             }
                             this.data.sidebar_ctx_menu.open = false;
                             this.data.tab_ctx_menu.open = false;
@@ -3645,7 +3793,11 @@ impl VeloDbApp {
             .items_center()
             .bg(row_bg)
             .border_b_1()
-            .border_color(t.border)
+            .border_color(if is_added {
+                with_alpha(t.green, 0.35)
+            } else {
+                t.border
+            })
             .when(!is_checked && !is_sel_row && !is_added && !is_deleted, |d| {
                 d.hover(|s| s.bg(t.row_hover))
             })
@@ -3658,72 +3810,134 @@ impl VeloDbApp {
         if count == 0 {
             return div().into_any_element();
         }
+        let (summary_text, detail_text, locate_label) =
+            format_staged_bar_labels(&self.data.staged_changes);
+        let active_kind = self.active_tab().map(|tab| tab.kind);
+        let drawer_open = self.data.drawer_open
+            && matches!(active_kind, Some(crate::ui::state::TabKind::Table | crate::ui::state::TabKind::Sql));
+        let inspector_w = self.data.settings.inspector_width.clamp(260.0, 900.0);
+
         div()
-            .absolute()
-            .bottom(px(ROW_NUMBER_WIDTH))
-            .left(px(180.0))
+            .id("staged-changes-bar")
+            .w_full()
+            .h(px(40.0))
+            .flex_shrink_0()
             .bg(t.panel_bg)
-            .border_1()
-            .border_color(t.border_strong)
-            .rounded(px(12.0))
-            .px(px(12.0))
-            .py(px(8.0))
-            .shadow_lg()
+            .border_t_1()
+            .border_color(with_alpha(t.amber, 0.45))
+            .pl(px(12.0))
+            .pr(px(if drawer_open { inspector_w + 12.0 } else { 12.0 }))
             .flex()
             .items_center()
+            .justify_between()
             .gap(px(10.0))
             .child(
                 div()
-                    .text_size(t.fs_md())
-                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .text_color(t.amber)
-                    .child(format!("● {count} 项待提交修改")),
-            )
-            .child(self.toolbar_btn(
-                "preview-sql-btn",
-                "预览 SQL",
-                t,
-                cx.listener(|this, _, _, cx| {
-                    this.data.active_modal = ActiveModal::PreviewSql;
-                    cx.notify();
-                }),
-            ))
-            .child(self.toolbar_btn(
-                "discard-staged-btn",
-                "丢弃",
-                t,
-                cx.listener(|this, _, _, cx| {
-                    this.discard_staged_changes(cx);
-                }),
-            ))
-            .child(
-                div()
-                    .id("commit-staged-btn")
-                    .h(t.control_h())
-                    .px(px(12.0))
-                    .rounded(px(6.0))
-                    .bg(t.green)
-                    .text_color(gpui::rgb(0x06281e))
-                    .text_size(t.fs_md())
-                    .font_weight(gpui::FontWeight::SEMIBOLD)
                     .flex()
                     .items_center()
-                    .cursor_pointer()
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        let is_prod = this
-                            .data
-                            .active_conn
-                            .as_ref()
-                            .map(|c| c.env == "prod")
-                            .unwrap_or(false);
-                        if this.data.settings.safe_mode && is_prod {
+                    .gap(px(8.0))
+                    .min_w_0()
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .text_size(t.fs_md())
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(t.amber)
+                            .child(summary_text),
+                    )
+                    .when(!detail_text.is_empty(), |d| {
+                        d.child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .px(px(7.0))
+                                .py(px(2.0))
+                                .rounded(px(4.0))
+                                .bg(t.surface_2)
+                                .text_size(t.fs_xs())
+                                .text_color(t.text_2)
+                                .child(detail_text),
+                        )
+                    })
+                    .child(
+                        div()
+                            .id("locate-staged-btn")
+                            .h(t.control_h())
+                            .px(px(9.0))
+                            .rounded(px(6.0))
+                            .bg(t.accent_soft)
+                            .border_1()
+                            .border_color(with_alpha(t.accent, 0.35))
+                            .text_color(t.accent)
+                            .text_size(t.fs_sm())
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .flex()
+                            .flex_shrink_0()
+                            .items_center()
+                            .gap(px(5.0))
+                            .cursor_pointer()
+                            .hover(|s| s.border_color(t.accent))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.locate_next_staged_change(window, cx);
+                            }))
+                            .child(hgi("search", 12.0, t.accent))
+                            .child(locate_label),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_shrink_0()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(self.toolbar_btn(
+                        "preview-sql-btn",
+                        "预览 SQL",
+                        t,
+                        cx.listener(|this, _, window, cx| {
+                            this.commit_inline_cell_edit(window, cx);
                             this.data.active_modal = ActiveModal::PreviewSql;
                             cx.notify();
-                        } else {
-                            this.commit_staged_changes(cx);
-                        }
-                    }))
-                    .child("提交修改"),
+                        }),
+                    ))
+                    .child(self.toolbar_btn(
+                        "discard-staged-btn",
+                        "丢弃",
+                        t,
+                        cx.listener(|this, _, _, cx| {
+                            this.discard_staged_changes(cx);
+                        }),
+                    ))
+                    .child(
+                        div()
+                            .id("commit-staged-btn")
+                            .h(t.control_h())
+                            .px(px(12.0))
+                            .rounded(px(6.0))
+                            .bg(t.green)
+                            .text_color(gpui::rgb(0x06281e))
+                            .text_size(t.fs_md())
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .flex()
+                            .items_center()
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.commit_inline_cell_edit(window, cx);
+                                let is_prod = this
+                                    .data
+                                    .active_conn
+                                    .as_ref()
+                                    .map(|c| c.env == "prod")
+                                    .unwrap_or(false);
+                                if this.data.settings.safe_mode && is_prod {
+                                    this.data.active_modal = ActiveModal::PreviewSql;
+                                    cx.notify();
+                                } else {
+                                    this.commit_staged_changes(cx);
+                                }
+                            }))
+                            .child("提交修改"),
+                    ),
             )
             .into_any_element()
     }
@@ -4644,11 +4858,26 @@ impl VeloDbApp {
                             if let Some(ts) =
                                 this.active_tab_mut().and_then(|t| t.table_state.as_mut())
                             {
-                                if row_idx < ts.rows.len() && !ts.deleted_rows.contains(&row_idx) {
+                                if row_idx < ts.rows.len()
+                                    && !ts.deleted_rows.contains(&row_idx)
+                                    && !ts.cancelled_added_rows.contains(&row_idx)
+                                {
                                     let schema = ts.schema.clone();
                                     let table = ts.table.clone();
                                     if ts.added_rows.remove(&row_idx) {
-                                        ts.deleted_rows.insert(row_idx);
+                                        ts.cancelled_added_rows.insert(row_idx);
+                                        ts.checked_rows.remove(&row_idx);
+                                        ts.data_revision = ts.data_revision.wrapping_add(1);
+                                        if ts.editing_cell.is_some_and(|(r, _)| r == row_idx) {
+                                            ts.editing_cell = None;
+                                        }
+                                        if ts.selected_row == row_idx {
+                                            if let Some(&first_vis) =
+                                                compute_displayed_table_rows(ts).first()
+                                            {
+                                                ts.selected_row = first_vis;
+                                            }
+                                        }
                                         this.data.staged_changes.retain(|c| {
                                             !(c.tab_id == tab_id
                                                 && c.schema == schema
@@ -4717,9 +4946,184 @@ impl VeloDbApp {
     }
 }
 
+pub(super) fn rebind_preserved_inserts(
+    tab_id: &str,
+    schema: &str,
+    table: &str,
+    columns: &[ColumnDef],
+    rows: &mut crate::adapter::RowStore,
+    added_rows: &mut HashSet<usize>,
+    staged_changes: &mut Vec<StagedChange>,
+) -> (usize, bool) {
+    let mut had_non_insert_staged = false;
+    staged_changes.retain(|c| {
+        if c.tab_id == tab_id && !matches!(c.kind, StagedChangeKind::Insert { .. }) {
+            had_non_insert_staged = true;
+            false
+        } else {
+            true
+        }
+    });
+    let mut preserved = 0usize;
+    for change in staged_changes.iter_mut() {
+        if change.tab_id == tab_id && change.schema == schema && change.table == table {
+            if let StagedChangeKind::Insert { values } = &change.kind {
+                let row: Vec<Option<String>> = columns
+                    .iter()
+                    .map(|col| {
+                        values
+                            .get(&col.name)
+                            .cloned()
+                            .unwrap_or_else(|| col.default_expr.clone())
+                    })
+                    .collect();
+                let new_idx = rows.len();
+                rows.push(row);
+                added_rows.insert(new_idx);
+                change.row_idx = new_idx;
+                preserved += 1;
+            }
+        }
+    }
+    (preserved, had_non_insert_staged)
+}
+
+pub(super) fn format_staged_bar_labels(
+    changes: &[StagedChange],
+) -> (String, String, &'static str) {
+    let mut inserts = 0usize;
+    let mut updates = 0usize;
+    let mut deletes = 0usize;
+    for c in changes {
+        match c.kind {
+            StagedChangeKind::Insert { .. } => inserts += 1,
+            StagedChangeKind::Update { .. } => updates += 1,
+            StagedChangeKind::Delete => deletes += 1,
+        }
+    }
+    let summary = if inserts > 0 && updates == 0 && deletes == 0 {
+        format!("● {inserts} 行待提交新增")
+    } else {
+        format!("● {} 项待提交修改", changes.len())
+    };
+    let mut parts = Vec::new();
+    if inserts > 0 {
+        parts.push(format!("新增 {inserts}"));
+    }
+    if updates > 0 {
+        parts.push(format!("修改 {updates}"));
+    }
+    if deletes > 0 {
+        parts.push(format!("删除 {deletes}"));
+    }
+    let detail = if parts.len() > 1 {
+        parts.join(" · ")
+    } else {
+        String::new()
+    };
+    let locate_label = if inserts > 0 && updates == 0 && deletes == 0 {
+        "定位新增行"
+    } else {
+        "定位修改"
+    };
+    (summary, detail, locate_label)
+}
+
+pub(super) fn is_inline_editable_col(col: &ColumnDef) -> bool {
+    let dt = col.data_type.trim().to_ascii_lowercase();
+    !is_boolean_col_type(&dt) && !matches!(dt.as_str(), "json" | "jsonb" | "array")
+}
+
+pub(super) fn pick_initial_insert_col(
+    columns: &[ColumnDef],
+    hidden_cols: &HashSet<String>,
+    edited_values: Option<&BTreeMap<String, Option<String>>>,
+) -> usize {
+    let visible: Vec<usize> = columns
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| !hidden_cols.contains(&c.name))
+        .map(|(i, _)| i)
+        .collect();
+    if visible.is_empty() {
+        return 0;
+    }
+    let is_unedited = |i: usize| {
+        edited_values.is_none_or(|vals| !vals.contains_key(&columns[i].name))
+    };
+    // 1. Required, unedited, no default, non-auto PK
+    if let Some(&idx) = visible.iter().find(|&&i| {
+        let c = &columns[i];
+        !is_auto_generated_pk(c) && c.default_expr.is_none() && !c.nullable && is_unedited(i)
+    }) {
+        return idx;
+    }
+    // 2. Unedited, no default, non-auto PK
+    if let Some(&idx) = visible.iter().find(|&&i| {
+        let c = &columns[i];
+        !is_auto_generated_pk(c) && c.default_expr.is_none() && is_unedited(i)
+    }) {
+        return idx;
+    }
+    // 3. Unedited, non-auto PK
+    if let Some(&idx) = visible.iter().find(|&&i| {
+        let c = &columns[i];
+        !is_auto_generated_pk(c) && is_unedited(i)
+    }) {
+        return idx;
+    }
+    // 4. Non-auto PK
+    if let Some(&idx) = visible.iter().find(|&&i| !is_auto_generated_pk(&columns[i])) {
+        return idx;
+    }
+    visible[0]
+}
+
+pub(super) fn reveal_table_cell(
+    ts: &TableTabState,
+    row_idx: usize,
+    col_idx: usize,
+    pin_top: bool,
+) {
+    let displayed = compute_displayed_table_rows(ts);
+    if let Some(vis_row) = displayed.iter().position(|&r| r == row_idx) {
+        let strategy = if pin_top {
+            gpui::ScrollStrategy::Top
+        } else {
+            gpui::ScrollStrategy::Nearest
+        };
+        ts.vertical_scroll.scroll_to_item(vis_row, strategy);
+    }
+    let mut left = ROW_NUMBER_WIDTH;
+    let mut width = 0.0;
+    for (i, col) in ts.columns.iter().enumerate() {
+        if ts.hidden_cols.contains(&col.name) {
+            continue;
+        }
+        let w = column_width(ts, col);
+        if i == col_idx {
+            width = w;
+            break;
+        }
+        left += w;
+    }
+    if width > 0.0 {
+        let viewport = f32::from(ts.horizontal_scroll.bounds().size.width);
+        if viewport > 0.0 {
+            let offset = ts.horizontal_scroll.offset();
+            let visible_left = -f32::from(offset.x);
+            let target = visible_left.clamp((left + width - viewport).min(left), left);
+            if target != visible_left {
+                ts.horizontal_scroll
+                    .set_offset(gpui::point(px(-target.max(0.0)), offset.y));
+            }
+        }
+    }
+}
+
 pub(super) fn compute_displayed_table_rows(ts: &TableTabState) -> Vec<usize> {
     let needle = ts.grid_search_query.trim();
-    if ts.grid_search_filter_rows && !needle.is_empty() {
+    if ts.grid_search_open && ts.grid_search_filter_rows && !needle.is_empty() {
         let visible_cols: Vec<usize> = ts
             .columns
             .iter()
@@ -4727,21 +5131,24 @@ pub(super) fn compute_displayed_table_rows(ts: &TableTabState) -> Vec<usize> {
             .filter(|(_, c)| !ts.hidden_cols.contains(&c.name))
             .map(|(i, _)| i)
             .collect();
-        let mut matched_rows: Vec<usize> =
+        let matched_rows: Vec<usize> =
             collect_grid_search_matches(&ts.rows, &visible_cols, needle)
                 .into_iter()
                 .map(|(r, _)| r)
                 .collect();
-        for &added_ri in &ts.added_rows {
-            if added_ri < ts.rows.len() {
-                matched_rows.push(added_ri);
-            }
-        }
-        matched_rows.sort_unstable();
-        matched_rows.dedup();
-        matched_rows
+        build_displayed_table_rows(
+            ts.rows.len(),
+            &ts.added_rows,
+            &ts.cancelled_added_rows,
+            Some(&matched_rows),
+        )
     } else {
-        (0..ts.rows.len()).collect()
+        build_displayed_table_rows(
+            ts.rows.len(),
+            &ts.added_rows,
+            &ts.cancelled_added_rows,
+            None,
+        )
     }
 }
 
@@ -5676,5 +6083,137 @@ mod tests {
         assert!(parse_tsv_clipboard_rows("single_word", 3).is_empty());
         assert!(parse_tsv_clipboard_rows("line one\nline two", 3).is_empty());
         assert_eq!(parse_tsv_clipboard_rows("a\nb", 1).len(), 2);
+    }
+
+    #[test]
+    fn added_rows_pin_to_top_pick_initial_column_and_survive_page_reload() {
+        let added: HashSet<usize> = [5, 3].into_iter().collect();
+        let cancelled: HashSet<usize> = [4].into_iter().collect();
+        // Added rows appear first in ascending order, cancelled rows are omitted.
+        assert_eq!(
+            build_displayed_table_rows(6, &added, &cancelled, None),
+            vec![3, 5, 0, 1, 2]
+        );
+        // Search filter keeps added rows at the top and excludes cancelled rows.
+        assert_eq!(
+            build_displayed_table_rows(6, &added, &cancelled, Some(&[2, 4, 0])),
+            vec![3, 5, 0, 2]
+        );
+
+        let col = |name: &str, data_type: &str, is_pk: bool, nullable: bool, default: Option<&str>| ColumnDef {
+            name: name.into(),
+            data_type: data_type.into(),
+            is_pk,
+            is_auto_increment: false,
+            fk_table: None,
+            fk_column: None,
+            nullable,
+            default_expr: default.map(str::to_string),
+            comment: None,
+            enum_values: Vec::new(),
+        };
+        let cols = vec![
+            col("id", "uuid", true, false, Some("gen_random_uuid()")),
+            col("email", "text", false, false, None),
+            col("username", "text", false, false, None),
+            col("plan", "text", false, false, Some("'free'::text")),
+            col("note", "text", false, true, None),
+        ];
+        let mut hidden = HashSet::new();
+        assert_eq!(pick_initial_insert_col(&cols, &hidden, None), 1);
+        let mut edited = BTreeMap::new();
+        edited.insert("email".to_string(), Some("a@b.com".to_string()));
+        assert_eq!(pick_initial_insert_col(&cols, &hidden, Some(&edited)), 2);
+        hidden.insert("username".to_string());
+        assert_eq!(pick_initial_insert_col(&cols, &hidden, Some(&edited)), 4);
+
+        let insert_change = StagedChange {
+            tab_id: "t1".into(),
+            schema: "public".into(),
+            table: "users".into(),
+            row_idx: 10,
+            pk_col: "id".into(),
+            pk_val: None,
+            extra_pk: Vec::new(),
+            kind: StagedChangeKind::Insert {
+                values: edited.clone(),
+            },
+        };
+        let (summary, detail, locate) = format_staged_bar_labels(std::slice::from_ref(&insert_change));
+        assert_eq!(summary, "● 1 行待提交新增");
+        assert!(detail.is_empty());
+        assert_eq!(locate, "定位新增行");
+
+        let update_change = StagedChange {
+            tab_id: "t1".into(),
+            schema: "public".into(),
+            table: "users".into(),
+            row_idx: 0,
+            pk_col: "id".into(),
+            pk_val: Some("1".into()),
+            extra_pk: Vec::new(),
+            kind: StagedChangeKind::Update {
+                col: "plan".into(),
+                old_val: Some("free".into()),
+                new_val: Some("pro".into()),
+            },
+        };
+        let other_tab_change = StagedChange {
+            tab_id: "t2".into(),
+            schema: "public".into(),
+            table: "orders".into(),
+            row_idx: 0,
+            pk_col: "id".into(),
+            pk_val: Some("9".into()),
+            extra_pk: Vec::new(),
+            kind: StagedChangeKind::Delete,
+        };
+        let (summary2, detail2, locate2) = format_staged_bar_labels(&[
+            insert_change.clone(),
+            update_change.clone(),
+            other_tab_change.clone(),
+        ]);
+        assert_eq!(summary2, "● 3 项待提交修改");
+        assert_eq!(detail2, "新增 1 · 修改 1 · 删除 1");
+        assert_eq!(locate2, "定位修改");
+
+        // Rebind preserves t1's Insert row across page reload, drops t1's Update, leaves t2 alone.
+        let mut rows = crate::adapter::RowStore::from_vecs(vec![
+            vec![
+                Some("u1".into()),
+                Some("u1@ex.com".into()),
+                Some("u1".into()),
+                Some("free".into()),
+                None,
+            ],
+            vec![
+                Some("u2".into()),
+                Some("u2@ex.com".into()),
+                Some("u2".into()),
+                Some("pro".into()),
+                None,
+            ],
+        ]);
+        let mut added_rows = HashSet::new();
+        let mut staged = vec![insert_change, update_change, other_tab_change];
+        let (preserved, had_non_insert) = rebind_preserved_inserts(
+            "t1",
+            "public",
+            "users",
+            &cols,
+            &mut rows,
+            &mut added_rows,
+            &mut staged,
+        );
+        assert_eq!(preserved, 1);
+        assert!(had_non_insert);
+        assert_eq!(rows.len(), 3);
+        assert!(added_rows.contains(&2));
+        assert_eq!(rows.cell(2, 0), Some("gen_random_uuid()"));
+        assert_eq!(rows.cell(2, 1), Some("a@b.com"));
+        assert_eq!(rows.cell(2, 3), Some("'free'::text"));
+        assert_eq!(staged.len(), 2);
+        assert_eq!(staged[0].row_idx, 2);
+        assert_eq!(staged[1].tab_id, "t2");
     }
 }

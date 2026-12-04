@@ -418,6 +418,7 @@ pub struct TableRenderCache {
     pub search_rows_ptr: usize,
     pub search_rows_len: usize,
     pub search_added_len: usize,
+    pub search_cancelled_len: usize,
     pub search_open: bool,
     pub search_query: String,
     pub search_filter_rows: bool,
@@ -826,6 +827,7 @@ pub struct TableTabState {
     pub selected_col_idx: usize,
     pub checked_rows: HashSet<usize>,
     pub added_rows: HashSet<usize>,
+    pub cancelled_added_rows: HashSet<usize>,
     pub deleted_rows: HashSet<usize>,
     pub editing_cell: Option<(usize, usize)>,
     pub col_widths: HashMap<String, f32>,
@@ -1120,6 +1122,7 @@ pub struct AppData {
     pub active_tab_id: String,
 
     pub staged_changes: Vec<StagedChange>,
+    pub staged_nav_idx: usize,
     pub drawer_open: bool,
     pub drawer_tab: DrawerTab,
     pub inspector_view_mode: InspectorViewMode,

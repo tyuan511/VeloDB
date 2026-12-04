@@ -3963,15 +3963,18 @@ impl VeloDbApp {
             String::new()
         };
         let approx_h = if grid_writable {
-            490.0
+            620.0
         } else if is_sql_driver {
-            340.0
+            360.0
         } else {
-            280.0
+            300.0
         };
         let vp = window.viewport_size();
         let max_x = (f32::from(vp.width) - 226.0).max(8.0);
-        let max_y = (f32::from(vp.height) - approx_h).max(8.0);
+        let max_y = (f32::from(vp.height) - approx_h - 12.0).max(8.0);
+        let menu_left = cm.x.clamp(8.0, max_x);
+        let menu_top = cm.y.clamp(8.0, max_y);
+        let menu_max_h = (f32::from(vp.height) - menu_top - 12.0).max(160.0);
 
         let item = |id: &'static str,
                     label: String,
@@ -3990,23 +3993,16 @@ impl VeloDbApp {
                 .child(label)
         };
 
-        div()
-            .id("cell-ctx-menu")
-            .absolute()
-            .left(px(cm.x.clamp(8.0, max_x)))
-            .top(px(cm.y.clamp(8.0, max_y)))
-            .w(px(214.0))
-            .max_h(px((f32::from(vp.height) - 24.0).max(200.0)))
+        let menu_content = div()
+            .id("cell-ctx-menu-scroll")
+            .w_full()
+            .h_auto()
+            .min_w_0()
+            .max_h(px(menu_max_h))
             .overflow_y_scrollbar()
             .p(px(5.0))
-            .rounded(px(9.0))
-            .bg(t.panel_bg)
-            .border_1()
-            .border_color(t.border_strong)
-            .shadow_lg()
             .flex()
             .flex_col()
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .when(grid_writable, |d| {
                 d.child(item(
                     "ctx-inline-edit",
@@ -4700,7 +4696,23 @@ impl VeloDbApp {
                             cx.notify();
                         })),
                     ))
-            })
+            });
+
+        div()
+            .id("cell-ctx-menu")
+            .absolute()
+            .left(px(menu_left))
+            .top(px(menu_top))
+            .w(px(214.0))
+            .rounded(px(9.0))
+            .bg(t.panel_bg)
+            .border_1()
+            .border_color(t.border_strong)
+            .shadow_lg()
+            .flex()
+            .flex_col()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(menu_content)
             .into_any_element()
     }
 }

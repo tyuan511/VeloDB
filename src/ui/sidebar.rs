@@ -2015,15 +2015,18 @@ impl VeloDbApp {
         let read_only = self.data.active_conn.as_ref().is_some_and(|c| c.read_only);
 
         let est_height = if is_table {
-            540.0
+            680.0
         } else if can_open {
-            360.0
+            400.0
         } else {
-            175.0
+            180.0
         };
         let vp = window.viewport_size();
         let max_x = (f32::from(vp.width) - 240.0).max(8.0);
-        let max_y = (f32::from(vp.height) - est_height).max(8.0);
+        let max_y = (f32::from(vp.height) - est_height - 12.0).max(8.0);
+        let menu_left = cm.x.clamp(8.0, max_x);
+        let menu_top = cm.y.clamp(8.0, max_y);
+        let menu_max_h = (f32::from(vp.height) - menu_top - 12.0).max(160.0);
 
         let menu_item = |id: &'static str,
                          icon: &'static str,
@@ -2102,23 +2105,16 @@ impl VeloDbApp {
             format!("{schema}.{name}")
         };
 
-        div()
-            .id("sidebar-ctx-menu")
-            .absolute()
-            .left(px(cm.x.clamp(8.0, max_x)))
-            .top(px(cm.y.clamp(8.0, max_y)))
-            .w(px(228.0))
-            .max_h(px((f32::from(vp.height) - 24.0).max(200.0)))
+        let menu_content = div()
+            .id("sidebar-ctx-menu-scroll")
+            .w_full()
+            .h_auto()
+            .min_w_0()
+            .max_h(px(menu_max_h))
             .overflow_y_scrollbar()
             .p(px(5.0))
-            .rounded(px(9.0))
-            .bg(t.panel_bg)
-            .border_1()
-            .border_color(t.border_strong)
-            .shadow_lg()
             .flex()
             .flex_col()
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .when(can_open, |d| {
                 d.child(menu_item(
                     "sb-ctx-open-data",
@@ -2456,7 +2452,23 @@ impl VeloDbApp {
                     let s = this.data.current_schema.clone();
                     this.refresh_schema(s, cx);
                 })),
-            ))
+            ));
+
+        div()
+            .id("sidebar-ctx-menu")
+            .absolute()
+            .left(px(menu_left))
+            .top(px(menu_top))
+            .w(px(228.0))
+            .rounded(px(9.0))
+            .bg(t.panel_bg)
+            .border_1()
+            .border_color(t.border_strong)
+            .shadow_lg()
+            .flex()
+            .flex_col()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(menu_content)
             .into_any_element()
     }
 

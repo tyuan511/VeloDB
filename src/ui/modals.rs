@@ -2197,17 +2197,29 @@ impl VeloDbApp {
                                                             .right_0()
                                                             .top(px(28.0))
                                                             .w(px(280.0))
-                                                            .max_h(px(220.0))
-                                                            .overflow_y_scrollbar()
                                                             .rounded(px(8.0))
                                                             .bg(t.panel_bg)
                                                             .border_1()
                                                             .border_color(t.border_strong)
                                                             .shadow_lg()
-                                                            .p(px(4.0))
                                                             .flex()
                                                             .flex_col()
-                                                            .gap(px(2.0))
+                                                            .on_mouse_down(
+                                                                MouseButton::Left,
+                                                                |_, _, cx| cx.stop_propagation(),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .id("ssh-cfg-import-menu-scroll")
+                                                                    .w_full()
+                                                                    .h_auto()
+                                                                    .min_w_0()
+                                                                    .max_h(px(220.0))
+                                                                    .overflow_y_scrollbar()
+                                                                    .p(px(4.0))
+                                                                    .flex()
+                                                                    .flex_col()
+                                                                    .gap(px(2.0))
                                                             .children(
                                                                 ssh_cfg_hosts
                                                                     .into_iter()
@@ -2284,6 +2296,7 @@ impl VeloDbApp {
                                                                                     .child(sub),
                                                                             )
                                                                     }),
+                                                            ),
                                                             ),
                                                     )
                                                 }),

@@ -3590,6 +3590,37 @@ impl VeloDbApp {
                     .on_click(|_, _, cx| cx.stop_propagation())
                     .child(
                         div()
+                            .id(("conn-row-clone", section_idx * 10_000 + conn_idx))
+                            .w(px(24.0))
+                            .h(px(24.0))
+                            .rounded(px(6.0))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .invisible()
+                            .group_hover(row_group.clone(), |s| s.visible())
+                            .cursor_pointer()
+                            .hover(|s| s.bg(t.surface_2))
+                            .tooltip_show_delay(SIDEBAR_TOOLTIP_DELAY)
+                            .tooltip(move |window, cx| {
+                                build_sidebar_tooltip(
+                                    "克隆连接".to_string(),
+                                    edit_tip_theme,
+                                    window,
+                                    cx,
+                                )
+                            })
+                            .on_click({
+                                let clone_id = edit_id.clone();
+                                cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.duplicate_connection(&clone_id, cx);
+                                })
+                            })
+                            .child(hgi("copy", 12.0, t.text_2)),
+                    )
+                    .child(
+                        div()
                             .id(("conn-row-edit", section_idx * 10_000 + conn_idx))
                             .w(px(24.0))
                             .h(px(24.0))

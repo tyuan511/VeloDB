@@ -151,8 +151,119 @@ fn bolt_to_json(v: &BoltType) -> Value {
             Value::Object(obj)
         }
         BoltType::Bytes(b) => Value::String(format!("0x{}", hex::encode(&b.value))),
+        BoltType::Node(n) => {
+            let mut props = Map::new();
+            for (k, val) in &n.properties.value {
+                props.insert(k.value.clone(), bolt_to_json(val));
+            }
+            let labels: Vec<Value> = n
+                .labels
+                .value
+                .iter()
+                .map(bolt_to_json)
+                .collect();
+            json!({
+                "_id": n.id.value,
+                "_labels": labels,
+                "properties": props,
+            })
+        }
+        BoltType::Relation(r) => {
+            let mut props = Map::new();
+            for (k, val) in &r.properties.value {
+                props.insert(k.value.clone(), bolt_to_json(val));
+            }
+            json!({
+                "_id": r.id.value,
+                "_type": r.typ.value,
+                "_start": r.start_node_id.value,
+                "_end": r.end_node_id.value,
+                "properties": props,
+            })
+        }
         other => Value::String(format!("{other:?}")),
     }
+}
+
+fn bolt_cell_to_option(v: &BoltType) -> Option<String> {
+    match v {
+        BoltType::Null(_) => None,
+        BoltType::String(s) => Some(s.value.clone()),
+        BoltType::Boolean(b) => Some(b.value.to_string()),
+        BoltType::Integer(i) => Some(i.value.to_string()),
+        BoltType::Float(f) => Some(f.value.to_string()),
+        other => Some(bolt_to_json(other).to_string()),
+    }
+}
+
+fn strip_cypher_comments_and_strings(cypher: &str) -> String {
+    let mut out = String::with_capacity(cypher.len());
+    let bytes = cypher.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'/' {
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            out.push(' ');
+        } else if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(bytes.len());
+            out.push(' ');
+        } else if bytes[i] == b'\'' || bytes[i] == b'"' || bytes[i] == b'`' {
+            let quote = bytes[i];
+            i += 1;
+            while i < bytes.len() {
+                if quote != b'`' && bytes[i] == b'\\' && i + 1 < bytes.len() {
+                    i += 2;
+                } else if quote == b'`' && bytes[i] == b'`' && i + 1 < bytes.len() && bytes[i + 1] == b'`' {
+                    i += 2;
+                } else if bytes[i] == quote {
+                    i += 1;
+                    break;
+                } else {
+                    i += 1;
+                }
+            }
+            out.push(' ');
+        } else {
+            out.push(bytes[i] as char);
+            i += 1;
+        }
+    }
+    out
+}
+
+pub(crate) fn is_cypher_write_query(cypher: &str) -> bool {
+    let cleaned = strip_cypher_comments_and_strings(cypher);
+    let upper = cleaned.to_ascii_uppercase();
+    let tokens: Vec<&str> = upper
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '.')
+        .filter(|t| !t.is_empty())
+        .collect();
+    for (idx, &tok) in tokens.iter().enumerate() {
+        if matches!(
+            tok,
+            "CREATE" | "MERGE" | "DELETE" | "DETACH" | "SET" | "REMOVE" | "DROP" | "FOREACH" | "LOAD"
+        ) {
+            return true;
+        }
+        if tok == "CALL" {
+            if let Some(&proc_name) = tokens.get(idx + 1) {
+                if proc_name.starts_with("DBMS.")
+                    || proc_name.starts_with("APOC.")
+                    || proc_name.starts_with("DB.CREATE")
+                    || proc_name.starts_with("DB.DROP")
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
 }
 
 #[async_trait]
@@ -254,23 +365,88 @@ impl DatabaseAdapter for Neo4jAdapter {
         ))
     }
 
-    async fn execute_sql(&self, sql: &str, _: bool) -> AdapterResult<QueryResult> {
+    async fn execute_sql(&self, sql: &str, read_only_override: bool) -> AdapterResult<QueryResult> {
         let start = Instant::now();
-        let spec = parse_doc_query_spec(sql)?;
-        let docs = self
-            .fetch_nodes(
-                &spec.collection,
-                spec.filter,
-                spec.sort_col.as_deref(),
-                spec.sort_asc,
-                spec.offset,
-                spec.limit,
-            )
-            .await?;
-        Ok(build_doc_query_result(
-            docs,
-            start.elapsed().as_secs_f64() * 1000.0,
-        ))
+        let trimmed = strip_sql_leading_comments(sql).trim();
+        if trimmed.is_empty() {
+            return Err(AdapterError::Query("请输入 Cypher 或 JSON 查询".into()));
+        }
+        if trimmed.starts_with('{') {
+            let spec = parse_doc_query_spec(sql)?;
+            let docs = self
+                .fetch_nodes(
+                    &spec.collection,
+                    spec.filter,
+                    spec.sort_col.as_deref(),
+                    spec.sort_asc,
+                    spec.offset,
+                    spec.limit,
+                )
+                .await?;
+            return Ok(build_doc_query_result(
+                docs,
+                start.elapsed().as_secs_f64() * 1000.0,
+            ));
+        }
+
+        if (self.config.read_only || read_only_override) && is_cypher_write_query(trimmed) {
+            return Err(AdapterError::ReadOnlyViolation);
+        }
+
+        let graph = self.get_graph().await?;
+        let mut stream = graph
+            .execute(neo4rs::query(trimmed))
+            .await
+            .map_err(|e| AdapterError::Query(format!("Cypher 执行失败: {e}")))?;
+
+        let mut columns: Vec<String> = Vec::new();
+        let mut rows: Vec<Vec<Option<String>>> = Vec::new();
+        while let Some(row) = stream
+            .next()
+            .await
+            .map_err(|e| AdapterError::Query(format!("读取 Cypher 结果失败: {e}")))?
+        {
+            let map = row
+                .to_strict::<neo4rs::BoltMap>()
+                .map_err(|e| AdapterError::Query(format!("解析 Cypher 行失败: {e}")))?;
+            if columns.is_empty() {
+                columns = map.value.keys().map(|k| k.value.clone()).collect();
+            } else {
+                for k in map.value.keys() {
+                    if !columns.contains(&k.value) {
+                        columns.push(k.value.clone());
+                    }
+                }
+            }
+            let mut values = Vec::with_capacity(columns.len());
+            for col in &columns {
+                let cell = map
+                    .value
+                    .iter()
+                    .find(|(k, _)| k.value == *col)
+                    .and_then(|(_, v)| bolt_cell_to_option(v));
+                values.push(cell);
+            }
+            rows.push(values);
+        }
+
+        // Normalize ragged rows if later records introduced extra keys
+        let col_count = columns.len();
+        for r in &mut rows {
+            if r.len() < col_count {
+                r.resize(col_count, None);
+            }
+        }
+        let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
+        let message = format!("Cypher 执行成功，返回 {} 行 ({elapsed_ms:.1} ms)", rows.len());
+        Ok(QueryResult {
+            columns,
+            column_types: Vec::new(),
+            rows,
+            affected_rows: 0,
+            elapsed_ms,
+            message,
+        })
     }
 
     async fn explain_sql(&self, _: &str) -> AdapterResult<ExplainPlan> {
@@ -287,5 +463,27 @@ impl DatabaseAdapter for Neo4jAdapter {
 
     async fn cancel_session(&self, _: i32, _: bool) -> AdapterResult<bool> {
         Err(AdapterError::Query("此驱动未提供会话管理".into()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cypher_readonly_guard_distinguishes_reads_and_writes() {
+        assert!(!is_cypher_write_query(
+            "MATCH (u:User) WHERE u.name = 'CREATE' RETURN u LIMIT 20"
+        ));
+        assert!(!is_cypher_write_query(
+            "// DELETE comment\nCALL db.labels() YIELD label RETURN label"
+        ));
+        assert!(is_cypher_write_query("CREATE (n:User {name: 'Alice'}) RETURN n"));
+        assert!(is_cypher_write_query("MATCH (n:User) DETACH DELETE n"));
+        assert!(is_cypher_write_query("MATCH (n:User) SET n.active = false"));
+        assert!(is_cypher_write_query("MERGE (n:Tag {name: 'rust'})"));
+        assert!(is_cypher_write_query("LOAD CSV FROM 'file:///a.csv' AS row RETURN row"));
+        assert!(!is_cypher_write_query("MATCH (n:`CREATE`) RETURN n.`DELETE` LIMIT 5"));
+        assert!(is_cypher_write_query("CALL dbms.security.createUser('u','p',false)"));
     }
 }

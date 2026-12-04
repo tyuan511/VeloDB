@@ -1,5 +1,9 @@
 use super::{AdapterError, AdapterResult, ConnectionConfig, SshTunnelConfig, SslMode};
 use russh::client::{self, Handle, KeyboardInteractiveAuthResponse};
+#[cfg(unix)]
+use russh::keys::agent::client::AgentClient;
+#[cfg(unix)]
+use russh::keys::agent::AgentIdentity;
 use russh::keys::{
     check_known_hosts, known_hosts::learn_known_hosts, load_secret_key, PublicKeyOrCertificate,
 };
@@ -7,8 +11,198 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::net::TcpListener;
+use tokio::sync::Mutex;
 use tokio::task::AbortHandle;
 use url::Url;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SshConfigHostEntry {
+    pub alias: String,
+    pub host_name: String,
+    pub port: u16,
+    pub user: String,
+    pub identity_file: Option<String>,
+}
+
+/// Parses an OpenSSH `~/.ssh/config` file into concrete host entries (skipping wildcard-only patterns
+/// while inheriting defaults from `Host *` blocks).
+pub fn parse_ssh_config(content: &str) -> Vec<SshConfigHostEntry> {
+    #[derive(Default, Clone)]
+    struct Block {
+        patterns: Vec<String>,
+        host_name: Option<String>,
+        port: Option<u16>,
+        user: Option<String>,
+        identity_file: Option<String>,
+    }
+
+    let mut blocks: Vec<Block> = Vec::new();
+    let mut current: Option<Block> = None;
+
+    for raw_line in content.lines() {
+        let line = raw_line.split('#').next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
+        }
+        let (key, val) = if let Some((k, v)) = line.split_once('=') {
+            (k.trim(), v.trim())
+        } else {
+            let mut parts = line.splitn(2, |c: char| c.is_whitespace());
+            let k = parts.next().unwrap_or("").trim();
+            let v = parts.next().unwrap_or("").trim();
+            (k, v)
+        };
+        if key.is_empty() || val.is_empty() {
+            continue;
+        }
+        let unquote = |s: &str| s.trim_matches(|c| c == '"' || c == '\'').to_string();
+        if key.eq_ignore_ascii_case("Host") {
+            if let Some(prev) = current.take() {
+                blocks.push(prev);
+            }
+            let patterns = val
+                .split_whitespace()
+                .map(unquote)
+                .filter(|s| !s.is_empty())
+                .collect();
+            current = Some(Block {
+                patterns,
+                ..Default::default()
+            });
+        } else if let Some(ref mut blk) = current {
+            match key.to_ascii_lowercase().as_str() {
+                "hostname" => {
+                    if blk.host_name.is_none() {
+                        blk.host_name = Some(unquote(val));
+                    }
+                }
+                "port" => {
+                    if blk.port.is_none() {
+                        blk.port = unquote(val).parse::<u16>().ok();
+                    }
+                }
+                "user" => {
+                    if blk.user.is_none() {
+                        blk.user = Some(unquote(val));
+                    }
+                }
+                "identityfile" => {
+                    if blk.identity_file.is_none() {
+                        blk.identity_file = Some(unquote(val));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    if let Some(last) = current {
+        blocks.push(last);
+    }
+
+    let mut wildcard_port: Option<u16> = None;
+    let mut wildcard_user: Option<String> = None;
+    let mut wildcard_id: Option<String> = None;
+    for b in &blocks {
+        if b.patterns.iter().any(|p| p == "*") {
+            if wildcard_port.is_none() {
+                wildcard_port = b.port;
+            }
+            if wildcard_user.is_none() {
+                wildcard_user = b.user.clone();
+            }
+            if wildcard_id.is_none() {
+                wildcard_id = b.identity_file.clone();
+            }
+        }
+    }
+
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for b in blocks {
+        for pat in b.patterns {
+            if pat.contains('*') || pat.contains('?') || pat.starts_with('!') {
+                continue;
+            }
+            if !seen.insert(pat.clone()) {
+                continue;
+            }
+            let host_name = b.host_name.clone().unwrap_or_else(|| pat.clone());
+            let port = b.port.or(wildcard_port).unwrap_or(22);
+            let user = b
+                .user
+                .clone()
+                .or_else(|| wildcard_user.clone())
+                .unwrap_or_else(|| std::env::var("USER").unwrap_or_else(|_| "root".into()));
+            let identity_file = b.identity_file.clone().or_else(|| wildcard_id.clone());
+            out.push(SshConfigHostEntry {
+                alias: pat,
+                host_name,
+                port,
+                user,
+                identity_file,
+            });
+        }
+    }
+    out
+}
+
+pub fn load_user_ssh_config_hosts() -> Vec<SshConfigHostEntry> {
+    let Some(home) = dirs::home_dir() else {
+        return Vec::new();
+    };
+    let path = home.join(".ssh").join("config");
+    let Ok(content) = std::fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    parse_ssh_config(&content)
+}
+
+/// Detects an active SSH agent socket (`SSH_AUTH_SOCK` or common macOS 1Password agent paths).
+pub fn detect_ssh_agent_socket() -> Option<PathBuf> {
+    if let Ok(sock) = std::env::var("SSH_AUTH_SOCK") {
+        let p = PathBuf::from(sock.trim());
+        if !sock.trim().is_empty() && p.exists() {
+            return Some(p);
+        }
+    }
+    #[cfg(target_os = "macos")]
+    if let Some(home) = dirs::home_dir() {
+        for rel in [
+            "Library/Group Containers/2BUA8C4S2C.com.1password/t/agent.sock",
+            ".1password/agent.sock",
+        ] {
+            let p = home.join(rel);
+            if p.exists() {
+                return Some(p);
+            }
+        }
+    }
+    None
+}
+
+/// Heuristic check for connection/tunnel drops (e.g. after macOS sleep/wake or server idle timeout).
+pub fn is_likely_disconnect_error(err_msg: &str) -> bool {
+    let lower = err_msg.to_ascii_lowercase();
+    [
+        "connection closed",
+        "connection reset",
+        "broken pipe",
+        "unexpected eof",
+        "early eof",
+        "server closed the connection",
+        "terminating connection",
+        "channel closed",
+        "transport error",
+        "io error",
+        "socket closed",
+        "ssh channel",
+        "ssh transport",
+        "ssh disconnect",
+        "ssh 连接",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+}
 
 struct TunnelHandler {
     host: String,
@@ -40,7 +234,7 @@ impl client::Handler for TunnelHandler {
 pub struct SshTunnelGuard {
     local_port: u16,
     accept_task: AbortHandle,
-    _session: Arc<Handle<TunnelHandler>>,
+    _session: Arc<Mutex<Arc<Handle<TunnelHandler>>>>,
 }
 
 impl SshTunnelGuard {
@@ -184,7 +378,74 @@ async fn establish_ssh_session(ssh: &SshTunnelConfig) -> AdapterResult<Handle<Tu
     .map_err(|_| AdapterError::Connection(format!("SSH 连接超时 ({ssh_host}:{ssh_port})")))?
     .map_err(|e| AdapterError::Connection(format!("SSH 连接失败 ({ssh_host}:{ssh_port}): {e}")))?;
 
-    if ssh.auth_type.eq_ignore_ascii_case("password") {
+    if ssh.auth_type.eq_ignore_ascii_case("agent") {
+        #[cfg(unix)]
+        {
+            let sock = detect_ssh_agent_socket().ok_or_else(|| {
+                AdapterError::Connection(
+                    "未检测到可用的 SSH Agent（请确认 SSH_AUTH_SOCK 或 1Password SSH Agent 已启用）"
+                        .into(),
+                )
+            })?;
+            let mut agent = AgentClient::connect_uds(&sock).await.map_err(|e| {
+                AdapterError::Connection(format!(
+                    "连接 SSH Agent 失败 ({}): {e}",
+                    sock.display()
+                ))
+            })?;
+            let identities = agent
+                .request_identities()
+                .await
+                .map_err(|e| AdapterError::Connection(format!("读取 SSH Agent 密钥列表失败: {e}")))?;
+            if identities.is_empty() {
+                return Err(AdapterError::Connection(
+                    "SSH Agent 中没有任何已加载的密钥（可执行 `ssh-add` 添加私钥）".into(),
+                ));
+            }
+            let hash_alg = session
+                .best_supported_rsa_hash()
+                .await
+                .map_err(|e| AdapterError::Connection(format!("协商 SSH 密钥算法失败: {e}")))?
+                .flatten();
+            let mut authed = false;
+            let mut last_err = None;
+            for identity in identities {
+                let pub_key = match identity {
+                    AgentIdentity::PublicKey { key, .. } => key,
+                    AgentIdentity::Certificate { certificate, .. } => {
+                        russh::keys::ssh_key::PublicKey::from(certificate.public_key().clone())
+                    }
+                };
+                match session
+                    .authenticate_publickey_with(ssh_user, pub_key, hash_alg, &mut agent)
+                    .await
+                {
+                    Ok(res) if res.success() => {
+                        authed = true;
+                        break;
+                    }
+                    Ok(_) => {}
+                    Err(e) => {
+                        last_err = Some(e.to_string());
+                    }
+                }
+            }
+            if !authed {
+                let detail = last_err
+                    .map(|e| format!("（{e}）"))
+                    .unwrap_or_default();
+                return Err(AdapterError::Connection(format!(
+                    "SSH Agent 认证被跳板机拒绝，请检查用户名及 Agent 中的密钥{detail}"
+                )));
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            return Err(AdapterError::InvalidConfig(
+                "当前平台暂不支持 Unix SSH Agent，请改用私钥或密码认证".into(),
+            ));
+        }
+    } else if ssh.auth_type.eq_ignore_ascii_case("password") {
         let password = ssh
             .password
             .as_deref()
@@ -263,7 +524,9 @@ pub async fn open_tunnel_for_config(
         return Ok(None);
     };
     let (target_host, target_port) = resolve_target_endpoint(config)?;
-    let session = Arc::new(establish_ssh_session(ssh).await?);
+    let initial_session = Arc::new(establish_ssh_session(ssh).await?);
+    let session_slot = Arc::new(Mutex::new(initial_session));
+    let ssh_cfg = ssh.clone();
 
     let listener = TcpListener::bind(("127.0.0.1", 0))
         .await
@@ -273,22 +536,57 @@ pub async fn open_tunnel_for_config(
         .map_err(|e| AdapterError::Connection(format!("获取本地隧道端口失败: {e}")))?
         .port();
 
-    let session_ref = Arc::clone(&session);
+    let session_ref = Arc::clone(&session_slot);
     let accept_join = tokio::spawn(async move {
         while let Ok((mut stream, peer_addr)) = listener.accept().await {
-            let sess = Arc::clone(&session_ref);
+            let slot = Arc::clone(&session_ref);
+            let cfg_retry = ssh_cfg.clone();
             let dst_host = target_host.clone();
             let dst_port = target_port as u32;
             tokio::spawn(async move {
-                if let Ok(channel) = sess
+                let current_sess = { slot.lock().await.clone() };
+                let opened = match current_sess
                     .channel_open_direct_tcpip(
-                        dst_host,
+                        dst_host.clone(),
                         dst_port,
                         peer_addr.ip().to_string(),
                         peer_addr.port() as u32,
                     )
                     .await
                 {
+                    Ok(ch) => Some(ch),
+                    Err(_) => {
+                        // Self-heal broken SSH tunnel after sleep/wake or bastion idle disconnect.
+                        let mut guard = slot.lock().await;
+                        let latest = if Arc::ptr_eq(&*guard, &current_sess) {
+                            match establish_ssh_session(&cfg_retry).await {
+                                Ok(fresh) => {
+                                    let arc_fresh = Arc::new(fresh);
+                                    *guard = Arc::clone(&arc_fresh);
+                                    Some(arc_fresh)
+                                }
+                                Err(_) => None,
+                            }
+                        } else {
+                            Some(Arc::clone(&*guard))
+                        };
+                        drop(guard);
+                        if let Some(fresh_sess) = latest {
+                            fresh_sess
+                                .channel_open_direct_tcpip(
+                                    dst_host,
+                                    dst_port,
+                                    peer_addr.ip().to_string(),
+                                    peer_addr.port() as u32,
+                                )
+                                .await
+                                .ok()
+                        } else {
+                            None
+                        }
+                    }
+                };
+                if let Some(channel) = opened {
                     let mut channel_stream = channel.into_stream();
                     let _ = tokio::io::copy_bidirectional(&mut stream, &mut channel_stream).await;
                 }
@@ -300,7 +598,7 @@ pub async fn open_tunnel_for_config(
     let guard = SshTunnelGuard {
         local_port,
         accept_task: accept_join.abort_handle(),
-        _session: session,
+        _session: session_slot,
     };
     Ok(Some((rewritten, guard)))
 }
@@ -348,5 +646,53 @@ mod tests {
             ..Default::default()
         });
         assert!(resolve_target_endpoint(&srv).is_err());
+    }
+
+    #[test]
+    fn parses_ssh_config_entries_and_wildcard_defaults() {
+        let cfg = r#"
+# Global defaults
+Host *
+    User ubuntu
+    Port 2222
+    IdentityFile ~/.ssh/id_ed25519
+
+Host prod-bastion staging-bastion
+    HostName 10.1.2.3
+    User deploy
+    Port 2200
+
+Host analytics
+    HostName=analytics.internal
+    IdentityFile "~/.ssh/analytics_key"
+"#;
+        let entries = parse_ssh_config(cfg);
+        assert_eq!(entries.len(), 3);
+        assert_eq!(entries[0].alias, "prod-bastion");
+        assert_eq!(entries[0].host_name, "10.1.2.3");
+        assert_eq!(entries[0].port, 2200);
+        assert_eq!(entries[0].user, "deploy");
+        assert_eq!(
+            entries[0].identity_file.as_deref(),
+            Some("~/.ssh/id_ed25519")
+        );
+
+        assert_eq!(entries[2].alias, "analytics");
+        assert_eq!(entries[2].host_name, "analytics.internal");
+        assert_eq!(entries[2].port, 2222);
+        assert_eq!(entries[2].user, "ubuntu");
+        assert_eq!(
+            entries[2].identity_file.as_deref(),
+            Some("~/.ssh/analytics_key")
+        );
+    }
+
+    #[test]
+    fn detects_disconnect_errors() {
+        assert!(is_likely_disconnect_error("server closed the connection unexpectedly"));
+        assert!(is_likely_disconnect_error("IO error: Broken pipe"));
+        assert!(is_likely_disconnect_error("SSH channel closed by remote"));
+        assert!(!is_likely_disconnect_error("syntax error at or near SELECT"));
+        assert!(!is_likely_disconnect_error("relation \"ssh_logs\" does not exist"));
     }
 }

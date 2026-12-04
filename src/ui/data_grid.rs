@@ -419,6 +419,71 @@ fn format_redis_ttl(raw: &str) -> String {
     format!("{days}d {rem_h}h")
 }
 
+pub(crate) fn is_boolean_col_type(data_type: &str) -> bool {
+    let dt = data_type.trim().to_ascii_lowercase();
+    matches!(dt.as_str(), "bool" | "boolean" | "tinyint(1)" | "bit(1)")
+}
+
+pub(crate) fn next_boolean_value(current: Option<&str>, nullable: bool) -> Option<String> {
+    match current.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+        Some("true" | "t" | "1" | "yes") => Some("false".to_string()),
+        Some("false" | "f" | "0" | "no") => {
+            if nullable {
+                None
+            } else {
+                Some("true".to_string())
+            }
+        }
+        _ => Some("true".to_string()),
+    }
+}
+
+/// Parses tab-separated clipboard text (e.g. from Excel / Google Sheets / another grid)
+/// into row vectors aligned to `col_count`. Returns empty if input doesn't look like TSV/multi-row data.
+pub(crate) fn parse_tsv_clipboard_rows(raw: &str, col_count: usize) -> Vec<Vec<Option<String>>> {
+    if col_count == 0 {
+        return Vec::new();
+    }
+    let normalized = raw.replace("\r\n", "\n").replace('\r', "\n");
+    let lines: Vec<&str> = normalized
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .collect();
+    if lines.is_empty() {
+        return Vec::new();
+    }
+    let has_tab = lines.iter().any(|l| l.contains('\t'));
+    // For multi-column tables require an explicit tab delimiter so plain multi-line text
+    // pasted accidentally with Cmd+V never creates stray staged rows.
+    if col_count > 1 && !has_tab {
+        return Vec::new();
+    }
+    if !has_tab && lines.len() < 2 {
+        return Vec::new();
+    }
+    lines
+        .into_iter()
+        .map(|line| {
+            let mut fields: Vec<Option<String>> = line
+                .split('\t')
+                .take(col_count)
+                .map(|cell| {
+                    let trimmed = cell.trim();
+                    if trimmed.eq_ignore_ascii_case("NULL") || trimmed == "\\N" {
+                        None
+                    } else {
+                        Some(cell.to_string())
+                    }
+                })
+                .collect();
+            if fields.len() < col_count {
+                fields.resize(col_count, None);
+            }
+            fields
+        })
+        .collect()
+}
+
 pub(super) fn render_typed_cell_content(
     col_name: &str,
     data_type: &str,
@@ -3294,6 +3359,39 @@ impl VeloDbApp {
                             .child("✓"),
                     )
                     .into_any_element()
+            } else if self.is_grid_writable() && is_boolean_col_type(&col.data_type) {
+                let nullable = col.nullable;
+                let cur_opt = val.cloned();
+                let (badge_bg, badge_fg, badge_text) = match cur_opt
+                    .as_deref()
+                    .map(|s| s.trim().to_ascii_lowercase())
+                    .as_deref()
+                {
+                    Some("true" | "t" | "1" | "yes") => (t.green_soft, t.green, "✓ true"),
+                    Some("false" | "f" | "0" | "no") => (t.surface_2, t.text_2, "✕ false"),
+                    _ => (t.surface_2, t.text_3, self.data.settings.null_label.as_str()),
+                };
+                div()
+                    .id(("bool-toggle-pill", ri * 10_000 + col_idx))
+                    .px(px(7.0))
+                    .py(px(1.5))
+                    .rounded(px(99.0))
+                    .bg(badge_bg)
+                    .border_1()
+                    .border_color(t.border)
+                    .text_size(t.fs_xs())
+                    .font_weight(gpui::FontWeight::MEDIUM)
+                    .text_color(badge_fg)
+                    .cursor_pointer()
+                    .hover(|s| s.border_color(t.accent))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        cx.stop_propagation();
+                        let next = next_boolean_value(cur_opt.as_deref(), nullable);
+                        this.stage_cell_update(ri, col_idx, next, cx);
+                        this.sync_inspector_for_active_cell(window, cx);
+                    }))
+                    .child(badge_text.to_string())
+                    .into_any_element()
             } else if let Some(s) = val.filter(|_| col.fk_table.is_some() && self.data.settings.show_fk_jump) {
                 let target = col.fk_table.clone().unwrap_or_default();
                 let fk_col = col.fk_column.clone().unwrap_or_else(|| "id".into());
@@ -3731,6 +3829,29 @@ impl VeloDbApp {
                 .unwrap_or(0)
         } else {
             0
+        };
+        let active_col_meta: Option<(String, String, Vec<String>, bool)> = if !is_sql {
+            self.active_tab()
+                .and_then(|t| t.table_state.as_ref())
+                .and_then(|ts| ts.columns.get(col_idx))
+                .map(|c| {
+                    (
+                        c.name.clone(),
+                        c.data_type.clone(),
+                        c.enum_values.clone(),
+                        c.nullable,
+                    )
+                })
+        } else {
+            None
+        };
+        let incoming_fks: Vec<crate::ui::app::IncomingForeignKey> = if !is_sql && is_sql_driver {
+            self.active_tab()
+                .and_then(|t| t.table_state.as_ref())
+                .map(|ts| self.find_incoming_references(&ts.table))
+                .unwrap_or_default()
+        } else {
+            Vec::new()
         };
         let row_scope_suffix = if checked_count > 1 {
             format!("（{checked_count} 行）")
@@ -4178,8 +4299,199 @@ impl VeloDbApp {
                         ))
                 },
             )
-            .when(grid_writable, |d| {
+            .when(!incoming_fks.is_empty(), |d| {
                 d.child(div().h(px(1.0)).bg(t.border).my(px(4.0)))
+                    .child(
+                        div()
+                            .px(px(10.0))
+                            .py(px(3.0))
+                            .text_size(t.fs_xs())
+                            .text_color(t.text_3)
+                            .child("查看关联子表记录 (Referenced By)"),
+                    )
+                    .children(incoming_fks.into_iter().take(8).enumerate().map(
+                        |(fi, fk)| {
+                            let label = format!(
+                                "↳ {}.{} = {}",
+                                fk.child_table, fk.child_col, fk.parent_col
+                            );
+                            div()
+                                .id(("ctx-rev-fk", fi))
+                                .px(px(10.0))
+                                .py(px(5.0))
+                                .rounded(px(5.0))
+                                .text_size(t.fs_sm())
+                                .text_color(t.cyan)
+                                .cursor_pointer()
+                                .hover(|s| s.bg(t.accent).text_color(gpui::white()))
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.data.ctx_menu.open = false;
+                                    this.jump_to_incoming_fk(row_idx, &fk, window, cx);
+                                }))
+                                .child(label)
+                        },
+                    ))
+            })
+            .when(grid_writable, |d| {
+                let enum_vals = active_col_meta
+                    .as_ref()
+                    .map(|m| m.2.clone())
+                    .unwrap_or_default();
+                let is_bool_col = active_col_meta
+                    .as_ref()
+                    .is_some_and(|m| is_boolean_col_type(&m.1));
+                let col_name_for_batch = active_col_meta
+                    .as_ref()
+                    .map(|m| m.0.clone())
+                    .unwrap_or_else(|| "当前列".into());
+                d.child(div().h(px(1.0)).bg(t.border).my(px(4.0)))
+                    .when(!enum_vals.is_empty(), |d2| {
+                        d2.child(
+                            div()
+                                .px(px(10.0))
+                                .py(px(3.0))
+                                .text_size(t.fs_xs())
+                                .text_color(t.text_3)
+                                .child("选择枚举值"),
+                        )
+                        .children(enum_vals.into_iter().take(12).enumerate().map(
+                            |(ei, ev)| {
+                                let ev_click = ev.clone();
+                                div()
+                                    .id(("ctx-enum-val", ei))
+                                    .px(px(10.0))
+                                    .py(px(4.0))
+                                    .rounded(px(5.0))
+                                    .text_size(t.fs_sm())
+                                    .text_color(t.accent)
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(t.accent).text_color(gpui::white()))
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.data.ctx_menu.open = false;
+                                        this.stage_cell_update(
+                                            row_idx,
+                                            col_idx,
+                                            Some(ev_click.clone()),
+                                            cx,
+                                        );
+                                        this.sync_inspector_for_active_cell(window, cx);
+                                    }))
+                                    .child(format!("• {ev}"))
+                            },
+                        ))
+                        .child(div().h(px(1.0)).bg(t.border).my(px(4.0)))
+                    })
+                    .when(is_bool_col, |d2| {
+                        d2.child(item(
+                            "ctx-bool-true",
+                            "设为 true".to_string(),
+                            false,
+                            Box::new(cx.listener(move |this, _, window, cx| {
+                                this.data.ctx_menu.open = false;
+                                this.stage_cell_update(
+                                    row_idx,
+                                    col_idx,
+                                    Some("true".to_string()),
+                                    cx,
+                                );
+                                this.sync_inspector_for_active_cell(window, cx);
+                            })),
+                        ))
+                        .child(item(
+                            "ctx-bool-false",
+                            "设为 false".to_string(),
+                            false,
+                            Box::new(cx.listener(move |this, _, window, cx| {
+                                this.data.ctx_menu.open = false;
+                                this.stage_cell_update(
+                                    row_idx,
+                                    col_idx,
+                                    Some("false".to_string()),
+                                    cx,
+                                );
+                                this.sync_inspector_for_active_cell(window, cx);
+                            })),
+                        ))
+                    })
+                    .when(checked_count > 1, |d2| {
+                        let col_label = col_name_for_batch.clone();
+                        d2.child(
+                            div()
+                                .px(px(10.0))
+                                .py(px(3.0))
+                                .text_size(t.fs_xs())
+                                .text_color(t.amber)
+                                .child(format!(
+                                    "批量更新 {checked_count} 行的 {col_label}"
+                                )),
+                        )
+                        .child(item(
+                            "ctx-batch-cur",
+                            "批量设为当前单元格值".to_string(),
+                            false,
+                            Box::new(cx.listener(move |this, _, _, cx| {
+                                this.data.ctx_menu.open = false;
+                                let cur_val = this
+                                    .active_tab()
+                                    .and_then(|tab| tab.table_state.as_ref())
+                                    .and_then(|ts| ts.rows.get(row_idx))
+                                    .and_then(|r| r.get(col_idx))
+                                    .cloned()
+                                    .flatten();
+                                this.batch_update_checked_rows_col(col_idx, cur_val, cx);
+                            })),
+                        ))
+                        .child(item(
+                            "ctx-batch-clip",
+                            "批量设为剪贴板文本".to_string(),
+                            false,
+                            Box::new(cx.listener(move |this, _, _, cx| {
+                                this.data.ctx_menu.open = false;
+                                let Some(text) =
+                                    cx.read_from_clipboard().and_then(|c| c.text())
+                                else {
+                                    this.show_toast("剪贴板为空", cx);
+                                    return;
+                                };
+                                this.batch_update_checked_rows_col(col_idx, Some(text), cx);
+                            })),
+                        ))
+                        .child(item(
+                            "ctx-batch-null",
+                            "批量设为 NULL".to_string(),
+                            false,
+                            Box::new(cx.listener(move |this, _, _, cx| {
+                                this.data.ctx_menu.open = false;
+                                this.batch_update_checked_rows_col(col_idx, None, cx);
+                            })),
+                        ))
+                        .child(item(
+                            "ctx-batch-now",
+                            "批量设为当前时间 (NOW)".to_string(),
+                            false,
+                            Box::new(cx.listener(move |this, _, _, cx| {
+                                this.data.ctx_menu.open = false;
+                                let now =
+                                    current_timestamp_for_timezone(&this.data.settings.timezone);
+                                this.batch_update_checked_rows_col(col_idx, Some(now), cx);
+                            })),
+                        ))
+                        .child(div().h(px(1.0)).bg(t.border).my(px(4.0)))
+                    })
+                    .child(item(
+                        "ctx-paste-tsv",
+                        "从剪贴板粘贴 TSV 新增行 (⌘V)".to_string(),
+                        false,
+                        Box::new(cx.listener(move |this, _, _, cx| {
+                            this.data.ctx_menu.open = false;
+                            if !this.paste_tsv_into_staged_rows(cx) {
+                                this.show_toast(
+                                    "剪贴板不是多列/多行 TSV 表格数据",
+                                    cx,
+                                );
+                            }
+                        })),
+                    ))
                     .child(item(
                         "ctx-set-null",
                         "设为 NULL".to_string(),
@@ -5225,5 +5537,29 @@ mod tests {
             collect_grid_search_matches(&rows, &[0, 1], "NULL"),
             vec![(1, 1)]
         );
+    }
+
+    #[test]
+    fn boolean_toggle_and_tsv_paste_parsing() {
+        assert!(is_boolean_col_type("boolean"));
+        assert!(is_boolean_col_type("tinyint(1)"));
+        assert!(!is_boolean_col_type("varchar(10)"));
+
+        assert_eq!(next_boolean_value(Some("true"), true), Some("false".into()));
+        assert_eq!(next_boolean_value(Some("false"), true), None);
+        assert_eq!(next_boolean_value(Some("false"), false), Some("true".into()));
+        assert_eq!(next_boolean_value(None, true), Some("true".into()));
+
+        let parsed = parse_tsv_clipboard_rows("1\tAlice\tNULL\n2\tBob\tadmin\n", 3);
+        assert_eq!(
+            parsed,
+            vec![
+                vec![Some("1".into()), Some("Alice".into()), None],
+                vec![Some("2".into()), Some("Bob".into()), Some("admin".into())],
+            ]
+        );
+        assert!(parse_tsv_clipboard_rows("single_word", 3).is_empty());
+        assert!(parse_tsv_clipboard_rows("line one\nline two", 3).is_empty());
+        assert_eq!(parse_tsv_clipboard_rows("a\nb", 1).len(), 2);
     }
 }

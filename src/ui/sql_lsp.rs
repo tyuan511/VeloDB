@@ -1,4 +1,4 @@
-use crate::adapter::{ColumnDef, DbDriver, SchemaObject};
+use crate::adapter::{ColumnDef, DatabaseAdapter, DbDriver, SchemaObject, SchemaObjectType};
 use anyhow::Result;
 use gpui::{App, Task, Window};
 use gpui_component::input::{CompletionProvider, HoverProvider, Rope};
@@ -6,8 +6,8 @@ use lsp_types::{
     CompletionContext, CompletionItem, CompletionItemKind, CompletionResponse, Documentation,
     Hover, HoverContents, MarkupContent, MarkupKind,
 };
-use std::collections::{BTreeMap, HashMap};
-use std::sync::{Arc, OnceLock, RwLock};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 // Database identifiers cannot contain NUL. Separators allow a single substring
 // search across a group while preventing matches from crossing object boundaries.
@@ -62,6 +62,10 @@ pub struct SqlLspCatalog {
     objects: Arc<BTreeMap<String, Vec<SchemaObject>>>,
     object_names: Arc<OnceLock<Vec<ObjectNameIndex>>>,
     pub columns_by_table: HashMap<String, Arc<[ColumnDef]>>,
+    pub columns_by_schema_table: HashMap<(String, String), Arc<[ColumnDef]>>,
+    pub adapter: Option<Arc<dyn DatabaseAdapter>>,
+    pub rt: Option<tokio::runtime::Handle>,
+    pub generation: u64,
 }
 
 impl SqlLspCatalog {
@@ -119,39 +123,224 @@ impl SqlLspCatalog {
     }
 
     pub fn update_table_columns(&mut self, table: &str, columns: Arc<[ColumnDef]>) {
-        self.columns_by_table.insert(table.to_lowercase(), columns);
+        let tbl_lower = table.to_lowercase();
+        let sch_lower = self.current_schema.to_lowercase();
+        if !sch_lower.is_empty() {
+            self.columns_by_schema_table
+                .insert((sch_lower, tbl_lower.clone()), Arc::clone(&columns));
+        }
+        self.columns_by_table.insert(tbl_lower, columns);
+    }
+
+    pub fn update_schema_table_columns(
+        &mut self,
+        schema: &str,
+        table: &str,
+        columns: Arc<[ColumnDef]>,
+    ) {
+        let sch_lower = schema.to_lowercase();
+        let tbl_lower = table.to_lowercase();
+        self.columns_by_schema_table
+            .insert((sch_lower.clone(), tbl_lower.clone()), Arc::clone(&columns));
+        if sch_lower.is_empty()
+            || self.current_schema.is_empty()
+            || sch_lower == self.current_schema.to_lowercase()
+            || !self.columns_by_table.contains_key(&tbl_lower)
+        {
+            self.columns_by_table.insert(tbl_lower, columns);
+        }
+    }
+
+    pub fn set_runtime_adapter(
+        &mut self,
+        adapter: Option<Arc<dyn DatabaseAdapter>>,
+        rt: Option<tokio::runtime::Handle>,
+        generation: u64,
+    ) {
+        self.adapter = adapter;
+        self.rt = rt;
+        self.generation = generation;
+    }
+
+    fn columns_for(&self, table_lower: &str) -> Option<&Arc<[ColumnDef]>> {
+        let sch = self.current_schema.to_lowercase();
+        if !sch.is_empty() {
+            if let Some(cols) = self
+                .columns_by_schema_table
+                .get(&(sch, table_lower.to_string()))
+            {
+                return Some(cols);
+            }
+        }
+        self.columns_by_table.get(table_lower)
+    }
+
+    /// Identifies tables referenced in SQL that exist in `schema_objects` but have not yet
+    /// been populated in `columns_by_table`, returning `(schema, table_name)` pairs.
+    pub fn missing_tables_for_names(&self, names: &[String]) -> Vec<(String, String)> {
+        let mut out = Vec::new();
+        let mut seen = HashSet::new();
+        for name in names {
+            let lower = name.to_lowercase();
+            if lower.is_empty() || self.columns_for(&lower).is_some() || !seen.insert(lower.clone())
+            {
+                continue;
+            }
+            if let Some(obj) = self.object_named(&lower) {
+                if matches!(
+                    obj.object_type,
+                    SchemaObjectType::Table | SchemaObjectType::View
+                ) {
+                    out.push((obj.schema.clone(), obj.name.clone()));
+                    if out.len() >= 4 {
+                        break;
+                    }
+                }
+            }
+        }
+        out
     }
 }
 
 pub struct SqlLspProvider {
     pub catalog: Arc<RwLock<SqlLspCatalog>>,
+    in_flight: Arc<Mutex<HashSet<String>>>,
 }
 
 impl SqlLspProvider {
     pub fn new(catalog: Arc<RwLock<SqlLspCatalog>>) -> Self {
-        Self { catalog }
+        Self {
+            catalog,
+            in_flight: Arc::new(Mutex::new(HashSet::new())),
+        }
     }
 
-    fn lookup<T: Send + 'static>(
+    fn lookup_with_lazy_tables<T: Send + 'static>(
         &self,
         needs_index: bool,
+        candidate_tables: Vec<String>,
         stale: T,
         cx: &App,
         query: impl FnOnce(&SqlLspCatalog) -> T + Send + 'static,
     ) -> Task<Result<T>> {
-        let cat = self.catalog.read().unwrap_or_else(|e| e.into_inner());
-        if !needs_index || cat.objects.is_empty() || cat.object_names.get().is_some() {
+        let (needs_build, groups, index, missing, adapter, rt, generation) = {
+            let cat = self.catalog.read().unwrap_or_else(|e| e.into_inner());
+            let needs_build =
+                needs_index && !cat.objects.is_empty() && cat.object_names.get().is_none();
+            let missing = if !candidate_tables.is_empty()
+                && !cat.objects.is_empty()
+                && cat.adapter.is_some()
+                && cat.rt.is_some()
+            {
+                if needs_build {
+                    // Find without blocking on building index yet; background executor will build it
+                    Vec::new()
+                } else {
+                    cat.missing_tables_for_names(&candidate_tables)
+                }
+            } else {
+                Vec::new()
+            };
+            (
+                needs_build,
+                Arc::clone(&cat.objects),
+                Arc::clone(&cat.object_names),
+                missing,
+                cat.adapter.clone(),
+                cat.rt.clone(),
+                cat.generation,
+            )
+        };
+
+        if !needs_build && missing.is_empty() {
+            let cat = self.catalog.read().unwrap_or_else(|e| e.into_inner());
             return Task::ready(Ok(query(&cat)));
         }
 
-        let groups = Arc::clone(&cat.objects);
-        let index = Arc::clone(&cat.object_names);
         let catalog = Arc::clone(&self.catalog);
-        // Build outside the catalog lock so schema changes can proceed during a cold lookup.
+        let in_flight = Arc::clone(&self.in_flight);
         cx.background_executor().spawn(async move {
-            index.get_or_init(|| SqlLspCatalog::build_object_index(&groups));
+            if needs_build {
+                index.get_or_init(|| SqlLspCatalog::build_object_index(&groups));
+            }
+
+            let to_fetch: Vec<(String, String)> = if !missing.is_empty() {
+                missing
+            } else if !candidate_tables.is_empty() {
+                let cat = catalog.read().unwrap_or_else(|e| e.into_inner());
+                cat.missing_tables_for_names(&candidate_tables)
+            } else {
+                Vec::new()
+            };
+
+            if !to_fetch.is_empty() {
+                if let (Some(adapter), Some(rt)) = (adapter, rt) {
+                    let mut claimed = Vec::new();
+                    {
+                        let mut guard = in_flight.lock().unwrap_or_else(|e| e.into_inner());
+                        for (sch, tbl) in to_fetch {
+                            let key = format!(
+                                "{generation}:{}.{}",
+                                sch.to_lowercase(),
+                                tbl.to_lowercase()
+                            );
+                            if guard.insert(key.clone()) {
+                                claimed.push((key, sch, tbl));
+                            }
+                        }
+                    }
+
+                    if !claimed.is_empty() {
+                        let catalog_bg = Arc::clone(&catalog);
+                        let in_flight_bg = Arc::clone(&in_flight);
+                        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+                        rt.spawn(async move {
+                            let mut join_set = tokio::task::JoinSet::new();
+                            for (key, sch, tbl) in claimed {
+                                let adp = Arc::clone(&adapter);
+                                join_set.spawn(async move {
+                                    let res = adp.get_table_structure(&sch, &tbl).await;
+                                    (key, sch, tbl, res)
+                                });
+                            }
+                            while let Some(joined) = join_set.join_next().await {
+                                if let Ok((key, sch, tbl, res)) = joined {
+                                    if let Ok(st) = res {
+                                        if let Ok(mut cat) = catalog_bg.write() {
+                                            if cat.generation == generation {
+                                                cat.update_schema_table_columns(
+                                                    &sch,
+                                                    &tbl,
+                                                    st.columns,
+                                                );
+                                            }
+                                        }
+                                    }
+                                    if let Ok(mut guard) = in_flight_bg.lock() {
+                                        guard.remove(&key);
+                                    }
+                                }
+                            }
+                            let _ = tx.send(());
+                        });
+
+                        // Wait briefly so first completion/hover returns fresh cold-table columns directly
+                        // without stalling the editor on slow remote databases.
+                        let _ = rt
+                            .spawn(async move {
+                                let _ = tokio::time::timeout(
+                                    std::time::Duration::from_millis(800),
+                                    rx,
+                                )
+                                .await;
+                            })
+                            .await;
+                    }
+                }
+            }
+
             let cat = catalog.read().unwrap_or_else(|e| e.into_inner());
-            if Arc::ptr_eq(&cat.object_names, &index) {
+            if !needs_build || Arc::ptr_eq(&cat.object_names, &index) {
                 Ok(query(&cat))
             } else {
                 Ok(stale)
@@ -396,7 +585,7 @@ impl SqlLspCatalog {
         if let Some(qual) = qualifier {
             let resolved_table = aliases.get(&qual).cloned().unwrap_or_else(|| qual.clone());
             // 1. Table or alias-qualified column completion: `table_name.` or `u.`
-            if let Some(cols) = self.columns_by_table.get(&resolved_table) {
+            if let Some(cols) = self.columns_for(&resolved_table) {
                 for col in cols.iter() {
                     if items.len() == 40 {
                         break;
@@ -447,7 +636,7 @@ impl SqlLspCatalog {
                     if items.len() >= 40 {
                         break;
                     }
-                    if let Some(cols) = self.columns_by_table.get(tbl) {
+                    if let Some(cols) = self.columns_for(tbl) {
                         for col in cols.iter() {
                             if items.len() >= 40 {
                                 break;
@@ -477,7 +666,7 @@ impl SqlLspCatalog {
                         .unwrap_or_else(|| tbl.to_string())
                 };
                 for tbl in &referenced_tables {
-                    if let Some(cols) = self.columns_by_table.get(tbl) {
+                    if let Some(cols) = self.columns_for(tbl) {
                         for col in cols.iter() {
                             if let Some(ref fk_tbl) = col.fk_table {
                                 let fk_lower = fk_tbl.to_ascii_lowercase();
@@ -619,8 +808,20 @@ impl CompletionProvider for SqlLspProvider {
         let should_run = qualifier.is_some()
             || !prefix.is_empty()
             || detect_sql_clause(&before) == SqlClauseContext::OnClause;
-        self.lookup(
+        let (aliases, mut candidate_tables) = extract_sql_aliases(&full_sql);
+        if let Some(ref qual) = qualifier {
+            let resolved = aliases.get(qual).cloned().unwrap_or_else(|| qual.clone());
+            if !candidate_tables.contains(&resolved) {
+                candidate_tables.push(resolved);
+            }
+        }
+        self.lookup_with_lazy_tables(
             should_run,
+            if should_run {
+                candidate_tables
+            } else {
+                Vec::new()
+            },
             CompletionResponse::Array(Vec::new()),
             cx,
             move |cat| cat.complete_with_context(qualifier, &prefix, &full_sql, &before),
@@ -644,7 +845,7 @@ impl SqlLspCatalog {
                 "### `{}.{}`\n\n- **信息**: {}",
                 obj.schema, obj.name, obj.meta
             );
-            if let Some(cols) = self.columns_by_table.get(lower) {
+            if let Some(cols) = self.columns_for(lower) {
                 md.push_str("\n\n**字段:**\n");
                 for c in cols.iter().take(12) {
                     let pk = if c.is_pk { " *(PK)*" } else { "" };
@@ -709,8 +910,15 @@ impl HoverProvider for SqlLspProvider {
         let Some(word) = word_at_offset(text, offset) else {
             return Task::ready(Ok(None));
         };
-        self.lookup(true, None, cx, move |cat| {
-            cat.hover_word(&word.to_lowercase())
+        let lower = word.to_lowercase();
+        let full_sql = text.to_string();
+        let (aliases, mut candidate_tables) = extract_sql_aliases(&full_sql);
+        let resolved = aliases.get(&lower).cloned().unwrap_or_else(|| lower.clone());
+        if !candidate_tables.contains(&resolved) {
+            candidate_tables.push(resolved);
+        }
+        self.lookup_with_lazy_tables(true, candidate_tables, None, cx, move |cat| {
+            cat.hover_word(&lower)
         })
     }
 }
@@ -829,5 +1037,46 @@ mod tests {
         assert!(on_items
             .iter()
             .any(|i| i.label == "o.user_id = u.id"));
+    }
+
+    #[test]
+    fn missing_tables_detects_cold_tables_and_respects_cache() {
+        let mut cat = SqlLspCatalog::default();
+        let groups = Arc::new(BTreeMap::from([(
+            "tables".into(),
+            vec![
+                SchemaObject {
+                    name: "users".into(),
+                    schema: "public".into(),
+                    object_type: SchemaObjectType::Table,
+                    meta: String::new(),
+                },
+                SchemaObject {
+                    name: "orders".into(),
+                    schema: "public".into(),
+                    object_type: SchemaObjectType::Table,
+                    meta: String::new(),
+                },
+            ],
+        )]));
+        cat.update_schema_objects(
+            DbDriver::Postgres,
+            "app".into(),
+            "public".into(),
+            vec![],
+            vec![],
+            groups,
+        );
+        let missing = cat.missing_tables_for_names(&["users".into(), "orders".into()]);
+        assert_eq!(
+            missing,
+            vec![
+                ("public".to_string(), "users".to_string()),
+                ("public".to_string(), "orders".to_string())
+            ]
+        );
+        cat.update_schema_table_columns("public", "users", Arc::from([]));
+        let missing_after = cat.missing_tables_for_names(&["users".into(), "orders".into()]);
+        assert_eq!(missing_after, vec![("public".to_string(), "orders".to_string())]);
     }
 }

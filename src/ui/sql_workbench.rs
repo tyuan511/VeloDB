@@ -1995,17 +1995,60 @@ impl VeloDbApp {
             SqlResultTab::History => {
                 let hist_query = self.history_search_input.read(cx).value();
                 let q_lower = hist_query.trim().to_ascii_lowercase();
+                let scope = self.data.history_filter_scope;
+                let only_errors = self.data.history_only_errors;
+                let cur_conn_id = self.data.active_conn.as_ref().map(|c| c.id.as_str());
+                let cur_db = self.data.current_db.as_str();
                 let filtered: Vec<&crate::config::QueryHistoryEntry> = self
                     .data
                     .history
                     .iter()
                     .filter(|h| {
-                        q_lower.is_empty()
+                        let scope_ok = match scope {
+                            crate::ui::state::HistoryFilterScope::All => true,
+                            crate::ui::state::HistoryFilterScope::CurrentConn => cur_conn_id
+                                .is_some_and(|cid| h.conn_id.as_deref() == Some(cid)),
+                            crate::ui::state::HistoryFilterScope::CurrentDb => {
+                                cur_conn_id.is_some_and(|cid| h.conn_id.as_deref() == Some(cid))
+                                    && h.database.as_deref() == Some(cur_db)
+                            }
+                        };
+                        let err_ok = !only_errors || h.is_error;
+                        let text_ok = q_lower.is_empty()
                             || h.sql.to_ascii_lowercase().contains(&q_lower)
                             || h.time.to_ascii_lowercase().contains(&q_lower)
+                            || h.conn_name
+                                .as_deref()
+                                .is_some_and(|n| n.to_ascii_lowercase().contains(&q_lower))
+                            || h.database
+                                .as_deref()
+                                .is_some_and(|d| d.to_ascii_lowercase().contains(&q_lower));
+                        scope_ok && err_ok && text_ok
                     })
                     .collect();
                 let total_hist = self.data.history.len();
+
+                let scope_pill = |id: &'static str,
+                                  label: &'static str,
+                                  target: crate::ui::state::HistoryFilterScope| {
+                    let active = scope == target;
+                    div()
+                        .id(id)
+                        .px(px(7.0))
+                        .py(px(3.0))
+                        .rounded(px(5.0))
+                        .text_size(t.fs_xs())
+                        .cursor_pointer()
+                        .bg(if active { t.accent_soft } else { t.panel_bg })
+                        .border_1()
+                        .border_color(if active { t.accent } else { t.border })
+                        .text_color(if active { t.accent } else { t.text_2 })
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.data.history_filter_scope = target;
+                            cx.notify();
+                        }))
+                        .child(label)
+                };
 
                 div()
                     .flex_1()
@@ -2019,11 +2062,13 @@ impl VeloDbApp {
                             .border_b_1()
                             .border_color(t.border)
                             .flex()
+                            .flex_wrap()
                             .items_center()
-                            .gap(px(8.0))
+                            .gap(px(6.0))
                             .child(
                                 div()
                                     .flex_1()
+                                    .min_w(px(140.0))
                                     .h(px(28.0))
                                     .px(px(8.0))
                                     .rounded(px(6.0))
@@ -2047,6 +2092,40 @@ impl VeloDbApp {
                                             .text_size(t.fs_sm()),
                                         ),
                                     ),
+                            )
+                            .child(scope_pill(
+                                "hist-scope-all",
+                                "全部",
+                                crate::ui::state::HistoryFilterScope::All,
+                            ))
+                            .child(scope_pill(
+                                "hist-scope-conn",
+                                "当前连接",
+                                crate::ui::state::HistoryFilterScope::CurrentConn,
+                            ))
+                            .child(scope_pill(
+                                "hist-scope-db",
+                                "当前库",
+                                crate::ui::state::HistoryFilterScope::CurrentDb,
+                            ))
+                            .child(
+                                div()
+                                    .id("hist-only-err")
+                                    .px(px(7.0))
+                                    .py(px(3.0))
+                                    .rounded(px(5.0))
+                                    .text_size(t.fs_xs())
+                                    .cursor_pointer()
+                                    .bg(if only_errors { t.red_soft } else { t.panel_bg })
+                                    .border_1()
+                                    .border_color(if only_errors { t.red } else { t.border })
+                                    .text_color(if only_errors { t.red } else { t.text_2 })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.data.history_only_errors =
+                                            !this.data.history_only_errors;
+                                        cx.notify();
+                                    }))
+                                    .child("仅报错"),
                             )
                             .child(
                                 div()
@@ -2155,9 +2234,58 @@ impl VeloDbApp {
                                             .gap(px(8.0))
                                             .child(
                                                 div()
-                                                    .text_size(t.fs_xs())
-                                                    .text_color(t.text_3)
-                                                    .child(format!("Executed at {}", h.time)),
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap(px(6.0))
+                                                    .min_w_0()
+                                                    .child(
+                                                        div()
+                                                            .text_size(t.fs_xs())
+                                                            .text_color(t.text_3)
+                                                            .child(format!("Executed at {}", h.time)),
+                                                    )
+                                                    .when_some(h.conn_name.clone(), |d, cname| {
+                                                        let label = match h.database.as_deref() {
+                                                            Some(db) if !db.is_empty() => {
+                                                                format!("{cname} / {db}")
+                                                            }
+                                                            _ => cname,
+                                                        };
+                                                        d.child(
+                                                            div()
+                                                                .px(px(5.0))
+                                                                .py(px(1.0))
+                                                                .rounded(px(4.0))
+                                                                .bg(t.surface_2)
+                                                                .text_size(t.fs_xs())
+                                                                .text_color(t.text_2)
+                                                                .child(label),
+                                                        )
+                                                    })
+                                                    .when_some(h.row_count, |d, rc| {
+                                                        d.child(
+                                                            div()
+                                                                .px(px(5.0))
+                                                                .py(px(1.0))
+                                                                .rounded(px(4.0))
+                                                                .bg(t.surface_2)
+                                                                .text_size(t.fs_xs())
+                                                                .text_color(t.text_3)
+                                                                .child(format!("{rc} 行")),
+                                                        )
+                                                    })
+                                                    .when(h.is_error, |d| {
+                                                        d.child(
+                                                            div()
+                                                                .px(px(5.0))
+                                                                .py(px(1.0))
+                                                                .rounded(px(4.0))
+                                                                .bg(t.red_soft)
+                                                                .text_size(t.fs_xs())
+                                                                .text_color(t.red)
+                                                                .child("ERROR"),
+                                                        )
+                                                    }),
                                             )
                                             .child(
                                                 div()

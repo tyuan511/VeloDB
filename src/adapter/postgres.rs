@@ -305,6 +305,14 @@ pub fn export_rows_for_driver(
             }
             out.join("\n")
         }
+        ExportFormat::Xlsx => {
+            format!(
+                "Excel 工作簿 (.xlsx) 预览：{table}\n列 ({})：{}\n当前预览行数：{} 行（保存时自动启用首行冻结、表头加粗与自适应列宽，长数字保持文本防止科学计数法截断）",
+                columns.len(),
+                columns.join(", "),
+                rows.len()
+            )
+        }
         ExportFormat::Json => {
             let json_rows: Vec<serde_json::Value> = rows
                 .iter()

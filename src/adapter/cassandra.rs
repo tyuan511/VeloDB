@@ -5,6 +5,7 @@ use super::doc_common::{
 use super::*;
 use scylla::client::session::Session;
 use scylla::client::session_builder::SessionBuilder;
+use scylla::value::CqlValue;
 use serde_json::{Map, Value};
 use std::time::{Duration, Instant};
 use tokio::sync::OnceCell;
@@ -130,6 +131,86 @@ fn cql_literal(v: &Value) -> String {
     }
 }
 
+fn format_cql_value(v: &CqlValue) -> String {
+    match v {
+        CqlValue::Ascii(s) | CqlValue::Text(s) => s.clone(),
+        CqlValue::Boolean(b) => b.to_string(),
+        CqlValue::TinyInt(n) => n.to_string(),
+        CqlValue::SmallInt(n) => n.to_string(),
+        CqlValue::Int(n) => n.to_string(),
+        CqlValue::BigInt(n) => n.to_string(),
+        CqlValue::Float(n) => n.to_string(),
+        CqlValue::Double(n) => n.to_string(),
+        CqlValue::Uuid(u) => u.to_string(),
+        CqlValue::Timeuuid(u) => u.to_string(),
+        CqlValue::Inet(ip) => ip.to_string(),
+        CqlValue::Blob(bytes) => format!("0x{}", hex::encode(bytes)),
+        CqlValue::Counter(c) => c.0.to_string(),
+        CqlValue::List(items) | CqlValue::Set(items) => {
+            let parts: Vec<String> = items.iter().map(format_cql_value).collect();
+            format!("[{}]", parts.join(", "))
+        }
+        CqlValue::Map(pairs) => {
+            let parts: Vec<String> = pairs
+                .iter()
+                .map(|(k, v)| format!("{}: {}", format_cql_value(k), format_cql_value(v)))
+                .collect();
+            format!("{{{}}}", parts.join(", "))
+        }
+        other => format!("{other:?}"),
+    }
+}
+
+pub(crate) fn is_cql_write_query(cql: &str) -> bool {
+    // Allowlist-based readonly guard across semicolon-separated statements (ignoring string literals).
+    let mut statements = Vec::new();
+    let mut cur = String::new();
+    let mut in_single = false;
+    let mut chars = cql.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if in_single {
+            if ch == '\'' {
+                if chars.peek() == Some(&'\'') {
+                    chars.next();
+                } else {
+                    in_single = false;
+                }
+            }
+            cur.push(' ');
+        } else if ch == '\'' {
+            in_single = true;
+            cur.push(' ');
+        } else if ch == ';' {
+            if !cur.trim().is_empty() {
+                statements.push(std::mem::take(&mut cur));
+            }
+        } else {
+            cur.push(ch);
+        }
+    }
+    if !cur.trim().is_empty() {
+        statements.push(cur);
+    }
+    if statements.is_empty() {
+        return false;
+    }
+    for stmt in statements {
+        let trimmed = strip_sql_leading_comments(&stmt).trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let first = trimmed
+            .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+            .find(|t| !t.is_empty())
+            .unwrap_or("")
+            .to_ascii_uppercase();
+        if !matches!(first.as_str(), "SELECT" | "DESCRIBE" | "DESC" | "LIST" | "EXPLAIN") {
+            return true;
+        }
+    }
+    false
+}
+
 #[async_trait]
 impl DatabaseAdapter for CassandraAdapter {
     fn driver(&self) -> DbDriver {
@@ -206,8 +287,110 @@ impl DatabaseAdapter for CassandraAdapter {
         Ok(single_group_objects(&self.keyspace, "数据表", items))
     }
 
-    async fn get_table_structure(&self, _schema: &str, table: &str) -> AdapterResult<TableStructure> {
-        Ok(json_document_structure(&self.keyspace, table))
+    async fn get_table_structure(&self, schema: &str, table: &str) -> AdapterResult<TableStructure> {
+        let keyspace = if schema.trim().is_empty() {
+            self.keyspace.as_str()
+        } else {
+            schema
+        };
+        let session = self.get_session().await?;
+        let query_res = session
+            .query_unpaged(
+                "SELECT column_name, type, kind, position FROM system_schema.columns WHERE keyspace_name = ? AND table_name = ?",
+                (keyspace, table),
+            )
+            .await;
+
+        let Ok(raw_res) = query_res else {
+            return Ok(json_document_structure(keyspace, table));
+        };
+        let Ok(rows_res) = raw_res.into_rows_result() else {
+            return Ok(json_document_structure(keyspace, table));
+        };
+        let Ok(iter) = rows_res.rows::<(String, String, String, i32)>() else {
+            return Ok(json_document_structure(keyspace, table));
+        };
+
+        let mut parsed: Vec<(String, String, String, i32)> =
+            iter.filter_map(|r| r.ok()).collect();
+        if parsed.is_empty() {
+            return Ok(json_document_structure(keyspace, table));
+        }
+        let kind_rank = |k: &str| match k {
+            "partition_key" => 0,
+            "clustering" => 1,
+            "static" => 2,
+            _ => 3,
+        };
+        parsed.sort_by(|a, b| {
+            kind_rank(&a.2)
+                .cmp(&kind_rank(&b.2))
+                .then_with(|| a.3.cmp(&b.3))
+                .then_with(|| a.0.cmp(&b.0))
+        });
+
+        let mut partition_keys = Vec::new();
+        let mut clustering_keys = Vec::new();
+        let mut columns = Vec::with_capacity(parsed.len());
+        let mut ddl_lines = Vec::with_capacity(parsed.len() + 1);
+
+        for (col_name, col_type, kind, pos) in parsed {
+            let is_pk = matches!(kind.as_str(), "partition_key" | "clustering");
+            let comment = match kind.as_str() {
+                "partition_key" => {
+                    partition_keys.push(quote_cql_ident(&col_name));
+                    Some(format!("Partition Key (#{pos})"))
+                }
+                "clustering" => {
+                    clustering_keys.push(quote_cql_ident(&col_name));
+                    Some(format!("Clustering Key (#{pos})"))
+                }
+                "static" => Some("Static Column".to_string()),
+                _ => None,
+            };
+            ddl_lines.push(format!("    {} {}", quote_cql_ident(&col_name), col_type));
+            columns.push(ColumnDef {
+                name: col_name,
+                data_type: col_type,
+                is_pk,
+                is_auto_increment: false,
+                fk_table: None,
+                fk_column: None,
+                nullable: !is_pk,
+                default_expr: None,
+                comment,
+                enum_values: Vec::new(),
+            });
+        }
+
+        if !partition_keys.is_empty() {
+            let pk_expr = if partition_keys.len() > 1 {
+                format!("({})", partition_keys.join(", "))
+            } else {
+                partition_keys[0].clone()
+            };
+            let full_pk = if clustering_keys.is_empty() {
+                pk_expr
+            } else {
+                format!("{pk_expr}, {}", clustering_keys.join(", "))
+            };
+            ddl_lines.push(format!("    PRIMARY KEY ({full_pk})"));
+        }
+        let ddl = format!(
+            "CREATE TABLE {}.{} (\n{}\n);",
+            quote_cql_ident(keyspace),
+            quote_cql_ident(table),
+            ddl_lines.join(",\n")
+        );
+
+        Ok(TableStructure {
+            schema: keyspace.to_string(),
+            table: table.to_string(),
+            columns: columns.into(),
+            indexes: Vec::new(),
+            constraints: Vec::new(),
+            ddl,
+        })
     }
 
     async fn query_table_page(
@@ -240,23 +423,84 @@ impl DatabaseAdapter for CassandraAdapter {
         ))
     }
 
-    async fn execute_sql(&self, sql: &str, _: bool) -> AdapterResult<QueryResult> {
+    async fn execute_sql(&self, sql: &str, read_only_override: bool) -> AdapterResult<QueryResult> {
         let start = Instant::now();
-        let spec = parse_doc_query_spec(sql)?;
-        let docs = self
-            .fetch_rows_json(
-                &spec.collection,
-                spec.filter,
-                spec.sort_col.as_deref(),
-                spec.sort_asc,
-                spec.offset,
-                spec.limit,
-            )
-            .await?;
-        Ok(build_doc_query_result(
-            docs,
-            start.elapsed().as_secs_f64() * 1000.0,
-        ))
+        let trimmed = strip_sql_leading_comments(sql).trim();
+        if trimmed.is_empty() {
+            return Err(AdapterError::Query("请输入 CQL 或 JSON 查询".into()));
+        }
+        if trimmed.starts_with('{') {
+            let spec = parse_doc_query_spec(sql)?;
+            let docs = self
+                .fetch_rows_json(
+                    &spec.collection,
+                    spec.filter,
+                    spec.sort_col.as_deref(),
+                    spec.sort_asc,
+                    spec.offset,
+                    spec.limit,
+                )
+                .await?;
+            return Ok(build_doc_query_result(
+                docs,
+                start.elapsed().as_secs_f64() * 1000.0,
+            ));
+        }
+
+        if (self.config.read_only || read_only_override) && is_cql_write_query(trimmed) {
+            return Err(AdapterError::ReadOnlyViolation);
+        }
+
+        let session = self.get_session().await?;
+        let raw_res = session
+            .query_unpaged(trimmed, &[])
+            .await
+            .map_err(|e| AdapterError::Query(format!("CQL 执行失败: {e}")))?;
+
+        let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
+        if let Ok(rows_res) = raw_res.into_rows_result() {
+            let columns: Vec<String> = rows_res
+                .column_specs()
+                .iter()
+                .map(|s| s.name().to_string())
+                .collect();
+            let column_types: Vec<String> = rows_res
+                .column_specs()
+                .iter()
+                .map(|s| format!("{:?}", s.typ()))
+                .collect();
+            let mut rows = Vec::new();
+            for row in rows_res
+                .rows::<scylla::value::Row>()
+                .map_err(|e| AdapterError::Query(format!("解析 CQL 行失败: {e}")))?
+            {
+                let row = row.map_err(|e| AdapterError::Query(e.to_string()))?;
+                let vals = row
+                    .columns
+                    .iter()
+                    .map(|cell| cell.as_ref().map(format_cql_value))
+                    .collect();
+                rows.push(vals);
+            }
+            let message = format!("CQL 执行成功，返回 {} 行 ({elapsed_ms:.1} ms)", rows.len());
+            return Ok(QueryResult {
+                columns,
+                column_types,
+                rows,
+                affected_rows: 0,
+                elapsed_ms,
+                message,
+            });
+        }
+
+        Ok(QueryResult {
+            columns: Vec::new(),
+            column_types: Vec::new(),
+            rows: Vec::new(),
+            affected_rows: 0,
+            elapsed_ms,
+            message: format!("CQL 语句执行成功 ({elapsed_ms:.1} ms)"),
+        })
     }
 
     async fn explain_sql(&self, _: &str) -> AdapterResult<ExplainPlan> {
@@ -273,5 +517,25 @@ impl DatabaseAdapter for CassandraAdapter {
 
     async fn cancel_session(&self, _: i32, _: bool) -> AdapterResult<bool> {
         Err(AdapterError::Query("此驱动未提供会话管理".into()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cql_readonly_guard_and_value_formatting() {
+        assert!(!is_cql_write_query("-- comment\nSELECT * FROM system.local"));
+        assert!(!is_cql_write_query("SELECT ';' FROM system.local;"));
+        assert!(is_cql_write_query("SELECT * FROM system.local; DROP TABLE ks.tbl"));
+        assert!(is_cql_write_query("USE system"));
+        assert!(is_cql_write_query("INSERT INTO ks.tbl (id) VALUES (1)"));
+        assert!(is_cql_write_query("UPDATE ks.tbl SET v = 1 WHERE id = 1"));
+        assert!(is_cql_write_query("DELETE FROM ks.tbl WHERE id = 1"));
+        assert!(is_cql_write_query("TRUNCATE ks.tbl"));
+        assert_eq!(format_cql_value(&CqlValue::Text("hello".into())), "hello");
+        assert_eq!(format_cql_value(&CqlValue::Int(42)), "42");
+        assert_eq!(format_cql_value(&CqlValue::Boolean(true)), "true");
     }
 }

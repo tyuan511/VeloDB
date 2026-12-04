@@ -400,6 +400,11 @@ impl VeloDbApp {
                     "建表",
                     Box::new(|app, window, cx| app.open_create_table_modal(window, cx)),
                 ));
+                cmd_items.push((
+                    "从文件导入为新表 (CSV / JSON / XLSX)…".into(),
+                    "导入",
+                    Box::new(|app, window, cx| app.open_import_new_table_modal(window, cx)),
+                ));
                 if self.active_driver().can_switch_database() {
                     cmd_items.push((
                         "新建数据库…".into(),
@@ -494,6 +499,11 @@ impl VeloDbApp {
             }),
         ));
         if self.data.is_connected {
+            cmd_items.push((
+                "重新连接当前数据库（重建 SSH 隧道）".into(),
+                "视图",
+                Box::new(|app, _, cx| app.reconnect_active_connection(cx)),
+            ));
             cmd_items.push((
                 "断开连接并返回首页".into(),
                 "视图",
@@ -993,8 +1003,10 @@ impl VeloDbApp {
                 let del_id = c.id.clone();
                 let nw_tip_theme = *t;
                 let dsn_tip_theme = *t;
+                let clone_tip_theme = *t;
                 let edit_tip_theme = *t;
                 let del_tip_theme = *t;
+                let clone_id = c.id.clone();
                 div()
                     .id(("cm-item", i))
                     .p(px(10.0))
@@ -1141,6 +1153,32 @@ impl VeloDbApp {
                                         this.copy_connection_dsn(&dsn_id, cx);
                                     }))
                                     .child(hgi("copy", 13.0, t.text_2)),
+                            )
+                            .child(
+                                div()
+                                    .id(("cm-clone-conn", i))
+                                    .w(px(26.0))
+                                    .h(px(26.0))
+                                    .rounded(px(6.0))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(t.surface_2))
+                                    .tooltip_show_delay(SIDEBAR_TOOLTIP_DELAY)
+                                    .tooltip(move |window, cx| {
+                                        build_sidebar_tooltip(
+                                            "克隆连接".to_string(),
+                                            clone_tip_theme,
+                                            window,
+                                            cx,
+                                        )
+                                    })
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.duplicate_connection(&clone_id, cx);
+                                    }))
+                                    .child(hgi("plus", 13.0, t.text_2)),
                             )
                             .child(
                                 div()
@@ -2010,13 +2048,17 @@ impl VeloDbApp {
             ))
             .when(!nc.driver.is_file_based(), |d| {
                 let is_pwd_auth = nc.ssh_auth == "password";
+                let is_agent_auth = nc.ssh_auth == "agent";
+                let is_key_auth = !is_pwd_auth && !is_agent_auth;
+                let ssh_cfg_hosts = nc.ssh_config_hosts.clone();
+                let agent_sock = nc.ssh_agent_socket.clone();
+                let ssh_cfg_open = self.data.open_dropdown == Some("ssh-config-host");
                 d.child(
                     div()
                         .rounded(px(9.0))
                         .bg(t.surface_1)
                         .border_1()
                         .border_color(t.border)
-                        .overflow_hidden()
                         .child(
                             div()
                                 .px(px(12.0))
@@ -2048,6 +2090,9 @@ impl VeloDbApp {
                                     cx.listener(|this, _, _, cx| {
                                         this.data.new_conn.ssh_enabled =
                                             !this.data.new_conn.ssh_enabled;
+                                        if this.data.new_conn.ssh_enabled {
+                                            this.refresh_ssh_discovery_cache();
+                                        }
                                         cx.notify();
                                     }),
                                 )),
@@ -2061,6 +2106,150 @@ impl VeloDbApp {
                                     .flex()
                                     .flex_col()
                                     .gap(px(10.0))
+                                    .when(!ssh_cfg_hosts.is_empty(), |box_d| {
+                                        let host_count = ssh_cfg_hosts.len();
+                                        box_d.child(
+                                            div()
+                                                .relative()
+                                                .flex()
+                                                .items_center()
+                                                .justify_between()
+                                                .gap(px(8.0))
+                                                .child(
+                                                    div()
+                                                        .text_size(t.fs_sm())
+                                                        .text_color(t.text_2)
+                                                        .child("从 ~/.ssh/config 快速导入"),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .id("ssh-cfg-import-trigger")
+                                                        .px(px(8.0))
+                                                        .py(px(4.0))
+                                                        .rounded(px(6.0))
+                                                        .bg(t.surface_2)
+                                                        .border_1()
+                                                        .border_color(if ssh_cfg_open {
+                                                            t.accent
+                                                        } else {
+                                                            t.border
+                                                        })
+                                                        .text_size(t.fs_xs())
+                                                        .text_color(t.text_1)
+                                                        .cursor_pointer()
+                                                        .hover(|s| s.border_color(t.accent))
+                                                        .on_click(cx.listener(|this, _, _, cx| {
+                                                            this.data.open_dropdown =
+                                                                if this.data.open_dropdown
+                                                                    == Some("ssh-config-host")
+                                                                {
+                                                                    None
+                                                                } else {
+                                                                    Some("ssh-config-host")
+                                                                };
+                                                            cx.notify();
+                                                        }))
+                                                        .child(format!(
+                                                            "选择 Host（{host_count} 个） ▾"
+                                                        )),
+                                                )
+                                                .when(ssh_cfg_open, |dd| {
+                                                    dd.child(
+                                                        div()
+                                                            .id("ssh-cfg-import-menu")
+                                                            .occlude()
+                                                            .absolute()
+                                                            .right_0()
+                                                            .top(px(28.0))
+                                                            .w(px(280.0))
+                                                            .max_h(px(220.0))
+                                                            .overflow_y_scrollbar()
+                                                            .rounded(px(8.0))
+                                                            .bg(t.panel_bg)
+                                                            .border_1()
+                                                            .border_color(t.border_strong)
+                                                            .shadow_lg()
+                                                            .p(px(4.0))
+                                                            .flex()
+                                                            .flex_col()
+                                                            .gap(px(2.0))
+                                                            .children(
+                                                                ssh_cfg_hosts
+                                                                    .into_iter()
+                                                                    .enumerate()
+                                                                    .map(|(idx, entry)| {
+                                                                        let sub = format!(
+                                                                            "{}@{}:{}",
+                                                                            entry.user,
+                                                                            entry.host_name,
+                                                                            entry.port
+                                                                        );
+                                                                        let alias =
+                                                                            entry.alias.clone();
+                                                                        div()
+                                                                            .id((
+                                                                                "ssh-cfg-host",
+                                                                                idx,
+                                                                            ))
+                                                                            .px(px(8.0))
+                                                                            .py(px(6.0))
+                                                                            .rounded(px(5.0))
+                                                                            .cursor_pointer()
+                                                                            .hover(|s| {
+                                                                                s.bg(t.surface_2)
+                                                                            })
+                                                                            .on_click(cx.listener(
+                                                                                move |this, _, window, cx| {
+                                                                                    this.data.open_dropdown = None;
+                                                                                    let h = entry.host_name.clone();
+                                                                                    let p = entry.port.to_string();
+                                                                                    let u = entry.user.clone();
+                                                                                    this.nc_ssh_host_input.update(cx, |s, cx| {
+                                                                                        s.set_value(h, window, cx);
+                                                                                    });
+                                                                                    this.nc_ssh_port_input.update(cx, |s, cx| {
+                                                                                        s.set_value(p, window, cx);
+                                                                                    });
+                                                                                    this.nc_ssh_user_input.update(cx, |s, cx| {
+                                                                                        s.set_value(u, window, cx);
+                                                                                    });
+                                                                                    if let Some(id_file) = entry.identity_file.clone() {
+                                                                                        this.data.new_conn.ssh_auth = "key".to_string();
+                                                                                        this.nc_ssh_key_input.update(cx, |s, cx| {
+                                                                                            s.set_value(id_file, window, cx);
+                                                                                        });
+                                                                                    } else if this.data.new_conn.ssh_agent_socket.is_some() {
+                                                                                        this.data.new_conn.ssh_auth = "agent".to_string();
+                                                                                    }
+                                                                                    this.show_toast(
+                                                                                        format!("已导入 SSH Host: {}", entry.alias),
+                                                                                        cx,
+                                                                                    );
+                                                                                    cx.notify();
+                                                                                },
+                                                                            ))
+                                                                            .flex()
+                                                                            .flex_col()
+                                                                            .gap(px(1.0))
+                                                                            .child(
+                                                                                div()
+                                                                                    .text_size(t.fs_sm())
+                                                                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                                                                    .text_color(t.text_1)
+                                                                                    .child(alias),
+                                                                            )
+                                                                            .child(
+                                                                                div()
+                                                                                    .text_size(t.fs_xs())
+                                                                                    .text_color(t.text_3)
+                                                                                    .child(sub),
+                                                                            )
+                                                                    }),
+                                                            ),
+                                                    )
+                                                }),
+                                        )
+                                    })
                                     .child(
                                         div()
                                             .flex()
@@ -2089,23 +2278,25 @@ impl VeloDbApp {
                                                             .rounded(px(4.0))
                                                             .text_size(t.fs_sm())
                                                             .cursor_pointer()
-                                                            .bg(if !is_pwd_auth {
+                                                            .bg(if is_key_auth {
                                                                 t.panel_bg
                                                             } else {
                                                                 gpui::transparent_black()
                                                             })
-                                                            .text_color(if !is_pwd_auth {
+                                                            .text_color(if is_key_auth {
                                                                 t.text_1
                                                             } else {
                                                                 t.text_3
                                                             })
                                                             .on_click(cx.listener(|this, _, window, cx| {
                                                                 if this.data.new_conn.ssh_auth != "key" {
-                                                                    this.data.new_conn.ssh_password = this
-                                                                        .nc_ssh_secret_input
-                                                                        .read(cx)
-                                                                        .value()
-                                                                        .to_string();
+                                                                    if this.data.new_conn.ssh_auth == "password" {
+                                                                        this.data.new_conn.ssh_password = this
+                                                                            .nc_ssh_secret_input
+                                                                            .read(cx)
+                                                                            .value()
+                                                                            .to_string();
+                                                                    }
                                                                     this.data.new_conn.ssh_auth =
                                                                         "key".to_string();
                                                                     let next_val = this
@@ -2129,6 +2320,46 @@ impl VeloDbApp {
                                                     )
                                                     .child(
                                                         div()
+                                                            .id("ssh-auth-agent")
+                                                            .px(px(10.0))
+                                                            .py(px(3.0))
+                                                            .rounded(px(4.0))
+                                                            .text_size(t.fs_sm())
+                                                            .cursor_pointer()
+                                                            .bg(if is_agent_auth {
+                                                                t.panel_bg
+                                                            } else {
+                                                                gpui::transparent_black()
+                                                            })
+                                                            .text_color(if is_agent_auth {
+                                                                t.text_1
+                                                            } else {
+                                                                t.text_3
+                                                            })
+                                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                                if this.data.new_conn.ssh_auth != "agent" {
+                                                                    if this.data.new_conn.ssh_auth == "password" {
+                                                                        this.data.new_conn.ssh_password = this
+                                                                            .nc_ssh_secret_input
+                                                                            .read(cx)
+                                                                            .value()
+                                                                            .to_string();
+                                                                    } else {
+                                                                        this.data.new_conn.ssh_passphrase = this
+                                                                            .nc_ssh_secret_input
+                                                                            .read(cx)
+                                                                            .value()
+                                                                            .to_string();
+                                                                    }
+                                                                    this.data.new_conn.ssh_auth =
+                                                                        "agent".to_string();
+                                                                    cx.notify();
+                                                                }
+                                                            }))
+                                                            .child("SSH Agent"),
+                                                    )
+                                                    .child(
+                                                        div()
                                                             .id("ssh-auth-password")
                                                             .px(px(10.0))
                                                             .py(px(3.0))
@@ -2147,11 +2378,13 @@ impl VeloDbApp {
                                                             })
                                                             .on_click(cx.listener(|this, _, window, cx| {
                                                                 if this.data.new_conn.ssh_auth != "password" {
-                                                                    this.data.new_conn.ssh_passphrase = this
-                                                                        .nc_ssh_secret_input
-                                                                        .read(cx)
-                                                                        .value()
-                                                                        .to_string();
+                                                                    if this.data.new_conn.ssh_auth == "key" {
+                                                                        this.data.new_conn.ssh_passphrase = this
+                                                                            .nc_ssh_secret_input
+                                                                            .read(cx)
+                                                                            .value()
+                                                                            .to_string();
+                                                                    }
                                                                     this.data.new_conn.ssh_auth =
                                                                         "password".to_string();
                                                                     let next_val = this
@@ -2210,7 +2443,7 @@ impl VeloDbApp {
                                                     .text_size(t.fs_md())
                                                     .into_any_element(),
                                             ))
-                                            .when(!is_pwd_auth, |g| {
+                                            .when(is_key_auth, |g| {
                                                 g.child(field_box(
                                                     "私钥路径",
                                                     div()
@@ -2260,21 +2493,61 @@ impl VeloDbApp {
                                                         .into_any_element(),
                                                 ))
                                             })
-                                            .child(field_box(
-                                                if is_pwd_auth {
-                                                    "SSH 密码"
-                                                } else {
-                                                    "私钥口令（可选）"
-                                                },
-                                                Input::new(&self.nc_ssh_secret_input)
-                                                    .appearance(false)
-                                                    .px_0()
-                                                    .py_0()
-                                                    .h(t.control_h())
-                                                    .text_size(t.fs_md())
-                                                    .into_any_element(),
-                                            )),
-                                    ),
+                                            .when(!is_agent_auth, |g| {
+                                                g.child(field_box(
+                                                    if is_pwd_auth {
+                                                        "SSH 密码"
+                                                    } else {
+                                                        "私钥口令（可选）"
+                                                    },
+                                                    Input::new(&self.nc_ssh_secret_input)
+                                                        .appearance(false)
+                                                        .px_0()
+                                                        .py_0()
+                                                        .h(t.control_h())
+                                                        .text_size(t.fs_md())
+                                                        .into_any_element(),
+                                                ))
+                                            }),
+                                    )
+                                    .when(is_agent_auth, |d| {
+                                        let (dot_color, msg) = match agent_sock {
+                                            Some(p) => (
+                                                t.green,
+                                                format!("已检测到 SSH Agent：{}", p.display()),
+                                            ),
+                                            None => (
+                                                t.amber,
+                                                "未检测到 SSH_AUTH_SOCK 或 1Password Agent，请先启动本地 ssh-agent".into(),
+                                            ),
+                                        };
+                                        d.child(
+                                            div()
+                                                .px(px(10.0))
+                                                .py(px(7.0))
+                                                .rounded(px(6.0))
+                                                .bg(t.surface_2)
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(6.0))
+                                                .child(
+                                                    div()
+                                                        .w(px(7.0))
+                                                        .h(px(7.0))
+                                                        .rounded(px(99.0))
+                                                        .bg(dot_color),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .flex_1()
+                                                        .min_w_0()
+                                                        .truncate()
+                                                        .text_size(t.fs_xs())
+                                                        .text_color(t.text_2)
+                                                        .child(msg),
+                                                ),
+                                        )
+                                    }),
                             )
                         }),
                 )

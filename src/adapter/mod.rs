@@ -678,6 +678,7 @@ pub struct ServerMetrics {
 pub enum ExportFormat {
     Csv,
     Tsv,
+    Xlsx,
     Json,
     Ndjson,
     Markdown,

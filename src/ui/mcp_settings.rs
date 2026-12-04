@@ -13,26 +13,43 @@ use std::env;
 enum Client {
     #[default]
     ClaudeCode,
+    ClaudeDesktop,
     Cursor,
+    Windsurf,
+    Zed,
+    Cline,
     Codex,
+    GeminiCli,
     OpenCode,
 }
 
 impl Client {
-    const CHOICES: [(Self, &'static str); 4] = [
+    const CHOICES: [(Self, &'static str); 9] = [
         (Self::ClaudeCode, "Claude Code"),
+        (Self::ClaudeDesktop, "Claude Desktop"),
         (Self::Cursor, "Cursor"),
+        (Self::Windsurf, "Windsurf"),
+        (Self::Zed, "Zed"),
+        (Self::Cline, "Cline / Roo"),
         (Self::Codex, "Codex"),
+        (Self::GeminiCli, "Gemini CLI"),
         (Self::OpenCode, "OpenCode 2"),
     ];
 
     fn destination(self) -> &'static str {
         match self {
             Self::ClaudeCode => "在项目根目录运行以下命令，然后在 Claude Code 的 /mcp 中查看连接。",
+            Self::ClaudeDesktop => {
+                "将配置合并到 ~/Library/Application Support/Claude/claude_desktop_config.json，然后重启 Claude Desktop。"
+            }
             Self::Cursor => {
                 "将配置合并到项目的 .cursor/mcp.json，或合并到用户的 ~/.cursor/mcp.json。"
             }
+            Self::Windsurf => "将配置合并到 ~/.codeium/windsurf/mcp_config.json，然后刷新 MCP 服务。",
+            Self::Zed => "将配置合并到 ~/.config/zed/settings.json 的 context_servers 字段中。",
+            Self::Cline => "在 Cline / Roo Code 的 MCP Servers 设置（cline_mcp_settings.json）中粘贴以下配置。",
             Self::Codex => "将配置加入 ~/.codex/config.toml，然后重新加载 MCP 工具。",
+            Self::GeminiCli => "将配置合并到 ~/.gemini/settings.json（或项目 .gemini/settings.json）。",
             Self::OpenCode => "将配置合并到项目根目录的 opencode.jsonc。",
         }
     }
@@ -60,8 +77,20 @@ impl Client {
                 json!(args)
             )
             .replace('\u{7f}', "\\u007F"),
-            Self::Cursor => serde_json::to_string_pretty(&json!({
-                "mcpServers": {"velodb": {"command": command, "args": args}}
+            Self::ClaudeDesktop | Self::Cursor | Self::Windsurf | Self::Cline | Self::GeminiCli => {
+                serde_json::to_string_pretty(&json!({
+                    "mcpServers": {"velodb": {"command": command, "args": args}}
+                }))
+                .expect("serializable MCP configuration")
+            }
+            Self::Zed => serde_json::to_string_pretty(&json!({
+                "context_servers": {
+                    "velodb": {
+                        "source": "custom",
+                        "command": command,
+                        "args": args
+                    }
+                }
             }))
             .expect("serializable MCP configuration"),
             Self::OpenCode => {
@@ -346,7 +375,19 @@ impl VeloDbApp {
                 "list_schemas",
                 "列出 schema，或指定 schema 查看其中的表和视图。",
             ),
+            (
+                "search_objects",
+                "跨 schema 按关键词模糊检索表、视图、函数等数据库对象。",
+            ),
             ("describe_table", "读取一张表的字段、索引、约束和建表 DDL。"),
+            (
+                "sample_table_rows",
+                "脱敏采样表数据：自动截断超长单元格并对密码、令牌、手机号、邮箱等敏感列做掩码。",
+            ),
+            (
+                "get_server_health",
+                "获取活跃慢查询、连接健康度、缓存命中率与最大表体积排行，辅助线上排障。",
+            ),
             (
                 "run_read_query",
                 "执行 SQL 并返回行与列。只读配置会启用查询语句检查。",
@@ -428,6 +469,18 @@ mod tests {
             open["mcp"]["servers"]["velodb"]["command"],
             json!([command, "--mcp-stdio"])
         );
+        let zed: serde_json::Value =
+            serde_json::from_str(&Client::Zed.config(command, true)).unwrap();
+        assert_eq!(zed["context_servers"]["velodb"]["command"], command);
+        for c in [
+            Client::ClaudeDesktop,
+            Client::Windsurf,
+            Client::Cline,
+            Client::GeminiCli,
+        ] {
+            let parsed: serde_json::Value = serde_json::from_str(&c.config(command, true)).unwrap();
+            assert_eq!(parsed["mcpServers"]["velodb"]["command"], command);
+        }
         assert_eq!(Client::Codex.config(command, true), "[mcp_servers.velodb]\ncommand = \"/Applications/Dev Tools/velo'db\"\nargs = [\"--mcp-stdio\",\"--read-only\"]");
         // Let the shell parse the arguments the same way a pasted Claude Code command does.
         let script = format!(

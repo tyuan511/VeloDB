@@ -8,13 +8,15 @@ use crate::ui::icons::hgi;
 use crate::ui::modals::dialog_button;
 use crate::ui::state::{
     ActiveModal, ExportModalState, ExportScope, ExportTarget, ImportColumnMapping,
-    ImportDataFormat, ImportModalState,
+    ImportDataFormat, ImportModalState, InferredImportColumn,
 };
 use crate::ui::theme::VeloTheme;
+use calamine::{Data, Reader};
 use gpui::{
     div, prelude::*, px, AnyElement, Context, ExternalPaths, InteractiveElement, ParentElement,
     Styled,
 };
+use gpui_component::input::Input;
 use gpui_component::scroll::ScrollableElement;
 use std::collections::HashSet;
 use std::path::PathBuf;
@@ -107,36 +109,421 @@ fn parse_json_import(text: &str) -> Result<ParsedImportData, String> {
     Ok(objects_to_table(objects))
 }
 
-fn parse_csv_import(text: &str) -> Result<ParsedImportData, String> {
+fn parse_delimited_import(text: &str, delimiter: u8, fmt: ImportDataFormat) -> Result<ParsedImportData, String> {
     let mut reader = csv::ReaderBuilder::new()
+        .delimiter(delimiter)
         .has_headers(true)
         .flexible(true)
         .from_reader(text.as_bytes());
     let headers: Vec<String> = reader
         .headers()
-        .map_err(|e| format!("读取 CSV 表头失败：{e}"))?
+        .map_err(|e| format!("读取表头失败：{e}"))?
         .iter()
         .map(|h| h.trim().to_string())
         .collect();
     if headers.is_empty() {
-        return Err("CSV 缺少表头行".into());
+        return Err("文件缺少表头行".into());
     }
     let mut rows = Vec::new();
     for record in reader.records() {
-        let rec = record.map_err(|e| format!("解析 CSV 数据行失败：{e}"))?;
+        let rec = record.map_err(|e| format!("解析数据行失败：{e}"))?;
         let row: Vec<Option<String>> = (0..headers.len())
             .map(|i| rec.get(i).map(|s| s.to_string()))
             .collect();
         rows.push(row);
     }
     if rows.is_empty() {
-        return Err("CSV 只有表头，没有可导入的数据行".into());
+        return Err("文件只有表头，没有可导入的数据行".into());
     }
     Ok(ParsedImportData {
-        format: ImportDataFormat::Csv,
+        format: fmt,
         headers,
         rows,
     })
+}
+
+fn calamine_cell_to_option(cell: &Data) -> Option<String> {
+    match cell {
+        Data::Empty => None,
+        Data::String(s) => Some(s.clone()),
+        Data::Int(i) => Some(i.to_string()),
+        Data::Float(f) => {
+            if f.fract() == 0.0 && f.abs() < 1e15 {
+                Some(format!("{:.0}", f))
+            } else {
+                Some(f.to_string())
+            }
+        }
+        Data::Bool(b) => Some(b.to_string()),
+        Data::DateTime(dt) => Some(dt.to_string()),
+        Data::DateTimeIso(s) | Data::DurationIso(s) => Some(s.clone()),
+        Data::Error(e) => Some(format!("#{e:?}")),
+    }
+}
+
+pub(super) fn parse_xlsx_file(
+    path: &std::path::Path,
+    sheet_idx: usize,
+) -> Result<(ParsedImportData, Vec<String>), String> {
+    let mut workbook = calamine::open_workbook_auto(path)
+        .map_err(|e| format!("打开 Excel 工作簿失败：{e}"))?;
+    let sheet_names = workbook.sheet_names();
+    if sheet_names.is_empty() {
+        return Err("Excel 文件不包含任何工作表 (Sheet)".into());
+    }
+    let idx = sheet_idx.min(sheet_names.len() - 1);
+    let sheet_name = &sheet_names[idx];
+    let range = workbook
+        .worksheet_range(sheet_name)
+        .map_err(|e| format!("读取工作表「{sheet_name}」失败：{e}"))?;
+    let mut iter = range.rows();
+    let Some(header_row) = iter.next() else {
+        return Err(format!("工作表「{sheet_name}」为空"));
+    };
+    let headers: Vec<String> = header_row
+        .iter()
+        .enumerate()
+        .map(|(i, c)| {
+            calamine_cell_to_option(c)
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| format!("col_{}", i + 1))
+        })
+        .collect();
+    if headers.is_empty() {
+        return Err(format!("工作表「{sheet_name}」缺少表头列"));
+    }
+    let mut rows = Vec::new();
+    for r in iter {
+        let cells: Vec<Option<String>> = (0..headers.len())
+            .map(|i| r.get(i).and_then(calamine_cell_to_option))
+            .collect();
+        if cells.iter().any(|c| c.as_deref().is_some_and(|s| !s.is_empty())) {
+            rows.push(cells);
+        }
+    }
+    if rows.is_empty() {
+        return Err(format!("工作表「{sheet_name}」只有表头，没有数据行"));
+    }
+    Ok((
+        ParsedImportData {
+            format: ImportDataFormat::Xlsx,
+            headers,
+            rows,
+        },
+        sheet_names,
+    ))
+}
+
+pub(super) fn write_xlsx_file(
+    dest_path: &std::path::Path,
+    sheet_name: &str,
+    columns: &[String],
+    rows: &[Vec<Option<String>>],
+) -> Result<usize, String> {
+    let mut workbook = rust_xlsxwriter::Workbook::new();
+    let worksheet = workbook.add_worksheet();
+    let safe_sheet: String = sheet_name
+        .chars()
+        .filter(|c| !matches!(c, '\\' | '/' | '?' | '*' | '[' | ']' | ':'))
+        .take(31)
+        .collect();
+    if !safe_sheet.is_empty() {
+        let _ = worksheet.set_name(&safe_sheet);
+    }
+
+    let header_fmt = rust_xlsxwriter::Format::new()
+        .set_bold()
+        .set_background_color(rust_xlsxwriter::Color::RGB(0xF1F5F9));
+    for (ci, col) in columns.iter().enumerate() {
+        worksheet
+            .write_string_with_format(0, ci as u16, col, &header_fmt)
+            .map_err(|e| format!("写入表头失败：{e}"))?;
+    }
+    let _ = worksheet.set_freeze_panes(1, 0);
+
+    for (ri, row) in rows.iter().enumerate() {
+        let excel_row = (ri + 1) as u32;
+        for ci in 0..columns.len() {
+            if let Some(Some(val)) = row.get(ci) {
+                let trimmed = val.trim();
+                // Keep long digit strings (e.g. 11-digit phone numbers, snowflake IDs, leading zeros,
+                // or codes containing scientific notation markers) as text to prevent Excel truncation.
+                let keep_as_text = trimmed.is_empty()
+                    || (trimmed.len() > 1 && trimmed.starts_with('0') && !trimmed.starts_with("0."))
+                    || trimmed.len() >= 11
+                    || trimmed.contains('e')
+                    || trimmed.contains('E');
+                if !keep_as_text {
+                    if let Ok(num) = trimmed.parse::<f64>() {
+                        if num.is_finite() {
+                            worksheet
+                                .write_number(excel_row, ci as u16, num)
+                                .map_err(|e| format!("写入单元格失败：{e}"))?;
+                            continue;
+                        }
+                    }
+                }
+                worksheet
+                    .write_string(excel_row, ci as u16, val)
+                    .map_err(|e| format!("写入单元格失败：{e}"))?;
+            }
+        }
+    }
+    worksheet.autofit();
+    workbook
+        .save(dest_path)
+        .map_err(|e| format!("保存 Excel 文件失败：{e}"))?;
+    Ok(rows.len())
+}
+
+pub(super) fn derive_table_name_from_source(source_name: &str) -> String {
+    let stem = std::path::Path::new(source_name)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("imported_table");
+    let mut out = String::new();
+    for ch in stem.chars() {
+        if ch.is_ascii_alphanumeric() || ch == '_' {
+            out.push(ch.to_ascii_lowercase());
+        } else if !out.ends_with('_') {
+            out.push('_');
+        }
+    }
+    let trimmed = out.trim_matches('_').to_string();
+    if trimmed.is_empty() || trimmed.chars().next().is_some_and(|c| c.is_ascii_digit()) {
+        format!("tbl_{}", if trimmed.is_empty() { "imported" } else { &trimmed })
+    } else {
+        trimmed
+    }
+}
+
+fn sanitize_inferred_col_name(raw: &str, idx: usize, used: &mut HashSet<String>) -> String {
+    let mut clean = String::new();
+    for ch in raw.trim().chars() {
+        if ch.is_ascii_alphanumeric() || ch == '_' {
+            clean.push(ch.to_ascii_lowercase());
+        } else if !clean.ends_with('_') {
+            clean.push('_');
+        }
+    }
+    let mut base = clean.trim_matches('_').to_string();
+    if base.is_empty() || base.chars().next().is_some_and(|c| c.is_ascii_digit()) {
+        base = format!("col_{}", idx + 1);
+    }
+    let mut cand = base.clone();
+    let mut n = 2usize;
+    while !used.insert(cand.clone()) {
+        cand = format!("{base}_{n}");
+        n += 1;
+    }
+    cand
+}
+
+fn looks_like_timestamp_value(s: &str) -> bool {
+    let t = s.trim();
+    if t.len() < 10 {
+        return false;
+    }
+    chrono::DateTime::parse_from_rfc3339(t).is_ok()
+        || chrono::NaiveDateTime::parse_from_str(t, "%Y-%m-%d %H:%M:%S").is_ok()
+        || chrono::NaiveDateTime::parse_from_str(t, "%Y-%m-%dT%H:%M:%S").is_ok()
+        || chrono::NaiveDate::parse_from_str(t, "%Y-%m-%d").is_ok()
+}
+
+fn inferred_type_for_driver(driver: DbDriver, kind: &str) -> String {
+    match kind {
+        "int" => {
+            if driver == DbDriver::Sqlite {
+                "INTEGER".into()
+            } else {
+                "BIGINT".into()
+            }
+        }
+        "float" => {
+            if driver == DbDriver::Sqlite {
+                "REAL".into()
+            } else if driver.is_mysql_family() {
+                "DOUBLE".into()
+            } else {
+                "DOUBLE PRECISION".into()
+            }
+        }
+        "bool" => {
+            if driver == DbDriver::Sqlite {
+                "INTEGER".into()
+            } else if driver.is_mysql_family() {
+                "TINYINT(1)".into()
+            } else {
+                "BOOLEAN".into()
+            }
+        }
+        "timestamp" => {
+            if driver == DbDriver::Sqlite {
+                "TEXT".into()
+            } else if driver.is_mysql_family() {
+                "DATETIME".into()
+            } else {
+                "TIMESTAMPTZ".into()
+            }
+        }
+        "json" => {
+            if driver.is_postgres() {
+                "JSONB".into()
+            } else if driver.is_mysql_family() {
+                "JSON".into()
+            } else {
+                "TEXT".into()
+            }
+        }
+        _ => {
+            if driver.is_mysql_family() {
+                "VARCHAR(255)".into()
+            } else {
+                "TEXT".into()
+            }
+        }
+    }
+}
+
+pub(super) fn infer_columns_from_rows(
+    driver: DbDriver,
+    headers: &[String],
+    rows: &[Vec<Option<String>>],
+) -> Vec<InferredImportColumn> {
+    let sample_limit = rows.len().min(500);
+    let mut used = HashSet::new();
+    let mut cols = Vec::with_capacity(headers.len());
+
+    for (ci, raw_name) in headers.iter().enumerate() {
+        let name = sanitize_inferred_col_name(raw_name, ci, &mut used);
+        let mut has_null = false;
+        let mut non_empty = 0usize;
+        let mut all_int = true;
+        let mut all_float = true;
+        let mut all_bool = true;
+        let mut all_ts = true;
+        let mut all_json = true;
+        let mut max_len = 0usize;
+        let mut unique_vals = HashSet::new();
+        let mut all_unique = true;
+
+        for row in rows.iter().take(sample_limit) {
+            let val = row
+                .get(ci)
+                .and_then(|v| v.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let Some(s) = val else {
+                has_null = true;
+                continue;
+            };
+            non_empty += 1;
+            max_len = max_len.max(s.chars().count());
+            if !unique_vals.insert(s) {
+                all_unique = false;
+            }
+            let leading_zero_code =
+                s.len() > 1 && s.starts_with('0') && !s.starts_with("0.");
+            if all_int && (leading_zero_code || s.parse::<i64>().is_err()) {
+                all_int = false;
+            }
+            if all_float
+                && (leading_zero_code
+                    || s.contains('e')
+                    || s.contains('E')
+                    || s.parse::<f64>().is_err())
+            {
+                all_float = false;
+            }
+            if all_bool
+                && !matches!(
+                    s.to_ascii_lowercase().as_str(),
+                    "true" | "false" | "t" | "f" | "yes" | "no"
+                )
+            {
+                all_bool = false;
+            }
+            if all_ts && !looks_like_timestamp_value(s) {
+                all_ts = false;
+            }
+            if all_json {
+                let starts_json = s.starts_with('{') || s.starts_with('[');
+                if !starts_json || serde_json::from_str::<serde_json::Value>(s).is_err() {
+                    all_json = false;
+                }
+            }
+        }
+
+        let kind = if non_empty == 0 {
+            "text"
+        } else if all_int {
+            "int"
+        } else if all_float {
+            "float"
+        } else if all_bool {
+            "bool"
+        } else if all_ts {
+            "timestamp"
+        } else if all_json {
+            "json"
+        } else {
+            "text"
+        };
+        let mut data_type = inferred_type_for_driver(driver, kind);
+        if kind == "text" && driver.is_mysql_family() && max_len > 200 {
+            data_type = "TEXT".into();
+        }
+        let is_pk = name == "id" && !has_null && non_empty > 0 && all_unique;
+        cols.push(InferredImportColumn {
+            name,
+            data_type,
+            nullable: !is_pk && has_null,
+            is_pk,
+        });
+    }
+    cols
+}
+
+pub(super) fn build_create_table_sql_for_import(
+    driver: DbDriver,
+    schema: &str,
+    table_name: &str,
+    cols: &[InferredImportColumn],
+) -> Result<String, String> {
+    let table_trimmed = table_name.trim();
+    if table_trimmed.is_empty() {
+        return Err("请输入新表名".into());
+    }
+    if cols.is_empty() {
+        return Err("没有可建表的列定义".into());
+    }
+    let fq = if schema.trim().is_empty() || driver == DbDriver::Sqlite {
+        driver.quote_ident(table_trimmed)
+    } else {
+        format!(
+            "{}.{}",
+            driver.quote_ident(schema),
+            driver.quote_ident(table_trimmed)
+        )
+    };
+    let mut lines: Vec<String> = Vec::with_capacity(cols.len() + 1);
+    let mut pk_cols = Vec::new();
+    for c in cols {
+        let null_sql = if c.nullable && !c.is_pk { "" } else { " NOT NULL" };
+        lines.push(format!(
+            "    {} {}{null_sql}",
+            driver.quote_ident(&c.name),
+            c.data_type
+        ));
+        if c.is_pk {
+            pk_cols.push(driver.quote_ident(&c.name));
+        }
+    }
+    if !pk_cols.is_empty() {
+        lines.push(format!("    PRIMARY KEY ({})", pk_cols.join(", ")));
+    }
+    Ok(format!("CREATE TABLE {fq} (\n{}\n);", lines.join(",\n")))
 }
 
 pub(super) fn parse_import_text(source_name: &str, raw: &str) -> Result<ParsedImportData, String> {
@@ -152,8 +539,15 @@ pub(super) fn parse_import_text(source_name: &str, raw: &str) -> Result<ParsedIm
         || text.starts_with('{');
     if looks_json {
         parse_json_import(text)
+    } else if lower_name.ends_with(".tsv")
+        || text
+            .lines()
+            .next()
+            .is_some_and(|first| first.contains('\t') && !first.contains(','))
+    {
+        parse_delimited_import(text, b'\t', ImportDataFormat::Tsv)
     } else {
-        parse_csv_import(text)
+        parse_delimited_import(text, b',', ImportDataFormat::Csv)
     }
 }
 
@@ -243,7 +637,12 @@ pub(super) fn build_import_insert_batches(
                             None => None,
                             Some(s)
                                 if state.empty_as_null
-                                    && state.format == ImportDataFormat::Csv
+                                    && matches!(
+                                        state.format,
+                                        ImportDataFormat::Csv
+                                            | ImportDataFormat::Tsv
+                                            | ImportDataFormat::Xlsx
+                                    )
                                     && s.is_empty() =>
                             {
                                 None
@@ -305,6 +704,9 @@ async fn write_rows_chunk<W: tokio::io::AsyncWrite + Unpin>(
                     .map_err(|e| format!("写入文件失败：{e}"))?;
                 *written_so_far += 1;
             }
+        }
+        ExportFormat::Xlsx => {
+            return Err("Excel 导出请使用专用写入路径".into());
         }
         ExportFormat::Tsv => {
             let clean = |s: &str| s.replace('\t', " ").replace('\r', "").replace('\n', " ");
@@ -444,10 +846,55 @@ async fn stream_export_to_file(
     schema: &str,
     table: &str,
     fmt: ExportFormat,
+    csv_utf8_bom: bool,
     full_query: Option<(Arc<dyn DatabaseAdapter>, TableDataQuery, Vec<ColumnDef>)>,
     col_projection: Option<Vec<usize>>,
     snapshot_rows: Vec<Vec<Option<String>>>,
 ) -> Result<usize, String> {
+    if fmt == ExportFormat::Xlsx {
+        const MAX_XLSX_ROWS: usize = 100_000;
+        let all_rows = if let Some((adapter, mut query, col_defs)) = full_query {
+            let mut fetched = Vec::new();
+            query.limit = 1000;
+            query.offset = 0;
+            loop {
+                let page = adapter
+                    .query_table_page(&query, &col_defs)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                let count = page.rows.len();
+                if fetched.len() + count > MAX_XLSX_ROWS {
+                    return Err(format!(
+                        "Excel (.xlsx) 全量导出上限为 {MAX_XLSX_ROWS} 行，超大表请改用流式 CSV 导出"
+                    ));
+                }
+                fetched.extend(page.rows);
+                if !page.has_more || count == 0 {
+                    break;
+                }
+                query.offset += count;
+            }
+            if let Some(ref idxs) = col_projection {
+                fetched
+                    .into_iter()
+                    .map(|r| idxs.iter().map(|&i| r.get(i).cloned().unwrap_or(None)).collect())
+                    .collect()
+            } else {
+                fetched
+            }
+        } else {
+            snapshot_rows
+        };
+        let dest = dest_path.to_path_buf();
+        let cols_owned = columns.to_vec();
+        let sheet_owned = table.to_string();
+        return tokio::task::spawn_blocking(move || {
+            write_xlsx_file(&dest, &sheet_owned, &cols_owned, &all_rows)
+        })
+        .await
+        .map_err(|e| format!("写出 Excel 任务异常：{e}"))?;
+    }
+
     use tokio::io::AsyncWriteExt;
     let file = tokio::fs::File::create(dest_path)
         .await
@@ -457,6 +904,12 @@ async fn stream_export_to_file(
 
     match fmt {
         ExportFormat::Csv => {
+            if csv_utf8_bom {
+                writer
+                    .write_all(b"\xEF\xBB\xBF")
+                    .await
+                    .map_err(|e| format!("写入文件失败：{e}"))?;
+            }
             let header = columns
                 .iter()
                 .map(|c| csv_escape_cell(c))
@@ -466,6 +919,9 @@ async fn stream_export_to_file(
                 .write_all(header.as_bytes())
                 .await
                 .map_err(|e| format!("写入文件失败：{e}"))?;
+        }
+        ExportFormat::Xlsx => {
+            return Err("Excel 导出请使用专用写入路径".into());
         }
         ExportFormat::Tsv => {
             let clean = |s: &str| s.replace('\t', " ").replace('\r', "").replace('\n', " ");
@@ -587,6 +1043,7 @@ fn export_extension(fmt: ExportFormat) -> &'static str {
     match fmt {
         ExportFormat::Csv => "csv",
         ExportFormat::Tsv => "tsv",
+        ExportFormat::Xlsx => "xlsx",
         ExportFormat::Json => "json",
         ExportFormat::Ndjson => "jsonl",
         ExportFormat::Markdown => "md",
@@ -605,6 +1062,7 @@ impl VeloDbApp {
             target,
             scope: ExportScope::CurrentRows,
             only_visible_cols: has_hidden,
+            csv_utf8_bom: self.data.export_state.csv_utf8_bom,
             busy: false,
             status: None,
         };
@@ -614,6 +1072,32 @@ impl VeloDbApp {
 
     pub fn open_import_modal(&mut self, cx: &mut Context<Self>) {
         self.data.import_state = ImportModalState::default();
+        self.data.active_modal = ActiveModal::ExportImport { is_import: true };
+        cx.notify();
+    }
+
+    pub fn open_import_new_table_modal(
+        &mut self,
+        window: &mut gpui::Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.data.active_conn.as_ref().is_some_and(|c| c.read_only) {
+            self.show_toast("当前连接为只读模式，无法建表导入", cx);
+            return;
+        }
+        if !self.active_driver().supports_ddl() {
+            self.show_toast(
+                format!("{} 暂不支持从文件自动建表", self.active_driver().display_name()),
+                cx,
+            );
+            return;
+        }
+        self.data.import_state = ImportModalState {
+            create_new_table: true,
+            ..Default::default()
+        };
+        self.import_new_table_input
+            .update(cx, |s, cx| s.set_value("", window, cx));
         self.data.active_modal = ActiveModal::ExportImport { is_import: true };
         cx.notify();
     }
@@ -776,6 +1260,7 @@ impl VeloDbApp {
             return;
         };
         let fmt = self.data.export_fmt;
+        let csv_utf8_bom = self.data.export_state.csv_utf8_bom;
         let driver = self.active_driver();
         let scope = self.data.export_state.scope;
         let target = self.data.export_state.target;
@@ -828,6 +1313,7 @@ impl VeloDbApp {
                     &schema,
                     &table,
                     fmt,
+                    csv_utf8_bom,
                     full_query,
                     col_projection,
                     rows,
@@ -875,73 +1361,179 @@ impl VeloDbApp {
         .detach();
     }
 
-    fn apply_parsed_import(&mut self, source_name: String, raw: String, cx: &mut Context<Self>) {
-        let Some(ts) = self.active_tab().and_then(|t| t.table_state.as_ref()) else {
-            self.data.import_state.error = Some("请先打开一张目标数据表".into());
-            cx.notify();
-            return;
+    fn apply_parsed_import_data(
+        &mut self,
+        source_name: String,
+        source_path: Option<PathBuf>,
+        sheet_names: Vec<String>,
+        selected_sheet: usize,
+        parsed: ParsedImportData,
+        window: &mut gpui::Window,
+        cx: &mut Context<Self>,
+    ) {
+        let driver = self.active_driver();
+        let has_active_table = self
+            .active_tab()
+            .and_then(|t| t.table_state.as_ref())
+            .is_some();
+        let create_new = self.data.import_state.create_new_table || !has_active_table;
+        let inferred_columns = infer_columns_from_rows(driver, &parsed.headers, &parsed.rows);
+        let prev_derived = derive_table_name_from_source(&self.data.import_state.source_name);
+        let cur_name = self.data.import_state.new_table_name.trim();
+        let new_table_name = if cur_name.is_empty() || cur_name == prev_derived {
+            derive_table_name_from_source(&source_name)
+        } else {
+            cur_name.to_string()
         };
-        match parse_import_text(&source_name, &raw) {
-            Ok(parsed) => {
-                let mappings = auto_map_columns(&parsed.headers, &ts.columns);
-                self.data.import_state = ImportModalState {
-                    source_name,
-                    format: parsed.format,
-                    source_headers: parsed.headers,
-                    rows: parsed.rows,
-                    mappings,
-                    empty_as_null: self.data.import_state.empty_as_null,
-                    on_conflict_ignore: self.data.import_state.on_conflict_ignore,
-                    busy: false,
-                    error: None,
-                };
-            }
-            Err(err) => {
-                self.data.import_state.error = Some(err);
-            }
-        }
+        let mappings = if create_new {
+            parsed
+                .headers
+                .iter()
+                .zip(inferred_columns.iter())
+                .map(|(h, inf)| ImportColumnMapping {
+                    source_name: h.clone(),
+                    target_col: Some(inf.name.clone()),
+                })
+                .collect()
+        } else {
+            let cols = self
+                .active_tab()
+                .and_then(|t| t.table_state.as_ref())
+                .map(|ts| ts.columns.as_ref())
+                .unwrap_or(&[]);
+            auto_map_columns(&parsed.headers, cols)
+        };
+
+        self.import_new_table_input
+            .update(cx, |s, cx| s.set_value(new_table_name.clone(), window, cx));
+        self.data.import_state = ImportModalState {
+            create_new_table: create_new,
+            new_table_name,
+            source_name,
+            source_path,
+            sheet_names,
+            selected_sheet,
+            format: parsed.format,
+            source_headers: parsed.headers,
+            rows: parsed.rows,
+            mappings,
+            inferred_columns,
+            empty_as_null: self.data.import_state.empty_as_null,
+            on_conflict_ignore: self.data.import_state.on_conflict_ignore,
+            busy: false,
+            error: None,
+        };
         cx.notify();
     }
 
-    fn load_import_from_path(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+    fn apply_parsed_import(
+        &mut self,
+        source_name: String,
+        raw: String,
+        window: &mut gpui::Window,
+        cx: &mut Context<Self>,
+    ) {
+        match parse_import_text(&source_name, &raw) {
+            Ok(parsed) => {
+                self.apply_parsed_import_data(
+                    source_name,
+                    None,
+                    Vec::new(),
+                    0,
+                    parsed,
+                    window,
+                    cx,
+                );
+            }
+            Err(err) => {
+                self.data.import_state.error = Some(err);
+                cx.notify();
+            }
+        }
+    }
+
+    fn load_import_from_path(
+        &mut self,
+        path: PathBuf,
+        sheet_idx: usize,
+        cx: &mut Context<Self>,
+    ) {
         let file_name = path
             .file_name()
             .and_then(|n| n.to_str())
             .unwrap_or("import.csv")
             .to_string();
+        let lower = file_name.to_ascii_lowercase();
+        let is_excel = lower.ends_with(".xlsx")
+            || lower.ends_with(".xls")
+            || lower.ends_with(".xlsm")
+            || lower.ends_with(".ods");
         self.data.import_state.busy = true;
         self.data.import_state.error = None;
         cx.notify();
         let rt = self.rt.clone();
-        cx.spawn(async move |this, cx| {
-            let res = rt
-                .spawn(async move { tokio::fs::read_to_string(&path).await })
-                .await;
-            let _ = this.update(cx, |app, cx| {
-                app.data.import_state.busy = false;
-                match res {
-                    Ok(Ok(text)) => app.apply_parsed_import(file_name, text, cx),
-                    Ok(Err(e)) => {
-                        app.data.import_state.error = Some(format!("读取文件失败（仅支持 UTF-8 文本）：{e}"));
-                        cx.notify();
-                    }
-                    Err(e) => {
-                        app.data.import_state.error = Some(format!("读取文件失败：{e}"));
-                        cx.notify();
-                    }
+        let path_for_state = path.clone();
+        let this = cx.weak_entity();
+        self.window_cx
+            .spawn(async move |cx| {
+                if is_excel {
+                    let res = rt
+                        .spawn_blocking(move || parse_xlsx_file(&path, sheet_idx))
+                        .await;
+                    let _ = this.update_in(cx, |app, window, cx| {
+                        app.data.import_state.busy = false;
+                        match res {
+                            Ok(Ok((parsed, sheets))) => app.apply_parsed_import_data(
+                                file_name,
+                                Some(path_for_state),
+                                sheets,
+                                sheet_idx,
+                                parsed,
+                                window,
+                                cx,
+                            ),
+                            Ok(Err(e)) => {
+                                app.data.import_state.error = Some(e);
+                                cx.notify();
+                            }
+                            Err(e) => {
+                                app.data.import_state.error = Some(format!("解析 Excel 失败：{e}"));
+                                cx.notify();
+                            }
+                        }
+                    });
+                } else {
+                    let res = rt
+                        .spawn(async move { tokio::fs::read_to_string(&path).await })
+                        .await;
+                    let _ = this.update_in(cx, |app, window, cx| {
+                        app.data.import_state.busy = false;
+                        match res {
+                            Ok(Ok(text)) => app.apply_parsed_import(file_name, text, window, cx),
+                            Ok(Err(e)) => {
+                                app.data.import_state.error = Some(format!(
+                                    "读取文件失败（文本文件仅支持 UTF-8，Excel 请使用 .xlsx/.xls）：{e}"
+                                ));
+                                cx.notify();
+                            }
+                            Err(e) => {
+                                app.data.import_state.error = Some(format!("读取文件失败：{e}"));
+                                cx.notify();
+                            }
+                        }
+                    });
                 }
-            });
-        })
-        .detach();
+            })
+            .detach();
     }
 
-    fn load_import_from_clipboard(&mut self, cx: &mut Context<Self>) {
+    fn load_import_from_clipboard(&mut self, window: &mut gpui::Window, cx: &mut Context<Self>) {
         let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) else {
             self.data.import_state.error = Some("剪贴板中没有文本内容".into());
             cx.notify();
             return;
         };
-        self.apply_parsed_import("剪贴板数据".to_string(), text, cx);
+        self.apply_parsed_import("剪贴板数据".to_string(), text, window, cx);
     }
 
     fn execute_import_into_table(&mut self, cx: &mut Context<Self>) {
@@ -958,16 +1550,51 @@ impl VeloDbApp {
             cx.notify();
             return;
         };
-        let Some(ts) = self.active_tab().and_then(|t| t.table_state.as_ref()) else {
-            self.data.import_state.error = Some("请先打开目标数据表".into());
-            cx.notify();
-            return;
-        };
         let driver = self.active_driver();
+        let create_new = self.data.import_state.create_new_table;
+        let (schema, target_table, create_ddl) = if create_new {
+            let sch = self.data.current_schema.clone();
+            let tbl = self.data.import_state.new_table_name.trim().to_string();
+            let ddl = match build_create_table_sql_for_import(
+                driver,
+                &sch,
+                &tbl,
+                &self.data.import_state.inferred_columns,
+            ) {
+                Ok(sql) => sql,
+                Err(e) => {
+                    self.data.import_state.error = Some(e);
+                    cx.notify();
+                    return;
+                }
+            };
+            // Sync mappings to inferred column names for INSERT generation
+            let synced_mappings: Vec<ImportColumnMapping> = self
+                .data
+                .import_state
+                .source_headers
+                .iter()
+                .zip(self.data.import_state.inferred_columns.iter())
+                .map(|(h, inf)| ImportColumnMapping {
+                    source_name: h.clone(),
+                    target_col: Some(inf.name.clone()),
+                })
+                .collect();
+            self.data.import_state.mappings = synced_mappings;
+            (sch, tbl, Some(ddl))
+        } else {
+            let Some(ts) = self.active_tab().and_then(|t| t.table_state.as_ref()) else {
+                self.data.import_state.error = Some("请先打开目标数据表，或切换到「导入为新表」".into());
+                cx.notify();
+                return;
+            };
+            (ts.schema.clone(), ts.table.clone(), None)
+        };
+
         let batches = match build_import_insert_batches(
             driver,
-            &ts.schema,
-            &ts.table,
+            &schema,
+            &target_table,
             &self.data.import_state,
             200,
         ) {
@@ -985,46 +1612,66 @@ impl VeloDbApp {
 
         let rt = self.rt.clone();
         let session = self.session_generation;
-        cx.spawn(async move |this, cx| {
-            let res: Result<u64, String> = rt
-                .spawn(async move {
-                    let mut affected = 0_u64;
-                    for sql in batches {
-                        let q = adapter
-                            .execute_sql(&sql, false)
-                            .await
-                            .map_err(|e| e.to_string())?;
-                        affected += q.affected_rows;
-                    }
-                    Ok(affected)
-                })
-                .await
-                .map_err(|e| e.to_string())
-                .and_then(|r| r);
+        let open_sch = schema.clone();
+        let open_tbl = target_table.clone();
+        let this = cx.weak_entity();
+        self.window_cx
+            .spawn(async move |cx| {
+                let res: Result<u64, String> = rt
+                    .spawn(async move {
+                        if let Some(ddl) = create_ddl {
+                            adapter
+                                .execute_sql(&ddl, false)
+                                .await
+                                .map_err(|e| format!("建表失败：{e}"))?;
+                        }
+                        let mut affected = 0_u64;
+                        for sql in batches {
+                            let q = adapter
+                                .execute_sql(&sql, false)
+                                .await
+                                .map_err(|e| e.to_string())?;
+                            affected += q.affected_rows;
+                        }
+                        Ok(affected)
+                    })
+                    .await
+                    .map_err(|e| e.to_string())
+                    .and_then(|r| r);
 
-            let _ = this.update(cx, |app, cx| {
-                if app.session_generation != session {
-                    return;
-                }
-                app.data.import_state.busy = false;
-                match res {
-                    Ok(affected) => {
-                        app.data.active_modal = ActiveModal::None;
-                        app.data.import_state = ImportModalState::default();
-                        app.query_active_table(cx);
-                        app.show_toast(
-                            format!("导入完成：提交 {total_rows} 行（影响 {affected} 行）"),
-                            cx,
-                        );
+                let _ = this.update_in(cx, |app, window, cx| {
+                    if app.session_generation != session {
+                        return;
                     }
-                    Err(e) => {
-                        app.data.import_state.error = Some(format!("导入执行失败：{e}"));
+                    app.data.import_state.busy = false;
+                    match res {
+                        Ok(affected) => {
+                            app.data.active_modal = ActiveModal::None;
+                            app.data.import_state = ImportModalState::default();
+                            if create_new {
+                                let sch_refresh = app.data.current_schema.clone();
+                                app.refresh_schema(sch_refresh, cx);
+                                app.open_table_tab(&open_sch, &open_tbl, None, window, cx);
+                                app.show_toast(
+                                    format!("已创建表 {open_tbl} 并导入 {total_rows} 行"),
+                                    cx,
+                                );
+                            } else {
+                                app.query_active_table(cx);
+                                app.show_toast(
+                                    format!("导入完成：提交 {total_rows} 行（影响 {affected} 行）"),
+                                    cx,
+                                );
+                            }
+                        }
+                        Err(e) => {
+                            app.data.import_state.error = Some(format!("导入执行失败：{e}"));
+                        }
                     }
-                }
-                cx.notify();
-            });
-        })
-        .detach();
+                    cx.notify();
+                });
+            })
+            .detach();
     }
 
     pub(super) fn modal_export_import(
@@ -1077,7 +1724,7 @@ impl VeloDbApp {
             })
             .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| {
                 if let Some(path) = paths.paths().first().cloned() {
-                    this.load_import_from_path(path, cx);
+                    this.load_import_from_path(path, 0, cx);
                 }
             }))
             .child(hgi("upload", 22.0, t.accent))
@@ -1086,7 +1733,7 @@ impl VeloDbApp {
                     .text_size(t.fs_lg())
                     .font_weight(gpui::FontWeight::SEMIBOLD)
                     .child(if st.rows.is_empty() {
-                        "拖拽 CSV / JSON 文件到此处".to_string()
+                        "拖拽 CSV / TSV / JSON / Excel (.xlsx) 文件到此处".to_string()
                     } else {
                         format!(
                             "已载入：{}（{} 行 · {} 列）",
@@ -1100,7 +1747,7 @@ impl VeloDbApp {
                 div()
                     .text_size(t.fs_sm())
                     .text_color(t.text_3)
-                    .child("支持 CSV（带表头）、JSON 对象数组及 NDJSON；点击映射标签可切换目标列"),
+                    .child("支持 CSV、TSV、JSON/NDJSON 及 Excel (.xlsx/.xls)；自动推断类型并支持导入为新表"),
             )
             .child(
                 div()
@@ -1114,13 +1761,13 @@ impl VeloDbApp {
                                     files: true,
                                     directories: false,
                                     multiple: false,
-                                    prompt: Some("选择 CSV / JSON 数据文件".into()),
+                                    prompt: Some("选择 CSV / TSV / JSON / Excel (.xlsx) 文件".into()),
                                 });
                                 cx.spawn(async move |this, cx| {
                                     if let Ok(Ok(Some(paths))) = picker.await {
                                         if let Some(path) = paths.first().cloned() {
                                             let _ = this.update(cx, |app, cx| {
-                                                app.load_import_from_path(path, cx);
+                                                app.load_import_from_path(path, 0, cx);
                                             });
                                         }
                                     }
@@ -1131,20 +1778,286 @@ impl VeloDbApp {
                     )
                     .child(
                         dialog_button("import-paste-clip", "从剪贴板解析", false, t).on_click(
-                            cx.listener(|this, _, _, cx| {
-                                this.load_import_from_clipboard(cx);
+                            cx.listener(|this, _, window, cx| {
+                                this.load_import_from_clipboard(window, cx);
                             }),
                         ),
                     ),
             );
+
+        let has_active_table = !target_cols.is_empty();
+        let create_new = st.create_new_table || !has_active_table;
+        let driver = self.active_driver();
+        let type_cycle: Vec<String> = vec![
+            inferred_type_for_driver(driver, "text"),
+            inferred_type_for_driver(driver, "int"),
+            inferred_type_for_driver(driver, "float"),
+            inferred_type_for_driver(driver, "bool"),
+            inferred_type_for_driver(driver, "timestamp"),
+            inferred_type_for_driver(driver, "json"),
+        ];
 
         let body = div()
             .p(px(16.0))
             .flex()
             .flex_col()
             .gap(px(12.0))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .flex()
+                            .p(px(2.0))
+                            .rounded(px(6.0))
+                            .bg(t.surface_2)
+                            .border_1()
+                            .border_color(t.border)
+                            .when(has_active_table, |d| {
+                                d.child(
+                                    div()
+                                        .id("imp-mode-existing")
+                                        .px(px(10.0))
+                                        .py(px(3.0))
+                                        .rounded(px(4.0))
+                                        .text_size(t.fs_xs())
+                                        .cursor_pointer()
+                                        .bg(if !create_new {
+                                            t.panel_bg
+                                        } else {
+                                            gpui::transparent_black()
+                                        })
+                                        .text_color(if !create_new { t.text_1 } else { t.text_3 })
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.data.import_state.create_new_table = false;
+                                            let cols = this
+                                                .active_tab()
+                                                .and_then(|t| t.table_state.as_ref())
+                                                .map(|ts| ts.columns.as_ref())
+                                                .unwrap_or(&[]);
+                                            this.data.import_state.mappings = auto_map_columns(
+                                                &this.data.import_state.source_headers,
+                                                cols,
+                                            );
+                                            cx.notify();
+                                        }))
+                                        .child(format!("导入到当前表 ({table_label})")),
+                                )
+                            })
+                            .child(
+                                div()
+                                    .id("imp-mode-new-tbl")
+                                    .px(px(10.0))
+                                    .py(px(3.0))
+                                    .rounded(px(4.0))
+                                    .text_size(t.fs_xs())
+                                    .cursor_pointer()
+                                    .bg(if create_new {
+                                        t.panel_bg
+                                    } else {
+                                        gpui::transparent_black()
+                                    })
+                                    .text_color(if create_new { t.text_1 } else { t.text_3 })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.data.import_state.create_new_table = true;
+                                        if this.data.import_state.inferred_columns.is_empty()
+                                            && !this.data.import_state.source_headers.is_empty()
+                                        {
+                                            this.data.import_state.inferred_columns =
+                                                infer_columns_from_rows(
+                                                    this.active_driver(),
+                                                    &this.data.import_state.source_headers,
+                                                    &this.data.import_state.rows,
+                                                );
+                                        }
+                                        cx.notify();
+                                    }))
+                                    .child("从文件新建表 (自动推断类型)"),
+                            ),
+                    ),
+            )
             .child(dropzone)
-            .when(!st.mappings.is_empty(), |d| {
+            .when(st.sheet_names.len() > 1, |d| {
+                let sheets = st.sheet_names.clone();
+                let active_sheet = st.selected_sheet;
+                let src_path = st.source_path.clone();
+                d.child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(
+                            div()
+                                .text_size(t.fs_xs())
+                                .text_color(t.text_3)
+                                .child("工作表 (Sheet):"),
+                        )
+                        .children(sheets.into_iter().enumerate().map(|(si, sname)| {
+                            let is_sel = si == active_sheet;
+                            let p = src_path.clone();
+                            div()
+                                .id(("imp-sheet", si))
+                                .px(px(8.0))
+                                .py(px(3.0))
+                                .rounded(px(5.0))
+                                .bg(if is_sel { t.accent_soft } else { t.surface_2 })
+                                .border_1()
+                                .border_color(if is_sel { t.accent } else { t.border })
+                                .text_size(t.fs_xs())
+                                .text_color(if is_sel { t.accent } else { t.text_2 })
+                                .cursor_pointer()
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if let Some(ref path) = p {
+                                        this.load_import_from_path(path.clone(), si, cx);
+                                    }
+                                }))
+                                .child(sname)
+                        })),
+                )
+            })
+            .when(create_new && !st.inferred_columns.is_empty(), |d| {
+                let cols_inf = st.inferred_columns.clone();
+                d.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(8.0))
+                                .child(
+                                    div()
+                                        .text_size(t.fs_sm())
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .text_color(t.text_2)
+                                        .child("新表名称"),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .h(px(28.0))
+                                        .px(px(8.0))
+                                        .rounded(px(6.0))
+                                        .bg(t.panel_bg)
+                                        .border_1()
+                                        .border_color(t.border)
+                                        .flex()
+                                        .items_center()
+                                        .child(
+                                            Input::new(&self.import_new_table_input)
+                                                .appearance(false)
+                                                .px_0()
+                                                .py_0()
+                                                .h(px(22.0))
+                                                .text_size(t.fs_sm()),
+                                        ),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .text_size(t.fs_xs())
+                                .text_color(t.text_3)
+                                .child("自动推断列定义（点击类型切换类型，点击 PK 切换主键）"),
+                        )
+                        .child(
+                            div()
+                                .max_h(px(140.0))
+                                .overflow_y_scrollbar()
+                                .flex()
+                                .flex_wrap()
+                                .gap(px(6.0))
+                                .children(cols_inf.into_iter().enumerate().map(|(ci, col)| {
+                                    let tc = type_cycle.clone();
+                                    div()
+                                        .px(px(8.0))
+                                        .py(px(4.0))
+                                        .rounded(px(6.0))
+                                        .bg(t.surface_1)
+                                        .border_1()
+                                        .border_color(if col.is_pk { t.amber } else { t.border })
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(6.0))
+                                        .text_size(t.fs_xs())
+                                        .child(
+                                            div()
+                                                .font_weight(gpui::FontWeight::MEDIUM)
+                                                .text_color(t.text_1)
+                                                .child(col.name),
+                                        )
+                                        .child(
+                                            div()
+                                                .id(("imp-inf-type", ci))
+                                                .px(px(5.0))
+                                                .py(px(1.0))
+                                                .rounded(px(4.0))
+                                                .bg(t.accent_soft)
+                                                .text_color(t.accent)
+                                                .cursor_pointer()
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    if let Some(c) = this
+                                                        .data
+                                                        .import_state
+                                                        .inferred_columns
+                                                        .get_mut(ci)
+                                                    {
+                                                        let pos = tc
+                                                            .iter()
+                                                            .position(|x| {
+                                                                x.eq_ignore_ascii_case(&c.data_type)
+                                                            })
+                                                            .unwrap_or(0);
+                                                        c.data_type =
+                                                            tc[(pos + 1) % tc.len()].clone();
+                                                    }
+                                                    cx.notify();
+                                                }))
+                                                .child(col.data_type),
+                                        )
+                                        .child(
+                                            div()
+                                                .id(("imp-inf-pk", ci))
+                                                .px(px(4.0))
+                                                .py(px(1.0))
+                                                .rounded(px(4.0))
+                                                .bg(if col.is_pk {
+                                                    t.amber_soft
+                                                } else {
+                                                    t.surface_2
+                                                })
+                                                .text_color(if col.is_pk {
+                                                    t.amber
+                                                } else {
+                                                    t.text_3
+                                                })
+                                                .cursor_pointer()
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    if let Some(c) = this
+                                                        .data
+                                                        .import_state
+                                                        .inferred_columns
+                                                        .get_mut(ci)
+                                                    {
+                                                        c.is_pk = !c.is_pk;
+                                                        if c.is_pk {
+                                                            c.nullable = false;
+                                                        }
+                                                    }
+                                                    cx.notify();
+                                                }))
+                                                .child("PK"),
+                                        )
+                                })),
+                        ),
+                )
+            })
+            .when(!create_new && !st.mappings.is_empty(), |d| {
                 d.child(
                     div()
                         .flex()
@@ -1312,8 +2225,15 @@ impl VeloDbApp {
             })
             .into_any_element();
 
-        let mapped_count = st.mappings.iter().filter(|m| m.target_col.is_some()).count();
-        let can_import = !st.busy && !st.rows.is_empty() && mapped_count > 0;
+        let mapped_count = if create_new {
+            st.inferred_columns.len()
+        } else {
+            st.mappings.iter().filter(|m| m.target_col.is_some()).count()
+        };
+        let can_import = !st.busy
+            && !st.rows.is_empty()
+            && mapped_count > 0
+            && (!create_new || !st.new_table_name.trim().is_empty());
         let footer = div()
             .flex()
             .items_center()
@@ -1323,7 +2243,17 @@ impl VeloDbApp {
                 div()
                     .text_size(t.fs_xs())
                     .text_color(t.text_3)
-                    .child(if st.rows.is_empty() {
+                    .child(if create_new {
+                        if st.new_table_name.trim().is_empty() {
+                            "目标：新建数据表".to_string()
+                        } else {
+                            format!(
+                                "目标新表：{} · {} 列",
+                                st.new_table_name.trim(),
+                                mapped_count
+                            )
+                        }
+                    } else if st.rows.is_empty() {
                         format!("目标表：{table_label}")
                     } else {
                         format!("目标表：{table_label} · 已映射 {mapped_count} 列")
@@ -1347,6 +2277,8 @@ impl VeloDbApp {
                                 "import-run-btn",
                                 if st.busy {
                                     "正在导入…".to_string()
+                                } else if create_new {
+                                    format!("建表并导入 {} 行", st.rows.len())
                                 } else {
                                     format!("导入 {} 行", st.rows.len())
                                 },
@@ -1457,6 +2389,7 @@ impl VeloDbApp {
                             .border_color(t.border)
                             .child(fmt_btn("exp-csv", "CSV", ExportFormat::Csv))
                             .child(fmt_btn("exp-tsv", "TSV", ExportFormat::Tsv))
+                            .child(fmt_btn("exp-xlsx", "Excel (.xlsx)", ExportFormat::Xlsx))
                             .child(fmt_btn("exp-json", "JSON", ExportFormat::Json))
                             .child(fmt_btn("exp-ndjson", "JSONL", ExportFormat::Ndjson))
                             .child(fmt_btn("exp-md", "Markdown", ExportFormat::Markdown))
@@ -1509,6 +2442,19 @@ impl VeloDbApp {
                     ))
                 },
             )
+            .when(self.data.export_fmt == ExportFormat::Csv, |d| {
+                let bom = self.data.export_state.csv_utf8_bom;
+                d.child(checkbox_control(
+                    "exp-csv-utf8-bom",
+                    "附带 UTF-8 BOM（兼容 Excel 直接打开中文不乱码）",
+                    bom,
+                    t,
+                    cx.listener(|this, checked: &bool, _, cx| {
+                        this.data.export_state.csv_utf8_bom = *checked;
+                        cx.notify();
+                    }),
+                ))
+            })
             .child(
                 div()
                     .p(px(12.0))
@@ -1554,15 +2500,17 @@ impl VeloDbApp {
                     ),
                 )
             })
-            .child(
-                dialog_button("copy-export-btn", "复制到剪贴板", false, t).on_click(cx.listener(
-                    move |this, _, _, cx| {
-                        if !busy {
-                            this.copy_export_content(cx);
-                        }
-                    },
-                )),
-            )
+            .when(self.data.export_fmt != ExportFormat::Xlsx, |d| {
+                d.child(
+                    dialog_button("copy-export-btn", "复制到剪贴板", false, t).on_click(
+                        cx.listener(move |this, _, _, cx| {
+                            if !busy {
+                                this.copy_export_content(cx);
+                            }
+                        }),
+                    ),
+                )
+            })
             .child(
                 dialog_button(
                     "save-export-btn",
@@ -1650,8 +2598,7 @@ mod tests {
             mappings,
             empty_as_null: true,
             on_conflict_ignore: true,
-            busy: false,
-            error: None,
+            ..Default::default()
         };
         let batches =
             build_import_insert_batches(DbDriver::Postgres, "public", "users", &state, 10)
@@ -1683,12 +2630,75 @@ mod tests {
             mappings,
             empty_as_null: false,
             on_conflict_ignore: true,
-            busy: false,
-            error: None,
+            ..Default::default()
         };
         let batches =
             build_import_insert_batches(DbDriver::Mysql, "shop", "users", &state, 1).unwrap();
         assert_eq!(batches.len(), 2);
         assert!(batches[0].contains("INSERT IGNORE INTO `shop`.`users`"));
+    }
+
+    #[test]
+    fn xlsx_roundtrip_and_auto_type_inference_for_new_table() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sales_2026.xlsx");
+        let cols = vec![
+            "id".to_string(),
+            "amount".to_string(),
+            "active".to_string(),
+            "created_at".to_string(),
+            "phone".to_string(),
+            "zip_code".to_string(),
+            "meta".to_string(),
+        ];
+        let rows = vec![
+            vec![
+                Some("1".into()),
+                Some("99.5".into()),
+                Some("true".into()),
+                Some("2026-12-04T10:00:00Z".into()),
+                Some("13812345678".into()),
+                Some("01001".into()),
+                Some(r#"{"vip":true}"#.into()),
+            ],
+            vec![
+                Some("2".into()),
+                Some("120.0".into()),
+                Some("false".into()),
+                Some("2026-12-04T11:30:00Z".into()),
+                None,
+                Some("00700".into()),
+                Some(r#"{"vip":false}"#.into()),
+            ],
+        ];
+        let written = write_xlsx_file(&path, "Sales", &cols, &rows).unwrap();
+        assert_eq!(written, 2);
+
+        let (parsed, sheets) = parse_xlsx_file(&path, 0).unwrap();
+        assert_eq!(sheets, vec!["Sales"]);
+        assert_eq!(parsed.format, ImportDataFormat::Xlsx);
+        assert_eq!(parsed.headers, cols);
+        assert_eq!(parsed.rows.len(), 2);
+        // 11-digit mobile and leading-zero zip must roundtrip verbatim as text
+        assert_eq!(parsed.rows[0][4].as_deref(), Some("13812345678"));
+        assert_eq!(parsed.rows[0][5].as_deref(), Some("01001"));
+
+        let inferred = infer_columns_from_rows(DbDriver::Postgres, &parsed.headers, &parsed.rows);
+        assert_eq!(inferred[0].data_type, "BIGINT");
+        assert!(inferred[0].is_pk);
+        assert_eq!(inferred[1].data_type, "DOUBLE PRECISION");
+        assert_eq!(inferred[2].data_type, "BOOLEAN");
+        assert_eq!(inferred[3].data_type, "TIMESTAMPTZ");
+        assert!(inferred[4].nullable);
+        assert_eq!(inferred[5].data_type, "TEXT");
+        assert_eq!(inferred[6].data_type, "JSONB");
+
+        let tbl_name = derive_table_name_from_source("Sales 2026.xlsx");
+        assert_eq!(tbl_name, "sales_2026");
+        let ddl =
+            build_create_table_sql_for_import(DbDriver::Postgres, "public", &tbl_name, &inferred)
+                .unwrap();
+        assert!(ddl.contains("CREATE TABLE \"public\".\"sales_2026\""));
+        assert!(ddl.contains("PRIMARY KEY (\"id\")"));
     }
 }

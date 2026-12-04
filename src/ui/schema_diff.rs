@@ -3,11 +3,13 @@ use crate::adapter::{
     SchemaObjectType, TableStructure,
 };
 use crate::ui::app::VeloDbApp;
+use crate::ui::checkbox::checkbox_control;
 use crate::ui::icons::hgi;
 use crate::ui::modals::dialog_button;
 use crate::ui::sidebar::{build_sidebar_tooltip, matches_search_query, SIDEBAR_TOOLTIP_DELAY};
 use crate::ui::state::{
-    ActiveModal, SchemaDiffItem, SchemaDiffKind, SchemaDiffSide, SchemaDiffState,
+    ActiveModal, DatabaseDiffTableEntry, DbTableDiffStatus, SchemaDiffItem, SchemaDiffKind,
+    SchemaDiffSide, SchemaDiffState,
 };
 use crate::ui::theme::VeloTheme;
 use gpui::{
@@ -444,7 +446,261 @@ pub(super) fn compute_schema_diff(
         }
     }
 
+    // 4. Column comments diff
+    for col in source.columns.iter() {
+        let key = col.name.to_ascii_lowercase();
+        let Some(dst) = dst_cols.get(&key) else {
+            continue;
+        };
+        let src_cmt = col.comment.as_deref().map(str::trim).filter(|s| !s.is_empty());
+        let dst_cmt = dst.comment.as_deref().map(str::trim).filter(|s| !s.is_empty());
+        if src_cmt != dst_cmt {
+            items.push(SchemaDiffItem {
+                kind: SchemaDiffKind::Changed,
+                category: "注释",
+                name: col.name.clone(),
+                detail: format!(
+                    "{} → {}",
+                    dst_cmt.unwrap_or("无"),
+                    src_cmt.unwrap_or("无")
+                ),
+            });
+            let q_col = driver.quote_ident(&col.name);
+            if driver.is_postgres() {
+                match src_cmt {
+                    Some(c) => sql_lines.push(format!(
+                        "COMMENT ON COLUMN {q_tbl}.{q_col} IS '{}';",
+                        c.replace('\'', "''")
+                    )),
+                    None => sql_lines.push(format!("COMMENT ON COLUMN {q_tbl}.{q_col} IS NULL;")),
+                }
+            } else {
+                sql_lines.push(format!(
+                    "-- 同步列注释 {}.{}: {}",
+                    target.table,
+                    col.name,
+                    src_cmt.unwrap_or("(清空)")
+                ));
+            }
+        }
+    }
+
+    // 5. Foreign key constraints diff (via column fk_table / fk_column metadata)
+    let quote_fk_table = |raw_tbl: &str| -> String {
+        if let Some((sch, tbl)) = raw_tbl.split_once('.') {
+            format!("{}.{}", driver.quote_ident(sch.trim()), driver.quote_ident(tbl.trim()))
+        } else {
+            driver.quote_ident(raw_tbl.trim())
+        }
+    };
+    for col in source.columns.iter() {
+        let key = col.name.to_ascii_lowercase();
+        let dst_fk = dst_cols
+            .get(&key)
+            .and_then(|d| d.fk_table.as_deref().map(|ft| (ft, d.fk_column.as_deref().unwrap_or("id"))));
+        let src_fk = col
+            .fk_table
+            .as_deref()
+            .map(|ft| (ft, col.fk_column.as_deref().unwrap_or("id")));
+        let same_fk = match (src_fk, dst_fk) {
+            (Some((st, sc)), Some((dt, dc))) => {
+                st.eq_ignore_ascii_case(dt) && sc.eq_ignore_ascii_case(dc)
+            }
+            (None, None) => true,
+            _ => false,
+        };
+        if !same_fk {
+            let q_col = driver.quote_ident(&col.name);
+            let fk_name = format!("fk_{}_{}", target.table, col.name);
+            let q_fk = driver.quote_ident(&fk_name);
+            match (src_fk, dst_fk) {
+                (Some((st, sc)), None) => {
+                    items.push(SchemaDiffItem {
+                        kind: SchemaDiffKind::Added,
+                        category: "外键",
+                        name: col.name.clone(),
+                        detail: format!("REFERENCES {st}({sc})"),
+                    });
+                    sql_lines.push(format!(
+                        "ALTER TABLE {q_tbl} ADD CONSTRAINT {q_fk} FOREIGN KEY ({q_col}) REFERENCES {} ({});",
+                        quote_fk_table(st),
+                        driver.quote_ident(sc)
+                    ));
+                }
+                (None, Some((dt, dc))) => {
+                    items.push(SchemaDiffItem {
+                        kind: SchemaDiffKind::Removed,
+                        category: "外键",
+                        name: col.name.clone(),
+                        detail: format!("目标表多余外键 → {dt}({dc})"),
+                    });
+                    if driver.is_mysql_family() {
+                        sql_lines.push(format!("-- 请核对约束名后执行: ALTER TABLE {q_tbl} DROP FOREIGN KEY {q_fk};"));
+                    } else {
+                        sql_lines.push(format!("-- 请核对约束名后执行: ALTER TABLE {q_tbl} DROP CONSTRAINT IF EXISTS {q_fk};"));
+                    }
+                }
+                (Some((st, sc)), Some((dt, dc))) => {
+                    items.push(SchemaDiffItem {
+                        kind: SchemaDiffKind::Changed,
+                        category: "外键",
+                        name: col.name.clone(),
+                        detail: format!("{dt}({dc}) → {st}({sc})"),
+                    });
+                    sql_lines.push(format!(
+                        "-- 外键目标变更 ({dt}.{dc} -> {st}.{sc}): 请先删除旧约束再执行\nALTER TABLE {q_tbl} ADD CONSTRAINT {q_fk} FOREIGN KEY ({q_col}) REFERENCES {} ({});",
+                        quote_fk_table(st),
+                        driver.quote_ident(sc)
+                    ));
+                }
+                (None, None) => {}
+            }
+        }
+    }
+
     (items, sql_lines.join("\n"))
+}
+
+pub(super) fn compute_database_diff(
+    sources: &[TableStructure],
+    targets: &[TableStructure],
+    driver: DbDriver,
+) -> Vec<DatabaseDiffTableEntry> {
+    let multi_schema = {
+        let mut schemas = std::collections::HashSet::new();
+        for s in sources.iter().chain(targets.iter()) {
+            if !s.schema.trim().is_empty() {
+                schemas.insert(s.schema.to_ascii_lowercase());
+            }
+        }
+        schemas.len() > 1
+    };
+    let make_key = |st: &TableStructure| -> (String, String) {
+        if multi_schema {
+            (st.schema.to_ascii_lowercase(), st.table.to_ascii_lowercase())
+        } else {
+            (String::new(), st.table.to_ascii_lowercase())
+        }
+    };
+    let display_name = |st: &TableStructure| -> String {
+        if multi_schema && !st.schema.trim().is_empty() {
+            format!("{}.{}", st.schema, st.table)
+        } else {
+            st.table.clone()
+        }
+    };
+
+    let mut src_map: BTreeMap<(String, String), &TableStructure> = BTreeMap::new();
+    for s in sources {
+        src_map.insert(make_key(s), s);
+    }
+    let mut dst_map: BTreeMap<(String, String), &TableStructure> = BTreeMap::new();
+    for t in targets {
+        dst_map.insert(make_key(t), t);
+    }
+
+    let mut entries = Vec::new();
+    // 1. Tables in source
+    for (key, src) in &src_map {
+        match dst_map.get(key) {
+            None => {
+                let ddl = if !src.ddl.trim().is_empty() {
+                    src.ddl.trim().to_string()
+                } else {
+                    format!("-- 源表 {} 缺少 DDL，请手动建表", display_name(src))
+                };
+                entries.push(DatabaseDiffTableEntry {
+                    schema: src.schema.clone(),
+                    table: display_name(src),
+                    status: DbTableDiffStatus::Added,
+                    items: vec![SchemaDiffItem {
+                        kind: SchemaDiffKind::Added,
+                        category: "数据表",
+                        name: display_name(src),
+                        detail: format!("目标库缺失，含 {} 列", src.columns.len()),
+                    }],
+                    migration_sql: ddl,
+                    checked: true,
+                });
+            }
+            Some(dst) => {
+                let (items, sql) = compute_schema_diff(src, dst, driver);
+                let status = if items.is_empty() {
+                    DbTableDiffStatus::Unchanged
+                } else {
+                    DbTableDiffStatus::Changed
+                };
+                entries.push(DatabaseDiffTableEntry {
+                    schema: dst.schema.clone(),
+                    table: display_name(dst),
+                    status,
+                    items,
+                    migration_sql: sql,
+                    checked: status == DbTableDiffStatus::Changed,
+                });
+            }
+        }
+    }
+    // 2. Tables only in target
+    for (key, dst) in &dst_map {
+        if !src_map.contains_key(key) {
+            let q_tbl = if dst.schema.is_empty() || driver == DbDriver::Sqlite {
+                driver.quote_ident(&dst.table)
+            } else {
+                format!(
+                    "{}.{}",
+                    driver.quote_ident(&dst.schema),
+                    driver.quote_ident(&dst.table)
+                )
+            };
+            entries.push(DatabaseDiffTableEntry {
+                schema: dst.schema.clone(),
+                table: display_name(dst),
+                status: DbTableDiffStatus::Removed,
+                items: vec![SchemaDiffItem {
+                    kind: SchemaDiffKind::Removed,
+                    category: "数据表",
+                    name: display_name(dst),
+                    detail: format!("基准库不存在此表（目标库含 {} 列）", dst.columns.len()),
+                }],
+                migration_sql: format!("-- DROP TABLE {q_tbl};"),
+                checked: false,
+            });
+        }
+    }
+
+    let rank = |s: DbTableDiffStatus| match s {
+        DbTableDiffStatus::Added => 0,
+        DbTableDiffStatus::Changed => 1,
+        DbTableDiffStatus::Removed => 2,
+        DbTableDiffStatus::Unchanged => 3,
+    };
+    entries.sort_by(|a, b| rank(a.status).cmp(&rank(b.status)).then_with(|| a.table.cmp(&b.table)));
+    entries
+}
+
+pub(super) fn build_database_migration_sql(
+    entries: &[DatabaseDiffTableEntry],
+    driver: DbDriver,
+) -> String {
+    let mut blocks = Vec::new();
+    for e in entries {
+        if !e.checked || e.migration_sql.trim().is_empty() {
+            continue;
+        }
+        blocks.push(format!("-- === {} ===\n{}", e.table, e.migration_sql.trim()));
+    }
+    if blocks.is_empty() {
+        return String::new();
+    }
+    let body = blocks.join("\n\n");
+    if driver.is_postgres() || driver == DbDriver::Sqlite {
+        format!("BEGIN;\n\n{body}\n\nCOMMIT;")
+    } else if driver.is_mysql_family() {
+        format!("START TRANSACTION;\n\n{body}\n\nCOMMIT;")
+    } else {
+        body
+    }
 }
 
 impl VeloDbApp {
@@ -519,6 +775,10 @@ impl VeloDbApp {
             target: make_side(target_table),
             search_input,
             picker_highlight: 0,
+            full_db_mode: false,
+            db_tables: Vec::new(),
+            selected_db_table: None,
+            show_unchanged_tables: false,
             items: Vec::new(),
             migration_sql: String::new(),
             busy: false,
@@ -927,6 +1187,14 @@ impl VeloDbApp {
     }
 
     fn run_schema_diff(&mut self, cx: &mut Context<Self>) {
+        if self
+            .schema_diff_state
+            .as_ref()
+            .is_some_and(|st| st.full_db_mode)
+        {
+            self.run_database_schema_diff(cx);
+            return;
+        }
         let (src_adapter, dst_adapter, src_tbl, dst_tbl, target_driver, req_id) = {
             let Some(st) = self.schema_diff_state.as_mut() else {
                 return;
@@ -983,6 +1251,99 @@ impl VeloDbApp {
                     }
                     Ok(Err(e)) => st.error = Some(format!("加载表结构失败：{e}")),
                     Err(e) => st.error = Some(format!("加载表结构失败：{e}")),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn run_database_schema_diff(&mut self, cx: &mut Context<Self>) {
+        let (src_adapter, dst_adapter, src_tables, dst_tables, target_driver, req_id) = {
+            let Some(st) = self.schema_diff_state.as_mut() else {
+                return;
+            };
+            st.req_id = st.req_id.wrapping_add(1);
+            st.error = None;
+            let (Some(sa), Some(da)) = (st.source.adapter.clone(), st.target.adapter.clone()) else {
+                st.busy = false;
+                st.compared = false;
+                st.db_tables.clear();
+                st.migration_sql.clear();
+                cx.notify();
+                return;
+            };
+            st.busy = true;
+            (
+                sa,
+                da,
+                st.source.tables.iter().take(100).cloned().collect::<Vec<_>>(),
+                st.target.tables.iter().take(100).cloned().collect::<Vec<_>>(),
+                st.target.driver,
+                st.req_id,
+            )
+        };
+        let session = self.session_generation;
+        let rt = self.rt.clone();
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let res = rt
+                .spawn(async move {
+                    let fetch_all = |adapter: Arc<dyn DatabaseAdapter>,
+                                     tables: Vec<(String, String)>| async move {
+                        let sem = Arc::new(tokio::sync::Semaphore::new(8));
+                        let mut js = tokio::task::JoinSet::new();
+                        for (sch, tbl) in tables {
+                            let Ok(permit) = Arc::clone(&sem).acquire_owned().await else {
+                                break;
+                            };
+                            let adp = Arc::clone(&adapter);
+                            js.spawn(async move {
+                                let _p = permit;
+                                adp.get_table_structure(&sch, &tbl).await.ok()
+                            });
+                        }
+                        let mut out = Vec::new();
+                        while let Some(joined) = js.join_next().await {
+                            if let Ok(Some(st)) = joined {
+                                out.push(st);
+                            }
+                        }
+                        out
+                    };
+                    let (src_structs, dst_structs) = tokio::join!(
+                        fetch_all(src_adapter, src_tables),
+                        fetch_all(dst_adapter, dst_tables)
+                    );
+                    (src_structs, dst_structs)
+                })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                if app.session_generation != session {
+                    return;
+                }
+                let Some(st) = app.schema_diff_state.as_mut() else {
+                    return;
+                };
+                if st.req_id != req_id {
+                    return;
+                }
+                st.busy = false;
+                match res {
+                    Ok((src_structs, dst_structs)) => {
+                        let entries = compute_database_diff(&src_structs, &dst_structs, target_driver);
+                        let sql = build_database_migration_sql(&entries, target_driver);
+                        let first_sel = entries
+                            .iter()
+                            .position(|e| e.status != DbTableDiffStatus::Unchanged)
+                            .or_else(|| (!entries.is_empty()).then_some(0));
+                        st.db_tables = entries;
+                        st.selected_db_table = first_sel;
+                        st.migration_sql = sql;
+                        st.compared = true;
+                    }
+                    Err(e) => st.error = Some(format!("整库结构对比失败：{e}")),
                 }
                 cx.notify();
             });
@@ -1372,6 +1733,7 @@ impl VeloDbApp {
                 })
         };
 
+        let full_db_mode = st.full_db_mode;
         let body = div()
             .p(px(16.0))
             .flex()
@@ -1380,9 +1742,136 @@ impl VeloDbApp {
             .child(
                 div()
                     .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .flex()
+                            .p(px(2.0))
+                            .rounded(px(6.0))
+                            .bg(t.surface_2)
+                            .border_1()
+                            .border_color(t.border)
+                            .child(
+                                div()
+                                    .id("sd-mode-single")
+                                    .px(px(10.0))
+                                    .py(px(3.0))
+                                    .rounded(px(4.0))
+                                    .text_size(t.fs_xs())
+                                    .cursor_pointer()
+                                    .bg(if !full_db_mode {
+                                        t.panel_bg
+                                    } else {
+                                        gpui::transparent_black()
+                                    })
+                                    .text_color(if !full_db_mode { t.text_1 } else { t.text_3 })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        if let Some(st) = this.schema_diff_state.as_mut() {
+                                            if st.full_db_mode {
+                                                st.full_db_mode = false;
+                                                this.run_schema_diff(cx);
+                                            }
+                                        }
+                                    }))
+                                    .child("单表对比"),
+                            )
+                            .child(
+                                div()
+                                    .id("sd-mode-full-db")
+                                    .px(px(10.0))
+                                    .py(px(3.0))
+                                    .rounded(px(4.0))
+                                    .text_size(t.fs_xs())
+                                    .cursor_pointer()
+                                    .bg(if full_db_mode {
+                                        t.panel_bg
+                                    } else {
+                                        gpui::transparent_black()
+                                    })
+                                    .text_color(if full_db_mode { t.text_1 } else { t.text_3 })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        if let Some(st) = this.schema_diff_state.as_mut() {
+                                            if !st.full_db_mode {
+                                                st.full_db_mode = true;
+                                                this.run_schema_diff(cx);
+                                            }
+                                        }
+                                    }))
+                                    .child("整库对比 (All Tables)"),
+                            ),
+                    )
+                    .when(full_db_mode, |d| {
+                        let added = st
+                            .db_tables
+                            .iter()
+                            .filter(|e| e.status == DbTableDiffStatus::Added)
+                            .count();
+                        let changed = st
+                            .db_tables
+                            .iter()
+                            .filter(|e| e.status == DbTableDiffStatus::Changed)
+                            .count();
+                        let removed = st
+                            .db_tables
+                            .iter()
+                            .filter(|e| e.status == DbTableDiffStatus::Removed)
+                            .count();
+                        let unchanged = st
+                            .db_tables
+                            .iter()
+                            .filter(|e| e.status == DbTableDiffStatus::Unchanged)
+                            .count();
+                        d.child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(8.0))
+                                .text_size(t.fs_xs())
+                                .child(div().text_color(t.green).child(format!("+ 新增 {added}")))
+                                .child(div().text_color(t.amber).child(format!("~ 变更 {changed}")))
+                                .child(div().text_color(t.red).child(format!("- 缺失 {removed}")))
+                                .child(
+                                    div()
+                                        .id("sd-toggle-unchanged")
+                                        .text_color(t.text_3)
+                                        .cursor_pointer()
+                                        .hover(|s| s.text_color(t.text_1))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            if let Some(st) = this.schema_diff_state.as_mut() {
+                                                st.show_unchanged_tables =
+                                                    !st.show_unchanged_tables;
+                                            }
+                                            cx.notify();
+                                        }))
+                                        .child(format!(
+                                            "= 一致 {unchanged} ({})",
+                                            if st.show_unchanged_tables {
+                                                "隐藏"
+                                            } else {
+                                                "展开"
+                                            }
+                                        )),
+                                ),
+                        )
+                    }),
+            )
+            .child(
+                div()
+                    .flex()
                     .items_end()
                     .gap(px(8.0))
-                    .child(side_panel("基准表 (Source)", &st.source, &st.target, true))
+                    .child(side_panel(
+                        if full_db_mode {
+                            "基准库 (Source)"
+                        } else {
+                            "基准表 (Source)"
+                        },
+                        &st.source,
+                        &st.target,
+                        true,
+                    ))
                     .child(
                         div()
                             .id("sd-swap")
@@ -1464,7 +1953,199 @@ impl VeloDbApp {
                         .child(err.clone()),
                 )
             })
-            .child(
+            .child(if full_db_mode {
+                let selected_idx = st.selected_db_table;
+                let selected_entry = selected_idx.and_then(|idx| st.db_tables.get(idx));
+                let show_unchanged = st.show_unchanged_tables;
+                div()
+                    .h(px(210.0))
+                    .flex()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .id("sd-full-db-tree")
+                            .w(px(240.0))
+                            .flex_shrink_0()
+                            .h_full()
+                            .rounded(px(7.0))
+                            .bg(t.surface_1)
+                            .border_1()
+                            .border_color(t.border)
+                            .overflow_y_scrollbar()
+                            .p(px(6.0))
+                            .flex()
+                            .flex_col()
+                            .gap(px(4.0))
+                            .when(st.busy, |d| {
+                                d.child(
+                                    div()
+                                        .text_size(t.fs_sm())
+                                        .text_color(t.text_3)
+                                        .child("正在并发拉取整库表结构…"),
+                                )
+                            })
+                            .children(st.db_tables.iter().enumerate().filter_map(|(i, e)| {
+                                if !show_unchanged && e.status == DbTableDiffStatus::Unchanged {
+                                    return None;
+                                }
+                                let (sym, col) = match e.status {
+                                    DbTableDiffStatus::Added => ("+", t.green),
+                                    DbTableDiffStatus::Changed => ("~", t.amber),
+                                    DbTableDiffStatus::Removed => ("-", t.red),
+                                    DbTableDiffStatus::Unchanged => ("=", t.text_3),
+                                };
+                                let is_sel = selected_idx == Some(i);
+                                let can_check = e.status != DbTableDiffStatus::Unchanged;
+                                Some(
+                                    div()
+                                        .id(("sd-db-tbl", i))
+                                        .px(px(6.0))
+                                        .py(px(4.0))
+                                        .rounded(px(5.0))
+                                        .bg(if is_sel { t.accent_soft } else { t.panel_bg })
+                                        .border_1()
+                                        .border_color(if is_sel { t.accent } else { t.border })
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(6.0))
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            if let Some(st) = this.schema_diff_state.as_mut() {
+                                                st.selected_db_table = Some(i);
+                                            }
+                                            cx.notify();
+                                        }))
+                                        .when(can_check, |row| {
+                                            row.child(checkbox_control(
+                                                ("sd-db-chk", i),
+                                                "",
+                                                e.checked,
+                                                t,
+                                                cx.listener(move |this, checked: &bool, _, cx| {
+                                                    if let Some(st) =
+                                                        this.schema_diff_state.as_mut()
+                                                    {
+                                                        if let Some(ent) = st.db_tables.get_mut(i) {
+                                                            ent.checked = *checked;
+                                                        }
+                                                        st.migration_sql =
+                                                            build_database_migration_sql(
+                                                                &st.db_tables,
+                                                                st.target.driver,
+                                                            );
+                                                    }
+                                                    cx.notify();
+                                                }),
+                                            ))
+                                        })
+                                        .child(
+                                            div()
+                                                .text_size(t.fs_xs())
+                                                .font_weight(gpui::FontWeight::BOLD)
+                                                .text_color(col)
+                                                .child(sym),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .truncate()
+                                                .text_size(t.fs_xs())
+                                                .text_color(t.text_1)
+                                                .child(e.table.clone()),
+                                        ),
+                                )
+                            })),
+                    )
+                    .child(
+                        div()
+                            .id("sd-full-db-detail")
+                            .flex_1()
+                            .min_w_0()
+                            .h_full()
+                            .rounded(px(7.0))
+                            .bg(t.surface_1)
+                            .border_1()
+                            .border_color(t.border)
+                            .overflow_y_scrollbar()
+                            .p(px(8.0))
+                            .flex()
+                            .flex_col()
+                            .gap(px(5.0))
+                            .when_some(selected_entry, |d, entry| {
+                                if entry.items.is_empty() {
+                                    d.child(
+                                        div()
+                                            .text_size(t.fs_sm())
+                                            .text_color(t.green)
+                                            .child(format!(
+                                                "✓ 表 {} 在两侧库中结构完全一致",
+                                                entry.table
+                                            )),
+                                    )
+                                } else {
+                                    d.children(entry.items.iter().enumerate().map(|(i, item)| {
+                                        let (badge, bg, fg) = match item.kind {
+                                            SchemaDiffKind::Added => {
+                                                ("+ 新增", t.green_soft, t.green)
+                                            }
+                                            SchemaDiffKind::Removed => {
+                                                ("- 删除", t.red_soft, t.red)
+                                            }
+                                            SchemaDiffKind::Changed => {
+                                                ("~ 变更", t.amber_soft, t.amber)
+                                            }
+                                        };
+                                        div()
+                                            .id(("sd-db-item", i))
+                                            .px(px(8.0))
+                                            .py(px(5.0))
+                                            .rounded(px(5.0))
+                                            .bg(t.panel_bg)
+                                            .border_1()
+                                            .border_color(t.border)
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(8.0))
+                                            .text_size(t.fs_sm())
+                                            .child(
+                                                div()
+                                                    .px(px(6.0))
+                                                    .py(px(1.0))
+                                                    .rounded(px(4.0))
+                                                    .bg(bg)
+                                                    .text_color(fg)
+                                                    .text_size(t.fs_xs())
+                                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                    .child(badge),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(t.fs_xs())
+                                                    .text_color(t.text_3)
+                                                    .child(item.category),
+                                            )
+                                            .child(
+                                                div()
+                                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                                    .text_color(t.text_1)
+                                                    .child(item.name.clone()),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .truncate()
+                                                    .text_size(t.fs_xs())
+                                                    .text_color(t.text_2)
+                                                    .child(item.detail.clone()),
+                                            )
+                                    }))
+                                }
+                            }),
+                    )
+                    .into_any_element()
+            } else {
                 div()
                     .h(px(180.0))
                     .rounded(px(7.0))
@@ -1484,7 +2165,7 @@ impl VeloDbApp {
                             div()
                                 .text_size(t.fs_sm())
                                 .text_color(t.green)
-                                .child("✓ 两张表的列与索引结构完全一致"),
+                                .child("✓ 两张表的列、索引、外键与注释完全一致"),
                         )
                     })
                     .children(st.items.iter().enumerate().map(|(i, item)| {
@@ -1537,8 +2218,9 @@ impl VeloDbApp {
                                     .text_color(t.text_2)
                                     .child(item.detail.clone()),
                             )
-                    })),
-            )
+                    }))
+                    .into_any_element()
+            })
             .when(!st.migration_sql.is_empty(), |d| {
                 d.child(
                     div()
@@ -1871,5 +2553,68 @@ mod tests {
             changed_sql.contains("CREATE UNIQUE INDEX \"Idx_Orders_Code\" ON \"analytics\".\"orders\" (\"userId\", \"createdAt\");"),
             "must quote index columns: {changed_sql}"
         );
+    }
+
+    #[test]
+    fn database_wide_schema_diff_includes_fks_comments_and_transaction_wrapper() {
+        let mut user_id = col("user_id", "bigint", false);
+        user_id.fk_table = Some("auth.users".into());
+        user_id.fk_column = Some("id".into());
+        user_id.comment = Some("Owner ID".into());
+
+        let src_orders = TableStructure {
+            schema: "public".into(),
+            table: "orders".into(),
+            columns: vec![col("id", "bigint", false), user_id].into(),
+            indexes: Vec::new(),
+            constraints: Vec::new(),
+            ddl: "CREATE TABLE orders (id bigint);".into(),
+        };
+        let dst_orders = TableStructure {
+            schema: "public".into(),
+            table: "orders".into(),
+            columns: vec![col("id", "bigint", false), col("user_id", "bigint", false)].into(),
+            indexes: Vec::new(),
+            constraints: Vec::new(),
+            ddl: String::new(),
+        };
+        let src_new = TableStructure {
+            schema: "public".into(),
+            table: "invoices".into(),
+            columns: vec![col("id", "bigint", false)].into(),
+            indexes: Vec::new(),
+            constraints: Vec::new(),
+            ddl: "CREATE TABLE invoices (id bigint PRIMARY KEY);".into(),
+        };
+        let dst_extra = TableStructure {
+            schema: "public".into(),
+            table: "legacy_tmp".into(),
+            columns: vec![col("id", "bigint", false)].into(),
+            indexes: Vec::new(),
+            constraints: Vec::new(),
+            ddl: String::new(),
+        };
+
+        let entries = compute_database_diff(
+            &[src_orders, src_new],
+            &[dst_orders, dst_extra],
+            DbDriver::Postgres,
+        );
+        assert_eq!(entries.len(), 3);
+        assert_eq!(entries[0].table, "invoices");
+        assert_eq!(entries[0].status, DbTableDiffStatus::Added);
+        assert_eq!(entries[1].table, "orders");
+        assert_eq!(entries[1].status, DbTableDiffStatus::Changed);
+        assert!(entries[1].items.iter().any(|i| i.category == "注释"));
+        assert!(entries[1].items.iter().any(|i| i.category == "外键"));
+        assert_eq!(entries[2].table, "legacy_tmp");
+        assert_eq!(entries[2].status, DbTableDiffStatus::Removed);
+
+        let full_sql = build_database_migration_sql(&entries, DbDriver::Postgres);
+        assert!(full_sql.starts_with("BEGIN;"));
+        assert!(full_sql.ends_with("COMMIT;"));
+        assert!(full_sql.contains("CREATE TABLE invoices"));
+        assert!(full_sql.contains("COMMENT ON COLUMN"));
+        assert!(full_sql.contains("REFERENCES \"auth\".\"users\" (\"id\")"));
     }
 }

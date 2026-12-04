@@ -193,11 +193,25 @@ pub struct SqlSnippet {
     pub sql: Arc<str>,
 }
 
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct QueryHistoryEntry {
     pub time: String,
     pub elapsed_ms: String,
     pub sql: Arc<str>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conn_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conn_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub database: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub row_count: Option<usize>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub is_error: bool,
 }
 
 pub fn config_dir() -> PathBuf {

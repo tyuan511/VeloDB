@@ -846,6 +846,39 @@ impl VeloDbApp {
                                             }))
                                             .child(hgi("plus", 14.0, t.text_2)),
                                     )
+                                    .when(!is_rd && !is_mongo, |d2| {
+                                        let imp_tip_theme = *t;
+                                        d2.child(
+                                            div()
+                                                .id("import-new-table-sidebar-btn")
+                                                .flex_shrink_0()
+                                                .h(t.control_h())
+                                                .w(t.control_h())
+                                                .rounded(px(6.0))
+                                                .bg(t.surface_2)
+                                                .border_1()
+                                                .border_color(t.border)
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .cursor_pointer()
+                                                .hover(|s| s.bg(t.surface_3))
+                                                .tooltip_show_delay(SIDEBAR_TOOLTIP_DELAY)
+                                                .tooltip(move |window, cx| {
+                                                    build_sidebar_tooltip(
+                                                        "从文件导入为新表 (CSV/JSON/XLSX)"
+                                                            .to_string(),
+                                                        imp_tip_theme,
+                                                        window,
+                                                        cx,
+                                                    )
+                                                })
+                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                    this.open_import_new_table_modal(window, cx);
+                                                }))
+                                                .child(hgi("upload", 13.5, t.text_2)),
+                                        )
+                                    })
                                 },
                             )
                             .child({

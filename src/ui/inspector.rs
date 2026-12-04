@@ -1,3 +1,4 @@
+use chrono::{DateTime, Local, NaiveDateTime, TimeZone, Utc};
 use crate::config::save_settings;
 use crate::ui::app::VeloDbApp;
 use crate::ui::code_editor::{
@@ -20,6 +21,170 @@ use serde_json::Value;
 use std::cell::RefCell;
 use std::collections::HashSet;
 use std::rc::{Rc, Weak};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct TimestampPreview {
+    utc: String,
+    local: String,
+    relative: String,
+    unix_secs: i64,
+    is_unix_millis: bool,
+    is_unix_secs: bool,
+}
+
+fn is_datetime_col_type(col_type: &str) -> bool {
+    let lower = col_type.trim().to_ascii_lowercase();
+    lower.contains("timestamp") || lower.contains("datetime") || lower == "date"
+}
+
+fn format_relative_time(target: DateTime<Utc>, now: DateTime<Utc>) -> String {
+    let diff = now.signed_duration_since(target);
+    let secs = diff.num_seconds();
+    let abs = secs.unsigned_abs();
+    let suffix = if secs >= 0 { "前" } else { "后" };
+    if abs < 5 {
+        "刚刚".into()
+    } else if abs < 60 {
+        format!("{abs} 秒{suffix}")
+    } else if abs < 3600 {
+        format!("{} 分钟{suffix}", abs / 60)
+    } else if abs < 86_400 {
+        format!("{} 小时{suffix}", abs / 3600)
+    } else if abs < 86_400 * 30 {
+        format!("{} 天{suffix}", abs / 86_400)
+    } else if abs < 86_400 * 365 {
+        format!("{} 个月{suffix}", abs / (86_400 * 30))
+    } else {
+        format!("{} 年{suffix}", abs / (86_400 * 365))
+    }
+}
+
+fn parse_timestamp_preview_at(
+    col_type: &str,
+    raw: &str,
+    now: DateTime<Utc>,
+) -> Option<TimestampPreview> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    // 1. Unix seconds (10 digits, 1970-01-02..2100-01-01) or millis (13 digits)
+    if trimmed.bytes().all(|b| b.is_ascii_digit()) {
+        if trimmed.len() == 10 {
+            let secs: i64 = trimmed.parse().ok()?;
+            if (86_400..=4_102_444_800).contains(&secs) {
+                let dt = Utc.timestamp_opt(secs, 0).single()?;
+                let local = dt.with_timezone(&Local);
+                return Some(TimestampPreview {
+                    utc: dt.format("%Y-%m-%d %H:%M:%S UTC").to_string(),
+                    local: local.format("%Y-%m-%d %H:%M:%S %:z").to_string(),
+                    relative: format_relative_time(dt, now),
+                    unix_secs: secs,
+                    is_unix_millis: false,
+                    is_unix_secs: true,
+                });
+            }
+        } else if trimmed.len() == 13 {
+            let ms: i64 = trimmed.parse().ok()?;
+            let secs = ms / 1000;
+            if (86_400..=4_102_444_800).contains(&secs) {
+                let dt = Utc.timestamp_millis_opt(ms).single()?;
+                let local = dt.with_timezone(&Local);
+                return Some(TimestampPreview {
+                    utc: dt.format("%Y-%m-%d %H:%M:%S%.3f UTC").to_string(),
+                    local: local.format("%Y-%m-%d %H:%M:%S%.3f %:z").to_string(),
+                    relative: format_relative_time(dt, now),
+                    unix_secs: secs,
+                    is_unix_millis: true,
+                    is_unix_secs: false,
+                });
+            }
+        }
+        return None;
+    }
+
+    // 2. RFC 3339 / ISO-8601 with timezone offset or Z
+    if let Ok(fixed) = DateTime::parse_from_rfc3339(trimmed) {
+        let dt = fixed.with_timezone(&Utc);
+        let local = dt.with_timezone(&Local);
+        return Some(TimestampPreview {
+            utc: dt.format("%Y-%m-%d %H:%M:%S UTC").to_string(),
+            local: local.format("%Y-%m-%d %H:%M:%S %:z").to_string(),
+            relative: format_relative_time(dt, now),
+            unix_secs: dt.timestamp(),
+            is_unix_millis: false,
+            is_unix_secs: false,
+        });
+    }
+
+    // 3. Database formatted timestamps with offset (e.g. `2026-12-04 13:53:27+08:00` or `+08`)
+    for fmt in [
+        "%Y-%m-%d %H:%M:%S%.f%:z",
+        "%Y-%m-%d %H:%M:%S%:z",
+        "%Y-%m-%d %H:%M:%S%.f%#z",
+        "%Y-%m-%d %H:%M:%S%#z",
+        "%Y-%m-%dT%H:%M:%S%.f%:z",
+        "%Y-%m-%dT%H:%M:%S%:z",
+    ] {
+        if let Ok(fixed) = DateTime::parse_from_str(trimmed, fmt) {
+            let dt = fixed.with_timezone(&Utc);
+            let local = dt.with_timezone(&Local);
+            return Some(TimestampPreview {
+                utc: dt.format("%Y-%m-%d %H:%M:%S UTC").to_string(),
+                local: local.format("%Y-%m-%d %H:%M:%S %:z").to_string(),
+                relative: format_relative_time(dt, now),
+                unix_secs: dt.timestamp(),
+                is_unix_millis: false,
+                is_unix_secs: false,
+            });
+        }
+    }
+
+    // 4. Naive datetime strings (assumed UTC for display conversion if datetime column or full timestamp)
+    for fmt in [
+        "%Y-%m-%d %H:%M:%S%.f",
+        "%Y-%m-%d %H:%M:%S",
+        "%Y-%m-%dT%H:%M:%S%.f",
+        "%Y-%m-%dT%H:%M:%S",
+    ] {
+        if let Ok(naive) = NaiveDateTime::parse_from_str(trimmed, fmt) {
+            let dt = Utc.from_utc_datetime(&naive);
+            let local = dt.with_timezone(&Local);
+            return Some(TimestampPreview {
+                utc: dt.format("%Y-%m-%d %H:%M:%S UTC").to_string(),
+                local: local.format("%Y-%m-%d %H:%M:%S %:z").to_string(),
+                relative: format_relative_time(dt, now),
+                unix_secs: dt.timestamp(),
+                is_unix_millis: false,
+                is_unix_secs: false,
+            });
+        }
+    }
+
+    let _ = is_datetime_col_type(col_type);
+    None
+}
+
+fn format_now_for_cell(col_type: &str, preview: Option<&TimestampPreview>) -> String {
+    let now = Utc::now();
+    if let Some(p) = preview {
+        if p.is_unix_millis {
+            return now.timestamp_millis().to_string();
+        }
+        if p.is_unix_secs {
+            return now.timestamp().to_string();
+        }
+    }
+    let lower = col_type.trim().to_ascii_lowercase();
+    if lower == "date" {
+        Local::now().format("%Y-%m-%d").to_string()
+    } else if lower.contains("timestamptz") || lower.contains("with time zone") {
+        now.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+    } else {
+        Local::now().format("%Y-%m-%d %H:%M:%S").to_string()
+    }
+}
 
 fn is_json_col_type(col_type: &str) -> bool {
     let dt = col_type.trim();
@@ -379,11 +544,34 @@ impl VeloDbApp {
         .unwrap_or("text")
     }
 
+    pub fn commit_row_form_edit(
+        &mut self,
+        window: &mut gpui::Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(col_idx) = self.data.row_form_editing_col.take() else {
+            return;
+        };
+        let Some(sel_r) = self.active_tab().and_then(|tab| match tab.kind {
+            TabKind::Table => tab.table_state.as_ref().map(|ts| ts.selected_row),
+            _ => None,
+        }) else {
+            cx.notify();
+            return;
+        };
+        let val = self.row_form_edit_input.read(cx).value().to_string();
+        self.stage_cell_update(sel_r, col_idx, Some(val), cx);
+        self.sync_inspector_for_active_cell(window, cx);
+        self.show_toast("行表单字段修改已加入暂存区", cx);
+        cx.notify();
+    }
+
     pub fn sync_inspector_for_active_cell(
         &mut self,
         window: &mut gpui::Window,
         cx: &mut Context<Self>,
     ) {
+        self.data.row_form_editing_col = None;
         if !self.data.drawer_open {
             return;
         }
@@ -1173,6 +1361,212 @@ impl VeloDbApp {
                         ),
                 )
                 .child(main_viewer)
+                .when(can_stage, |d| {
+                    let meta_opt = active_tab
+                        .table_state
+                        .as_ref()
+                        .and_then(|ts| ts.columns.get(sel_c))
+                        .map(|c| (c.enum_values.clone(), c.data_type.clone()));
+                    let Some((enum_vals, dt)) = meta_opt else {
+                        return d;
+                    };
+                    let is_bool = crate::ui::data_grid::is_boolean_col_type(&dt);
+                    if enum_vals.is_empty() && !is_bool {
+                        return d;
+                    }
+                    let choices: Vec<(&'static str, String, Option<String>)> = if !enum_vals.is_empty() {
+                        enum_vals
+                            .into_iter()
+                            .take(24)
+                            .map(|v| ("enum", v.clone(), Some(v)))
+                            .collect()
+                    } else {
+                        vec![
+                            ("bool", "true".into(), Some("true".into())),
+                            ("bool", "false".into(), Some("false".into())),
+                            ("bool", "NULL".into(), None),
+                        ]
+                    };
+                    let label = if is_bool { "布尔快捷切换" } else { "枚举候选值" };
+                    d.child(
+                        div()
+                            .flex_shrink_0()
+                            .px(px(9.0))
+                            .py(px(6.0))
+                            .rounded(px(6.0))
+                            .bg(t.surface_1)
+                            .border_1()
+                            .border_color(t.border)
+                            .flex()
+                            .flex_col()
+                            .gap(px(5.0))
+                            .child(
+                                div()
+                                    .text_size(t.fs_xs())
+                                    .text_color(t.text_3)
+                                    .child(label),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_wrap()
+                                    .gap(px(5.0))
+                                    .children(choices.into_iter().enumerate().map(
+                                        |(idx, (_, text, next_opt))| {
+                                            div()
+                                                .id(("insp-meta-choice", idx))
+                                                .px(px(8.0))
+                                                .py(px(2.5))
+                                                .rounded(px(5.0))
+                                                .bg(t.surface_2)
+                                                .border_1()
+                                                .border_color(t.border)
+                                                .text_size(t.fs_xs())
+                                                .text_color(t.text_1)
+                                                .cursor_pointer()
+                                                .hover(|s| {
+                                                    s.bg(t.accent_soft)
+                                                        .border_color(t.accent)
+                                                        .text_color(t.accent)
+                                                })
+                                                .on_click(cx.listener(
+                                                    move |this, _, window, cx| {
+                                                        this.stage_cell_update(
+                                                            sel_r,
+                                                            sel_c,
+                                                            next_opt.clone(),
+                                                            cx,
+                                                        );
+                                                        this.sync_inspector_for_active_cell(
+                                                            window, cx,
+                                                        );
+                                                        this.show_toast("已写入暂存区", cx);
+                                                    },
+                                                ))
+                                                .child(text)
+                                        },
+                                    )),
+                            ),
+                    )
+                })
+                .when_some(
+                    {
+                        let ts_preview = if is_null {
+                            None
+                        } else {
+                            let ed = self.inspector_editor_input.read(cx);
+                            let rope = ed.text();
+                            if rope.len() <= 64 {
+                                let short_text = rope.to_string();
+                                parse_timestamp_preview_at(&col_type, &short_text, Utc::now())
+                            } else {
+                                None
+                            }
+                        };
+                        if ts_preview.is_some() || (can_stage && is_datetime_col_type(&col_type)) {
+                            Some((ts_preview, col_type.clone()))
+                        } else {
+                            None
+                        }
+                    },
+                    |d, (ts_preview, ts_col_type)| {
+                        let now_val = format_now_for_cell(&ts_col_type, ts_preview.as_ref());
+                        d.child(
+                            div()
+                                .flex_shrink_0()
+                                .px(px(9.0))
+                                .py(px(6.0))
+                                .rounded(px(6.0))
+                                .bg(t.surface_1)
+                                .border_1()
+                                .border_color(t.border)
+                                .flex()
+                                .flex_col()
+                                .gap(px(4.0))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap(px(6.0))
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(5.0))
+                                                .text_size(t.fs_xs())
+                                                .text_color(t.text_2)
+                                                .child("时间换算")
+                                                .when_some(
+                                                    ts_preview.as_ref().map(|p| p.relative.clone()),
+                                                    |d, rel| {
+                                                        d.child(
+                                                            div()
+                                                                .px(px(5.0))
+                                                                .py(px(0.5))
+                                                                .rounded(px(4.0))
+                                                                .bg(t.accent_soft)
+                                                                .text_color(t.accent)
+                                                                .child(rel),
+                                                        )
+                                                    },
+                                                ),
+                                        )
+                                        .when(can_stage, |d| {
+                                            d.child(
+                                                div()
+                                                    .id("insp-fill-now-btn")
+                                                    .px(px(6.0))
+                                                    .py(px(1.5))
+                                                    .rounded(px(4.0))
+                                                    .bg(t.surface_2)
+                                                    .border_1()
+                                                    .border_color(t.border)
+                                                    .text_size(t.fs_xs())
+                                                    .text_color(t.text_2)
+                                                    .cursor_pointer()
+                                                    .hover(|s| {
+                                                        s.bg(t.accent_soft)
+                                                            .border_color(t.accent)
+                                                            .text_color(t.accent)
+                                                    })
+                                                    .on_click(cx.listener(
+                                                        move |this, _, window, cx| {
+                                                            this.data.inspector_is_null = false;
+                                                            let v = now_val.clone();
+                                                            this.inspector_editor_input.update(
+                                                                cx,
+                                                                |ed, cx| {
+                                                                    ed.set_value(v, window, cx);
+                                                                },
+                                                            );
+                                                            this.show_toast(
+                                                                "已填入当前时间，点击「应用到暂存区」生效",
+                                                                cx,
+                                                            );
+                                                            cx.notify();
+                                                        },
+                                                    ))
+                                                    .child("填入 NOW()"),
+                                            )
+                                        }),
+                                )
+                                .when_some(ts_preview, |d, p| {
+                                    d.child(
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(2.0))
+                                            .text_size(t.fs_xs())
+                                            .text_color(t.text_3)
+                                            .child(format!("UTC:   {}", p.utc))
+                                            .child(format!("Local: {}", p.local))
+                                            .child(format!("Unix:  {}", p.unix_secs)),
+                                    )
+                                }),
+                        )
+                    },
+                )
                 .child(div().flex_shrink_0().child(status_bar))
                 .when(can_stage, |d| {
                     let stage_col_type = col_type.clone();
@@ -1296,92 +1690,119 @@ impl VeloDbApp {
                 })
                 .into_any_element()
         } else {
-            let fields = (0..column_count).filter_map(|ci| {
-                let (fname, ftype) = if let Some(ts) = &active_tab.table_state {
-                    let col = ts.columns.get(ci)?;
-                    (col.name.clone(), col.data_type.clone())
-                } else {
-                    let res = active_tab.sql_state.as_ref()?.active_result()?;
-                    (res.columns.get(ci)?.clone(), "result".to_owned())
-                };
-                let raw = active_tab.cell_value(sel_r, ci);
-                let is_null = raw.is_none();
-                let is_json = is_json_col_type(&ftype)
-                    || raw.is_some_and(|s| {
-                        let t = s.trim_start();
-                        (t.starts_with('{') || t.starts_with('['))
-                            && serde_json::from_str::<serde_json::Value>(s).is_ok()
-                    });
-                let preview = raw
-                    .map(|s| compact_cell_preview(s, 140))
-                    .unwrap_or_else(|| self.data.settings.null_label.clone());
-                let is_cur_col = ci == sel_c;
+            let row_search = self.row_form_search_input.read(cx).value().trim().to_ascii_lowercase();
+            let only_modified = self.data.row_form_only_modified;
+            let hide_null = self.data.row_form_hide_null;
+            let editing_col = self.data.row_form_editing_col;
 
-                Some(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(4.0))
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .gap(px(6.0))
-                                .text_size(t.fs_sm())
-                                .text_color(t.text_2)
-                                .child(div().flex_1().min_w_0().truncate().child(fname))
-                                .child(
-                                    div()
-                                        .flex_shrink_0()
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(5.0))
-                                        .when(is_json, |d| {
-                                            d.child(
+            let table_tab_id = active_tab.id.clone();
+            let row_staged_cols: HashSet<String> = self
+                .data
+                .staged_changes
+                .iter()
+                .filter(|ch| ch.tab_id == table_tab_id && ch.row_idx == sel_r)
+                .filter_map(|ch| match &ch.kind {
+                    crate::adapter::StagedChangeKind::Update { col, .. } => Some(col.clone()),
+                    _ => None,
+                })
+                .collect();
+
+            let fields: Vec<AnyElement> = (0..column_count)
+                .filter_map(|ci| {
+                    let (fname, ftype) = if let Some(ts) = &active_tab.table_state {
+                        let col = ts.columns.get(ci)?;
+                        (col.name.clone(), col.data_type.clone())
+                    } else {
+                        let res = active_tab.sql_state.as_ref()?.active_result()?;
+                        (res.columns.get(ci)?.clone(), "result".to_owned())
+                    };
+                    let raw = active_tab.cell_value(sel_r, ci);
+                    let is_null = raw.is_none();
+                    let is_field_modified = row_staged_cols.contains(&fname);
+
+                    if only_modified && !is_field_modified {
+                        return None;
+                    }
+                    if hide_null && is_null {
+                        return None;
+                    }
+                    if !row_search.is_empty()
+                        && !fname.to_ascii_lowercase().contains(&row_search)
+                        && !raw.is_some_and(|v| v.to_ascii_lowercase().contains(&row_search))
+                    {
+                        return None;
+                    }
+
+                    let is_json = is_json_col_type(&ftype)
+                        || raw.is_some_and(|s| {
+                            let t = s.trim_start();
+                            (t.starts_with('{') || t.starts_with('['))
+                                && serde_json::from_str::<serde_json::Value>(s).is_ok()
+                        });
+                    let preview = raw
+                        .map(|s| compact_cell_preview(s, 140))
+                        .unwrap_or_else(|| self.data.settings.null_label.clone());
+                    let is_cur_col = ci == sel_c;
+                    let is_editing = can_stage && editing_col == Some(ci);
+                    let raw_owned = raw.unwrap_or_default().to_owned();
+
+                    Some(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(4.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(6.0))
+                                    .text_size(t.fs_sm())
+                                    .text_color(t.text_2)
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(4.0))
+                                            .child(div().truncate().child(fname))
+                                            .when(is_field_modified, |d| {
+                                                d.child(
+                                                    div()
+                                                        .flex_shrink_0()
+                                                        .px(px(4.0))
+                                                        .py(px(0.5))
+                                                        .rounded(px(3.0))
+                                                        .bg(t.amber_soft)
+                                                        .text_size(t.fs_xs())
+                                                        .text_color(t.amber)
+                                                        .child("已改"),
+                                                )
+                                            }),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(5.0))
+                                            .when(is_json, |d| {
+                                                d.child(
+                                                    div()
+                                                        .px(px(4.0))
+                                                        .py(px(0.5))
+                                                        .rounded(px(3.0))
+                                                        .bg(t.accent_soft)
+                                                        .text_size(t.fs_xs())
+                                                        .text_color(t.accent)
+                                                        .child("JSON"),
+                                                )
+                                            })
+                                            .child(div().text_color(t.text_3).child(ftype))
+                                            .child(
                                                 div()
-                                                    .px(px(4.0))
-                                                    .py(px(0.5))
-                                                    .rounded(px(3.0))
-                                                    .bg(t.accent_soft)
-                                                    .text_size(t.fs_xs())
-                                                    .text_color(t.accent)
-                                                    .child("JSON"),
-                                            )
-                                        })
-                                        .child(div().text_color(t.text_3).child(ftype))
-                                        .child(
-                                            div()
-                                                .id(("row-form-copy", ci))
-                                                .px(px(5.0))
-                                                .py(px(1.0))
-                                                .rounded(px(3.0))
-                                                .bg(t.surface_2)
-                                                .border_1()
-                                                .border_color(t.border)
-                                                .text_size(t.fs_xs())
-                                                .text_color(t.text_3)
-                                                .cursor_pointer()
-                                                .hover(|s| s.bg(t.surface_3).text_color(t.text_1))
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    cx.stop_propagation();
-                                                    let value = this
-                                                        .active_tab()
-                                                        .and_then(|tab| tab.cell_value(sel_r, ci))
-                                                        .unwrap_or("NULL");
-                                                    cx.write_to_clipboard(
-                                                        gpui::ClipboardItem::new_string(
-                                                            value.to_owned(),
-                                                        ),
-                                                    );
-                                                    this.show_toast("已复制字段值", cx);
-                                                }))
-                                                .child("复制"),
-                                        )
-                                        .when(can_stage, |d| {
-                                            d.child(
-                                                div()
-                                                    .id(("row-form-null", ci))
+                                                    .id(("row-form-detail", ci))
                                                     .px(px(5.0))
                                                     .py(px(1.0))
                                                     .rounded(px(3.0))
@@ -1391,73 +1812,425 @@ impl VeloDbApp {
                                                     .text_size(t.fs_xs())
                                                     .text_color(t.text_3)
                                                     .cursor_pointer()
-                                                    .hover(|s| s.bg(t.red_soft).text_color(t.red))
-                                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                                        cx.stop_propagation();
-                                                        this.stage_cell_update(sel_r, ci, None, cx);
-                                                        this.sync_inspector_for_active_cell(
-                                                            window, cx,
-                                                        );
-                                                    }))
-                                                    .child("NULL"),
+                                                    .hover(|s| {
+                                                        s.bg(t.surface_3).text_color(t.text_1)
+                                                    })
+                                                    .on_click(cx.listener(
+                                                        move |this, _, window, cx| {
+                                                            cx.stop_propagation();
+                                                            if is_table {
+                                                                if let Some(ts) = this
+                                                                    .active_tab_mut()
+                                                                    .and_then(|t| {
+                                                                        t.table_state.as_mut()
+                                                                    })
+                                                                {
+                                                                    ts.selected_col_idx = ci;
+                                                                }
+                                                            } else if let Some(ss) = this
+                                                                .active_tab_mut()
+                                                                .and_then(|t| t.sql_state.as_mut())
+                                                            {
+                                                                ss.selected_col_idx = Some(ci);
+                                                            }
+                                                            this.sync_inspector_for_active_cell(
+                                                                window, cx,
+                                                            );
+                                                            this.data.drawer_tab = DrawerTab::Cell;
+                                                            cx.notify();
+                                                        },
+                                                    ))
+                                                    .child("详情"),
                                             )
-                                        }),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .id(("row-form-val", ci))
-                                .w_full()
-                                .min_w_0()
-                                .px(px(9.0))
-                                .py(px(6.0))
-                                .rounded(px(6.0))
-                                .bg(t.panel_bg)
-                                .border_1()
-                                .border_color(if is_cur_col { t.accent } else { t.border })
-                                .text_size(t.fs_md())
-                                .text_color(if is_null { t.text_3 } else { t.text_1 })
-                                .cursor_pointer()
-                                .hover(|s| s.border_color(t.accent))
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    if is_table {
-                                        if let Some(ts) = this
-                                            .active_tab_mut()
-                                            .and_then(|t| t.table_state.as_mut())
+                                            .child(
+                                                div()
+                                                    .id(("row-form-copy", ci))
+                                                    .px(px(5.0))
+                                                    .py(px(1.0))
+                                                    .rounded(px(3.0))
+                                                    .bg(t.surface_2)
+                                                    .border_1()
+                                                    .border_color(t.border)
+                                                    .text_size(t.fs_xs())
+                                                    .text_color(t.text_3)
+                                                    .cursor_pointer()
+                                                    .hover(|s| {
+                                                        s.bg(t.surface_3).text_color(t.text_1)
+                                                    })
+                                                    .on_click(cx.listener(
+                                                        move |this, _, _, cx| {
+                                                            cx.stop_propagation();
+                                                            let value = this
+                                                                .active_tab()
+                                                                .and_then(|tab| {
+                                                                    tab.cell_value(sel_r, ci)
+                                                                })
+                                                                .unwrap_or("NULL");
+                                                            cx.write_to_clipboard(
+                                                                gpui::ClipboardItem::new_string(
+                                                                    value.to_owned(),
+                                                                ),
+                                                            );
+                                                            this.show_toast("已复制字段值", cx);
+                                                        },
+                                                    ))
+                                                    .child("复制"),
+                                            )
+                                            .when(can_stage, |d| {
+                                                d.child(
+                                                    div()
+                                                        .id(("row-form-null", ci))
+                                                        .px(px(5.0))
+                                                        .py(px(1.0))
+                                                        .rounded(px(3.0))
+                                                        .bg(t.surface_2)
+                                                        .border_1()
+                                                        .border_color(t.border)
+                                                        .text_size(t.fs_xs())
+                                                        .text_color(t.text_3)
+                                                        .cursor_pointer()
+                                                        .hover(|s| {
+                                                            s.bg(t.red_soft).text_color(t.red)
+                                                        })
+                                                        .on_click(cx.listener(
+                                                            move |this, _, window, cx| {
+                                                                cx.stop_propagation();
+                                                                this.stage_cell_update(
+                                                                    sel_r, ci, None, cx,
+                                                                );
+                                                                this.sync_inspector_for_active_cell(
+                                                                    window, cx,
+                                                                );
+                                                            },
+                                                        ))
+                                                        .child("NULL"),
+                                                )
+                                            }),
+                                    ),
+                            )
+                            .child(if is_editing {
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(5.0))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .px(px(8.0))
+                                            .py(px(3.0))
+                                            .rounded(px(6.0))
+                                            .bg(t.panel_bg)
+                                            .border_1()
+                                            .border_color(t.accent)
+                                            .child(
+                                                gpui_component::input::Input::new(
+                                                    &self.row_form_edit_input,
+                                                )
+                                                .appearance(false)
+                                                .px_0()
+                                                .py_0()
+                                                .h(px(22.0))
+                                                .text_size(t.fs_md()),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .id(("row-form-save", ci))
+                                            .px(px(8.0))
+                                            .py(px(5.0))
+                                            .rounded(px(5.0))
+                                            .bg(t.accent)
+                                            .text_size(t.fs_xs())
+                                            .text_color(gpui::white())
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.commit_row_form_edit(window, cx);
+                                            }))
+                                            .child("暂存"),
+                                    )
+                                    .child(
+                                        div()
+                                            .id(("row-form-cancel", ci))
+                                            .px(px(6.0))
+                                            .py(px(5.0))
+                                            .rounded(px(5.0))
+                                            .bg(t.surface_2)
+                                            .border_1()
+                                            .border_color(t.border)
+                                            .text_size(t.fs_xs())
+                                            .text_color(t.text_2)
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.data.row_form_editing_col = None;
+                                                cx.notify();
+                                            }))
+                                            .child("取消"),
+                                    )
+                                    .into_any_element()
+                            } else {
+                                div()
+                                    .id(("row-form-val", ci))
+                                    .w_full()
+                                    .min_w_0()
+                                    .px(px(9.0))
+                                    .py(px(6.0))
+                                    .rounded(px(6.0))
+                                    .bg(t.panel_bg)
+                                    .border_1()
+                                    .border_color(if is_field_modified {
+                                        t.amber
+                                    } else if is_cur_col {
+                                        t.accent
+                                    } else {
+                                        t.border
+                                    })
+                                    .text_size(t.fs_md())
+                                    .text_color(if is_null { t.text_3 } else { t.text_1 })
+                                    .cursor_pointer()
+                                    .hover(|s| s.border_color(t.accent))
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        if is_table {
+                                            if let Some(ts) = this
+                                                .active_tab_mut()
+                                                .and_then(|t| t.table_state.as_mut())
+                                            {
+                                                ts.selected_col_idx = ci;
+                                            }
+                                        } else if let Some(ss) =
+                                            this.active_tab_mut().and_then(|t| t.sql_state.as_mut())
                                         {
-                                            ts.selected_col_idx = ci;
+                                            ss.selected_col_idx = Some(ci);
                                         }
-                                    } else if let Some(ss) =
-                                        this.active_tab_mut().and_then(|t| t.sql_state.as_mut())
-                                    {
-                                        ss.selected_col_idx = Some(ci);
-                                    }
-                                    this.sync_inspector_for_active_cell(window, cx);
-                                    this.data.drawer_tab = DrawerTab::Cell;
-                                    cx.notify();
-                                }))
-                                .child(div().w_full().min_w_0().truncate().child(preview)),
-                        )
-                        .into_any_element(),
-                )
-            });
+                                        if can_stage && !is_json && !raw_owned.contains('\n') {
+                                            this.data.row_form_editing_col = Some(ci);
+                                            let initial = raw_owned.clone();
+                                            this.row_form_edit_input.update(cx, |inp, cx| {
+                                                inp.set_value(initial, window, cx);
+                                                inp.focus(window, cx);
+                                            });
+                                            cx.notify();
+                                        } else {
+                                            this.sync_inspector_for_active_cell(window, cx);
+                                            this.data.drawer_tab = DrawerTab::Cell;
+                                            cx.notify();
+                                        }
+                                    }))
+                                    .child(div().w_full().min_w_0().truncate().child(preview))
+                                    .into_any_element()
+                            })
+                            .into_any_element(),
+                    )
+                })
+                .collect();
 
             div()
                 .flex_1()
                 .w_full()
                 .min_w_0()
-                .overflow_y_scrollbar()
-                .p(px(12.0))
                 .flex()
                 .flex_col()
-                .gap(px(10.0))
+                .min_h_0()
                 .child(
                     div()
-                        .text_size(t.fs_sm())
-                        .text_color(t.text_3)
-                        .child(row_title),
+                        .flex_shrink_0()
+                        .px(px(12.0))
+                        .pt(px(10.0))
+                        .pb(px(8.0))
+                        .border_b_1()
+                        .border_color(t.border)
+                        .flex()
+                        .flex_col()
+                        .gap(px(6.0))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    div()
+                                        .text_size(t.fs_sm())
+                                        .text_color(t.text_3)
+                                        .child(row_title),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(t.fs_xs())
+                                        .text_color(t.text_3)
+                                        .child(format!("{} / {} 列", fields.len(), column_count)),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .h(px(28.0))
+                                .px(px(8.0))
+                                .rounded(px(6.0))
+                                .bg(t.panel_bg)
+                                .border_1()
+                                .border_color(t.border)
+                                .flex()
+                                .items_center()
+                                .gap(px(6.0))
+                                .child(hgi("search", 12.0, t.text_3))
+                                .child(
+                                    div().flex_1().min_w_0().child(
+                                        gpui_component::input::Input::new(
+                                            &self.row_form_search_input,
+                                        )
+                                        .appearance(false)
+                                        .cleanable(true)
+                                        .px_0()
+                                        .py_0()
+                                        .h(px(22.0))
+                                        .text_size(t.fs_sm()),
+                                    ),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.0))
+                                .when(can_stage, |d| {
+                                    d.child(
+                                        div()
+                                            .id("row-form-filter-mod")
+                                            .px(px(7.0))
+                                            .py(px(2.5))
+                                            .rounded(px(5.0))
+                                            .text_size(t.fs_xs())
+                                            .cursor_pointer()
+                                            .bg(if only_modified {
+                                                t.amber_soft
+                                            } else {
+                                                t.surface_2
+                                            })
+                                            .border_1()
+                                            .border_color(if only_modified {
+                                                t.amber
+                                            } else {
+                                                t.border
+                                            })
+                                            .text_color(if only_modified {
+                                                t.amber
+                                            } else {
+                                                t.text_2
+                                            })
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.data.row_form_only_modified =
+                                                    !this.data.row_form_only_modified;
+                                                cx.notify();
+                                            }))
+                                            .child("仅看已修改"),
+                                    )
+                                })
+                                .child(
+                                    div()
+                                        .id("row-form-filter-null")
+                                        .px(px(7.0))
+                                        .py(px(2.5))
+                                        .rounded(px(5.0))
+                                        .text_size(t.fs_xs())
+                                        .cursor_pointer()
+                                        .bg(if hide_null {
+                                            t.accent_soft
+                                        } else {
+                                            t.surface_2
+                                        })
+                                        .border_1()
+                                        .border_color(if hide_null { t.accent } else { t.border })
+                                        .text_color(if hide_null { t.accent } else { t.text_2 })
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.data.row_form_hide_null =
+                                                !this.data.row_form_hide_null;
+                                            cx.notify();
+                                        }))
+                                        .child("隐藏 NULL"),
+                                ),
+                        ),
                 )
-                .children(fields)
+                .child(
+                    div()
+                        .id("row-form-scroll")
+                        .flex_1()
+                        .w_full()
+                        .min_w_0()
+                        .overflow_y_scrollbar()
+                        .p(px(12.0))
+                        .flex()
+                        .flex_col()
+                        .gap(px(10.0))
+                        .when(fields.is_empty(), |d| {
+                            d.child(
+                                div()
+                                    .py(px(20.0))
+                                    .text_center()
+                                    .text_size(t.fs_sm())
+                                    .text_color(t.text_3)
+                                    .child("没有匹配的字段"),
+                            )
+                        })
+                        .children(fields)
+                        .when_some(
+                            active_tab
+                                .table_state
+                                .as_ref()
+                                .map(|ts| self.find_incoming_references(&ts.table))
+                                .filter(|v| !v.is_empty()),
+                            |d, fks| {
+                                d.child(
+                                    div()
+                                        .mt(px(6.0))
+                                        .pt(px(10.0))
+                                        .border_t_1()
+                                        .border_color(t.border)
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(6.0))
+                                        .child(
+                                            div()
+                                                .text_size(t.fs_xs())
+                                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                .text_color(t.text_2)
+                                                .child(format!(
+                                                    "关联子表记录 (Referenced By · {})",
+                                                    fks.len()
+                                                )),
+                                        )
+                                        .children(fks.into_iter().take(10).enumerate().map(
+                                            |(fi, fk)| {
+                                                let lbl = format!(
+                                                    "{}.{}  →  {}",
+                                                    fk.child_table, fk.child_col, fk.parent_col
+                                                );
+                                                div()
+                                                    .id(("row-form-rev-fk", fi))
+                                                    .px(px(8.0))
+                                                    .py(px(5.0))
+                                                    .rounded(px(6.0))
+                                                    .bg(t.panel_bg)
+                                                    .border_1()
+                                                    .border_color(t.border)
+                                                    .text_size(t.fs_sm())
+                                                    .text_color(t.cyan)
+                                                    .cursor_pointer()
+                                                    .hover(|s| {
+                                                        s.border_color(t.accent).bg(t.surface_2)
+                                                    })
+                                                    .on_click(cx.listener(
+                                                        move |this, _, window, cx| {
+                                                            this.jump_to_incoming_fk(
+                                                                sel_r, &fk, window, cx,
+                                                            );
+                                                        },
+                                                    ))
+                                                    .child(format!("{lbl} ↗"))
+                                            },
+                                        )),
+                                )
+                            },
+                        ),
+                )
                 .into_any_element()
         };
 
@@ -1709,5 +2482,23 @@ mod tests {
                 show_wrap_toggle: true,
             }
         );
+    }
+
+    #[test]
+    fn timestamp_preview_parses_iso_and_unix_epochs() {
+        let now = Utc.with_ymd_and_hms(2026, 12, 4, 12, 0, 0).unwrap();
+        let iso = parse_timestamp_preview_at("timestamptz", "2026-12-04T11:57:00Z", now).unwrap();
+        assert_eq!(iso.utc, "2026-12-04 11:57:00 UTC");
+        assert_eq!(iso.relative, "3 分钟前");
+
+        let unix_s = parse_timestamp_preview_at("bigint", "1764849600", now).unwrap();
+        assert!(unix_s.is_unix_secs);
+        assert_eq!(unix_s.unix_secs, 1764849600);
+
+        let unix_ms = parse_timestamp_preview_at("bigint", "1764849600123", now).unwrap();
+        assert!(unix_ms.is_unix_millis);
+        assert_eq!(unix_ms.unix_secs, 1764849600);
+
+        assert!(parse_timestamp_preview_at("int", "42", now).is_none());
     }
 }

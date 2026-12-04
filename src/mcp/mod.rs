@@ -1,4 +1,6 @@
-use crate::adapter::{create_adapter_async, ConnectionConfig, DatabaseAdapter, DbDriver};
+use crate::adapter::{
+    create_adapter_async, ConnectionConfig, DatabaseAdapter, DbDriver, TableDataQuery,
+};
 use crate::config::{load_connections, load_settings};
 use anyhow::{ensure, Context as _};
 use serde::{Deserialize, Serialize};
@@ -97,8 +99,81 @@ enum Tool {
     ListSchemas,
     SearchObjects,
     DescribeTable,
+    SampleTableRows,
+    GetServerHealth,
     RunReadQuery,
     ExplainQuery,
+}
+
+fn is_sensitive_col_name(col: &str) -> Option<&'static str> {
+    let lower = col.to_ascii_lowercase();
+    if [
+        "password",
+        "passwd",
+        "pwd",
+        "secret",
+        "token",
+        "api_key",
+        "apikey",
+        "access_key",
+        "private_key",
+        "id_card",
+        "ssn",
+        "credit_card",
+        "bank_card",
+    ]
+    .iter()
+    .any(|k| lower.contains(k))
+    {
+        return Some("secret");
+    }
+    if lower.contains("phone") || lower.contains("mobile") || lower.contains("tel") {
+        return Some("phone");
+    }
+    if lower.contains("email") {
+        return Some("email");
+    }
+    None
+}
+
+fn mask_sensitive_value(kind: &str, raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    match kind {
+        "phone" => {
+            let chars: Vec<char> = trimmed.chars().collect();
+            if chars.len() >= 7 {
+                let prefix: String = chars[..3].iter().collect();
+                let suffix: String = chars[chars.len() - 4..].iter().collect();
+                format!("{prefix}****{suffix}")
+            } else {
+                "[REDACTED]".into()
+            }
+        }
+        "email" => {
+            if let Some((local, domain)) = trimmed.split_once('@') {
+                let first = local.chars().next().map(|c| c.to_string()).unwrap_or_default();
+                format!("{first}***@{domain}")
+            } else {
+                "[REDACTED]".into()
+            }
+        }
+        _ => "[REDACTED]".into(),
+    }
+}
+
+fn truncate_cell_for_mcp(raw: &str, max_chars: usize) -> (String, bool) {
+    let char_count = raw.chars().count();
+    if char_count <= max_chars {
+        return (raw.to_string(), false);
+    }
+    let kept: String = raw.chars().take(max_chars).collect();
+    (
+        format!("{kept}… [truncated, {} bytes total]", raw.len()),
+        true,
+    )
 }
 
 struct McpSession {
@@ -262,6 +337,99 @@ impl McpSession {
                         .await?
                 ))
             }
+            Tool::SampleTableRows => {
+                let adapter = self.selected()?;
+                let table = required_string(args, "table")?;
+                let schema = match args.get("schema") {
+                    Some(_) => required_string(args, "schema")?.to_string(),
+                    None if adapter.driver().uses_uri_form() => String::new(),
+                    None if adapter.driver() == DbDriver::Sqlite => "main".to_string(),
+                    None if adapter.driver().is_mysql_family() => adapter.config().database.clone(),
+                    None => "public".to_string(),
+                };
+                let limit = args
+                    .get("limit")
+                    .and_then(Value::as_u64)
+                    .map(|n| n.clamp(1, 100) as usize)
+                    .unwrap_or(10);
+                let max_cell_chars = args
+                    .get("max_cell_chars")
+                    .and_then(Value::as_u64)
+                    .map(|n| n.clamp(20, 2000) as usize)
+                    .unwrap_or(200);
+                let mask_sensitive = args
+                    .get("mask_sensitive")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true);
+
+                let data = adapter
+                    .query_table_data(&TableDataQuery {
+                        schema: schema.clone(),
+                        table: table.to_string(),
+                        where_clause: None,
+                        sort_col: None,
+                        sort_asc: true,
+                        limit,
+                        offset: 0,
+                    })
+                    .await?;
+
+                let col_names: Vec<String> = data.columns.iter().map(|c| c.name.clone()).collect();
+                let mut masked_columns = Vec::new();
+                let col_mask_kinds: Vec<Option<&'static str>> = col_names
+                    .iter()
+                    .map(|c| {
+                        let kind = if mask_sensitive {
+                            is_sensitive_col_name(c)
+                        } else {
+                            None
+                        };
+                        if kind.is_some() {
+                            masked_columns.push(c.clone());
+                        }
+                        kind
+                    })
+                    .collect();
+
+                let mut truncated_cells = 0usize;
+                let sanitized_rows: Vec<Vec<Option<String>>> = data
+                    .rows
+                    .iter()
+                    .map(|row| {
+                        row.iter()
+                            .enumerate()
+                            .map(|(idx, cell)| {
+                                cell.as_ref().map(|raw| {
+                                    if let Some(Some(kind)) = col_mask_kinds.get(idx) {
+                                        return mask_sensitive_value(kind, raw);
+                                    }
+                                    let (out, was_trunc) =
+                                        truncate_cell_for_mcp(raw, max_cell_chars);
+                                    if was_trunc {
+                                        truncated_cells += 1;
+                                    }
+                                    out
+                                })
+                            })
+                            .collect()
+                    })
+                    .collect();
+
+                Ok(json!({
+                    "schema": schema,
+                    "table": table,
+                    "columns": col_names,
+                    "rows": sanitized_rows,
+                    "sampled_rows": sanitized_rows.len(),
+                    "total_rows_estimate": data.total_estimate,
+                    "masked_columns": masked_columns,
+                    "truncated_cells": truncated_cells,
+                }))
+            }
+            Tool::GetServerHealth => {
+                let adapter = self.selected()?;
+                Ok(json!(adapter.get_server_metrics().await?))
+            }
             Tool::RunReadQuery => Ok(json!(
                 self.selected()?
                     .execute_sql(required_string(args, "sql")?, self.read_only)
@@ -392,6 +560,29 @@ fn tool_catalog() -> Value {
                         "table": { "type": "string" }
                     },
                     "required": ["table"]
+                }
+            },
+            {
+                "name": "sample_table_rows",
+                "description": "Safely sample rows from a table with automatic long-cell truncation and sensitive column masking (password, token, secret, phone, email, etc.).",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "schema": { "type": "string", "description": "Optional schema name" },
+                        "table": { "type": "string", "description": "Table or collection name" },
+                        "limit": { "type": "integer", "description": "Max rows to sample (default 10, max 100)" },
+                        "max_cell_chars": { "type": "integer", "description": "Max characters per cell before truncation (default 200, max 2000)" },
+                        "mask_sensitive": { "type": "boolean", "description": "Mask sensitive columns such as passwords/tokens/phones/emails (default true)" }
+                    },
+                    "required": ["table"]
+                }
+            },
+            {
+                "name": "get_server_health",
+                "description": "Return live server health metrics including active/slow queries, connection stats, cache hit ratio, and largest tables.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {}
                 }
             },
             {
@@ -542,7 +733,14 @@ mod tests {
             .as_array()
             .unwrap()
             .clone();
-        for name in ["list_connections", "list_databases", "connect_database", "search_objects"] {
+        for name in [
+            "list_connections",
+            "list_databases",
+            "connect_database",
+            "search_objects",
+            "sample_table_rows",
+            "get_server_health",
+        ] {
             assert!(tools.iter().any(|tool| tool["name"] == name));
         }
         let error = session
@@ -561,5 +759,40 @@ mod tests {
         let visible = filter_mcp_connections(vec![allowed.clone(), blocked]);
         assert_eq!(visible.len(), 1);
         assert_eq!(visible[0].database, "a");
+    }
+
+    #[tokio::test]
+    async fn sample_table_rows_masks_sensitive_columns_and_truncates_large_cells() -> anyhow::Result<()> {
+        let file = tempfile::NamedTempFile::new()?;
+        let conn = rusqlite::Connection::open(file.path())?;
+        conn.execute(
+            "CREATE TABLE users(id INTEGER PRIMARY KEY, email TEXT, phone TEXT, password_hash TEXT, bio TEXT)",
+            [],
+        )?;
+        let long_bio = "x".repeat(300);
+        conn.execute(
+            "INSERT INTO users(id, email, phone, password_hash, bio) VALUES (1, 'alice@example.com', '13812345678', 's3cr3t', ?1)",
+            [&long_bio],
+        )?;
+        let cfg = ConnectionConfig::from_uri(&format!("sqlite://{}", file.path().display()))?;
+        let mut session = McpSession {
+            active: Some(create_adapter(cfg)?),
+            pinned: true,
+            read_only: true,
+        };
+        let sampled = session
+            .call(
+                Tool::SampleTableRows,
+                &json!({"table": "users", "limit": 5, "max_cell_chars": 50}),
+            )
+            .await?;
+        assert_eq!(sampled["sampled_rows"], 1);
+        assert_eq!(sampled["truncated_cells"], 1);
+        let row = sampled["rows"][0].as_array().unwrap();
+        assert_eq!(row[1], "a***@example.com");
+        assert_eq!(row[2], "138****5678");
+        assert_eq!(row[3], "[REDACTED]");
+        assert!(row[4].as_str().unwrap().contains("[truncated, 300 bytes total]"));
+        Ok(())
     }
 }

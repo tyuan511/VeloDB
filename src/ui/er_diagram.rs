@@ -160,12 +160,305 @@ pub(super) fn build_er_graph(structures: &[TableStructure]) -> (Vec<ErNode>, Vec
                 to_idx,
                 to_col,
                 to_col_idx,
+                inferred: false,
             });
         }
     }
 
     layout_er_graph(&mut nodes, &edges);
     (nodes, edges)
+}
+
+/// Infers logical foreign-key relationships from `*_id` naming conventions when no physical FK exists.
+pub(super) fn infer_logical_edges(nodes: &[ErNode], existing: &[ErEdge]) -> Vec<ErEdge> {
+    let mut index_by_name: HashMap<String, usize> = HashMap::new();
+    for (i, n) in nodes.iter().enumerate() {
+        let lower = n.table.to_ascii_lowercase();
+        index_by_name.entry(lower.clone()).or_insert(i);
+        for prefix in ["t_", "tb_", "tbl_"] {
+            if let Some(stripped) = lower.strip_prefix(prefix) {
+                index_by_name.entry(stripped.to_string()).or_insert(i);
+            }
+        }
+    }
+
+    let existing_pairs: HashSet<(usize, String)> = existing
+        .iter()
+        .map(|e| (e.from_idx, e.from_col.to_ascii_lowercase()))
+        .collect();
+
+    let mut inferred = Vec::new();
+    for (from_idx, node) in nodes.iter().enumerate() {
+        for (col_idx, col) in node.columns.iter().enumerate() {
+            if col.fk_table.is_some() {
+                continue;
+            }
+            let lower_col = col.name.to_ascii_lowercase();
+            let Some(stem) = lower_col.strip_suffix("_id") else {
+                continue;
+            };
+            if stem.is_empty() || existing_pairs.contains(&(from_idx, lower_col.clone())) {
+                continue;
+            }
+            let mut candidates = vec![stem.to_string(), format!("{stem}s"), format!("{stem}es")];
+            if let Some(base) = stem.strip_suffix('y') {
+                candidates.push(format!("{base}ies"));
+            }
+            let to_idx = candidates
+                .iter()
+                .find_map(|cand| index_by_name.get(cand).copied())
+                .filter(|&idx| idx != from_idx);
+            let Some(to_idx) = to_idx else {
+                continue;
+            };
+            // Target table should have a primary key or `id` column
+            let target_col = nodes[to_idx]
+                .columns
+                .iter()
+                .enumerate()
+                .find(|(_, c)| c.name.eq_ignore_ascii_case("id"))
+                .or_else(|| {
+                    nodes[to_idx]
+                        .columns
+                        .iter()
+                        .enumerate()
+                        .find(|(_, c)| c.is_pk)
+                });
+            let Some((to_col_idx, target_col_def)) = target_col else {
+                continue;
+            };
+            inferred.push(ErEdge {
+                from_idx,
+                from_col: col.name.clone(),
+                from_col_idx: col_idx,
+                to_idx,
+                to_col: target_col_def.name.clone(),
+                to_col_idx,
+                inferred: true,
+            });
+        }
+    }
+    inferred
+}
+
+fn er_layout_store_path() -> std::path::PathBuf {
+    crate::config::config_dir().join("er_layouts.json")
+}
+
+fn load_er_layout_map(scope_key: &str) -> HashMap<String, (f32, f32)> {
+    let Ok(raw) = std::fs::read_to_string(er_layout_store_path()) else {
+        return HashMap::new();
+    };
+    let Ok(all) =
+        serde_json::from_str::<HashMap<String, HashMap<String, [f32; 2]>>>(&raw)
+    else {
+        return HashMap::new();
+    };
+    all.get(scope_key)
+        .map(|m| m.iter().map(|(k, &[x, y])| (k.clone(), (x, y))).collect())
+        .unwrap_or_default()
+}
+
+fn save_er_layout_map(scope_key: &str, nodes: &[ErNode]) {
+    let path = er_layout_store_path();
+    let mut all: HashMap<String, HashMap<String, [f32; 2]>> = std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_default();
+    let mut coords = HashMap::new();
+    for n in nodes {
+        let key = format!("{}.{}", n.schema, n.table);
+        coords.insert(key, [n.x, n.y]);
+    }
+    all.insert(scope_key.to_string(), coords);
+    if let Ok(json) = serde_json::to_string_pretty(&all) {
+        let _ = std::fs::write(path, json);
+    }
+}
+
+pub(super) fn apply_saved_er_layout(nodes: &mut [ErNode], saved: &HashMap<String, (f32, f32)>) {
+    if saved.is_empty() {
+        return;
+    }
+    let mut max_saved_y = 40.0_f32;
+    let mut has_any_saved = false;
+    for n in nodes.iter_mut() {
+        let key = format!("{}.{}", n.schema, n.table);
+        if let Some(&(x, y)) = saved.get(&key) {
+            n.x = x;
+            n.y = y;
+            max_saved_y = max_saved_y.max(y + node_height(n.columns.len()));
+            has_any_saved = true;
+        }
+    }
+    if !has_any_saved {
+        return;
+    }
+    // Place newly added tables cleanly below the existing layout
+    let mut new_col = 0usize;
+    let mut cur_y = max_saved_y + 56.0;
+    let mut row_max_h = 0.0_f32;
+    for n in nodes.iter_mut() {
+        let key = format!("{}.{}", n.schema, n.table);
+        if saved.contains_key(&key) {
+            continue;
+        }
+        n.x = 40.0 + new_col as f32 * (CARD_WIDTH + 84.0);
+        n.y = cur_y;
+        row_max_h = row_max_h.max(node_height(n.columns.len()));
+        new_col += 1;
+        if new_col >= 4 {
+            new_col = 0;
+            cur_y += row_max_h + 48.0;
+            row_max_h = 0.0;
+        }
+    }
+}
+
+fn xml_escape(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&apos;")
+}
+
+/// Exports the ER diagram nodes and edges as a crisp scalable SVG vector document.
+pub(super) fn export_svg_er(nodes: &[ErNode], edges: &[ErEdge]) -> String {
+    if nodes.is_empty() {
+        return "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"400\" height=\"120\"><text x=\"20\" y=\"60\" font-family=\"sans-serif\" font-size=\"14\" fill=\"#888\">Empty ER Diagram</text></svg>".into();
+    }
+    let pad = 48.0_f32;
+    let mut min_x = f32::INFINITY;
+    let mut min_y = f32::INFINITY;
+    let mut max_x = f32::NEG_INFINITY;
+    let mut max_y = f32::NEG_INFINITY;
+    for n in nodes {
+        let h = node_height(n.columns.len());
+        min_x = min_x.min(n.x);
+        min_y = min_y.min(n.y);
+        max_x = max_x.max(n.x + CARD_WIDTH);
+        max_y = max_y.max(n.y + h);
+    }
+    let width = ((max_x - min_x) + pad * 2.0).max(400.0);
+    let height = ((max_y - min_y) + pad * 2.0).max(240.0);
+    let ox = pad - min_x;
+    let oy = pad - min_y;
+
+    let mut svg = format!(
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{width:.0}\" height=\"{height:.0}\" viewBox=\"0 0 {width:.0} {height:.0}\">\n\
+         <defs>\n\
+         <style>\n\
+         .title {{ font: 600 13px -apple-system, BlinkMacSystemFont, 'SF Pro Text', sans-serif; fill: #f1f5f9; }}\n\
+         .col {{ font: 400 11.5px ui-monospace, SFMono-Regular, Menlo, monospace; fill: #cbd5e1; }}\n\
+         .typ {{ font: 400 10.5px ui-monospace, SFMono-Regular, Menlo, monospace; fill: #94a3b8; }}\n\
+         .pk {{ font: 700 9.5px sans-serif; fill: #f59e0b; }}\n\
+         .fk {{ font: 700 9.5px sans-serif; fill: #38bdf8; }}\n\
+         </style>\n\
+         </defs>\n\
+         <rect width=\"100%\" height=\"100%\" fill=\"#0f172a\"/>\n"
+    );
+
+    // Draw edges first
+    for e in edges {
+        let (Some(from), Some(to)) = (nodes.get(e.from_idx), nodes.get(e.to_idx)) else {
+            continue;
+        };
+        let fl = from.x + ox;
+        let fr = fl + CARD_WIDTH;
+        let tl = to.x + ox;
+        let tr = tl + CARD_WIDTH;
+        let (x1, x2, same_right) = if fr + 12.0 <= tl {
+            (fr, tl, false)
+        } else if tr + 12.0 <= fl {
+            (fl, tr, false)
+        } else {
+            (fr, tr, true)
+        };
+        let y1 = from.y + oy + CARD_HEADER_H + (e.from_col_idx.min(MAX_VISIBLE_COLS - 1) as f32 + 0.5) * CARD_ROW_H;
+        let y2 = to.y + oy + CARD_HEADER_H + (e.to_col_idx.min(MAX_VISIBLE_COLS - 1) as f32 + 0.5) * CARD_ROW_H;
+        let (c1x, c2x) = if same_right {
+            let arch = ((y2 - y1).abs() * 0.28).clamp(48.0, 120.0);
+            let cx = x1.max(x2) + arch;
+            (cx, cx)
+        } else {
+            let curve = ((x2 - x1).abs() * 0.45).clamp(38.0, 140.0);
+            if x2 >= x1 {
+                (x1 + curve, x2 - curve)
+            } else {
+                (x1 - curve, x2 + curve)
+            }
+        };
+        let (stroke, dash) = if e.inferred {
+            ("#a78bfa", " stroke-dasharray=\"6,4\"")
+        } else {
+            ("#38bdf8", "")
+        };
+        svg.push_str(&format!(
+            "<path d=\"M {x1:.1} {y1:.1} C {c1x:.1} {y1:.1}, {c2x:.1} {y2:.1}, {x2:.1} {y2:.1}\" fill=\"none\" stroke=\"{stroke}\" stroke-width=\"1.6\"{dash}/>\n\
+             <circle cx=\"{x1:.1}\" cy=\"{y1:.1}\" r=\"3\" fill=\"{stroke}\"/>\n\
+             <circle cx=\"{x2:.1}\" cy=\"{y2:.1}\" r=\"3\" fill=\"{stroke}\"/>\n"
+        ));
+    }
+
+    // Draw table cards
+    let multi_schema = nodes
+        .first()
+        .is_some_and(|first| nodes.iter().any(|n| n.schema != first.schema));
+    for n in nodes {
+        let x = n.x + ox;
+        let y = n.y + oy;
+        let h = node_height(n.columns.len());
+        let title_text = if multi_schema && !n.schema.is_empty() {
+            format!("{}.{}", n.schema, n.table)
+        } else {
+            n.table.clone()
+        };
+        svg.push_str(&format!(
+            "<rect x=\"{x:.1}\" y=\"{y:.1}\" width=\"{CARD_WIDTH:.1}\" height=\"{h:.1}\" rx=\"8\" fill=\"#1e293b\" stroke=\"#334155\" stroke-width=\"1.2\"/>\n\
+             <rect x=\"{x:.1}\" y=\"{y:.1}\" width=\"{CARD_WIDTH:.1}\" height=\"{CARD_HEADER_H:.1}\" rx=\"8\" fill=\"#273449\"/>\n\
+             <line x1=\"{x:.1}\" y1=\"{hy:.1}\" x2=\"{rx:.1}\" y2=\"{hy:.1}\" stroke=\"#334155\" stroke-width=\"1\"/>\n\
+             <text x=\"{tx:.1}\" y=\"{ty:.1}\" class=\"title\">{title}</text>\n",
+            hy = y + CARD_HEADER_H,
+            rx = x + CARD_WIDTH,
+            tx = x + 12.0,
+            ty = y + 22.0,
+            title = xml_escape(&title_text),
+        ));
+        for (ci, col) in n.columns.iter().take(MAX_VISIBLE_COLS).enumerate() {
+            let cy = y + CARD_HEADER_H + (ci as f32 + 0.72) * CARD_ROW_H;
+            let badge = if col.is_pk {
+                format!("<text x=\"{:.1}\" y=\"{cy:.1}\" class=\"pk\">PK</text>", x + 10.0)
+            } else if col.fk_table.is_some() {
+                format!("<text x=\"{:.1}\" y=\"{cy:.1}\" class=\"fk\">FK</text>", x + 10.0)
+            } else {
+                String::new()
+            };
+            let name_x = if col.is_pk || col.fk_table.is_some() {
+                x + 30.0
+            } else {
+                x + 12.0
+            };
+            svg.push_str(&format!(
+                "{badge}<text x=\"{name_x:.1}\" y=\"{cy:.1}\" class=\"col\">{name}</text>\
+                 <text x=\"{type_x:.1}\" y=\"{cy:.1}\" text-anchor=\"end\" class=\"typ\">{dtype}</text>\n",
+                name = xml_escape(&col.name),
+                type_x = x + CARD_WIDTH - 10.0,
+                dtype = xml_escape(&col.data_type),
+            ));
+        }
+        if n.columns.len() > MAX_VISIBLE_COLS {
+            let cy = y + CARD_HEADER_H + (MAX_VISIBLE_COLS as f32 + 0.72) * CARD_ROW_H;
+            svg.push_str(&format!(
+                "<text x=\"{:.1}\" y=\"{cy:.1}\" class=\"typ\">+{} more columns…</text>\n",
+                x + 12.0,
+                n.columns.len() - MAX_VISIBLE_COLS
+            ));
+        }
+    }
+
+    svg.push_str("</svg>\n");
+    svg
 }
 
 pub(super) fn layout_er_graph(nodes: &mut [ErNode], edges: &[ErEdge]) {
@@ -262,8 +555,9 @@ pub(super) fn export_mermaid_er(nodes: &[ErNode], edges: &[ErEdge]) -> String {
     }
     for edge in edges {
         if let (Some(from), Some(to)) = (nodes.get(edge.from_idx), nodes.get(edge.to_idx)) {
+            let connector = if edge.inferred { "}o..||" } else { "}o--||" };
             lines.push(format!(
-                "    {} }}o--|| {} : \"{} -> {}\"",
+                "    {} {connector} {} : \"{} -> {}\"",
                 sanitize(&from.table),
                 sanitize(&to.table),
                 edge.from_col,
@@ -313,6 +607,7 @@ impl VeloDbApp {
             search_input,
             selected_node: None,
             only_related: false,
+            infer_logical_fks: false,
             pan_x: 0.0,
             pan_y: 0.0,
             zoom: 1.0,
@@ -427,11 +722,14 @@ impl VeloDbApp {
             }
 
             structures.sort_by(|a, b| a.schema.cmp(&b.schema).then_with(|| a.table.cmp(&b.table)));
-            let (nodes, edges) = build_er_graph(&structures);
+            let (mut nodes, edges) = build_er_graph(&structures);
             let _ = this.update(cx, |app, cx| {
                 if app.session_generation != session {
                     return;
                 }
+                let scope_key = app.er_layout_scope_key();
+                let saved = load_er_layout_map(&scope_key);
+                apply_saved_er_layout(&mut nodes, &saved);
                 let Some(st) = app.er_diagram_state.as_mut() else {
                     return;
                 };
@@ -440,7 +738,11 @@ impl VeloDbApp {
                 }
                 st.loading = false;
                 st.nodes = nodes;
-                st.edges = edges;
+                let mut all_edges = edges;
+                if st.infer_logical_fks {
+                    all_edges.extend(infer_logical_edges(&st.nodes, &all_edges));
+                }
+                st.edges = all_edges;
                 app.fit_er_diagram_to_view(cx);
             });
         })
@@ -631,9 +933,35 @@ impl VeloDbApp {
         true
     }
 
+    fn er_layout_scope_key(&self) -> String {
+        let conn_id = self
+            .data
+            .active_conn
+            .as_ref()
+            .map(|c| c.id.as_str())
+            .unwrap_or("default");
+        format!("{}::{}::{}", conn_id, self.data.current_db, self.data.current_schema)
+    }
+
+    fn persist_er_layout(&self) {
+        if let Some(st) = self.er_diagram_state.as_ref() {
+            if !st.nodes.is_empty() {
+                save_er_layout_map(&self.er_layout_scope_key(), &st.nodes);
+            }
+        }
+    }
+
     pub(super) fn clear_er_drag(&mut self) {
+        let was_node_drag = self
+            .er_diagram_state
+            .as_ref()
+            .and_then(|st| st.drag)
+            .is_some_and(|d| matches!(d.mode, ErDragMode::Node { .. }));
         if let Some(st) = self.er_diagram_state.as_mut() {
             st.drag = None;
+        }
+        if was_node_drag {
+            self.persist_er_layout();
         }
     }
 
@@ -701,7 +1029,7 @@ impl VeloDbApp {
         }
 
         // (x1, y1, x2, y2, is_highlighted, same_right_side, arrow_dir_x)
-        let edge_draw_list: Vec<(f32, f32, f32, f32, bool, bool, f32)> = st
+        let edge_draw_list: Vec<(f32, f32, f32, f32, bool, bool, f32, bool)> = st
             .edges
             .iter()
             .filter(|e| visible_set.contains(&e.from_idx) && visible_set.contains(&e.to_idx))
@@ -725,11 +1053,21 @@ impl VeloDbApp {
                 let y1 = col_anchor_y(from, e.from_col_idx, zoom) + pan_y;
                 let y2 = col_anchor_y(to, e.to_col_idx, zoom) + pan_y;
                 let is_hi = selected.is_some_and(|s| e.from_idx == s || e.to_idx == s);
-                Some((x1, y1, x2, y2, is_hi, same_right_side, arrow_dir_x))
+                Some((
+                    x1,
+                    y1,
+                    x2,
+                    y2,
+                    is_hi,
+                    same_right_side,
+                    arrow_dir_x,
+                    e.inferred,
+                ))
             })
             .collect();
 
         let accent_color = t.accent;
+        let inferred_color = t.purple;
         let line_color = if selected.is_some() {
             with_alpha(t.border_strong, 0.30)
         } else {
@@ -819,6 +1157,29 @@ impl VeloDbApp {
                         .hover(|s| s.bg(t.surface_2)),
                     )
                     .child(
+                        checkbox_control(
+                            "er-infer-logical-fk",
+                            "推断同名逻辑外键",
+                            st.infer_logical_fks,
+                            t,
+                            cx.listener(|this, &checked, _, cx| {
+                                if let Some(st) = this.er_diagram_state.as_mut() {
+                                    st.infer_logical_fks = checked;
+                                    st.edges.retain(|e| !e.inferred);
+                                    if checked {
+                                        let extra = infer_logical_edges(&st.nodes, &st.edges);
+                                        st.edges.extend(extra);
+                                    }
+                                }
+                                cx.notify();
+                            }),
+                        )
+                        .h(px(26.0))
+                        .px(px(6.0))
+                        .text_size(t.fs_xs())
+                        .hover(|s| s.bg(t.surface_2)),
+                    )
+                    .child(
                         div()
                             .text_size(t.fs_xs())
                             .text_color(t.text_3)
@@ -845,9 +1206,45 @@ impl VeloDbApp {
                                     let edges = st.edges.clone();
                                     layout_er_graph(&mut st.nodes, &edges);
                                 }
+                                this.persist_er_layout();
                                 this.fit_er_diagram_to_view(cx);
                             },
                         )),
+                    )
+                    .child(
+                        toolbar_btn("er-export-svg", "导出 SVG".into(), false).on_click(
+                            cx.listener(|this, _, _, cx| {
+                                let Some(st) = this.er_diagram_state.as_ref() else {
+                                    return;
+                                };
+                                let svg = export_svg_er(&st.nodes, &st.edges);
+                                let db_name = if this.data.current_db.is_empty() {
+                                    "er_diagram".to_string()
+                                } else {
+                                    format!("{}_er.svg", this.data.current_db)
+                                };
+                                let start_dir = dirs::download_dir()
+                                    .or_else(dirs::home_dir)
+                                    .unwrap_or_else(|| std::path::PathBuf::from("."));
+                                let picker = cx.prompt_for_new_path(&start_dir, Some(&db_name));
+                                cx.spawn(async move |this, cx| {
+                                    if let Ok(Ok(Some(path))) = picker.await {
+                                        let write_res = std::fs::write(&path, svg.as_bytes());
+                                        let _ = this.update(cx, |app, cx| match write_res {
+                                            Ok(_) => app.show_toast(
+                                                format!("已导出 ER 矢量图到 {}", path.display()),
+                                                cx,
+                                            ),
+                                            Err(e) => app.show_toast(
+                                                format!("导出 SVG 失败：{e}"),
+                                                cx,
+                                            ),
+                                        });
+                                    }
+                                })
+                                .detach();
+                            }),
+                        ),
                     )
                     .child(
                         toolbar_btn("er-copy-mermaid", "复制 Mermaid".into(), false).on_click(
@@ -918,8 +1315,20 @@ impl VeloDbApp {
                 }
 
                 // FK relationship curves, anchor dots, and target arrowheads
-                for (x1, y1, x2, y2, is_hi, same_right_side, arrow_dir_x) in &edge_draw_list {
-                    let stroke_color = if *is_hi { accent_color } else { line_color };
+                for (x1, y1, x2, y2, is_hi, same_right_side, arrow_dir_x, is_inferred) in
+                    &edge_draw_list
+                {
+                    let stroke_color = if *is_hi {
+                        if *is_inferred {
+                            inferred_color
+                        } else {
+                            accent_color
+                        }
+                    } else if *is_inferred {
+                        with_alpha(inferred_color, 0.72)
+                    } else {
+                        line_color
+                    };
                     let stroke_w = if *is_hi { 2.2 } else { 1.35 };
                     let p1 = point(px(ox + x1), px(oy + y1));
                     let p2 = point(px(ox + x2), px(oy + y2));
@@ -938,11 +1347,38 @@ impl VeloDbApp {
                         (point(px(c1x), px(oy + y1)), point(px(c2x), px(oy + y2)))
                     };
 
-                    let mut pb = PathBuilder::stroke(px(stroke_w));
-                    pb.move_to(p1);
-                    pb.cubic_bezier_to(p2, c1, c2);
-                    if let Ok(path) = pb.build() {
-                        window.paint_path(path, stroke_color);
+                    if *is_inferred {
+                        // Draw dashed cubic bezier segments for inferred logical foreign keys
+                        let eval = |t: f32| {
+                            let mt = 1.0 - t;
+                            let x = mt * mt * mt * (ox + x1)
+                                + 3.0 * mt * mt * t * f32::from(c1.x)
+                                + 3.0 * mt * t * t * f32::from(c2.x)
+                                + t * t * t * (ox + x2);
+                            let y = mt * mt * mt * (oy + y1)
+                                + 3.0 * mt * mt * t * f32::from(c1.y)
+                                + 3.0 * mt * t * t * f32::from(c2.y)
+                                + t * t * t * (oy + y2);
+                            point(px(x), px(y))
+                        };
+                        let segments = 24usize;
+                        for s in (0..segments).step_by(2) {
+                            let t0 = s as f32 / segments as f32;
+                            let t1 = (s + 1) as f32 / segments as f32;
+                            let mut seg = PathBuilder::stroke(px(stroke_w));
+                            seg.move_to(eval(t0));
+                            seg.line_to(eval(t1));
+                            if let Ok(path) = seg.build() {
+                                window.paint_path(path, stroke_color);
+                            }
+                        }
+                    } else {
+                        let mut pb = PathBuilder::stroke(px(stroke_w));
+                        pb.move_to(p1);
+                        pb.cubic_bezier_to(p2, c1, c2);
+                        if let Ok(path) = pb.build() {
+                            window.paint_path(path, stroke_color);
+                        }
                     }
 
                     // Source anchor dot
@@ -1632,5 +2068,52 @@ mod tests {
         // Rightmost card fits within viewport horizontally
         assert!((nodes[1].x + CARD_WIDTH) * fz + fpx <= 1000.5);
         assert!(nodes[0].y * fz + fpy >= 0.0);
+    }
+
+    #[test]
+    fn logical_fk_inference_layout_persistence_and_svg_export() {
+        let mut nodes = vec![
+            ErNode {
+                schema: "public".into(),
+                table: "users".into(),
+                columns: vec![col("id", "bigint", true, None)],
+                x: 10.0,
+                y: 20.0,
+            },
+            ErNode {
+                schema: "public".into(),
+                table: "orders".into(),
+                columns: vec![
+                    col("id", "bigint", true, None),
+                    col("user_id", "bigint", false, None),
+                ],
+                x: 320.0,
+                y: 20.0,
+            },
+            ErNode {
+                schema: "public".into(),
+                table: "audit_logs".into(),
+                columns: vec![col("id", "bigint", true, None)],
+                x: 640.0,
+                y: 20.0,
+            },
+        ];
+
+        let inferred = infer_logical_edges(&nodes, &[]);
+        assert_eq!(inferred.len(), 1);
+        assert_eq!(inferred[0].from_idx, 1);
+        assert_eq!(inferred[0].to_idx, 0);
+        assert!(inferred[0].inferred);
+
+        let svg = export_svg_er(&nodes, &inferred);
+        assert!(svg.starts_with("<svg"));
+        assert!(svg.contains("users"));
+        assert!(svg.contains("orders"));
+        assert!(svg.contains("stroke-dasharray"));
+
+        let saved = HashMap::from([("public.users".to_string(), (500.0, 250.0))]);
+        apply_saved_er_layout(&mut nodes, &saved);
+        assert_eq!((nodes[0].x, nodes[0].y), (500.0, 250.0));
+        assert!(nodes[1].y > nodes[0].y);
     }
 }

@@ -144,11 +144,20 @@ pub enum ExportScope {
     FullTable,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum HistoryFilterScope {
+    #[default]
+    All,
+    CurrentConn,
+    CurrentDb,
+}
+
 #[derive(Clone, Debug)]
 pub struct ExportModalState {
     pub target: ExportTarget,
     pub scope: ExportScope,
     pub only_visible_cols: bool,
+    pub csv_utf8_bom: bool,
     pub busy: bool,
     pub status: Option<String>,
 }
@@ -159,6 +168,7 @@ impl Default for ExportModalState {
             target: ExportTarget::Table,
             scope: ExportScope::CurrentRows,
             only_visible_cols: false,
+            csv_utf8_bom: false,
             busy: false,
             status: None,
         }
@@ -168,7 +178,9 @@ impl Default for ExportModalState {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ImportDataFormat {
     Csv,
+    Tsv,
     Json,
+    Xlsx,
 }
 
 #[derive(Clone, Debug)]
@@ -177,13 +189,27 @@ pub struct ImportColumnMapping {
     pub target_col: Option<String>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InferredImportColumn {
+    pub name: String,
+    pub data_type: String,
+    pub nullable: bool,
+    pub is_pk: bool,
+}
+
 #[derive(Clone, Debug)]
 pub struct ImportModalState {
+    pub create_new_table: bool,
+    pub new_table_name: String,
     pub source_name: String,
+    pub source_path: Option<std::path::PathBuf>,
+    pub sheet_names: Vec<String>,
+    pub selected_sheet: usize,
     pub format: ImportDataFormat,
     pub source_headers: Vec<String>,
     pub rows: Vec<Vec<Option<String>>>,
     pub mappings: Vec<ImportColumnMapping>,
+    pub inferred_columns: Vec<InferredImportColumn>,
     pub empty_as_null: bool,
     pub on_conflict_ignore: bool,
     pub busy: bool,
@@ -193,11 +219,17 @@ pub struct ImportModalState {
 impl Default for ImportModalState {
     fn default() -> Self {
         Self {
+            create_new_table: false,
+            new_table_name: String::new(),
             source_name: String::new(),
+            source_path: None,
+            sheet_names: Vec::new(),
+            selected_sheet: 0,
             format: ImportDataFormat::Csv,
             source_headers: Vec::new(),
             rows: Vec::new(),
             mappings: Vec::new(),
+            inferred_columns: Vec::new(),
             empty_as_null: true,
             on_conflict_ignore: true,
             busy: false,
@@ -307,12 +339,34 @@ pub struct SchemaDiffSide {
     pub meta_req_id: u64,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DbTableDiffStatus {
+    Added,
+    Removed,
+    Changed,
+    Unchanged,
+}
+
+#[derive(Clone, Debug)]
+pub struct DatabaseDiffTableEntry {
+    pub schema: String,
+    pub table: String,
+    pub status: DbTableDiffStatus,
+    pub items: Vec<SchemaDiffItem>,
+    pub migration_sql: String,
+    pub checked: bool,
+}
+
 pub struct SchemaDiffState {
     pub connections: Vec<crate::adapter::ConnectionConfig>,
     pub source: SchemaDiffSide,
     pub target: SchemaDiffSide,
     pub search_input: gpui::Entity<gpui_component::input::InputState>,
     pub picker_highlight: usize,
+    pub full_db_mode: bool,
+    pub db_tables: Vec<DatabaseDiffTableEntry>,
+    pub selected_db_table: Option<usize>,
+    pub show_unchanged_tables: bool,
     pub items: Vec<SchemaDiffItem>,
     pub migration_sql: String,
     pub busy: bool,
@@ -399,6 +453,7 @@ pub struct ErEdge {
     pub to_idx: usize,
     pub to_col: String,
     pub to_col_idx: usize,
+    pub inferred: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -420,6 +475,7 @@ pub struct ErDiagramState {
     pub search_input: gpui::Entity<gpui_component::input::InputState>,
     pub selected_node: Option<usize>,
     pub only_related: bool,
+    pub infer_logical_fks: bool,
     pub pan_x: f32,
     pub pan_y: f32,
     pub zoom: f32,
@@ -774,6 +830,8 @@ pub struct NewConnForm {
     pub ssh_key_path: String,
     pub ssh_password: String,
     pub ssh_passphrase: String,
+    pub ssh_config_hosts: Vec<crate::adapter::ssh_tunnel::SshConfigHostEntry>,
+    pub ssh_agent_socket: Option<std::path::PathBuf>,
     pub read_only: bool,
     pub mcp_allowed: bool,
     pub test_status: Option<String>,
@@ -807,6 +865,8 @@ impl Default for NewConnForm {
             ssh_key_path: "~/.ssh/id_ed25519".to_string(),
             ssh_password: String::new(),
             ssh_passphrase: String::new(),
+            ssh_config_hosts: Vec::new(),
+            ssh_agent_socket: None,
             read_only: false,
             mcp_allowed: true,
             test_status: None,
@@ -920,6 +980,9 @@ pub struct AppData {
     pub inspector_view_mode: InspectorViewMode,
     pub inspector_soft_wrap: bool,
     pub inspector_is_null: bool,
+    pub row_form_only_modified: bool,
+    pub row_form_hide_null: bool,
+    pub row_form_editing_col: Option<usize>,
 
     pub monitor_metrics: Option<ServerMetrics>,
     pub monitor_refresh_secs: Option<u64>,
@@ -932,6 +995,8 @@ pub struct AppData {
     pub sync_status_msg: Option<String>,
     pub snippets: Vec<SqlSnippet>,
     pub history: Vec<QueryHistoryEntry>,
+    pub history_filter_scope: HistoryFilterScope,
+    pub history_only_errors: bool,
 
     pub active_modal: ActiveModal,
     pub pending_dangerous_sql: Option<PendingDangerousSql>,

@@ -18,7 +18,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tokio::io::AsyncWriteExt;
 
-const DUMP_PAGE_SIZE: usize = 500;
+const DUMP_PAGE_SIZE: usize = 2000;
 
 pub(super) fn format_qualified_table(driver: DbDriver, schema: &str, table: &str) -> String {
     if schema.is_empty() || driver == DbDriver::Sqlite {
@@ -66,7 +66,7 @@ pub(super) fn format_dump_inserts(
     schema: &str,
     table: &str,
     columns: &[ColumnDef],
-    rows: &[Vec<Option<String>>],
+    rows: &crate::adapter::RowStore,
 ) -> String {
     if columns.is_empty() || rows.is_empty() {
         return String::new();
@@ -82,13 +82,15 @@ pub(super) fn format_dump_inserts(
         .map(|c| is_dump_numeric_type(&c.data_type))
         .collect();
     let mut out = String::new();
-    for chunk in rows.chunks(50) {
-        let value_tuples: Vec<String> = chunk
-            .iter()
+    let mut start = 0usize;
+    while start < rows.len() {
+        let end = (start + 50).min(rows.len());
+        let value_tuples: Vec<String> = (start..end)
+            .filter_map(|ri| rows.get(ri))
             .map(|row| {
                 let vals = (0..columns.len())
                     .map(|ci| {
-                        let cell = row.get(ci).and_then(|v| v.as_ref());
+                        let cell = row.cell(ci);
                         if let Some(raw) = cell {
                             let trimmed = raw.trim();
                             if num_flags[ci]
@@ -98,7 +100,7 @@ pub(super) fn format_dump_inserts(
                                 return trimmed.to_string();
                             }
                         }
-                        driver.sql_literal(&cell.cloned())
+                        driver.sql_literal(&cell.map(str::to_owned))
                     })
                     .collect::<Vec<_>>()
                     .join(", ");
@@ -109,6 +111,7 @@ pub(super) fn format_dump_inserts(
             "INSERT INTO {q_tbl} ({q_cols}) VALUES\n  {};\n",
             value_tuples.join(",\n  ")
         ));
+        start = end;
     }
     out
 }
@@ -177,9 +180,9 @@ impl VeloDbApp {
         let selected_tables: HashSet<(String, String)> = tables.iter().cloned().collect();
         let table_search_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("搜索要导出的表…"));
-        cx.subscribe(&table_search_input, |_, _, ev: &InputEvent, cx| {
+        cx.subscribe(&table_search_input, |this, _, ev: &InputEvent, cx| {
             if matches!(ev, InputEvent::Change) {
-                cx.notify();
+                this.notify_modal(cx);
             }
         })
         .detach();
@@ -1176,7 +1179,7 @@ async fn run_dump_export_task(
     let file = tokio::fs::File::create(&dest)
         .await
         .map_err(|e| format!("无法创建导出文件：{e}"))?;
-    let mut writer = tokio::io::BufWriter::new(file);
+    let mut writer = tokio::io::BufWriter::with_capacity(128 * 1024, file);
 
     let header = format!(
         "-- VeloDB SQL Dump\n-- Driver: {}\n-- Database: {db_name}\n-- Generated: {}\n\n",
@@ -1201,13 +1204,24 @@ async fn run_dump_export_task(
             label: tbl.clone(),
         });
 
-        if include_schema || include_drop {
-            let ddl = if include_schema {
+        // Fetch table structure at most once per table (reuse its columns across all
+        // data pages instead of re-querying catalog metadata every 2000 rows).
+        let structure = if include_data {
+            Some(
                 adapter
                     .get_table_structure(sch, tbl)
                     .await
-                    .map(|s| s.ddl)
-                    .unwrap_or_default()
+                    .map_err(|e| format!("读取表 {tbl} 结构失败：{e}"))?,
+            )
+        } else if include_schema {
+            adapter.get_table_structure(sch, tbl).await.ok()
+        } else {
+            None
+        };
+
+        if include_schema || include_drop {
+            let ddl = if include_schema {
+                structure.as_ref().map(|s| s.ddl.clone()).unwrap_or_default()
             } else {
                 String::new()
             };
@@ -1219,6 +1233,10 @@ async fn run_dump_export_task(
         }
 
         if include_data {
+            let cols = structure
+                .as_ref()
+                .map(|s| s.columns.clone())
+                .unwrap_or_default();
             let mut offset = 0usize;
             loop {
                 if cancel.load(Ordering::Relaxed) {
@@ -1227,29 +1245,32 @@ async fn run_dump_export_task(
                     return Ok(());
                 }
                 let page = adapter
-                    .query_table_data(&TableDataQuery {
-                        schema: sch.clone(),
-                        table: tbl.clone(),
-                        limit: DUMP_PAGE_SIZE,
-                        offset,
-                        where_clause: None,
-                        sort_col: None,
-                        sort_asc: true,
-                    })
+                    .query_table_page(
+                        &TableDataQuery {
+                            schema: sch.clone(),
+                            table: tbl.clone(),
+                            limit: DUMP_PAGE_SIZE,
+                            offset,
+                            where_clause: None,
+                            sort_col: None,
+                            sort_asc: true,
+                        },
+                        &cols,
+                    )
                     .await
                     .map_err(|e| format!("读取表 {tbl} 数据失败：{e}"))?;
 
                 if page.rows.is_empty() {
                     break;
                 }
-                let inserts = format_dump_inserts(driver, sch, tbl, &page.columns, &page.rows);
+                let inserts = format_dump_inserts(driver, sch, tbl, &cols, &page.rows);
                 writer
                     .write_all(inserts.as_bytes())
                     .await
                     .map_err(|e| format!("写入数据失败：{e}"))?;
                 total_rows += page.rows.len();
                 offset += page.rows.len();
-                if page.rows.len() < DUMP_PAGE_SIZE {
+                if !page.has_more || page.rows.len() < DUMP_PAGE_SIZE {
                     break;
                 }
             }
@@ -1303,10 +1324,10 @@ mod tests {
             enum_values: Vec::new(),
         };
         let cols = vec![col("id", "bigint"), col("name", "varchar(64)")];
-        let rows = vec![
+        let rows = crate::adapter::RowStore::from_vecs(vec![
             vec![Some("1".to_string()), Some("Alice".to_string())],
             vec![Some("2".to_string()), None],
-        ];
+        ]);
         let sql = format_dump_inserts(DbDriver::Mysql, "shop", "users", &cols, &rows);
         assert!(sql.contains("INSERT INTO `shop`.`users` (`id`, `name`) VALUES"));
         assert!(sql.contains("(1, 'Alice')"));
@@ -1380,7 +1401,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(res.rows.len(), 2);
-        assert_eq!(res.rows[0][1].as_deref(), Some("O'Brien"));
-        assert_eq!(res.rows[1][1], None);
+        assert_eq!(res.rows.cell(0, 1), Some("O'Brien"));
+        assert_eq!(res.rows.cell(1, 1), None);
     }
 }

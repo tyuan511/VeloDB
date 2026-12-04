@@ -403,7 +403,41 @@ pub struct RedisKeyItem {
     pub ttl: String,
 }
 
-#[derive(Default)]
+#[derive(Clone, Debug, Default)]
+pub struct TableRenderCache {
+    // Column summary cache keys (tracked independently from search cache so
+    // running search cache first never suppresses summary recomputation)
+    pub summary_data_revision: u64,
+    pub summary_rows_ptr: usize,
+    pub summary_rows_len: usize,
+    pub summary_col_idx: Option<usize>,
+    pub summary_text: Option<String>,
+    // Grid search & displayed rows cache keys
+    pub search_valid: bool,
+    pub search_data_revision: u64,
+    pub search_rows_ptr: usize,
+    pub search_rows_len: usize,
+    pub search_added_len: usize,
+    pub search_open: bool,
+    pub search_query: String,
+    pub search_filter_rows: bool,
+    pub hidden_cols_hash: u64,
+    pub search_matches: std::rc::Rc<Vec<(usize, usize)>>,
+    pub displayed_rows: std::rc::Rc<Vec<usize>>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct SqlRowOrderCache {
+    pub valid: bool,
+    pub active_result_idx: usize,
+    pub rows_ptr: usize,
+    pub rows_len: usize,
+    pub sort_col_idx: Option<usize>,
+    pub sort_asc: bool,
+    pub search_query: String,
+    pub order: std::rc::Rc<Vec<usize>>,
+}
+
 pub struct RedisBrowserState {
     pub keys: Vec<RedisKeyItem>,
     pub loading_keys: bool,
@@ -434,13 +468,90 @@ pub struct RedisBrowserState {
     pub detail_req_id: u64,
     pub ttl_input: Option<gpui::Entity<gpui_component::input::InputState>>,
     pub value_editor: Option<gpui::Entity<gpui_component::input::EditorState>>,
+    pub key_list_scroll: gpui::UniformListScrollHandle,
+    pub kv_list_scroll: gpui::UniformListScrollHandle,
+    pub list_scroll: gpui::UniformListScrollHandle,
+}
+
+impl Default for RedisBrowserState {
+    fn default() -> Self {
+        Self {
+            keys: Vec::new(),
+            loading_keys: false,
+            keys_elapsed_ms: 0.0,
+            keys_error: None,
+            keys_req_id: 0,
+            scan_pattern: String::new(),
+            scan_limit: 500,
+            has_more_keys: false,
+            renaming_key: false,
+            rename_input: None,
+            tree_mode: false,
+            collapsed_prefixes: std::collections::HashSet::new(),
+            type_filter: None,
+            type_dropdown_open: false,
+            selected_key: None,
+            selected_type: String::new(),
+            selected_ttl: String::new(),
+            raw_value: String::new(),
+            parsed_hash: Vec::new(),
+            parsed_list: Vec::new(),
+            parsed_zset: Vec::new(),
+            string_pretty_json: false,
+            edit_mode: false,
+            loading_detail: false,
+            saving_detail: false,
+            detail_error: None,
+            detail_req_id: 0,
+            ttl_input: None,
+            value_editor: None,
+            key_list_scroll: gpui::UniformListScrollHandle::new(),
+            kv_list_scroll: gpui::UniformListScrollHandle::new(),
+            list_scroll: gpui::UniformListScrollHandle::new(),
+        }
+    }
+}
+
+impl RedisBrowserState {
+    /// Release all loaded keys, parsed collections, raw buffers, and editor entities.
+    pub fn reset_all(&mut self) {
+        self.keys.clear();
+        self.keys.shrink_to_fit();
+        self.loading_keys = false;
+        self.keys_error = None;
+        self.scan_pattern.clear();
+        self.scan_limit = 500;
+        self.has_more_keys = false;
+        self.renaming_key = false;
+        self.rename_input = None;
+        self.collapsed_prefixes.clear();
+        self.type_filter = None;
+        self.type_dropdown_open = false;
+        self.selected_key = None;
+        self.selected_type.clear();
+        self.selected_ttl.clear();
+        self.raw_value.clear();
+        self.raw_value.shrink_to_fit();
+        self.parsed_hash.clear();
+        self.parsed_hash.shrink_to_fit();
+        self.parsed_list.clear();
+        self.parsed_list.shrink_to_fit();
+        self.parsed_zset.clear();
+        self.parsed_zset.shrink_to_fit();
+        self.edit_mode = false;
+        self.loading_detail = false;
+        self.saving_detail = false;
+        self.detail_error = None;
+        self.ttl_input = None;
+        self.value_editor = None;
+    }
 }
 
 #[derive(Clone, Debug)]
 pub struct ErNode {
     pub schema: String,
     pub table: String,
-    pub columns: Vec<ColumnDef>,
+    pub columns: Arc<[ColumnDef]>,
     pub x: f32,
     pub y: f32,
 }
@@ -469,23 +580,54 @@ pub struct ErDragState {
     pub mode: ErDragMode,
 }
 
+#[derive(Clone, Debug)]
+pub struct ErRoutedEdge {
+    pub edge_idx: usize,
+    pub points: Vec<(f32, f32)>,
+    pub from_out_dir: f32,
+    pub to_out_dir: f32,
+    pub inferred: bool,
+}
+
+#[derive(Default)]
+pub struct ErRouteCache {
+    pub rev: u64,
+    pub compact: bool,
+    pub only_related: bool,
+    pub routes: std::rc::Rc<Vec<ErRoutedEdge>>,
+}
+
 pub struct ErDiagramState {
     pub nodes: Vec<ErNode>,
     pub edges: Vec<ErEdge>,
     pub search_input: gpui::Entity<gpui_component::input::InputState>,
+    pub picker_highlight: usize,
     pub selected_node: Option<usize>,
+    pub hovered_node: Option<usize>,
+    pub has_custom_layout: bool,
     pub only_related: bool,
     pub infer_logical_fks: bool,
     pub pan_x: f32,
     pub pan_y: f32,
     pub zoom: f32,
     pub viewport_bounds: std::rc::Rc<std::cell::Cell<(f32, f32, f32, f32)>>,
+    pub route_rev: u64,
+    pub route_cache: std::cell::RefCell<ErRouteCache>,
     pub drag: Option<ErDragState>,
     pub loading: bool,
     pub loaded_count: usize,
     pub total_count: usize,
     pub error: Option<String>,
     pub req_id: u64,
+    pub load_abort: Option<tokio::task::AbortHandle>,
+}
+
+impl Drop for ErDiagramState {
+    fn drop(&mut self) {
+        if let Some(handle) = self.load_abort.take() {
+            handle.abort();
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -656,9 +798,9 @@ pub struct TableTabState {
     pub subview: TableSubview,
     pub struct_tab: StructTab,
     pub columns: Arc<[ColumnDef]>,
-    pub rows: Vec<Vec<Option<String>>>,
+    pub rows: crate::adapter::RowStore,
     pub structure: Option<Arc<TableStructure>>,
-    pub ddl_editor: gpui::Entity<gpui_component::input::EditorState>,
+    pub ddl_editor: Option<gpui::Entity<gpui_component::input::EditorState>>,
     pub ddl_formatted: bool,
     pub(super) ddl_needs_update: bool,
     pub ddl_soft_wrap: bool,
@@ -694,6 +836,8 @@ pub struct TableTabState {
     pub page_jump_open: bool,
     pub vertical_scroll: gpui::UniformListScrollHandle,
     pub horizontal_scroll: gpui::ScrollHandle,
+    pub data_revision: u64,
+    pub render_cache: std::cell::RefCell<TableRenderCache>,
 }
 
 impl TableTabState {
@@ -750,6 +894,7 @@ pub struct SqlTabState {
     pub result_search_query: String,
     pub vertical_scroll: gpui::UniformListScrollHandle,
     pub horizontal_scroll: gpui::ScrollHandle,
+    pub row_order_cache: std::cell::RefCell<SqlRowOrderCache>,
 }
 
 impl SqlTabState {
@@ -799,7 +944,7 @@ impl TabItem {
             TabKind::Sql => &self.sql_state.as_ref()?.active_result()?.rows,
             TabKind::Monitor | TabKind::ErDiagram => return None,
         };
-        rows.get(row)?.get(column)?.as_deref()
+        rows.cell(row, column)
     }
 }
 

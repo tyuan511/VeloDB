@@ -12,6 +12,7 @@ rm -rf "$APP_DIR"
 mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources"
 
 cp "$ROOT_DIR/target/release/velodb" "$APP_DIR/Contents/MacOS/velodb"
+strip -x "$APP_DIR/Contents/MacOS/velodb"
 cp "$ROOT_DIR/macos/Info.plist" "$APP_DIR/Contents/Info.plist"
 version=$(cargo pkgid --package velodb)
 version=${version##*#}

@@ -48,7 +48,7 @@ impl RpcError {
 }
 
 /// Shared stdio entry point for the app bundle and the standalone MCP binary.
-#[tokio::main]
+#[tokio::main(flavor = "multi_thread", worker_threads = 2)]
 pub async fn stdio_main() -> anyhow::Result<()> {
     ensure!(
         load_settings().mcp_enabled,

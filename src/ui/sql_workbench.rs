@@ -60,7 +60,7 @@ fn fmt_stat_num(v: f64) -> String {
 
 pub(super) fn summarize_column(
     col_name: &str,
-    rows: &[Vec<Option<String>>],
+    rows: &crate::adapter::RowStore,
     col_idx: usize,
 ) -> Option<String> {
     if rows.is_empty() {
@@ -72,10 +72,10 @@ pub(super) fn summarize_column(
     let mut min_val = f64::INFINITY;
     let mut max_val = f64::NEG_INFINITY;
     let mut distinct = std::collections::HashSet::new();
-    for r in rows {
-        if let Some(Some(val)) = r.get(col_idx) {
+    for r in rows.iter() {
+        if let Some(val) = r.cell(col_idx) {
             non_null += 1;
-            distinct.insert(val.as_str());
+            distinct.insert(val);
             if let Ok(num) = val.trim().parse::<f64>() {
                 if num.is_finite() {
                     numeric_count += 1;
@@ -1012,7 +1012,7 @@ impl<'a> SqlSortKey<'a> {
 }
 
 pub(crate) fn compute_sql_result_row_order(
-    rows: &[Vec<Option<String>>],
+    rows: &crate::adapter::RowStore,
     sort_col: Option<usize>,
     sort_asc: bool,
     search_query: &str,
@@ -1025,7 +1025,7 @@ pub(crate) fn compute_sql_result_row_order(
             .enumerate()
             .filter_map(|(ri, row)| {
                 let matched = row.iter().any(|cell| {
-                    super::data_grid::cell_matches_needle(cell.as_deref(), &needle)
+                    super::data_grid::cell_matches_needle(cell, &needle)
                 });
                 matched.then_some(ri)
             })
@@ -1036,7 +1036,7 @@ pub(crate) fn compute_sql_result_row_order(
         // so Rust's driftsort can never panic on mixed numeric/text columns.
         let keys: Vec<Option<SqlSortKey<'_>>> = rows
             .iter()
-            .map(|r| r.get(ci).and_then(|v| v.as_deref()).map(SqlSortKey::parse))
+            .map(|r| r.cell(ci).map(SqlSortKey::parse))
             .collect();
         indices.sort_by(|&a, &b| match (keys[a], keys[b]) {
             (None, None) => a.cmp(&b),
@@ -1273,7 +1273,7 @@ impl VeloDbApp {
         res: &crate::adapter::QueryResult,
         vis_i: usize,
         ri: usize,
-        row: &[Option<String>],
+        row: crate::adapter::RowRef<'_>,
         visible: VisibleColumns<'_>,
         t: &VeloTheme,
         cx: &mut Context<Self>,
@@ -1307,14 +1307,14 @@ impl VeloDbApp {
 
         for column in visible.cells.iter().take_while(|c| c.index < row.len()) {
             let ci = column.index;
-            let cell = &row[ci];
+            let cell = row.cell(ci);
             let is_sel_cell = is_sel_row && ss.selected_col_idx == Some(ci);
             let col_name = res.columns.get(ci).map(String::as_str).unwrap_or("");
             let data_type = res.column_types.get(ci).map(String::as_str).unwrap_or("");
             let cell_content = render_typed_cell_content(
                 col_name,
                 data_type,
-                cell.as_deref(),
+                cell,
                 &self.data.settings.null_label,
                 self.data.settings.thousand_sep,
                 t,
@@ -1527,12 +1527,34 @@ impl VeloDbApp {
                             px(ROW_NUMBER_WIDTH),
                             (0..res.columns.len()).map(|ci| (ci, px(ss.column_width_for(ci, res)))),
                         ));
-                        let row_order = Rc::new(compute_sql_result_row_order(
-                            &res.rows,
-                            ss.sort_col_idx,
-                            ss.sort_asc,
-                            &ss.result_search_query,
-                        ));
+                        let row_order = {
+                            let mut cache = ss.row_order_cache.borrow_mut();
+                            let rows_ptr = res.rows.cache_ptr();
+                            let rows_len = res.rows.len();
+                            if !cache.valid
+                                || cache.active_result_idx != active_res_idx
+                                || cache.rows_ptr != rows_ptr
+                                || cache.rows_len != rows_len
+                                || cache.sort_col_idx != ss.sort_col_idx
+                                || cache.sort_asc != ss.sort_asc
+                                || cache.search_query != ss.result_search_query
+                            {
+                                cache.order = Rc::new(compute_sql_result_row_order(
+                                    &res.rows,
+                                    ss.sort_col_idx,
+                                    ss.sort_asc,
+                                    &ss.result_search_query,
+                                ));
+                                cache.active_result_idx = active_res_idx;
+                                cache.rows_ptr = rows_ptr;
+                                cache.rows_len = rows_len;
+                                cache.sort_col_idx = ss.sort_col_idx;
+                                cache.sort_asc = ss.sort_asc;
+                                cache.search_query.clone_from(&ss.result_search_query);
+                                cache.valid = true;
+                            }
+                            Rc::clone(&cache.order)
+                        };
                         let total_width = columns.width;
                         let header_h = t.table_header_h();
                         let row_h = t.table_row_h(&self.data.settings.row_density);
@@ -1566,14 +1588,16 @@ impl VeloDbApp {
                                     .filter_map(|vis_i| {
                                         order_for_list.get(vis_i).copied().map(|ri| (vis_i, ri))
                                     })
-                                    .filter(|&(_, ri)| ri < res.rows.len())
-                                    .map(|(vis_i, ri)| {
+                                    .filter_map(|(vis_i, ri)| {
+                                        res.rows.get(ri).map(|row| (vis_i, ri, row))
+                                    })
+                                    .map(|(vis_i, ri, row)| {
                                         this.render_sql_row(
                                             ss,
                                             res,
                                             vis_i,
                                             ri,
-                                            &res.rows[ri],
+                                            row,
                                             visible,
                                             &theme,
                                             cx,
@@ -2795,7 +2819,7 @@ impl VeloDbApp {
                                                                 order
                                                                     .into_iter()
                                                                     .filter_map(|ri| {
-                                                                        res.rows.get(ri).cloned()
+                                                                        res.rows.get(ri).map(|r| r.to_owned_vec())
                                                                     })
                                                                     .collect();
                                                             let md = format_markdown_table(
@@ -2879,12 +2903,13 @@ mod tests {
             md,
             "| id | note |\n| --- | --- |\n| 10 | a\\|b |\n| 20 | NULL |"
         );
+        let store = crate::adapter::RowStore::from_vecs(rows);
         assert_eq!(
-            summarize_column("id", &rows, 0).as_deref(),
+            summarize_column("id", &store, 0).as_deref(),
             Some("id: 非空 2 · SUM 30 · AVG 15 · MIN 10 · MAX 20")
         );
         assert_eq!(
-            summarize_column("note", &rows, 1).as_deref(),
+            summarize_column("note", &store, 1).as_deref(),
             Some("note: 非空 1/2 · NULL 1 · 去重 1")
         );
     }
@@ -3072,11 +3097,11 @@ SELECT 42
 
     #[test]
     fn sorts_and_filters_sql_results_numerically_with_nulls_last() {
-        let rows = vec![
+        let rows = crate::adapter::RowStore::from_vecs(vec![
             vec![Some("10".into()), Some("Beta".into())],
             vec![None, Some("Gamma".into())],
             vec![Some("2".into()), Some("alpha".into())],
-        ];
+        ]);
         assert_eq!(
             super::compute_sql_result_row_order(&rows, Some(0), true, ""),
             vec![2, 0, 1]
@@ -3096,7 +3121,7 @@ SELECT 42
 
         // Regression: mixed numeric/text column must define a strict total order (no driftsort panic)
         // and preserve 64-bit integer precision beyond f64's 2^53 mantissa.
-        let mut mixed = Vec::new();
+        let mut mixed = crate::adapter::RowStore::new();
         for _ in 0..40 {
             mixed.push(vec![Some("10".into())]);
             mixed.push(vec![Some("2".into())]);
@@ -3107,7 +3132,7 @@ SELECT 42
         mixed.push(vec![Some("9007199254740992".into())]);
         let asc = super::compute_sql_result_row_order(&mixed, Some(0), true, "");
         assert_eq!(asc.len(), mixed.len());
-        let vals: Vec<Option<&str>> = asc.iter().map(|&i| mixed[i][0].as_deref()).collect();
+        let vals: Vec<Option<&str>> = asc.iter().map(|&i| mixed.cell(i, 0)).collect();
         let pos_992 = vals.iter().position(|v| *v == Some("9007199254740992")).unwrap();
         let pos_993 = vals.iter().position(|v| *v == Some("9007199254740993")).unwrap();
         assert!(pos_992 < pos_993);

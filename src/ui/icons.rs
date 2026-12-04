@@ -97,10 +97,86 @@ pub fn hgi_bytes(name: &str) -> &'static [u8] {
     }
 }
 
+/// Zero-copy GPUI `AssetSource` serving all built-in Hugeicons SVGs from static memory.
+/// Avoids per-icon hashing, `format!` allocation, and `Arc<[u8]>` byte copying on every frame.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct VeloAssetSource;
+
+impl gpui::AssetSource for VeloAssetSource {
+    fn load(&self, path: &str) -> gpui::Result<Option<std::borrow::Cow<'static, [u8]>>> {
+        if let Some(name) = path.strip_prefix("hgi/").and_then(|p| p.strip_suffix(".svg")) {
+            return Ok(Some(std::borrow::Cow::Borrowed(hgi_bytes(name))));
+        }
+        Ok(None)
+    }
+
+    fn list(&self, _path: &str) -> gpui::Result<Vec<gpui::SharedString>> {
+        Ok(Vec::new())
+    }
+}
+
+fn hgi_asset_path(name: &str) -> &'static str {
+    match name {
+        "search" => "hgi/search.svg",
+        "arrow-down" => "hgi/arrow-down.svg",
+        "arrow-left" => "hgi/arrow-left.svg",
+        "arrow-right" => "hgi/arrow-right.svg",
+        "activity" => "hgi/activity.svg",
+        "shield-check" => "hgi/shield-check.svg",
+        "alert" => "hgi/alert.svg",
+        "plug" => "hgi/plug.svg",
+        "sidebar-left" => "hgi/sidebar-left.svg",
+        "sidebar-right" => "hgi/sidebar-right.svg",
+        "moon" => "hgi/moon.svg",
+        "sun" => "hgi/sun.svg",
+        "settings" => "hgi/settings.svg",
+        "refresh" => "hgi/refresh.svg",
+        "check" => "hgi/check.svg",
+        "plus" => "hgi/plus.svg",
+        "code" => "hgi/code.svg",
+        "table" => "hgi/table.svg",
+        "view" => "hgi/view.svg",
+        "func" => "hgi/func.svg",
+        "tag" => "hgi/tag.svg",
+        "puzzle" => "hgi/puzzle.svg",
+        "columns" => "hgi/columns.svg",
+        "trash" => "hgi/trash.svg",
+        "edit" => "hgi/edit.svg",
+        "upload" => "hgi/upload.svg",
+        "download" => "hgi/download.svg",
+        "play" => "hgi/play.svg",
+        "flash" => "hgi/flash.svg",
+        "magic" => "hgi/magic.svg",
+        "cancel" => "hgi/cancel.svg",
+        "key" => "hgi/key.svg",
+        "link-up" => "hgi/link-up.svg",
+        "paint" => "hgi/paint.svg",
+        "keyboard" => "hgi/keyboard.svg",
+        "database" => "hgi/database.svg",
+        "sliders" => "hgi/sliders.svg",
+        "star" => "hgi/star.svg",
+        "star-filled" => "hgi/star-filled.svg",
+        "copy" => "hgi/copy.svg",
+        "file-code" => "hgi/file-code.svg",
+        "cloud" => "hgi/cloud.svg",
+        "folder" => "hgi/folder.svg",
+        "folder-plus" => "hgi/folder-plus.svg",
+        "grid" => "hgi/grid.svg",
+        "list" => "hgi/list.svg",
+        "more-horizontal" => "hgi/more-horizontal.svg",
+        "layers" => "hgi/layers.svg",
+        "inbox" => "hgi/inbox.svg",
+        "clock" => "hgi/clock.svg",
+        "bookmark" => "hgi/bookmark.svg",
+        "new-window" => "hgi/new-window.svg",
+        _ => "hgi/table.svg",
+    }
+}
+
 /// Renders a crisp Hugeicons SVG element tinted with `color`.
 pub fn hgi(name: &str, size_px: f32, color: Hsla) -> Svg {
     svg()
-        .data(hgi_bytes(name))
+        .path(gpui::SharedString::new_static(hgi_asset_path(name)))
         .size(px(size_px))
         .flex_shrink_0()
         .text_color(color)

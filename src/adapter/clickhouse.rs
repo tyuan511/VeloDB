@@ -44,6 +44,8 @@ impl ClickHouseAdapter {
         };
         let client = Client::builder()
             .timeout(Duration::from_secs(60))
+            .pool_max_idle_per_host(4)
+            .pool_idle_timeout(Duration::from_secs(60))
             .build()
             .map_err(|e| AdapterError::Connection(format!("HTTP 客户端初始化失败: {e}")))?;
 
@@ -100,46 +102,44 @@ impl ClickHouseAdapter {
         database: Option<&str>,
         read_only: bool,
     ) -> AdapterResult<(Vec<String>, Vec<String>, Vec<Vec<Option<String>>>)> {
+        #[derive(serde::Deserialize)]
+        struct ChMeta {
+            name: String,
+            #[serde(rename = "type", default = "default_ch_type")]
+            ty: String,
+        }
+        fn default_ch_type() -> String {
+            "String".to_string()
+        }
+        #[derive(serde::Deserialize)]
+        struct ChCompactResp {
+            #[serde(default)]
+            meta: Vec<ChMeta>,
+            #[serde(default)]
+            data: Vec<Vec<Value>>,
+        }
+
         let trimmed = sql.trim().trim_end_matches(';');
-        let body = format!("{trimmed}\nFORMAT JSON");
+        let body = format!("{trimmed}\nFORMAT JSONCompact");
         let text = self.send_query(&body, database, read_only).await?;
-        let parsed: Value = serde_json::from_str(&text)
+        let parsed: ChCompactResp = serde_json::from_str(&text)
             .map_err(|e| AdapterError::Query(format!("解析 ClickHouse JSON 失败: {e}")))?;
-        let meta = parsed
-            .get("meta")
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default();
-        let columns: Vec<String> = meta
-            .iter()
-            .map(|m| {
-                m.get("name")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_string()
-            })
-            .collect();
-        let column_types: Vec<String> = meta
-            .iter()
-            .map(|m| {
-                m.get("type")
-                    .and_then(Value::as_str)
-                    .unwrap_or("String")
-                    .to_string()
-            })
-            .collect();
-        let data = parsed
-            .get("data")
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default();
-        let rows: Vec<Vec<Option<String>>> = data
-            .iter()
+        let col_count = parsed.meta.len();
+        let mut columns = Vec::with_capacity(col_count);
+        let mut column_types = Vec::with_capacity(col_count);
+        for m in parsed.meta {
+            columns.push(m.name);
+            column_types.push(m.ty);
+        }
+        let rows: Vec<Vec<Option<String>>> = parsed
+            .data
+            .into_iter()
             .map(|row| {
-                columns
-                    .iter()
-                    .map(|col| row.get(col).and_then(json_value_to_cell))
-                    .collect()
+                let mut out = Vec::with_capacity(col_count);
+                for ci in 0..col_count {
+                    out.push(row.get(ci).and_then(json_value_to_cell));
+                }
+                out
             })
             .collect();
         Ok((columns, column_types, rows))
@@ -436,7 +436,7 @@ impl DatabaseAdapter for ClickHouseAdapter {
             0
         };
         Ok(TablePage {
-            rows,
+            rows: rows.into(),
             has_more,
             total_estimate,
             elapsed_ms: start.elapsed().as_secs_f64() * 1000.0,
@@ -459,7 +459,7 @@ impl DatabaseAdapter for ClickHouseAdapter {
             Ok(QueryResult {
                 columns,
                 column_types,
-                rows,
+                rows: rows.into(),
                 affected_rows: count,
                 elapsed_ms,
                 message: format!("✓ 返回 {count} 行 ({elapsed_ms:.1} ms)"),
@@ -472,16 +472,18 @@ impl DatabaseAdapter for ClickHouseAdapter {
                 Ok(QueryResult {
                     columns: Vec::new(),
                     column_types: Vec::new(),
-                    rows: Vec::new(),
+                    rows: RowStore::new(),
                     affected_rows: 0,
                     elapsed_ms,
                     message: format!("✓ 执行成功 ({elapsed_ms:.1} ms)"),
                 })
             } else {
+                let mut rows = RowStore::new();
+                rows.push_row_iter([Some(trimmed_out)]);
                 Ok(QueryResult {
                     columns: vec!["output".to_string()],
                     column_types: vec!["String".to_string()],
-                    rows: vec![vec![Some(trimmed_out.to_string())]],
+                    rows,
                     affected_rows: 1,
                     elapsed_ms,
                     message: format!("✓ 执行成功 ({elapsed_ms:.1} ms)"),

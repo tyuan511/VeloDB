@@ -1,16 +1,27 @@
-use velodb::ui::{app::open_workspace_window, menus};
+use velodb::ui::{app::open_workspace_window, icons::VeloAssetSource, menus};
 
 fn main() -> anyhow::Result<()> {
-    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--mcp-stdio")) {
-        return velodb::mcp::stdio_main();
+    if let Some(arg1) = std::env::args_os().nth(1) {
+        #[cfg(target_os = "macos")]
+        if arg1 == "--keychain-helper" {
+            return velodb::config::secrets::keychain_helper_main();
+        }
+        if arg1 == "--mcp-stdio" {
+            return velodb::mcp::stdio_main();
+        }
     }
 
+    let worker_threads = std::thread::available_parallelism()
+        .map(|n| n.get().clamp(2, 4))
+        .unwrap_or(2);
     let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(worker_threads)
+        .max_blocking_threads(16)
         .enable_all()
         .build()
         .expect("Failed to create Tokio runtime");
 
-    let application = gpui_platform::application();
+    let application = gpui_platform::application().with_assets(VeloAssetSource);
     let reopen_rt = rt.handle().clone();
     application.on_reopen(move |cx| {
         if cx.windows().is_empty() {

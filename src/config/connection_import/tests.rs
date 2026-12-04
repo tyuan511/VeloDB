@@ -178,7 +178,7 @@ async fn jetbrains_project_reads_the_original_sqlite_database() {
         .execute_sql("SELECT x FROM marker", true)
         .await
         .unwrap();
-    assert_eq!(result.rows[0][0].as_deref(), Some("42"));
+    assert_eq!(result.rows.cell(0, 0), Some("42"));
 }
 
 #[test]
@@ -278,8 +278,8 @@ async fn tableplus_discovers_standalone_and_setapp_and_saves_only_selected_conne
             .execute_sql("SELECT n FROM stock", true)
             .await
             .unwrap()
-            .rows[0][0]
-            .as_deref(),
+            .rows
+            .cell(0, 0),
         Some("17")
     );
     assert_eq!(save_selected(store.path(), &choices).unwrap().1, 0);

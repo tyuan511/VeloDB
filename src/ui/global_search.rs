@@ -302,7 +302,7 @@ impl VeloDbApp {
                                     exact_match,
                                 ) {
                                     if let Ok(qres) = adapter.execute_sql(&sql, true).await {
-                                        for row in qres.rows {
+                                        for row in qres.rows.iter() {
                                             let mut matched_col = String::new();
                                             let mut matched_val = String::new();
                                             for (ci, cell) in row.iter().enumerate() {
@@ -320,7 +320,7 @@ impl VeloDbApp {
                                                             .unwrap_or_else(|| {
                                                                 format!("col_{ci}")
                                                             });
-                                                        matched_val = s.clone();
+                                                        matched_val = s.to_string();
                                                         break;
                                                     }
                                                 }
@@ -384,8 +384,17 @@ impl VeloDbApp {
         cx.notify();
 
         cx.spawn(async move |this, cx| {
+            let mut last_notify = std::time::Instant::now()
+                .checked_sub(std::time::Duration::from_millis(100))
+                .unwrap_or_else(std::time::Instant::now);
             while let Some(batch) = rx.recv().await {
+                let has_hits = !batch.is_empty();
                 let mut should_stop = false;
+                let should_notify =
+                    has_hits || last_notify.elapsed() >= std::time::Duration::from_millis(50);
+                if should_notify {
+                    last_notify = std::time::Instant::now();
+                }
                 let updated = this.update(cx, |app, cx| {
                     if app.session_generation != session {
                         should_stop = true;
@@ -411,7 +420,9 @@ impl VeloDbApp {
                         }
                         st.hits.push(hit);
                     }
-                    cx.notify();
+                    if should_notify || should_stop {
+                        cx.notify();
+                    }
                 });
                 if updated.is_err() || should_stop {
                     cancel_flag.store(true, Ordering::SeqCst);

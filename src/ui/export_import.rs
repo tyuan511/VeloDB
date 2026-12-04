@@ -672,6 +672,41 @@ fn csv_escape_cell(cell: &str) -> String {
     }
 }
 
+fn push_csv_escaped(buf: &mut String, cell: &str) {
+    if cell.contains(',') || cell.contains('"') || cell.contains('\n') || cell.contains('\r') {
+        buf.push('"');
+        for ch in cell.chars() {
+            if ch == '"' {
+                buf.push_str("\"\"");
+            } else {
+                buf.push(ch);
+            }
+        }
+        buf.push('"');
+    } else {
+        buf.push_str(cell);
+    }
+}
+
+fn push_json_escaped(buf: &mut String, s: &str) {
+    buf.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => buf.push_str("\\\""),
+            '\\' => buf.push_str("\\\\"),
+            '\n' => buf.push_str("\\n"),
+            '\r' => buf.push_str("\\r"),
+            '\t' => buf.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                use std::fmt::Write;
+                let _ = write!(buf, "\\u{:04x}", c as u32);
+            }
+            c => buf.push(c),
+        }
+    }
+    buf.push('"');
+}
+
 async fn write_rows_chunk<W: tokio::io::AsyncWrite + Unpin>(
     writer: &mut tokio::io::BufWriter<W>,
     driver: DbDriver,
@@ -683,25 +718,22 @@ async fn write_rows_chunk<W: tokio::io::AsyncWrite + Unpin>(
     written_so_far: &mut usize,
 ) -> Result<(), String> {
     use tokio::io::AsyncWriteExt;
+    if rows.is_empty() {
+        return Ok(());
+    }
+    let mut buf = String::with_capacity((rows.len() * columns.len().max(1) * 16).min(512 * 1024));
     match fmt {
         ExportFormat::Csv => {
             for r in rows {
-                let line = r
-                    .iter()
-                    .map(|cell| match cell {
-                        None => String::new(),
-                        Some(s) => csv_escape_cell(s),
-                    })
-                    .collect::<Vec<_>>()
-                    .join(",");
-                writer
-                    .write_all(b"\n")
-                    .await
-                    .map_err(|e| format!("写入文件失败：{e}"))?;
-                writer
-                    .write_all(line.as_bytes())
-                    .await
-                    .map_err(|e| format!("写入文件失败：{e}"))?;
+                buf.push('\n');
+                for (i, cell) in r.iter().enumerate() {
+                    if i > 0 {
+                        buf.push(',');
+                    }
+                    if let Some(s) = cell {
+                        push_csv_escaped(&mut buf, s);
+                    }
+                }
                 *written_so_far += 1;
             }
         }
@@ -709,75 +741,69 @@ async fn write_rows_chunk<W: tokio::io::AsyncWrite + Unpin>(
             return Err("Excel 导出请使用专用写入路径".into());
         }
         ExportFormat::Tsv => {
-            let clean = |s: &str| s.replace('\t', " ").replace('\r', "").replace('\n', " ");
             for r in rows {
-                let line = (0..columns.len())
-                    .map(|idx| {
-                        r.get(idx)
-                            .and_then(|v| v.as_deref())
-                            .map(clean)
-                            .unwrap_or_default()
-                    })
-                    .collect::<Vec<_>>()
-                    .join("\t");
-                writer
-                    .write_all(b"\n")
-                    .await
-                    .map_err(|e| format!("写入文件失败：{e}"))?;
-                writer
-                    .write_all(line.as_bytes())
-                    .await
-                    .map_err(|e| format!("写入文件失败：{e}"))?;
+                buf.push('\n');
+                for idx in 0..columns.len() {
+                    if idx > 0 {
+                        buf.push('\t');
+                    }
+                    if let Some(s) = r.get(idx).and_then(|v| v.as_deref()) {
+                        if s.bytes().any(|b| matches!(b, b'\t' | b'\r' | b'\n')) {
+                            for ch in s.chars() {
+                                match ch {
+                                    '\t' | '\n' => buf.push(' '),
+                                    '\r' => {}
+                                    c => buf.push(c),
+                                }
+                            }
+                        } else {
+                            buf.push_str(s);
+                        }
+                    }
+                }
                 *written_so_far += 1;
             }
         }
         ExportFormat::Json => {
             for r in rows {
-                let mut map = serde_json::Map::new();
-                for (idx, col) in columns.iter().enumerate() {
-                    let jv = match r.get(idx).and_then(|v| v.as_ref()) {
-                        None => serde_json::Value::Null,
-                        Some(s) => serde_json::Value::String(s.clone()),
-                    };
-                    map.insert(col.clone(), jv);
-                }
                 if *written_so_far > 0 {
-                    writer
-                        .write_all(b",\n")
-                        .await
-                        .map_err(|e| format!("写入文件失败：{e}"))?;
+                    buf.push_str(",\n");
                 }
-                let encoded = serde_json::to_string_pretty(&serde_json::Value::Object(map))
-                    .unwrap_or_else(|_| "{}".to_string());
-                writer
-                    .write_all(encoded.as_bytes())
-                    .await
-                    .map_err(|e| format!("写入文件失败：{e}"))?;
+                buf.push_str("{\n");
+                for (idx, col) in columns.iter().enumerate() {
+                    if idx > 0 {
+                        buf.push_str(",\n");
+                    }
+                    buf.push_str("  ");
+                    push_json_escaped(&mut buf, col);
+                    buf.push_str(": ");
+                    match r.get(idx).and_then(|v| v.as_deref()) {
+                        None => buf.push_str("null"),
+                        Some(s) => push_json_escaped(&mut buf, s),
+                    }
+                }
+                buf.push_str("\n}");
                 *written_so_far += 1;
             }
         }
         ExportFormat::Ndjson => {
             for r in rows {
-                let mut map = serde_json::Map::new();
-                for (idx, col) in columns.iter().enumerate() {
-                    let jv = match r.get(idx).and_then(|v| v.as_ref()) {
-                        None => serde_json::Value::Null,
-                        Some(s) => serde_json::Value::String(s.clone()),
-                    };
-                    map.insert(col.clone(), jv);
-                }
                 if *written_so_far > 0 {
-                    writer
-                        .write_all(b"\n")
-                        .await
-                        .map_err(|e| format!("写入文件失败：{e}"))?;
+                    buf.push('\n');
                 }
-                let encoded = serde_json::to_string(&serde_json::Value::Object(map))
-                    .unwrap_or_else(|_| "{}".to_string());
-                writer
-                    .write_all(encoded.as_bytes())
-                    .await
-                    .map_err(|e| format!("写入文件失败：{e}"))?;
+                buf.push('{');
+                for (idx, col) in columns.iter().enumerate() {
+                    if idx > 0 {
+                        buf.push(',');
+                    }
+                    push_json_escaped(&mut buf, col);
+                    buf.push(':');
+                    match r.get(idx).and_then(|v| v.as_deref()) {
+                        None => buf.push_str("null"),
+                        Some(s) => push_json_escaped(&mut buf, s),
+                    }
+                }
+                buf.push('}');
                 *written_so_far += 1;
             }
         }
@@ -787,20 +813,17 @@ async fn write_rows_chunk<W: tokio::io::AsyncWrite + Unpin>(
             }
             let esc = crate::adapter::escape_markdown_cell;
             for r in rows {
-                let line = (0..columns.len())
-                    .map(|idx| {
-                        r.get(idx)
-                            .and_then(|v| v.as_deref())
-                            .map(esc)
-                            .unwrap_or_else(|| "NULL".to_string())
-                    })
-                    .collect::<Vec<_>>()
-                    .join(" | ");
-                let row_str = format!("\n| {line} |");
-                writer
-                    .write_all(row_str.as_bytes())
-                    .await
-                    .map_err(|e| format!("写入文件失败：{e}"))?;
+                buf.push_str("\n| ");
+                for idx in 0..columns.len() {
+                    if idx > 0 {
+                        buf.push_str(" | ");
+                    }
+                    match r.get(idx).and_then(|v| v.as_deref()) {
+                        Some(s) => buf.push_str(&esc(s)),
+                        None => buf.push_str("NULL"),
+                    }
+                }
+                buf.push_str(" |");
                 *written_so_far += 1;
             }
         }
@@ -817,25 +840,28 @@ async fn write_rows_chunk<W: tokio::io::AsyncWrite + Unpin>(
                 .join(", ");
             for r in rows {
                 if *written_so_far > 0 {
-                    writer
-                        .write_all(b"\n")
-                        .await
-                        .map_err(|e| format!("写入文件失败：{e}"))?;
+                    buf.push('\n');
                 }
-                let vals = r
-                    .iter()
-                    .map(|cell| driver.sql_literal(cell))
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                let line = format!("INSERT INTO {fq} ({col_list}) VALUES ({vals});");
-                writer
-                    .write_all(line.as_bytes())
-                    .await
-                    .map_err(|e| format!("写入文件失败：{e}"))?;
+                buf.push_str("INSERT INTO ");
+                buf.push_str(&fq);
+                buf.push_str(" (");
+                buf.push_str(&col_list);
+                buf.push_str(") VALUES (");
+                for (i, cell) in r.iter().enumerate() {
+                    if i > 0 {
+                        buf.push_str(", ");
+                    }
+                    buf.push_str(&driver.sql_literal(cell));
+                }
+                buf.push_str(");");
                 *written_so_far += 1;
             }
         }
     }
+    writer
+        .write_all(buf.as_bytes())
+        .await
+        .map_err(|e| format!("写入文件失败：{e}"))?;
     Ok(())
 }
 
@@ -868,7 +894,7 @@ async fn stream_export_to_file(
                         "Excel (.xlsx) 全量导出上限为 {MAX_XLSX_ROWS} 行，超大表请改用流式 CSV 导出"
                     ));
                 }
-                fetched.extend(page.rows);
+                fetched.extend(page.rows.iter().map(|r| r.to_owned_vec()));
                 if !page.has_more || count == 0 {
                     break;
                 }
@@ -899,7 +925,7 @@ async fn stream_export_to_file(
     let file = tokio::fs::File::create(dest_path)
         .await
         .map_err(|e| format!("创建文件失败：{e}"))?;
-    let mut writer = tokio::io::BufWriter::new(file);
+    let mut writer = tokio::io::BufWriter::with_capacity(128 * 1024, file);
     let mut written = 0usize;
 
     match fmt {
@@ -964,22 +990,19 @@ async fn stream_export_to_file(
                 .map_err(|e| e.to_string())?;
             let fetched = page.rows.len();
             if fetched > 0 {
-                let projected: Vec<Vec<Option<String>>>;
-                let chunk_rows: &[Vec<Option<String>>] = if let Some(ref idxs) = col_projection {
-                    projected = page
-                        .rows
+                let projected: Vec<Vec<Option<String>>> = if let Some(ref idxs) = col_projection {
+                    page.rows
                         .iter()
-                        .map(|r| idxs.iter().map(|&i| r.get(i).cloned().unwrap_or(None)).collect())
-                        .collect();
-                    &projected
+                        .map(|r| idxs.iter().map(|&i| r.cell(i).map(str::to_owned)).collect())
+                        .collect()
                 } else {
-                    &page.rows
+                    page.rows.to_owned_vecs()
                 };
                 write_rows_chunk(
                     &mut writer,
                     driver,
                     columns,
-                    chunk_rows,
+                    &projected,
                     schema,
                     table,
                     fmt,
@@ -1030,7 +1053,7 @@ async fn fetch_all_table_rows(
     loop {
         let page = adapter.query_table_page(&query, &columns).await?;
         let fetched = page.rows.len();
-        all_rows.extend(page.rows);
+        all_rows.extend(page.rows.iter().map(|r| r.to_owned_vec()));
         if !page.has_more || fetched == 0 {
             break;
         }
@@ -1121,21 +1144,86 @@ impl VeloDbApp {
         (!idxs.is_empty()).then_some(idxs)
     }
 
+    /// Extract export preview columns, up to `max_rows` sample rows, total loaded row count,
+    /// schema, and table without cloning the entire page on every modal render.
+    fn export_preview_data(
+        &self,
+        max_rows: usize,
+    ) -> Option<(Vec<String>, Vec<Vec<Option<String>>>, usize, String, String)> {
+        match self.data.export_state.target {
+            ExportTarget::Table => {
+                let ts = self.active_tab().and_then(|tab| tab.table_state.as_ref())?;
+                let loaded_count = ts.rows.len();
+                if let Some(idxs) = self.export_visible_col_indices() {
+                    let cols = idxs.iter().map(|&i| ts.columns[i].name.clone()).collect();
+                    let sample = ts
+                        .rows
+                        .iter()
+                        .take(max_rows)
+                        .map(|r| idxs.iter().map(|&i| r.cell(i).map(str::to_owned)).collect())
+                        .collect();
+                    Some((cols, sample, loaded_count, ts.schema.clone(), ts.table.clone()))
+                } else {
+                    let cols: Vec<String> = ts.columns.iter().map(|c| c.name.clone()).collect();
+                    let sample = ts
+                        .rows
+                        .iter()
+                        .take(max_rows)
+                        .map(|r| r.to_owned_vec())
+                        .collect();
+                    Some((cols, sample, loaded_count, ts.schema.clone(), ts.table.clone()))
+                }
+            }
+            ExportTarget::SqlResult => {
+                let ss = self.active_tab().and_then(|tab| tab.sql_state.as_ref())?;
+                let res = ss.active_result()?;
+                let order = super::sql_workbench::compute_sql_result_row_order(
+                    &res.rows,
+                    ss.sort_col_idx,
+                    ss.sort_asc,
+                    &ss.result_search_query,
+                );
+                let loaded_count = order.len();
+                let sample: Vec<Vec<Option<String>>> = order
+                    .into_iter()
+                    .take(max_rows)
+                    .filter_map(|ri| res.rows.get(ri).map(|r| r.to_owned_vec()))
+                    .collect();
+                Some((
+                    res.columns.clone(),
+                    sample,
+                    loaded_count,
+                    String::new(),
+                    "query_result".to_string(),
+                ))
+            }
+        }
+    }
+
     fn export_snapshot_data(&self) -> Option<(Vec<String>, Vec<Vec<Option<String>>>, String, String)> {
         match self.data.export_state.target {
             ExportTarget::Table => {
                 let ts = self.active_tab().and_then(|tab| tab.table_state.as_ref())?;
+                let skip_rows = self.data.export_state.scope == ExportScope::FullTable;
                 if let Some(idxs) = self.export_visible_col_indices() {
                     let cols = idxs.iter().map(|&i| ts.columns[i].name.clone()).collect();
-                    let rows = ts
-                        .rows
-                        .iter()
-                        .map(|r| idxs.iter().map(|&i| r.get(i).cloned().unwrap_or(None)).collect())
-                        .collect();
+                    let rows = if skip_rows {
+                        Vec::new()
+                    } else {
+                        ts.rows
+                            .iter()
+                            .map(|r| idxs.iter().map(|&i| r.cell(i).map(str::to_owned)).collect())
+                            .collect()
+                    };
                     Some((cols, rows, ts.schema.clone(), ts.table.clone()))
                 } else {
                     let cols: Vec<String> = ts.columns.iter().map(|c| c.name.clone()).collect();
-                    Some((cols, ts.rows.clone(), ts.schema.clone(), ts.table.clone()))
+                    let rows = if skip_rows {
+                        Vec::new()
+                    } else {
+                        ts.rows.to_owned_vecs()
+                    };
+                    Some((cols, rows, ts.schema.clone(), ts.table.clone()))
                 }
             }
             ExportTarget::SqlResult => {
@@ -1149,7 +1237,7 @@ impl VeloDbApp {
                 );
                 let rows: Vec<Vec<Option<String>>> = order
                     .into_iter()
-                    .filter_map(|ri| res.rows.get(ri).cloned())
+                    .filter_map(|ri| res.rows.get(ri).map(|r| r.to_owned_vec()))
                     .collect();
                 Some((
                     res.columns.clone(),
@@ -1596,7 +1684,7 @@ impl VeloDbApp {
             &schema,
             &target_table,
             &self.data.import_state,
-            200,
+            500,
         ) {
             Ok(b) => b,
             Err(e) => {
@@ -1625,13 +1713,36 @@ impl VeloDbApp {
                                 .await
                                 .map_err(|e| format!("建表失败：{e}"))?;
                         }
+                        // Use a SAVEPOINT for SQLite so multi-batch imports are atomic and fast
+                        // whether or not the shared connection already has an active transaction.
+                        let use_sp = batches.len() > 1
+                            && matches!(driver, DbDriver::Sqlite)
+                            && adapter
+                                .execute_sql("SAVEPOINT velodb_import", false)
+                                .await
+                                .is_ok();
                         let mut affected = 0_u64;
                         for sql in batches {
-                            let q = adapter
-                                .execute_sql(&sql, false)
+                            match adapter.execute_sql(&sql, false).await {
+                                Ok(q) => affected += q.affected_rows,
+                                Err(e) => {
+                                    if use_sp {
+                                        let _ = adapter
+                                            .execute_sql("ROLLBACK TO SAVEPOINT velodb_import", false)
+                                            .await;
+                                        let _ = adapter
+                                            .execute_sql("RELEASE SAVEPOINT velodb_import", false)
+                                            .await;
+                                    }
+                                    return Err(e.to_string());
+                                }
+                            }
+                        }
+                        if use_sp {
+                            adapter
+                                .execute_sql("RELEASE SAVEPOINT velodb_import", false)
                                 .await
-                                .map_err(|e| e.to_string())?;
-                            affected += q.affected_rows;
+                                .map_err(|e| format!("提交导入事务失败：{e}"))?;
                         }
                         Ok(affected)
                     })
@@ -2307,10 +2418,9 @@ impl VeloDbApp {
     fn render_export_modal(&self, t: &VeloTheme, cx: &mut Context<Self>) -> AnyElement {
         let es = &self.data.export_state;
         let is_table = es.target == ExportTarget::Table;
-        let snapshot = self.export_snapshot_data();
-        let loaded_count = snapshot.as_ref().map(|(_, r, _, _)| r.len()).unwrap_or(0);
-        let preview = if let Some((cols, rows, schema, table)) = snapshot {
-            let sample_rows: Vec<Vec<Option<String>>> = rows.into_iter().take(20).collect();
+        let preview_data = self.export_preview_data(20);
+        let loaded_count = preview_data.as_ref().map(|(_, _, n, _, _)| *n).unwrap_or(0);
+        let preview = if let Some((cols, sample_rows, _, schema, table)) = preview_data {
             export_rows_for_driver(
                 self.active_driver(),
                 &cols,

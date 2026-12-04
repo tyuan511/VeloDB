@@ -5,8 +5,10 @@ use super::doc_common::{
 use super::*;
 use scylla::client::session::Session;
 use scylla::client::session_builder::SessionBuilder;
+use scylla::client::PoolSize;
 use scylla::value::CqlValue;
 use serde_json::{Map, Value};
+use std::num::NonZeroUsize;
 use std::time::{Duration, Instant};
 use tokio::sync::OnceCell;
 
@@ -17,7 +19,7 @@ pub struct CassandraAdapter {
     username: Option<String>,
     password: String,
     keyspace: String,
-    session: OnceCell<Session>,
+    session: Arc<OnceCell<Session>>,
 }
 
 impl CassandraAdapter {
@@ -43,7 +45,7 @@ impl CassandraAdapter {
             username,
             password,
             keyspace,
-            session: OnceCell::new(),
+            session: Arc::new(OnceCell::new()),
         })
     }
 
@@ -52,7 +54,8 @@ impl CassandraAdapter {
             .get_or_try_init(|| async {
                 let mut builder = SessionBuilder::new()
                     .known_node(&self.contact_point)
-                    .connection_timeout(Duration::from_secs(15));
+                    .connection_timeout(Duration::from_secs(15))
+                    .pool_size(PoolSize::PerHost(NonZeroUsize::new(2).unwrap()));
                 if let Some(user) = &self.username {
                     builder = builder.user(user, &self.password);
                 }
@@ -287,6 +290,24 @@ impl DatabaseAdapter for CassandraAdapter {
         Ok(single_group_objects(&self.keyspace, "数据表", items))
     }
 
+    async fn switch_database(&self, database: &str) -> AdapterResult<Arc<dyn DatabaseAdapter>> {
+        let keyspace = if database.trim().is_empty() {
+            "system".to_string()
+        } else {
+            database.trim().to_string()
+        };
+        let mut new_cfg = self.config.clone();
+        new_cfg.database = keyspace.clone();
+        Ok(Arc::new(Self {
+            config: new_cfg,
+            contact_point: self.contact_point.clone(),
+            username: self.username.clone(),
+            password: self.password.clone(),
+            keyspace,
+            session: Arc::clone(&self.session),
+        }))
+    }
+
     async fn get_table_structure(&self, schema: &str, table: &str) -> AdapterResult<TableStructure> {
         let keyspace = if schema.trim().is_empty() {
             self.keyspace.as_str()
@@ -469,18 +490,17 @@ impl DatabaseAdapter for CassandraAdapter {
                 .iter()
                 .map(|s| format!("{:?}", s.typ()))
                 .collect();
-            let mut rows = Vec::new();
+            let mut rows = RowStore::new();
             for row in rows_res
                 .rows::<scylla::value::Row>()
                 .map_err(|e| AdapterError::Query(format!("解析 CQL 行失败: {e}")))?
             {
                 let row = row.map_err(|e| AdapterError::Query(e.to_string()))?;
-                let vals = row
-                    .columns
-                    .iter()
-                    .map(|cell| cell.as_ref().map(format_cql_value))
-                    .collect();
-                rows.push(vals);
+                rows.push_row_iter(
+                    row.columns
+                        .iter()
+                        .map(|cell| cell.as_ref().map(format_cql_value)),
+                );
             }
             let message = format!("CQL 执行成功，返回 {} 行 ({elapsed_ms:.1} ms)", rows.len());
             return Ok(QueryResult {
@@ -496,7 +516,7 @@ impl DatabaseAdapter for CassandraAdapter {
         Ok(QueryResult {
             columns: Vec::new(),
             column_types: Vec::new(),
-            rows: Vec::new(),
+            rows: RowStore::new(),
             affected_rows: 0,
             elapsed_ms,
             message: format!("CQL 语句执行成功 ({elapsed_ms:.1} ms)"),

@@ -8,10 +8,13 @@ use tokio_util::compat::{Compat, TokioAsyncWriteCompatExt};
 
 type TdsClient = Client<Compat<TcpStream>>;
 
-/// Native pure-Rust TDS adapter for Microsoft SQL Server.
+const TDS_IDLE_TTL: std::time::Duration = std::time::Duration::from_secs(45);
+
+/// Native pure-Rust TDS adapter for Microsoft SQL Server with lightweight connection reuse.
 pub struct SqlServerAdapter {
     config: ConnectionConfig,
     tds_config: Config,
+    idle_clients: tokio::sync::Mutex<Vec<(TdsClient, Instant)>>,
 }
 
 impl SqlServerAdapter {
@@ -62,10 +65,11 @@ impl SqlServerAdapter {
         Ok(Self {
             config,
             tds_config: tds,
+            idle_clients: tokio::sync::Mutex::new(Vec::new()),
         })
     }
 
-    async fn connect(&self) -> AdapterResult<TdsClient> {
+    async fn connect_fresh(&self) -> AdapterResult<TdsClient> {
         let tcp = TcpStream::connect(self.tds_config.get_addr())
             .await
             .map_err(|e| AdapterError::Connection(format!("连接 SQL Server 失败: {e}")))?;
@@ -73,6 +77,27 @@ impl SqlServerAdapter {
         Client::connect(self.tds_config.clone(), tcp.compat_write())
             .await
             .map_err(|e| AdapterError::Connection(format!("SQL Server 握手/认证失败: {e}")))
+    }
+
+    async fn connect(&self) -> AdapterResult<TdsClient> {
+        let now = Instant::now();
+        {
+            let mut pool = self.idle_clients.lock().await;
+            pool.retain(|(_, ts)| now.duration_since(*ts) < TDS_IDLE_TTL);
+            if let Some((client, _)) = pool.pop() {
+                return Ok(client);
+            }
+        }
+        self.connect_fresh().await
+    }
+
+    async fn release(&self, client: TdsClient) {
+        let now = Instant::now();
+        let mut pool = self.idle_clients.lock().await;
+        pool.retain(|(_, ts)| now.duration_since(*ts) < TDS_IDLE_TTL);
+        if pool.len() < 4 {
+            pool.push((client, now));
+        }
     }
 }
 
@@ -128,6 +153,7 @@ impl DatabaseAdapter for SqlServerAdapter {
             .await
             .map_err(|e| AdapterError::Query(e.to_string()))?;
         let rtt_ms = start.elapsed().as_millis() as u64;
+        self.release(client).await;
         let full = row
             .and_then(|r| r.get::<&str, _>(0).map(ToOwned::to_owned))
             .unwrap_or_else(|| "Microsoft SQL Server".to_string());
@@ -147,6 +173,7 @@ impl DatabaseAdapter for SqlServerAdapter {
             .into_first_result()
             .await
             .map_err(|e| AdapterError::Query(e.to_string()))?;
+        self.release(client).await;
         let mut dbs: Vec<String> = rows
             .into_iter()
             .filter_map(|r| r.get::<&str, _>(0).map(ToOwned::to_owned))
@@ -174,6 +201,7 @@ impl DatabaseAdapter for SqlServerAdapter {
             .into_first_result()
             .await
             .map_err(|e| AdapterError::Query(e.to_string()))?;
+        self.release(client).await;
         let schemas: Vec<String> = rows
             .into_iter()
             .filter_map(|r| r.get::<&str, _>(0).map(ToOwned::to_owned))
@@ -206,6 +234,7 @@ impl DatabaseAdapter for SqlServerAdapter {
             .into_first_result()
             .await
             .map_err(|e| AdapterError::Query(e.to_string()))?;
+        self.release(client).await;
 
         let mut tables = Vec::new();
         let mut views = Vec::new();
@@ -264,6 +293,7 @@ impl DatabaseAdapter for SqlServerAdapter {
             .into_first_result()
             .await
             .map_err(|e| AdapterError::Query(e.to_string()))?;
+        self.release(client).await;
 
         let columns: Vec<ColumnDef> = col_rows
             .into_iter()
@@ -375,7 +405,7 @@ impl DatabaseAdapter for SqlServerAdapter {
             .await
             .map_err(|e| AdapterError::Query(e.to_string()))?;
 
-        let mut rows: Vec<Vec<Option<String>>> = raw_rows.into_iter().map(row_to_cells).collect();
+        let mut rows: RowStore = raw_rows.into_iter().map(row_to_cells).collect();
         let has_more = rows.len() > query.limit;
         rows.truncate(query.limit);
         let where_empty = query
@@ -384,6 +414,7 @@ impl DatabaseAdapter for SqlServerAdapter {
             .unwrap_or("")
             .trim()
             .is_empty();
+        let mut client_healthy = true;
         let total_estimate = if !has_more {
             (query.offset + rows.len()) as i64
         } else if where_empty {
@@ -398,19 +429,27 @@ impl DatabaseAdapter for SqlServerAdapter {
                 )
                 .await
             {
-                Ok(stream) => stream
-                    .into_row()
-                    .await
-                    .ok()
-                    .flatten()
-                    .and_then(|r| r.get::<i64, _>(0))
-                    .filter(|&n| n > 0)
-                    .unwrap_or(0),
-                Err(_) => 0,
+                Ok(stream) => match stream.into_row().await {
+                    Ok(row_opt) => row_opt
+                        .and_then(|r| r.get::<i64, _>(0))
+                        .filter(|&n| n > 0)
+                        .unwrap_or(0),
+                    Err(_) => {
+                        client_healthy = false;
+                        0
+                    }
+                },
+                Err(_) => {
+                    client_healthy = false;
+                    0
+                }
             }
         } else {
             0
         };
+        if client_healthy {
+            self.release(client).await;
+        }
         Ok(TablePage {
             rows,
             has_more,
@@ -426,7 +465,9 @@ impl DatabaseAdapter for SqlServerAdapter {
     ) -> AdapterResult<QueryResult> {
         let start = Instant::now();
         ensure_read_only_sql(sql, read_only_override || self.config.read_only)?;
-        let mut client = self.connect().await?;
+        // User SQL can alter session state (USE / BEGIN TRAN / SET ROWCOUNT / #temp),
+        // so execute on a dedicated fresh connection and do not return it to the shared pool.
+        let mut client = self.connect_fresh().await?;
         let stream = client
             .simple_query(sql.trim())
             .await
@@ -448,7 +489,7 @@ impl DatabaseAdapter for SqlServerAdapter {
             } else {
                 (Vec::new(), Vec::new())
             };
-            let rows: Vec<Vec<Option<String>>> = first.into_iter().map(row_to_cells).collect();
+            let rows: RowStore = first.into_iter().map(row_to_cells).collect();
             let count = rows.len() as u64;
             Ok(QueryResult {
                 columns,
@@ -462,7 +503,7 @@ impl DatabaseAdapter for SqlServerAdapter {
             Ok(QueryResult {
                 columns: Vec::new(),
                 column_types: Vec::new(),
-                rows: Vec::new(),
+                rows: RowStore::new(),
                 affected_rows: 0,
                 elapsed_ms,
                 message: format!("✓ 执行成功 ({elapsed_ms:.1} ms)"),

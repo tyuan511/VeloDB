@@ -139,7 +139,6 @@ pub(super) struct SidebarTree {
     catalog: Arc<ObjectGroups>,
     filter: String,
     collapsed: HashSet<String>,
-    favorites: HashSet<(String, String)>,
     favorites_only: bool,
     groups: Vec<TreeGroup>,
     rows: usize,
@@ -228,7 +227,6 @@ impl SidebarTree {
             catalog,
             filter: filter.to_owned(),
             collapsed: collapsed.clone(),
-            favorites: favorites.clone(),
             favorites_only,
             groups,
             rows,
@@ -323,7 +321,7 @@ impl VeloDbApp {
                 } else {
                     this.data.collapsed_groups.insert(gname.clone());
                 }
-                cx.notify();
+                this.notify_sidebar(cx);
             }))
             .child(
                 div()
@@ -500,7 +498,6 @@ impl VeloDbApp {
         let filter = &self.data.sidebar_filter;
         let collapsed = &self.data.collapsed_groups;
         let favorites_only = self.data.sidebar_favorites_only;
-        let current_favs = self.current_schema_favorites();
 
         let reset = self.sidebar_tree.as_ref().is_none_or(|tree| {
             !Arc::ptr_eq(&tree.catalog, catalog)
@@ -508,10 +505,14 @@ impl VeloDbApp {
                 || tree.favorites_only != favorites_only
         });
         let needs_rebuild = reset
-            || self.sidebar_tree.as_ref().is_some_and(|tree| {
-                tree.collapsed != *collapsed || tree.favorites != current_favs
-            });
+            || self
+                .sidebar_tree
+                .as_ref()
+                .is_some_and(|tree| tree.collapsed != *collapsed);
         if needs_rebuild {
+            // Only compute schema favorites when actually rebuilding the tree (all
+            // favorite mutations invalidate `self.sidebar_tree = None`).
+            let current_favs = self.current_schema_favorites();
             self.sidebar_tree = Some(Rc::new(SidebarTree::new(
                 Arc::clone(catalog),
                 filter,
@@ -630,6 +631,7 @@ impl VeloDbApp {
 
         div()
             .w(px(sidebar_w))
+            .h_full()
             .flex_shrink_0()
             .bg(t.sidebar_bg)
             .border_r_1()

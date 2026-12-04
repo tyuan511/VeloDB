@@ -34,6 +34,7 @@ contents="$app/Contents"
 
 mkdir -p "$contents/MacOS" "$contents/Resources"
 install -m 755 "$binary" "$contents/MacOS/velodb"
+strip -x "$contents/MacOS/velodb"
 ln -s /Applications "$image_root/Applications"
 
 cp "$repo_root/assets/AppIcon.icns" "$contents/Resources/AppIcon.icns"

@@ -113,12 +113,7 @@ impl VeloDbApp {
                     st.loading = false;
                     match res {
                         Ok(Ok(qres)) => {
-                            let raw = qres
-                                .rows
-                                .first()
-                                .and_then(|r| r.first())
-                                .and_then(|c| c.as_deref())
-                                .unwrap_or("");
+                            let raw = qres.rows.cell(0, 0).unwrap_or("");
                             let clean = serde_json::from_str::<Value>(raw)
                                 .ok()
                                 .and_then(|mut v| {
@@ -212,12 +207,7 @@ impl VeloDbApp {
                     st.loading = false;
                     match res {
                         Ok(Ok(qres)) => {
-                            let raw = qres
-                                .rows
-                                .first()
-                                .and_then(|r| r.first())
-                                .and_then(|c| c.as_deref())
-                                .unwrap_or("{}");
+                            let raw = qres.rows.cell(0, 0).unwrap_or("{}");
                             let clean = serde_json::from_str::<Value>(raw)
                                 .ok()
                                 .and_then(|mut v| {

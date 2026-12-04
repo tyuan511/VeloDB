@@ -154,6 +154,27 @@ impl VeloDbApp {
             self.cancel_db_dump(cx);
             self.db_dump_state = None;
         }
+        if matches!(self.data.active_modal, ActiveModal::ExportImport { .. }) {
+            self.data.import_state = crate::ui::state::ImportModalState::default();
+        }
+        if self.data.active_modal == ActiveModal::CreateTable {
+            self.create_table_state = None;
+        }
+        if self.data.active_modal == ActiveModal::AlterStructure {
+            self.alter_structure_state = None;
+        }
+        if self.data.active_modal == ActiveModal::RedisKeyEditor {
+            self.redis_key_state = None;
+        }
+        if self.data.active_modal == ActiveModal::MongoDocEditor {
+            self.mongo_doc_state = None;
+        }
+        if self.data.active_modal == ActiveModal::Settings {
+            self.sync_inputs = None;
+        }
+        if matches!(self.data.active_modal, ActiveModal::NewConnection { .. }) {
+            self.nc_inputs = None;
+        }
         self.data.open_dropdown = None;
         self.connection_import = ImportDialog::default();
         self.data.active_modal = if return_to_manager {

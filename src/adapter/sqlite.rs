@@ -135,15 +135,21 @@ fn structure(db: &Connection, table: &str) -> AdapterResult<TableStructure> {
         [table],
         |r| r.get(0),
     )?;
+    let mut pk_cols: Vec<(i64, String)> = Vec::new();
     let mut columns = collect(
         db,
         r#"SELECT name, type, pk, "notnull", dflt_value FROM pragma_table_xinfo(?1,'main') WHERE hidden != 1 ORDER BY cid"#,
         [table],
         |r| {
+            let name: String = r.get(0)?;
+            let pk_ord: i64 = r.get(2)?;
+            if pk_ord > 0 {
+                pk_cols.push((pk_ord, name.clone()));
+            }
             Ok(ColumnDef {
-                name: r.get(0)?,
+                name,
                 data_type: r.get(1)?,
-                is_pk: r.get::<_, i64>(2)? > 0,
+                is_pk: pk_ord > 0,
                 is_auto_increment: false,
                 nullable: !r.get::<_, bool>(3)?,
                 default_expr: r.get(4)?,
@@ -155,12 +161,8 @@ fn structure(db: &Connection, table: &str) -> AdapterResult<TableStructure> {
         },
     )?;
     let mut constraints = Vec::new();
-    let primary = collect(
-        db,
-        "SELECT name FROM pragma_table_xinfo(?1,'main') WHERE pk > 0 ORDER BY pk",
-        [table],
-        |r| r.get::<_, String>(0),
-    )?;
+    pk_cols.sort_by_key(|(ord, _)| *ord);
+    let primary: Vec<String> = pk_cols.into_iter().map(|(_, n)| n).collect();
     if !primary.is_empty() {
         if primary.len() == 1 {
             let pk_name = &primary[0];
@@ -211,29 +213,46 @@ fn structure(db: &Connection, table: &str) -> AdapterResult<TableStructure> {
             c.fk_column = to;
         }
     }
-    let index_rows = collect(
+    let index_entries = collect(
         db,
-        r#"SELECT i.name, i."unique", i.origin,
-                  (SELECT group_concat(coalesce(k.name, '(expression)'), ', ' ORDER BY k.seqno)
-                   FROM pragma_index_info(i.name, 'main') k)
-           FROM pragma_index_list(?1, 'main') i ORDER BY i.name"#,
+        r#"SELECT i.name, i."unique", i.origin, k.seqno,
+                  CASE WHEN k.seqno IS NULL THEN NULL ELSE coalesce(k.name, '(expression)') END
+           FROM pragma_index_list(?1, 'main') i
+           LEFT JOIN pragma_index_info(i.name, 'main') k ON 1
+           ORDER BY i.name, k.seqno"#,
         [table],
         |r| {
             Ok((
-                IndexDef {
-                    name: r.get(0)?,
-                    is_unique: r.get(1)?,
-                    columns: r.get(3)?,
-                    method: "B-tree".into(),
-                    scans: "-".into(),
-                    size: "-".into(),
-                },
+                r.get::<_, String>(0)?,
+                r.get::<_, bool>(1)?,
                 r.get::<_, String>(2)?,
+                r.get::<_, Option<String>>(4)?,
             ))
         },
     )?;
-    let mut indexes = Vec::new();
-    for (index, origin) in index_rows {
+    let mut indexes: Vec<IndexDef> = Vec::new();
+    let mut origins: Vec<String> = Vec::new();
+    for (name, is_unique, origin, col) in index_entries {
+        if let Some(last) = indexes.last_mut().filter(|idx| idx.name == name) {
+            if let Some(col_name) = col {
+                if !last.columns.is_empty() {
+                    last.columns.push_str(", ");
+                }
+                last.columns.push_str(&col_name);
+            }
+        } else {
+            indexes.push(IndexDef {
+                name,
+                is_unique,
+                columns: col.unwrap_or_default(),
+                method: "B-tree".into(),
+                scans: "-".into(),
+                size: "-".into(),
+            });
+            origins.push(origin);
+        }
+    }
+    for (index, origin) in indexes.iter().zip(origins.iter()) {
         if origin == "u" {
             constraints.push(ConstraintDef {
                 name: index.name.clone(),
@@ -241,7 +260,6 @@ fn structure(db: &Connection, table: &str) -> AdapterResult<TableStructure> {
                 definition: index.columns.clone(),
             });
         }
-        indexes.push(index);
     }
     Ok(TableStructure {
         schema: "main".into(),
@@ -253,23 +271,30 @@ fn structure(db: &Connection, table: &str) -> AdapterResult<TableStructure> {
     })
 }
 
-fn cells(row: &Row<'_>, count: usize) -> rusqlite::Result<Vec<Option<String>>> {
-    (0..count)
-        .map(|i| {
-            Ok(match row.get_ref(i)? {
-                ValueRef::Null => None,
-                ValueRef::Integer(x) => Some(x.to_string()),
-                ValueRef::Real(x) => Some(x.to_string()),
-                ValueRef::Text(x) => Some(String::from_utf8_lossy(x).into_owned()),
-                ValueRef::Blob(x) => Some(format!("0x{}", hex::encode(x))),
-            })
-        })
-        .collect()
-}
-
-fn read_rows(stmt: &mut Statement<'_>) -> rusqlite::Result<Vec<Vec<Option<String>>>> {
+fn read_rows(stmt: &mut Statement<'_>) -> rusqlite::Result<RowStore> {
     let count = stmt.column_count();
-    stmt.query_map([], |r| cells(r, count))?.collect()
+    let mut store = RowStore::new();
+    let mut raw = stmt.query([])?;
+    while let Some(row) = raw.next()? {
+        let mut rb = store.begin_row();
+        for i in 0..count {
+            match row.get_ref(i)? {
+                ValueRef::Null => rb.push_null(),
+                ValueRef::Integer(x) => rb.push_display(x),
+                ValueRef::Real(x) => rb.push_display(x),
+                ValueRef::Text(x) => match std::str::from_utf8(x) {
+                    Ok(s) => rb.push_str(s),
+                    Err(_) => rb.push_str(&String::from_utf8_lossy(x)),
+                },
+                ValueRef::Blob(x) => {
+                    let s = format!("0x{}", hex::encode(x));
+                    rb.push_str(&s);
+                }
+            }
+        }
+        rb.finish();
+    }
+    Ok(store)
 }
 
 #[async_trait]
@@ -591,11 +616,11 @@ mod tests {
         };
         let page = adapter.query_table_page(&q, &table.columns).await?;
         assert!(page.has_more);
-        assert_eq!(page.rows[0], [Some("2".into()), None, None, None]);
+        assert_eq!(page.rows.get(0).unwrap(), [Some("2".into()), None, None, None]);
         q.offset = 1;
         let last = adapter.query_table_page(&q, &table.columns).await?;
         assert!(!last.has_more);
-        assert_eq!(last.rows[0][3].as_deref(), Some("0x00ff"));
+        assert_eq!(last.rows.cell(0, 3), Some("0x00ff"));
         assert!(adapter
             .explain_sql("SELECT * FROM items WHERE id=1")
             .await?
@@ -626,8 +651,8 @@ mod tests {
             adapter
                 .execute_sql("SELECT name FROM items WHERE id=1", false)
                 .await?
-                .rows[0][0]
-                .as_deref(),
+                .rows
+                .cell(0, 0),
             Some("first")
         );
         assert_eq!(adapter.commit_staged_changes(&[change]).await?, 1);
@@ -635,8 +660,8 @@ mod tests {
             adapter
                 .execute_sql("SELECT name FROM items WHERE id=1", false)
                 .await?
-                .rows[0][0]
-                .as_deref(),
+                .rows
+                .cell(0, 0),
             Some("O'Brien")
         );
         Ok(())

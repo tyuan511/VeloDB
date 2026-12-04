@@ -3,32 +3,80 @@ use crate::ui::app::VeloDbApp;
 use crate::ui::checkbox::checkbox_control;
 use crate::ui::icons::hgi;
 use crate::ui::sidebar::{build_sidebar_tooltip, matches_search_query, SIDEBAR_TOOLTIP_DELAY};
-use crate::ui::state::{ErDiagramState, ErDragMode, ErEdge, ErNode, TabItem, TabKind};
+use crate::ui::state::{
+    ErDiagramState, ErDragMode, ErEdge, ErNode, ErRouteCache, ErRoutedEdge, TabItem, TabKind,
+};
 use crate::ui::theme::{with_alpha, VeloTheme};
 use gpui::{
-    canvas, div, point, prelude::*, px, size, AnyElement, Bounds, Context, InteractiveElement,
-    MouseButton, MouseMoveEvent, ParentElement, PathBuilder, PinchEvent, Pixels, ScrollDelta,
-    ScrollEvent, Styled,
+    canvas, deferred, div, point, prelude::*, px, size, AnyElement, Bounds, Context, Focusable,
+    InteractiveElement, LineCap, LineJoin, MouseButton, MouseMoveEvent, ParentElement, PathBuilder,
+    PathStyle, PinchEvent, Pixels, ScrollDelta, ScrollEvent, StrokeOptions, Styled,
 };
 use gpui_component::input::{Input, InputEvent, InputState};
-use std::cell::Cell;
-use std::collections::{HashMap, HashSet};
+use gpui_component::scroll::ScrollableElement;
+use std::cell::{Cell, RefCell};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::rc::Rc;
 use std::sync::Arc;
 
-const CARD_WIDTH: f32 = 236.0;
+const ER_TABLE_PICKER_ID: &str = "er-table-picker";
+const CARD_WIDTH: f32 = 240.0;
 const CARD_HEADER_H: f32 = 34.0;
+const CARD_BODY_PAD_Y: f32 = 4.0;
 const CARD_ROW_H: f32 = 22.0;
 const MAX_VISIBLE_COLS: usize = 12;
 const ER_LOAD_CONCURRENCY: usize = 8;
-const ER_MIN_ZOOM: f32 = 0.20;
+const ER_MIN_ZOOM: f32 = 0.18;
 const ER_MAX_ZOOM: f32 = 2.50;
-const ER_COMPACT_ZOOM_THRESHOLD: f32 = 0.42;
+const ER_COMPACT_ZOOM_THRESHOLD: f32 = 0.28;
+const ER_READABLE_MIN_ZOOM: f32 = 0.72;
+const ER_READABLE_DEFAULT_ZOOM: f32 = 0.85;
+const LAYOUT_COL_GAP_X: f32 = 128.0;
+const LAYOUT_ROW_GAP_Y: f32 = 52.0;
+const LAYOUT_COMP_GAP: f32 = 108.0;
 
 pub(super) fn node_height(col_count: usize) -> f32 {
     let shown = col_count.min(MAX_VISIBLE_COLS);
     let extra = if col_count > MAX_VISIBLE_COLS { 1 } else { 0 };
-    CARD_HEADER_H + (shown + extra) as f32 * CARD_ROW_H + 10.0
+    CARD_HEADER_H + CARD_BODY_PAD_Y * 2.0 + (shown + extra) as f32 * CARD_ROW_H + 2.0
+}
+
+/// Computes `(zoom, pan_x, pan_y)` for readable framing after auto-layout or initial load:
+/// fits the full graph when it remains comfortably legible, otherwise zooms to a readable
+/// scale and frames the primary/top-left cluster so table columns stay crisp and visible.
+pub(super) fn compute_readable_frame_transform(
+    nodes: &[ErNode],
+    visible_indices: &[usize],
+    vp_w: f32,
+    vp_h: f32,
+) -> Option<(f32, f32, f32)> {
+    let fit = compute_fit_transform(nodes, visible_indices, vp_w, vp_h)?;
+    if fit.0 >= ER_READABLE_MIN_ZOOM {
+        return Some(fit);
+    }
+    let mut min_x = f32::INFINITY;
+    let mut min_y = f32::INFINITY;
+    let mut max_y = f32::NEG_INFINITY;
+    for &i in visible_indices {
+        let Some(n) = nodes.get(i) else { continue };
+        let h = node_height(n.columns.len());
+        min_x = min_x.min(n.x);
+        min_y = min_y.min(n.y);
+        max_y = max_y.max(n.y + h);
+    }
+    if !min_x.is_finite() || !min_y.is_finite() {
+        return Some(fit);
+    }
+    let zoom = ER_READABLE_DEFAULT_ZOOM;
+    let pad = 44.0;
+    let pan_x = pad - min_x * zoom;
+    let content_h = (max_y - min_y) * zoom;
+    let pan_y = if content_h + pad * 2.0 <= vp_h {
+        vp_h * 0.5 - ((min_y + max_y) * 0.5) * zoom
+    } else {
+        pad - min_y * zoom
+    };
+    Some((zoom, pan_x, pan_y))
 }
 
 /// Computes the new `(zoom, pan_x, pan_y)` after scaling by `factor` while keeping
@@ -98,7 +146,7 @@ pub(super) fn build_er_graph(structures: &[TableStructure]) -> (Vec<ErNode>, Vec
         .map(|s| ErNode {
             schema: s.schema.clone(),
             table: s.table.clone(),
-            columns: s.columns.iter().cloned().collect(),
+            columns: Arc::clone(&s.columns),
             x: 0.0,
             y: 0.0,
         })
@@ -323,12 +371,556 @@ fn xml_escape(s: &str) -> String {
         .replace('\'', "&apos;")
 }
 
+#[derive(Clone, Copy, Debug)]
+struct NodeRect {
+    idx: usize,
+    left: f32,
+    top: f32,
+    right: f32,
+    bottom: f32,
+}
+
+pub(super) type RoutedEdge = ErRoutedEdge;
+
+fn world_col_anchor_y(node: &ErNode, col_idx: usize, compact: bool) -> f32 {
+    if compact {
+        return node.y + node_height(node.columns.len()) * 0.5;
+    }
+    let clamped = col_idx.min(MAX_VISIBLE_COLS.saturating_sub(1));
+    node.y + CARD_HEADER_H + CARD_BODY_PAD_Y + (clamped as f32 + 0.5) * CARD_ROW_H + 1.0
+}
+
+fn v_seg_hits_any(
+    x: f32,
+    y_a: f32,
+    y_b: f32,
+    rects: &[NodeRect],
+    ignore_a: usize,
+    ignore_b: usize,
+    pad: f32,
+) -> bool {
+    let ymin = y_a.min(y_b);
+    let ymax = y_a.max(y_b);
+    rects.iter().any(|r| {
+        r.idx != ignore_a
+            && r.idx != ignore_b
+            && x >= r.left - pad
+            && x <= r.right + pad
+            && ymax >= r.top - pad
+            && ymin <= r.bottom + pad
+    })
+}
+
+fn h_seg_hits_any(
+    y: f32,
+    x_a: f32,
+    x_b: f32,
+    rects: &[NodeRect],
+    ignore_a: usize,
+    ignore_b: usize,
+    pad: f32,
+) -> bool {
+    let xmin = x_a.min(x_b);
+    let xmax = x_a.max(x_b);
+    rects.iter().any(|r| {
+        r.idx != ignore_a
+            && r.idx != ignore_b
+            && y >= r.top - pad
+            && y <= r.bottom + pad
+            && xmax >= r.left - pad
+            && xmin <= r.right + pad
+    })
+}
+
+fn simplify_orthogonal_points(raw: Vec<(f32, f32)>) -> Vec<(f32, f32)> {
+    let mut dedup: Vec<(f32, f32)> = Vec::with_capacity(raw.len());
+    for pt in raw {
+        if let Some(&last) = dedup.last() {
+            if (pt.0 - last.0).abs() < 0.5 && (pt.1 - last.1).abs() < 0.5 {
+                continue;
+            }
+        }
+        dedup.push(pt);
+    }
+    if dedup.len() <= 2 {
+        return dedup;
+    }
+    let mut out = vec![dedup[0]];
+    for i in 1..dedup.len() - 1 {
+        let prev = *out.last().unwrap();
+        let cur = dedup[i];
+        let next = dedup[i + 1];
+        let same_x = (prev.0 - cur.0).abs() < 0.5 && (cur.0 - next.0).abs() < 0.5;
+        let same_y = (prev.1 - cur.1).abs() < 0.5 && (cur.1 - next.1).abs() < 0.5;
+        if !same_x && !same_y {
+            out.push(cur);
+        }
+    }
+    out.push(*dedup.last().unwrap());
+    out
+}
+
+/// Computes obstacle-aware orthogonal corridor polylines in world coordinates for all visible edges.
+pub(super) fn route_er_edges(
+    nodes: &[ErNode],
+    visible_set: &HashSet<usize>,
+    edges: &[ErEdge],
+    compact: bool,
+) -> Vec<RoutedEdge> {
+    let rects: Vec<NodeRect> = nodes
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| visible_set.contains(i))
+        .map(|(i, n)| NodeRect {
+            idx: i,
+            left: n.x,
+            top: n.y,
+            right: n.x + CARD_WIDTH,
+            bottom: n.y + node_height(n.columns.len()),
+        })
+        .collect();
+
+    if rects.is_empty() {
+        return Vec::new();
+    }
+
+    let global_min_y = rects.iter().map(|r| r.top).fold(f32::INFINITY, f32::min);
+    let global_max_y = rects
+        .iter()
+        .map(|r| r.bottom)
+        .fold(f32::NEG_INFINITY, f32::max);
+
+    // Pre-collect visible edge indices and group vertical corridor buckets for clean lane spreading.
+    let visible_edges: Vec<usize> = edges
+        .iter()
+        .enumerate()
+        .filter(|(_, e)| visible_set.contains(&e.from_idx) && visible_set.contains(&e.to_idx))
+        .map(|(idx, _)| idx)
+        .collect();
+
+    // Assign compact lane slots per vertical corridor bucket (quantized X) sorted by source Y
+    // so parallel edges travel neatly side-by-side inside the whitespace gutter without tangling.
+    let mut bucket_members: HashMap<i32, Vec<(usize, f32)>> = HashMap::new();
+    let mut self_loop_counts: HashMap<usize, usize> = HashMap::new();
+    let mut self_loop_rank: HashMap<usize, usize> = HashMap::new();
+
+    for &ei in &visible_edges {
+        let e = &edges[ei];
+        let (Some(from), Some(to)) = (nodes.get(e.from_idx), nodes.get(e.to_idx)) else {
+            continue;
+        };
+        if e.from_idx == e.to_idx {
+            let slot = self_loop_counts.entry(e.from_idx).or_insert(0);
+            self_loop_rank.insert(ei, *slot);
+            *slot += 1;
+            continue;
+        }
+        let fl = from.x;
+        let fr = fl + CARD_WIDTH;
+        let tl = to.x;
+        let tr = tl + CARD_WIDTH;
+        let y1 = world_col_anchor_y(from, e.from_col_idx, compact);
+        let y2 = world_col_anchor_y(to, e.to_col_idx, compact);
+        let approx_vx = if fr + 24.0 <= tl {
+            (fr + tl) * 0.5
+        } else if tr + 24.0 <= fl {
+            (tr + fl) * 0.5
+        } else {
+            fr.max(tr) + 32.0
+        };
+        let bucket = (approx_vx / 48.0).round() as i32;
+        bucket_members
+            .entry(bucket)
+            .or_default()
+            .push((ei, (y1 + y2) * 0.5));
+    }
+
+    let mut lane_offset_by_edge: HashMap<usize, f32> = HashMap::new();
+    for members in bucket_members.values_mut() {
+        members.sort_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+        let total = members.len().min(7);
+        let step = 6.5_f32;
+        for (pos, &(ei, _)) in members.iter().enumerate() {
+            let slot = pos % total;
+            let centered = slot as f32 - (total as f32 - 1.0) * 0.5;
+            lane_offset_by_edge.insert(ei, centered * step);
+        }
+    }
+
+    let stub = 22.0_f32;
+    let obs_pad = 10.0_f32;
+    let mut routed = Vec::with_capacity(visible_edges.len());
+
+    for (vis_order, &ei) in visible_edges.iter().enumerate() {
+        let e = &edges[ei];
+        let (Some(from), Some(to)) = (nodes.get(e.from_idx), nodes.get(e.to_idx)) else {
+            continue;
+        };
+        let fl = from.x;
+        let fr = fl + CARD_WIDTH;
+        let tl = to.x;
+        let tr = tl + CARD_WIDTH;
+        let y1 = world_col_anchor_y(from, e.from_col_idx, compact);
+        let y2 = world_col_anchor_y(to, e.to_col_idx, compact);
+
+        if e.from_idx == e.to_idx {
+            let rank = self_loop_rank.get(&ei).copied().unwrap_or(0);
+            let loop_x = fr + 30.0 + rank as f32 * 14.0;
+            let pts = simplify_orthogonal_points(vec![
+                (fr, y1),
+                (loop_x, y1),
+                (loop_x, y2),
+                (tr, y2),
+            ]);
+            routed.push(RoutedEdge {
+                edge_idx: ei,
+                points: pts,
+                from_out_dir: 1.0,
+                to_out_dir: 1.0,
+                inferred: e.inferred,
+            });
+            continue;
+        }
+
+        let lane = lane_offset_by_edge.get(&ei).copied().unwrap_or(0.0);
+
+        let (x1, x2, from_out_dir, to_out_dir, same_column) = if fr + 24.0 <= tl {
+            (fr, tl, 1.0_f32, -1.0_f32, false)
+        } else if tr + 24.0 <= fl {
+            (fl, tr, -1.0_f32, 1.0_f32, false)
+        } else {
+            // Horizontally overlapping (same column or stacked vertically): pick clearer gutter side.
+            let right_base = fr.max(tr) + 28.0 + lane.abs() * 0.7;
+            let left_base = fl.min(tl) - 28.0 - lane.abs() * 0.7;
+            let right_blocked =
+                v_seg_hits_any(right_base, y1, y2, &rects, e.from_idx, e.to_idx, obs_pad);
+            let left_blocked =
+                v_seg_hits_any(left_base, y1, y2, &rects, e.from_idx, e.to_idx, obs_pad);
+            if right_blocked && !left_blocked {
+                (fl, tl, -1.0_f32, -1.0_f32, true)
+            } else {
+                (fr, tr, 1.0_f32, 1.0_f32, true)
+            }
+        };
+
+        let pts = if same_column {
+            let mut vx = if from_out_dir > 0.0 {
+                fr.max(tr) + 26.0 + lane.clamp(-8.0, 22.0)
+            } else {
+                fl.min(tl) - 26.0 - lane.clamp(-8.0, 22.0)
+            };
+            // Push past any protruding card in the same column between y1 and y2.
+            let ymin = y1.min(y2);
+            let ymax = y1.max(y2);
+            for r in &rects {
+                if r.idx == e.from_idx || r.idx == e.to_idx {
+                    continue;
+                }
+                if ymax >= r.top - obs_pad && ymin <= r.bottom + obs_pad {
+                    if from_out_dir > 0.0 && vx >= r.left - obs_pad && vx <= r.right + obs_pad {
+                        vx = vx.max(r.right + 20.0);
+                    } else if from_out_dir < 0.0
+                        && vx >= r.left - obs_pad
+                        && vx <= r.right + obs_pad
+                    {
+                        vx = vx.min(r.left - 20.0);
+                    }
+                }
+            }
+            vec![(x1, y1), (vx, y1), (vx, y2), (x2, y2)]
+        } else {
+            // Try clean 3-segment Z-route through midpoint or near-source / near-target vertical gutter.
+            let lo_x = x1.min(x2) + 18.0;
+            let hi_x = x1.max(x2) - 18.0;
+            let clamp_corridor = |v: f32| {
+                if lo_x <= hi_x {
+                    v.clamp(lo_x, hi_x)
+                } else {
+                    (x1 + x2) * 0.5
+                }
+            };
+            let mid_vx = clamp_corridor((x1 + x2) * 0.5 + lane);
+            let near_from_vx = clamp_corridor(x1 + from_out_dir * (stub + 12.0) + lane * 0.5);
+            let near_to_vx = clamp_corridor(x2 + to_out_dir * (stub + 12.0) + lane * 0.5);
+
+            let z_clear = |vx: f32| {
+                !h_seg_hits_any(y1, x1, vx, &rects, e.from_idx, e.to_idx, obs_pad)
+                    && !v_seg_hits_any(vx, y1, y2, &rects, e.from_idx, e.to_idx, obs_pad)
+                    && !h_seg_hits_any(y2, vx, x2, &rects, e.from_idx, e.to_idx, obs_pad)
+            };
+
+            if z_clear(mid_vx) {
+                vec![(x1, y1), (mid_vx, y1), (mid_vx, y2), (x2, y2)]
+            } else if z_clear(near_to_vx) {
+                vec![(x1, y1), (near_to_vx, y1), (near_to_vx, y2), (x2, y2)]
+            } else if z_clear(near_from_vx) {
+                vec![(x1, y1), (near_from_vx, y1), (near_from_vx, y2), (x2, y2)]
+            } else {
+                // 5-segment obstacle-avoiding corridor route via an open horizontal gap between rows.
+                let vx1 = x1 + from_out_dir * (stub + (lane * 0.45).clamp(-8.0, 16.0));
+                let vx2 = x2 + to_out_dir * (stub + (lane * 0.45).clamp(-8.0, 16.0));
+                let span_min_x = vx1.min(vx2);
+                let span_max_x = vx1.max(vx2);
+
+                let mut candidates: Vec<f32> = vec![
+                    global_min_y - 26.0,
+                    global_max_y + 26.0,
+                    (y1 + y2) * 0.5,
+                ];
+                let mut span_rects: Vec<&NodeRect> = rects
+                    .iter()
+                    .filter(|r| {
+                        r.idx != e.from_idx
+                            && r.idx != e.to_idx
+                            && r.right + obs_pad >= span_min_x
+                            && r.left - obs_pad <= span_max_x
+                    })
+                    .collect();
+                span_rects.sort_by(|a, b| a.top.total_cmp(&b.top));
+                for r in &span_rects {
+                    candidates.push(r.top - 20.0);
+                    candidates.push(r.bottom + 20.0);
+                }
+                for pair in span_rects.windows(2) {
+                    if pair[1].top - pair[0].bottom >= 24.0 {
+                        candidates.push((pair[0].bottom + pair[1].top) * 0.5);
+                    }
+                }
+
+                let h_lane = ((vis_order % 5) as f32 - 2.0) * 3.5;
+                let mut best_hy = global_min_y - 26.0;
+                let mut best_score = f32::INFINITY;
+                for &base_hy in &candidates {
+                    let hy = base_hy + h_lane;
+                    let mut penalty = 0.0_f32;
+                    if h_seg_hits_any(hy, vx1, vx2, &rects, e.from_idx, e.to_idx, obs_pad) {
+                        penalty += 100_000.0;
+                    }
+                    if v_seg_hits_any(vx1, y1, hy, &rects, e.from_idx, e.to_idx, obs_pad * 0.8) {
+                        penalty += 50_000.0;
+                    }
+                    if v_seg_hits_any(vx2, hy, y2, &rects, e.from_idx, e.to_idx, obs_pad * 0.8) {
+                        penalty += 50_000.0;
+                    }
+                    let dist = (hy - y1).abs() + (hy - y2).abs();
+                    let score = penalty + dist;
+                    if score < best_score {
+                        best_score = score;
+                        best_hy = hy;
+                    }
+                }
+                vec![
+                    (x1, y1),
+                    (vx1, y1),
+                    (vx1, best_hy),
+                    (vx2, best_hy),
+                    (vx2, y2),
+                    (x2, y2),
+                ]
+            }
+        };
+
+        routed.push(RoutedEdge {
+            edge_idx: ei,
+            points: simplify_orthogonal_points(pts),
+            from_out_dir,
+            to_out_dir,
+            inferred: e.inferred,
+        });
+    }
+
+    routed
+}
+
+/// Paints an orthogonal world-space polyline using GPU-batched axis-aligned quads
+/// clipped tightly to the visible viewport — orders of magnitude faster than CPU
+/// path dashing/tessellation while staying pixel-crisp at 120 FPS.
+#[allow(clippy::too_many_arguments)]
+fn paint_orthogonal_edge_quads(
+    window: &mut gpui::Window,
+    world_pts: &[(f32, f32)],
+    zoom: f32,
+    pan_x: f32,
+    pan_y: f32,
+    ox: f32,
+    oy: f32,
+    bw: f32,
+    bh: f32,
+    stroke_w: f32,
+    color: gpui::Hsla,
+    dashed: bool,
+    dash_len: f32,
+    gap_len: f32,
+) {
+    let half_w = stroke_w * 0.5;
+    let pitch = dash_len + gap_len;
+    let clip_pad = 16.0_f32;
+
+    for seg in world_pts.windows(2) {
+        let sx1 = seg[0].0 * zoom + pan_x;
+        let sy1 = seg[0].1 * zoom + pan_y;
+        let sx2 = seg[1].0 * zoom + pan_x;
+        let sy2 = seg[1].1 * zoom + pan_y;
+
+        if (sy1 - sy2).abs() <= (sx1 - sx2).abs() {
+            // Horizontal segment
+            let y = sy1;
+            if y + half_w < -clip_pad || y - half_w > bh + clip_pad {
+                continue;
+            }
+            let xa = sx1.min(sx2);
+            let xb = sx1.max(sx2);
+            if xb < -clip_pad || xa > bw + clip_pad || xb - xa < 0.25 {
+                continue;
+            }
+            let cxa = xa.max(-clip_pad);
+            let cxb = xb.min(bw + clip_pad);
+            if !dashed {
+                window.paint_quad(
+                    gpui::fill(
+                        Bounds::new(
+                            point(px(ox + cxa - half_w), px(oy + y - half_w)),
+                            size(px((cxb - cxa) + stroke_w), px(stroke_w)),
+                        ),
+                        color,
+                    )
+                    .corner_radii(px(half_w)),
+                );
+            } else {
+                let first_k = ((cxa - xa) / pitch).floor().max(0.0) as usize;
+                let mut cur = xa + first_k as f32 * pitch;
+                while cur < cxb {
+                    let seg_start = cur.max(cxa);
+                    let seg_end = (cur + dash_len).min(xb).min(cxb);
+                    if seg_end > seg_start + 0.4 {
+                        window.paint_quad(
+                            gpui::fill(
+                                Bounds::new(
+                                    point(px(ox + seg_start), px(oy + y - half_w)),
+                                    size(px(seg_end - seg_start), px(stroke_w)),
+                                ),
+                                color,
+                            )
+                            .corner_radii(px(half_w)),
+                        );
+                    }
+                    cur += pitch;
+                }
+            }
+        } else {
+            // Vertical segment
+            let x = sx1;
+            if x + half_w < -clip_pad || x - half_w > bw + clip_pad {
+                continue;
+            }
+            let ya = sy1.min(sy2);
+            let yb = sy1.max(sy2);
+            if yb < -clip_pad || ya > bh + clip_pad || yb - ya < 0.25 {
+                continue;
+            }
+            let cya = ya.max(-clip_pad);
+            let cyb = yb.min(bh + clip_pad);
+            if !dashed {
+                window.paint_quad(
+                    gpui::fill(
+                        Bounds::new(
+                            point(px(ox + x - half_w), px(oy + cya - half_w)),
+                            size(px(stroke_w), px((cyb - cya) + stroke_w)),
+                        ),
+                        color,
+                    )
+                    .corner_radii(px(half_w)),
+                );
+            } else {
+                let first_k = ((cya - ya) / pitch).floor().max(0.0) as usize;
+                let mut cur = ya + first_k as f32 * pitch;
+                while cur < cyb {
+                    let seg_start = cur.max(cya);
+                    let seg_end = (cur + dash_len).min(yb).min(cyb);
+                    if seg_end > seg_start + 0.4 {
+                        window.paint_quad(
+                            gpui::fill(
+                                Bounds::new(
+                                    point(px(ox + x - half_w), px(oy + seg_start)),
+                                    size(px(stroke_w), px(seg_end - seg_start)),
+                                ),
+                                color,
+                            )
+                            .corner_radii(px(half_w)),
+                        );
+                    }
+                    cur += pitch;
+                }
+            }
+        }
+    }
+}
+
+fn append_crows_foot_prongs(
+    pb: &mut PathBuilder,
+    sx: f32,
+    sy: f32,
+    from_out_dir: f32,
+    scale: f32,
+) {
+    let foot_len = 8.0 * scale;
+    let foot_spread = 4.0 * scale;
+    let base_x = sx + from_out_dir * foot_len;
+    let edge_x = sx + from_out_dir * 0.5;
+    pb.move_to(point(px(base_x), px(sy)));
+    pb.line_to(point(px(edge_x), px(sy - foot_spread)));
+    pb.move_to(point(px(base_x), px(sy)));
+    pb.line_to(point(px(edge_x), px(sy + foot_spread)));
+}
+
+fn rounded_polyline_svg_d(pts: &[(f32, f32)], ox: f32, oy: f32, radius: f32) -> String {
+    if pts.len() < 2 {
+        return String::new();
+    }
+    let mut d = format!("M {:.1} {:.1}", pts[0].0 + ox, pts[0].1 + oy);
+    if pts.len() == 2 {
+        d.push_str(&format!(" L {:.1} {:.1}", pts[1].0 + ox, pts[1].1 + oy));
+        return d;
+    }
+    for i in 1..pts.len() - 1 {
+        let prev = pts[i - 1];
+        let cur = pts[i];
+        let next = pts[i + 1];
+        let dx1 = cur.0 - prev.0;
+        let dy1 = cur.1 - prev.1;
+        let len1 = (dx1 * dx1 + dy1 * dy1).sqrt();
+        let dx2 = next.0 - cur.0;
+        let dy2 = next.1 - cur.1;
+        let len2 = (dx2 * dx2 + dy2 * dy2).sqrt();
+        let r = radius.min(len1 * 0.45).min(len2 * 0.45);
+        if r < 0.75 || len1 < 1e-3 || len2 < 1e-3 {
+            d.push_str(&format!(" L {:.1} {:.1}", cur.0 + ox, cur.1 + oy));
+        } else {
+            let bx = cur.0 - (dx1 / len1) * r + ox;
+            let by = cur.1 - (dy1 / len1) * r + oy;
+            let ax = cur.0 + (dx2 / len2) * r + ox;
+            let ay = cur.1 + (dy2 / len2) * r + oy;
+            d.push_str(&format!(
+                " L {bx:.1} {by:.1} Q {:.1} {:.1} {ax:.1} {ay:.1}",
+                cur.0 + ox,
+                cur.1 + oy
+            ));
+        }
+    }
+    let last = pts[pts.len() - 1];
+    d.push_str(&format!(" L {:.1} {:.1}", last.0 + ox, last.1 + oy));
+    d
+}
+
 /// Exports the ER diagram nodes and edges as a crisp scalable SVG vector document.
 pub(super) fn export_svg_er(nodes: &[ErNode], edges: &[ErEdge]) -> String {
     if nodes.is_empty() {
         return "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"400\" height=\"120\"><text x=\"20\" y=\"60\" font-family=\"sans-serif\" font-size=\"14\" fill=\"#888\">Empty ER Diagram</text></svg>".into();
     }
-    let pad = 48.0_f32;
+    let visible_all: HashSet<usize> = (0..nodes.len()).collect();
+    let routed = route_er_edges(nodes, &visible_all, edges, false);
+
+    let pad = 56.0_f32;
     let mut min_x = f32::INFINITY;
     let mut min_y = f32::INFINITY;
     let mut max_x = f32::NEG_INFINITY;
@@ -339,6 +931,14 @@ pub(super) fn export_svg_er(nodes: &[ErNode], edges: &[ErEdge]) -> String {
         min_y = min_y.min(n.y);
         max_x = max_x.max(n.x + CARD_WIDTH);
         max_y = max_y.max(n.y + h);
+    }
+    for r in &routed {
+        for &(px_v, py_v) in &r.points {
+            min_x = min_x.min(px_v);
+            min_y = min_y.min(py_v);
+            max_x = max_x.max(px_v);
+            max_y = max_y.max(py_v);
+        }
     }
     let width = ((max_x - min_x) + pad * 2.0).max(400.0);
     let height = ((max_y - min_y) + pad * 2.0).max(240.0);
@@ -354,58 +954,51 @@ pub(super) fn export_svg_er(nodes: &[ErNode], edges: &[ErEdge]) -> String {
          .typ {{ font: 400 10.5px ui-monospace, SFMono-Regular, Menlo, monospace; fill: #94a3b8; }}\n\
          .pk {{ font: 700 9.5px sans-serif; fill: #f59e0b; }}\n\
          .fk {{ font: 700 9.5px sans-serif; fill: #38bdf8; }}\n\
+         .ifk {{ font: 700 9.5px sans-serif; fill: #a78bfa; }}\n\
          </style>\n\
          </defs>\n\
          <rect width=\"100%\" height=\"100%\" fill=\"#0f172a\"/>\n"
     );
 
-    // Draw edges first
-    for e in edges {
-        let (Some(from), Some(to)) = (nodes.get(e.from_idx), nodes.get(e.to_idx)) else {
-            continue;
-        };
-        let fl = from.x + ox;
-        let fr = fl + CARD_WIDTH;
-        let tl = to.x + ox;
-        let tr = tl + CARD_WIDTH;
-        let (x1, x2, same_right) = if fr + 12.0 <= tl {
-            (fr, tl, false)
-        } else if tr + 12.0 <= fl {
-            (fl, tr, false)
+    let inferred_cols: HashSet<(usize, usize)> = edges
+        .iter()
+        .filter(|e| e.inferred)
+        .map(|e| (e.from_idx, e.from_col_idx))
+        .collect();
+
+    // Draw orthogonal rounded edges with Crow's Foot markers
+    for r in &routed {
+        let d = rounded_polyline_svg_d(&r.points, ox, oy, 8.0);
+        let (stroke, dash, opacity) = if r.inferred {
+            ("#a78bfa", " stroke-dasharray=\"5,4\"", "0.72")
         } else {
-            (fr, tr, true)
-        };
-        let y1 = from.y + oy + CARD_HEADER_H + (e.from_col_idx.min(MAX_VISIBLE_COLS - 1) as f32 + 0.5) * CARD_ROW_H;
-        let y2 = to.y + oy + CARD_HEADER_H + (e.to_col_idx.min(MAX_VISIBLE_COLS - 1) as f32 + 0.5) * CARD_ROW_H;
-        let (c1x, c2x) = if same_right {
-            let arch = ((y2 - y1).abs() * 0.28).clamp(48.0, 120.0);
-            let cx = x1.max(x2) + arch;
-            (cx, cx)
-        } else {
-            let curve = ((x2 - x1).abs() * 0.45).clamp(38.0, 140.0);
-            if x2 >= x1 {
-                (x1 + curve, x2 - curve)
-            } else {
-                (x1 - curve, x2 + curve)
-            }
-        };
-        let (stroke, dash) = if e.inferred {
-            ("#a78bfa", " stroke-dasharray=\"6,4\"")
-        } else {
-            ("#38bdf8", "")
+            ("#38bdf8", "", "0.85")
         };
         svg.push_str(&format!(
-            "<path d=\"M {x1:.1} {y1:.1} C {c1x:.1} {y1:.1}, {c2x:.1} {y2:.1}, {x2:.1} {y2:.1}\" fill=\"none\" stroke=\"{stroke}\" stroke-width=\"1.6\"{dash}/>\n\
-             <circle cx=\"{x1:.1}\" cy=\"{y1:.1}\" r=\"3\" fill=\"{stroke}\"/>\n\
-             <circle cx=\"{x2:.1}\" cy=\"{y2:.1}\" r=\"3\" fill=\"{stroke}\"/>\n"
+            "<path d=\"{d}\" fill=\"none\" stroke=\"{stroke}\" stroke-opacity=\"{opacity}\" stroke-width=\"1.5\" stroke-linecap=\"round\" stroke-linejoin=\"round\"{dash}/>\n"
         ));
+        if let (Some(&(sx, sy)), Some(&(tx, ty))) = (r.points.first(), r.points.last()) {
+            let sx = sx + ox;
+            let sy = sy + oy;
+            let tx = tx + ox;
+            let ty = ty + oy;
+            let base_x = sx + r.from_out_dir * 8.5;
+            let bar_x = tx + r.to_out_dir * 6.5;
+            svg.push_str(&format!(
+                "<path d=\"M {base_x:.1} {sy:.1} L {sx:.1} {:.1} M {base_x:.1} {sy:.1} L {sx:.1} {:.1} M {bar_x:.1} {:.1} L {bar_x:.1} {:.1}\" fill=\"none\" stroke=\"{stroke}\" stroke-opacity=\"{opacity}\" stroke-width=\"1.4\" stroke-linecap=\"round\"/>\n",
+                sy - 4.2,
+                sy + 4.2,
+                ty - 4.2,
+                ty + 4.2,
+            ));
+        }
     }
 
     // Draw table cards
     let multi_schema = nodes
         .first()
         .is_some_and(|first| nodes.iter().any(|n| n.schema != first.schema));
-    for n in nodes {
+    for (ni, n) in nodes.iter().enumerate() {
         let x = n.x + ox;
         let y = n.y + oy;
         let h = node_height(n.columns.len());
@@ -426,16 +1019,19 @@ pub(super) fn export_svg_er(nodes: &[ErNode], edges: &[ErEdge]) -> String {
             title = xml_escape(&title_text),
         ));
         for (ci, col) in n.columns.iter().take(MAX_VISIBLE_COLS).enumerate() {
-            let cy = y + CARD_HEADER_H + (ci as f32 + 0.72) * CARD_ROW_H;
+            let cy = y + CARD_HEADER_H + CARD_BODY_PAD_Y + (ci as f32 + 0.72) * CARD_ROW_H;
+            let is_inferred_fk = col.fk_table.is_none() && inferred_cols.contains(&(ni, ci));
             let badge = if col.is_pk {
                 format!("<text x=\"{:.1}\" y=\"{cy:.1}\" class=\"pk\">PK</text>", x + 10.0)
             } else if col.fk_table.is_some() {
                 format!("<text x=\"{:.1}\" y=\"{cy:.1}\" class=\"fk\">FK</text>", x + 10.0)
+            } else if is_inferred_fk {
+                format!("<text x=\"{:.1}\" y=\"{cy:.1}\" class=\"ifk\">FK</text>", x + 10.0)
             } else {
                 String::new()
             };
-            let name_x = if col.is_pk || col.fk_table.is_some() {
-                x + 30.0
+            let name_x = if col.is_pk || col.fk_table.is_some() || is_inferred_fk {
+                x + 32.0
             } else {
                 x + 12.0
             };
@@ -448,7 +1044,7 @@ pub(super) fn export_svg_er(nodes: &[ErNode], edges: &[ErEdge]) -> String {
             ));
         }
         if n.columns.len() > MAX_VISIBLE_COLS {
-            let cy = y + CARD_HEADER_H + (MAX_VISIBLE_COLS as f32 + 0.72) * CARD_ROW_H;
+            let cy = y + CARD_HEADER_H + CARD_BODY_PAD_Y + (MAX_VISIBLE_COLS as f32 + 0.72) * CARD_ROW_H;
             svg.push_str(&format!(
                 "<text x=\"{:.1}\" y=\"{cy:.1}\" class=\"typ\">+{} more columns…</text>\n",
                 x + 12.0,
@@ -461,63 +1057,355 @@ pub(super) fn export_svg_er(nodes: &[ErNode], edges: &[ErEdge]) -> String {
     svg
 }
 
+/// Topology-aware layered layout:
+/// 1. Partitions tables into connected components vs. isolated tables.
+/// 2. Assigns left-to-right dependency layers (referenced parent entities on the left,
+///    referencing child tables to the right) with cycle-safe topological ordering.
+/// 3. Minimizes crossings via multi-pass barycenter ordering.
+/// 4. Wraps high fan-out layers into balanced sub-columns and vertically centers sparse layers
+///    with generous gutters so orthogonal connectors run cleanly without slashing across cards.
 pub(super) fn layout_er_graph(nodes: &mut [ErNode], edges: &[ErEdge]) {
-    if nodes.is_empty() {
+    let n = nodes.len();
+    if n == 0 {
         return;
     }
-    let n = nodes.len();
+
     let mut in_deg = vec![0usize; n];
     let mut out_deg = vec![0usize; n];
+    let mut has_self_loop = vec![false; n];
+    let mut parents_of: Vec<HashSet<usize>> = vec![HashSet::new(); n];
+    let mut children_of: Vec<HashSet<usize>> = vec![HashSet::new(); n];
+    let mut undir: Vec<HashSet<usize>> = vec![HashSet::new(); n];
+
     for e in edges {
-        if e.from_idx != e.to_idx {
-            out_deg[e.from_idx] += 1;
-            in_deg[e.to_idx] += 1;
+        if e.from_idx >= n || e.to_idx >= n {
+            continue;
         }
+        if e.from_idx == e.to_idx {
+            has_self_loop[e.from_idx] = true;
+            continue;
+        }
+        out_deg[e.from_idx] += 1;
+        in_deg[e.to_idx] += 1;
+        // Parent (to_idx, referenced entity) -> Child (from_idx, referencing table)
+        parents_of[e.from_idx].insert(e.to_idx);
+        children_of[e.to_idx].insert(e.from_idx);
+        undir[e.from_idx].insert(e.to_idx);
+        undir[e.to_idx].insert(e.from_idx);
     }
 
-    let mut related: Vec<usize> = (0..n)
-        .filter(|&i| in_deg[i] > 0 || out_deg[i] > 0)
-        .collect();
-    related.sort_by(|&a, &b| {
-        in_deg[b]
-            .cmp(&in_deg[a])
-            .then_with(|| out_deg[a].cmp(&out_deg[b]))
+    // 1. Connected components vs isolated nodes
+    let mut visited = vec![false; n];
+    let mut components: Vec<Vec<usize>> = Vec::new();
+    let mut isolated: Vec<usize> = Vec::new();
+
+    for i in 0..n {
+        if visited[i] {
+            continue;
+        }
+        if undir[i].is_empty() && !has_self_loop[i] {
+            visited[i] = true;
+            isolated.push(i);
+            continue;
+        }
+        let mut comp = Vec::new();
+        let mut queue = VecDeque::new();
+        visited[i] = true;
+        queue.push_back(i);
+        while let Some(u) = queue.pop_front() {
+            comp.push(u);
+            let mut nbrs: Vec<usize> = undir[u].iter().copied().collect();
+            nbrs.sort_unstable();
+            for v in nbrs {
+                if !visited[v] {
+                    visited[v] = true;
+                    queue.push_back(v);
+                }
+            }
+        }
+        components.push(comp);
+    }
+
+    components.sort_by(|a, b| {
+        let a_edges: usize = a.iter().map(|&i| in_deg[i] + out_deg[i]).sum();
+        let b_edges: usize = b.iter().map(|&i| in_deg[i] + out_deg[i]).sum();
+        let a_min = a.iter().map(|&i| nodes[i].table.as_str()).min().unwrap_or("");
+        let b_min = b.iter().map(|&i| nodes[i].table.as_str()).min().unwrap_or("");
+        b.len()
+            .cmp(&a.len())
+            .then_with(|| b_edges.cmp(&a_edges))
+            .then_with(|| a_min.cmp(b_min))
+    });
+    isolated.sort_by(|&a, &b| {
+        nodes[a]
+            .schema
+            .cmp(&nodes[b].schema)
             .then_with(|| nodes[a].table.cmp(&nodes[b].table))
     });
 
-    let mut isolated: Vec<usize> = (0..n)
-        .filter(|&i| in_deg[i] == 0 && out_deg[i] == 0)
-        .collect();
-    isolated.sort_by(|&a, &b| nodes[a].table.cmp(&nodes[b].table));
+    // 2. Layout each component locally and collect its bounding box (w, h, placed coords)
+    struct CompBox {
+        w: f32,
+        h: f32,
+        coords: Vec<(usize, f32, f32)>,
+    }
+    let mut comp_boxes: Vec<CompBox> = Vec::with_capacity(components.len());
+    for comp in components {
+        let in_comp: HashSet<usize> = comp.iter().copied().collect();
+        let mut rem_parents: HashMap<usize, usize> = comp
+            .iter()
+            .map(|&u| {
+                let cnt = parents_of[u].iter().filter(|p| in_comp.contains(p)).count();
+                (u, cnt)
+            })
+            .collect();
 
-    let gap_x = 84.0;
-    let gap_y = 48.0;
-    let start_x = 40.0;
-    let mut cur_y = 40.0;
+        // Cycle-safe topological longest-path layering
+        let mut layer_of: HashMap<usize, usize> = HashMap::with_capacity(comp.len());
+        let mut placed: HashSet<usize> = HashSet::with_capacity(comp.len());
+        let mut ready: Vec<usize> = comp
+            .iter()
+            .copied()
+            .filter(|&u| rem_parents[&u] == 0)
+            .collect();
+        ready.sort_by(|&a, &b| {
+            in_deg[b]
+                .cmp(&in_deg[a])
+                .then_with(|| nodes[a].table.cmp(&nodes[b].table))
+        });
 
-    let place_grid = |indices: &[usize], nodes: &mut [ErNode], start_y: f32| -> f32 {
-        if indices.is_empty() {
-            return start_y;
+        while placed.len() < comp.len() {
+            let u = if !ready.is_empty() {
+                ready.remove(0)
+            } else {
+                // Break cycles deterministically: prefer highest (in_deg - out_deg)
+                comp.iter()
+                    .copied()
+                    .filter(|u| !placed.contains(u))
+                    .max_by(|&a, &b| {
+                        let sa = in_deg[a] as isize - out_deg[a] as isize;
+                        let sb = in_deg[b] as isize - out_deg[b] as isize;
+                        sa.cmp(&sb)
+                            .then_with(|| in_deg[a].cmp(&in_deg[b]))
+                            .then_with(|| nodes[b].table.cmp(&nodes[a].table))
+                    })
+                    .unwrap()
+            };
+            if !placed.insert(u) {
+                continue;
+            }
+            let l = parents_of[u]
+                .iter()
+                .filter_map(|p| layer_of.get(p).map(|&pl| pl + 1))
+                .max()
+                .unwrap_or(0);
+            layer_of.insert(u, l);
+
+            let mut newly_ready = Vec::new();
+            for &c in &children_of[u] {
+                if !in_comp.contains(&c) || placed.contains(&c) {
+                    continue;
+                }
+                if let Some(rem) = rem_parents.get_mut(&c) {
+                    *rem = rem.saturating_sub(1);
+                    if *rem == 0 {
+                        newly_ready.push(c);
+                    }
+                }
+            }
+            newly_ready.sort_by(|&a, &b| {
+                in_deg[b]
+                    .cmp(&in_deg[a])
+                    .then_with(|| nodes[a].table.cmp(&nodes[b].table))
+            });
+            ready.extend(newly_ready);
         }
-        let cols_per_row = (indices.len() as f32).sqrt().ceil().clamp(2.0, 5.0) as usize;
-        let mut y = start_y;
-        for row_chunk in indices.chunks(cols_per_row) {
+
+        // Pull leaf parents right next to their earliest child layer so they don't float far away
+        for &u in &comp {
+            let has_parent = parents_of[u].iter().any(|p| in_comp.contains(p));
+            if !has_parent {
+                if let Some(min_child_layer) = children_of[u]
+                    .iter()
+                    .filter_map(|c| layer_of.get(c).copied())
+                    .min()
+                {
+                    if min_child_layer >= 2 {
+                        layer_of.insert(u, min_child_layer - 1);
+                    }
+                }
+            }
+        }
+
+        let max_layer = layer_of.values().copied().max().unwrap_or(0);
+        let mut layers: Vec<Vec<usize>> = vec![Vec::new(); max_layer + 1];
+        for &u in &comp {
+            layers[layer_of[&u]].push(u);
+        }
+        layers.retain(|l| !l.is_empty());
+
+        for layer in &mut layers {
+            layer.sort_by(|&a, &b| {
+                in_deg[b]
+                    .cmp(&in_deg[a])
+                    .then_with(|| out_deg[a].cmp(&out_deg[b]))
+                    .then_with(|| nodes[a].table.cmp(&nodes[b].table))
+            });
+        }
+
+        // 3. Multi-pass barycenter crossing minimization
+        if layers.len() >= 2 {
+            let mut pos_in_layer: HashMap<usize, usize> = HashMap::with_capacity(comp.len());
+            let refresh_pos = |layers: &[Vec<usize>], pos_map: &mut HashMap<usize, usize>| {
+                for layer in layers {
+                    for (idx, &u) in layer.iter().enumerate() {
+                        pos_map.insert(u, idx);
+                    }
+                }
+            };
+            refresh_pos(&layers, &mut pos_in_layer);
+
+            for _ in 0..4 {
+                for l in 1..layers.len() {
+                    let prev_set: HashSet<usize> = layers[l - 1].iter().copied().collect();
+                    let cur_pos = pos_in_layer.clone();
+                    layers[l].sort_by(|&a, &b| {
+                        let score = |u: usize| {
+                            let mut sum = 0.0_f32;
+                            let mut cnt = 0usize;
+                            for &p in &parents_of[u] {
+                                if prev_set.contains(&p) {
+                                    sum += cur_pos[&p] as f32;
+                                    cnt += 1;
+                                }
+                            }
+                            if cnt > 0 {
+                                sum / cnt as f32
+                            } else {
+                                cur_pos[&u] as f32
+                            }
+                        };
+                        score(a)
+                            .total_cmp(&score(b))
+                            .then_with(|| in_deg[b].cmp(&in_deg[a]))
+                            .then_with(|| nodes[a].table.cmp(&nodes[b].table))
+                    });
+                    refresh_pos(&layers, &mut pos_in_layer);
+                }
+                for l in (0..layers.len() - 1).rev() {
+                    let next_set: HashSet<usize> = layers[l + 1].iter().copied().collect();
+                    let cur_pos = pos_in_layer.clone();
+                    layers[l].sort_by(|&a, &b| {
+                        let score = |u: usize| {
+                            let mut sum = 0.0_f32;
+                            let mut cnt = 0usize;
+                            for &c in &children_of[u] {
+                                if next_set.contains(&c) {
+                                    sum += cur_pos[&c] as f32;
+                                    cnt += 1;
+                                }
+                            }
+                            if cnt > 0 {
+                                sum / cnt as f32
+                            } else {
+                                cur_pos[&u] as f32
+                            }
+                        };
+                        score(a)
+                            .total_cmp(&score(b))
+                            .then_with(|| in_deg[b].cmp(&in_deg[a]))
+                            .then_with(|| nodes[a].table.cmp(&nodes[b].table))
+                    });
+                    refresh_pos(&layers, &mut pos_in_layer);
+                }
+            }
+        }
+
+        // 4. Wrap high fan-out layers into balanced visual sub-columns so tall columns stay legible
+        let max_rows = ((comp.len() as f32 * 0.55).sqrt().ceil() as usize).clamp(3, 5);
+        let mut columns: Vec<Vec<usize>> = Vec::new();
+        for layer in layers {
+            if layer.len() <= max_rows {
+                columns.push(layer);
+            } else {
+                let num_subcols = layer.len().div_ceil(max_rows);
+                let per_col = layer.len().div_ceil(num_subcols);
+                for chunk in layer.chunks(per_col) {
+                    columns.push(chunk.to_vec());
+                }
+            }
+        }
+
+        let col_heights: Vec<f32> = columns
+            .iter()
+            .map(|col| {
+                let sum_h: f32 = col.iter().map(|&u| node_height(nodes[u].columns.len())).sum();
+                sum_h + col.len().saturating_sub(1) as f32 * LAYOUT_ROW_GAP_Y
+            })
+            .collect();
+        let comp_h = col_heights.iter().copied().fold(0.0_f32, f32::max);
+        let comp_w = columns.len() as f32 * CARD_WIDTH
+            + columns.len().saturating_sub(1) as f32 * LAYOUT_COL_GAP_X;
+
+        let mut placed_coords = Vec::with_capacity(comp.len());
+        for (ci, col) in columns.iter().enumerate() {
+            let x = ci as f32 * (CARD_WIDTH + LAYOUT_COL_GAP_X);
+            let mut y = ((comp_h - col_heights[ci]) * 0.5).max(0.0);
+            for &u in col {
+                placed_coords.push((u, x, y));
+                y += node_height(nodes[u].columns.len()) + LAYOUT_ROW_GAP_Y;
+            }
+        }
+        comp_boxes.push(CompBox {
+            w: comp_w,
+            h: comp_h,
+            coords: placed_coords,
+        });
+    }
+
+    // 5. Shelf-pack connected components cleanly, then place isolated tables below
+    let start_x = 48.0_f32;
+    let mut cur_y = 48.0_f32;
+    let max_shelf_w = comp_boxes
+        .first()
+        .map(|b| b.w)
+        .unwrap_or(0.0)
+        .max(4.0 * (CARD_WIDTH + LAYOUT_COL_GAP_X) - LAYOUT_COL_GAP_X);
+
+    let mut shelf_x = start_x;
+    let mut shelf_h = 0.0_f32;
+    for CompBox { w: cw, h: ch, coords } in comp_boxes {
+        if shelf_x > start_x && (shelf_x - start_x) + cw > max_shelf_w {
+            cur_y += shelf_h + LAYOUT_COMP_GAP;
+            shelf_x = start_x;
+            shelf_h = 0.0;
+        }
+        for (u, lx, ly) in coords {
+            nodes[u].x = shelf_x + lx;
+            nodes[u].y = cur_y + ly;
+        }
+        shelf_x += cw + LAYOUT_COMP_GAP;
+        shelf_h = shelf_h.max(ch);
+    }
+    if shelf_h > 0.0 {
+        cur_y += shelf_h + LAYOUT_COMP_GAP;
+    }
+
+    if !isolated.is_empty() {
+        let iso_gap_x = 84.0_f32;
+        let iso_gap_y = 44.0_f32;
+        let cols_per_row = (isolated.len() as f32).sqrt().ceil().clamp(3.0, 5.0) as usize;
+        let mut y = cur_y;
+        for row_chunk in isolated.chunks(cols_per_row) {
             let mut max_h = 0.0_f32;
             for (ci, &idx) in row_chunk.iter().enumerate() {
-                nodes[idx].x = start_x + ci as f32 * (CARD_WIDTH + gap_x);
+                nodes[idx].x = start_x + ci as f32 * (CARD_WIDTH + iso_gap_x);
                 nodes[idx].y = y;
                 max_h = max_h.max(node_height(nodes[idx].columns.len()));
             }
-            y += max_h + gap_y;
+            y += max_h + iso_gap_y;
         }
-        y
-    };
-
-    cur_y = place_grid(&related, nodes, cur_y);
-    if !related.is_empty() && !isolated.is_empty() {
-        cur_y += 28.0;
     }
-    let _ = place_grid(&isolated, nodes, cur_y);
 }
 
 pub(super) fn export_mermaid_er(nodes: &[ErNode], edges: &[ErEdge]) -> String {
@@ -535,7 +1423,7 @@ pub(super) fn export_mermaid_er(nodes: &[ErNode], edges: &[ErEdge]) -> String {
     };
     for node in nodes {
         lines.push(format!("    {} {{", sanitize(&node.table)));
-        for col in &node.columns {
+        for col in node.columns.iter() {
             let dtype = sanitize(col.data_type.split('(').next().unwrap_or("text"));
             let cname = sanitize(&col.name);
             let mut tags = Vec::new();
@@ -568,12 +1456,45 @@ pub(super) fn export_mermaid_er(nodes: &[ErNode], edges: &[ErEdge]) -> String {
     lines.join("\n")
 }
 
-fn col_anchor_y(node: &ErNode, col_idx: usize, zoom: f32) -> f32 {
-    if zoom < ER_COMPACT_ZOOM_THRESHOLD {
-        return (node.y + CARD_HEADER_H * 0.5) * zoom;
+/// Ranks ER nodes matching `raw_query`: exact table name -> prefix -> substring -> fuzzy.
+pub(super) fn rank_er_search_matches(
+    nodes: &[ErNode],
+    allowed: Option<&HashSet<usize>>,
+    raw_query: &str,
+) -> Vec<usize> {
+    let q = raw_query.trim();
+    if q.is_empty() {
+        return Vec::new();
     }
-    let clamped = col_idx.min(MAX_VISIBLE_COLS.saturating_sub(1));
-    (node.y + CARD_HEADER_H + clamped as f32 * CARD_ROW_H + CARD_ROW_H * 0.5) * zoom
+    let q_lower = q.to_ascii_lowercase();
+    let mut scored: Vec<(u8, usize, &str, usize)> = nodes
+        .iter()
+        .enumerate()
+        .filter(|(i, n)| {
+            allowed.is_none_or(|set| set.contains(i))
+                && matches_search_query(&n.schema, &n.table, q)
+        })
+        .map(|(i, n)| {
+            let tbl_lower = n.table.to_ascii_lowercase();
+            let full_lower = format!("{}.{}", n.schema.to_ascii_lowercase(), tbl_lower);
+            let tier = if tbl_lower == q_lower || full_lower == q_lower {
+                0
+            } else if tbl_lower.starts_with(&q_lower) {
+                1
+            } else if tbl_lower.contains(&q_lower) {
+                2
+            } else {
+                3
+            };
+            (tier, tbl_lower.len(), n.table.as_str(), i)
+        })
+        .collect();
+    scored.sort_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then_with(|| a.1.cmp(&b.1))
+            .then_with(|| a.2.cmp(b.2))
+    });
+    scored.into_iter().map(|(_, _, _, idx)| idx).collect()
 }
 
 impl VeloDbApp {
@@ -588,12 +1509,17 @@ impl VeloDbApp {
             return;
         }
         let search_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("搜索表名（回车定位）…"));
-        cx.subscribe_in(&search_input, window, |this, _, ev: &InputEvent, _, cx| {
+            cx.new(|cx| InputState::new(window, cx).placeholder("输入表名筛选…"));
+        cx.subscribe_in(&search_input, window, |this, _, ev: &InputEvent, window, cx| {
             match ev {
-                InputEvent::Change => cx.notify(),
+                InputEvent::Change => {
+                    if let Some(st) = this.er_diagram_state.as_mut() {
+                        st.picker_highlight = 0;
+                    }
+                    this.notify_workspace(cx);
+                }
                 InputEvent::PressEnter { .. } => {
-                    this.focus_first_matching_er_node(cx);
+                    this.confirm_highlighted_er_picker_item(window, cx);
                 }
                 _ => {}
             }
@@ -605,19 +1531,25 @@ impl VeloDbApp {
             nodes: Vec::new(),
             edges: Vec::new(),
             search_input,
+            picker_highlight: 0,
             selected_node: None,
+            hovered_node: None,
+            has_custom_layout: false,
             only_related: false,
             infer_logical_fks: false,
             pan_x: 0.0,
             pan_y: 0.0,
             zoom: 1.0,
             viewport_bounds: Rc::new(Cell::new((0.0, 0.0, 1000.0, 640.0))),
+            route_rev: 1,
+            route_cache: RefCell::new(ErRouteCache::default()),
             drag: None,
             loading: false,
             loaded_count: 0,
             total_count: 0,
             error: None,
             req_id: 0,
+            load_abort: None,
         });
         self.data.tabs.push(TabItem {
             id: id.clone(),
@@ -653,6 +1585,7 @@ impl VeloDbApp {
             st.loaded_count = 0;
             st.total_count = tables.len();
             st.selected_node = None;
+            st.hovered_node = None;
             st.drag = None;
             st.req_id
         };
@@ -662,9 +1595,13 @@ impl VeloDbApp {
 
         if tables.is_empty() {
             if let Some(st) = self.er_diagram_state.as_mut() {
+                if let Some(prev) = st.load_abort.take() {
+                    prev.abort();
+                }
                 st.loading = false;
                 st.nodes.clear();
                 st.edges.clear();
+                st.route_rev = st.route_rev.wrapping_add(1);
             }
             cx.notify();
             return;
@@ -672,34 +1609,48 @@ impl VeloDbApp {
 
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Option<TableStructure>>();
         let bg_rt = rt.clone();
-        rt.spawn(async move {
-            let sem = Arc::new(tokio::sync::Semaphore::new(ER_LOAD_CONCURRENCY));
-            let mut join_set = tokio::task::JoinSet::new();
-            for (sch, tbl) in tables {
-                let Ok(permit) = Arc::clone(&sem).acquire_owned().await else {
-                    break;
-                };
-                let adapter = Arc::clone(&adapter);
-                let tx = tx.clone();
-                join_set.spawn_on(
-                    async move {
-                        let _permit = permit;
-                        let st = adapter.get_table_structure(&sch, &tbl).await.ok();
-                        let _ = tx.send(st);
-                    },
-                    &bg_rt,
-                );
+        let abort_handle = rt
+            .spawn(async move {
+                let sem = Arc::new(tokio::sync::Semaphore::new(ER_LOAD_CONCURRENCY));
+                let mut join_set = tokio::task::JoinSet::new();
+                for (sch, tbl) in tables {
+                    let Ok(permit) = Arc::clone(&sem).acquire_owned().await else {
+                        break;
+                    };
+                    let adapter = Arc::clone(&adapter);
+                    let tx = tx.clone();
+                    join_set.spawn_on(
+                        async move {
+                            let _permit = permit;
+                            let st = adapter.get_table_structure(&sch, &tbl).await.ok();
+                            let _ = tx.send(st);
+                        },
+                        &bg_rt,
+                    );
+                }
+                while join_set.join_next().await.is_some() {}
+            })
+            .abort_handle();
+        if let Some(st) = self.er_diagram_state.as_mut() {
+            if let Some(prev) = st.load_abort.replace(abort_handle) {
+                prev.abort();
             }
-            while join_set.join_next().await.is_some() {}
-        });
+        }
 
         cx.spawn(async move |this, cx| {
             let mut structures = Vec::new();
+            let mut last_notify = std::time::Instant::now()
+                .checked_sub(std::time::Duration::from_millis(100))
+                .unwrap_or_else(std::time::Instant::now);
             while let Some(item) = rx.recv().await {
                 if let Some(s) = item {
                     structures.push(s);
                 }
                 let count = structures.len();
+                let should_notify = last_notify.elapsed() >= std::time::Duration::from_millis(50);
+                if should_notify {
+                    last_notify = std::time::Instant::now();
+                }
                 let keep = this
                     .update(cx, |app, cx| {
                         if app.session_generation != session {
@@ -712,7 +1663,9 @@ impl VeloDbApp {
                             return false;
                         }
                         st.loaded_count = count;
-                        cx.notify();
+                        if should_notify {
+                            cx.notify();
+                        }
                         true
                     })
                     .unwrap_or(false);
@@ -729,47 +1682,49 @@ impl VeloDbApp {
                 }
                 let scope_key = app.er_layout_scope_key();
                 let saved = load_er_layout_map(&scope_key);
-                apply_saved_er_layout(&mut nodes, &saved);
                 let Some(st) = app.er_diagram_state.as_mut() else {
                     return;
                 };
                 if st.req_id != req_id {
                     return;
                 }
-                st.loading = false;
-                st.nodes = nodes;
                 let mut all_edges = edges;
                 if st.infer_logical_fks {
-                    all_edges.extend(infer_logical_edges(&st.nodes, &all_edges));
+                    all_edges.extend(infer_logical_edges(&nodes, &all_edges));
                 }
+                if saved.is_empty() {
+                    if st.infer_logical_fks {
+                        layout_er_graph(&mut nodes, &all_edges);
+                    }
+                    st.has_custom_layout = false;
+                } else {
+                    apply_saved_er_layout(&mut nodes, &saved);
+                    st.has_custom_layout = true;
+                }
+                st.loading = false;
+                st.nodes = nodes;
                 st.edges = all_edges;
-                app.fit_er_diagram_to_view(cx);
+                st.route_rev = st.route_rev.wrapping_add(1);
+                app.frame_er_diagram_readable(cx);
             });
         })
         .detach();
     }
 
-    fn er_visible_indices(&self, cx: &gpui::App) -> Vec<usize> {
+    fn er_visible_indices(&self) -> Vec<usize> {
         let Some(st) = self.er_diagram_state.as_ref() else {
             return Vec::new();
         };
-        let query = st.search_input.read(cx).value();
-        let mut related_indices: HashSet<usize> = HashSet::new();
-        if st.only_related {
-            for e in &st.edges {
-                related_indices.insert(e.from_idx);
-                related_indices.insert(e.to_idx);
-            }
+        if !st.only_related {
+            return (0..st.nodes.len()).collect();
         }
-        st.nodes
-            .iter()
-            .enumerate()
-            .filter(|(i, n)| {
-                (!st.only_related || related_indices.contains(i))
-                    && (query.trim().is_empty()
-                        || matches_search_query(&n.schema, &n.table, &query))
-            })
-            .map(|(i, _)| i)
+        let mut related_indices: HashSet<usize> = HashSet::new();
+        for e in &st.edges {
+            related_indices.insert(e.from_idx);
+            related_indices.insert(e.to_idx);
+        }
+        (0..st.nodes.len())
+            .filter(|i| related_indices.contains(i))
             .collect()
     }
 
@@ -791,7 +1746,7 @@ impl VeloDbApp {
         st.zoom = z;
         st.pan_x = px_val;
         st.pan_y = py_val;
-        cx.notify();
+        self.notify_workspace(cx);
     }
 
     fn zoom_er_around_center(&mut self, factor: f32, cx: &mut Context<Self>) {
@@ -804,11 +1759,11 @@ impl VeloDbApp {
         st.zoom = z;
         st.pan_x = px_val;
         st.pan_y = py_val;
-        cx.notify();
+        self.notify_workspace(cx);
     }
 
     fn fit_er_diagram_to_view(&mut self, cx: &mut Context<Self>) {
-        let visible = self.er_visible_indices(cx);
+        let visible = self.er_visible_indices();
         let Some(st) = self.er_diagram_state.as_mut() else {
             return;
         };
@@ -822,7 +1777,33 @@ impl VeloDbApp {
             st.pan_x = 0.0;
             st.pan_y = 0.0;
         }
-        cx.notify();
+        self.notify_workspace(cx);
+    }
+
+    /// Frames the visible ER graph at a comfortable readable zoom (so table columns remain
+    /// crisp and visible), fitting everything if it stays above `ER_READABLE_MIN_ZOOM`.
+    /// Returns `true` if the whole graph fit within the viewport without clamping zoom.
+    fn frame_er_diagram_readable(&mut self, cx: &mut Context<Self>) -> bool {
+        let visible = self.er_visible_indices();
+        let Some(st) = self.er_diagram_state.as_mut() else {
+            return true;
+        };
+        let (_, _, vp_w, vp_h) = st.viewport_bounds.get();
+        let fit = compute_fit_transform(&st.nodes, &visible, vp_w, vp_h);
+        let fit_whole = fit.is_some_and(|(z, _, _)| z >= ER_READABLE_MIN_ZOOM);
+        if let Some((z, px_val, py_val)) =
+            compute_readable_frame_transform(&st.nodes, &visible, vp_w, vp_h)
+        {
+            st.zoom = z;
+            st.pan_x = px_val;
+            st.pan_y = py_val;
+        } else {
+            st.zoom = 1.0;
+            st.pan_x = 0.0;
+            st.pan_y = 0.0;
+        }
+        self.notify_workspace(cx);
+        fit_whole
     }
 
     fn focus_er_node(&mut self, node_idx: usize, cx: &mut Context<Self>) {
@@ -833,21 +1814,122 @@ impl VeloDbApp {
             return;
         };
         let (_, _, vp_w, vp_h) = st.viewport_bounds.get();
-        let target_zoom = st.zoom.clamp(0.75, 1.25);
+        let target_zoom = st.zoom.clamp(0.85, 1.25);
         let h = node_height(node.columns.len());
         let center_x = node.x + CARD_WIDTH * 0.5;
         let center_y = node.y + h * 0.5;
         st.selected_node = Some(node_idx);
+        st.hovered_node = None;
         st.zoom = target_zoom;
         st.pan_x = vp_w * 0.5 - center_x * target_zoom;
         st.pan_y = vp_h * 0.5 - center_y * target_zoom;
-        cx.notify();
+        self.notify_workspace(cx);
     }
 
-    fn focus_first_matching_er_node(&mut self, cx: &mut Context<Self>) {
-        let visible = self.er_visible_indices(cx);
-        if let Some(&first) = visible.first() {
-            self.focus_er_node(first, cx);
+    fn er_picker_options(&self, cx: &gpui::App) -> Vec<usize> {
+        let Some(st) = self.er_diagram_state.as_ref() else {
+            return Vec::new();
+        };
+        let query = st.search_input.read(cx).value();
+        if query.trim().is_empty() {
+            let mut all: Vec<usize> = (0..st.nodes.len()).collect();
+            all.sort_by(|&a, &b| {
+                st.nodes[a]
+                    .table
+                    .cmp(&st.nodes[b].table)
+                    .then_with(|| st.nodes[a].schema.cmp(&st.nodes[b].schema))
+            });
+            all
+        } else {
+            rank_er_search_matches(&st.nodes, None, &query)
+        }
+    }
+
+    fn select_er_picker_node(
+        &mut self,
+        node_idx: usize,
+        window: &mut gpui::Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.data.open_dropdown = None;
+        if let Some(st) = self.er_diagram_state.as_mut() {
+            if st.only_related {
+                let has_edge = st
+                    .edges
+                    .iter()
+                    .any(|e| e.from_idx == node_idx || e.to_idx == node_idx);
+                if !has_edge {
+                    st.only_related = false;
+                    st.route_rev = st.route_rev.wrapping_add(1);
+                }
+            }
+        }
+        self.focus_handle.focus(window, cx);
+        self.focus_er_node(node_idx, cx);
+    }
+
+    fn confirm_highlighted_er_picker_item(
+        &mut self,
+        window: &mut gpui::Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.data.open_dropdown != Some(ER_TABLE_PICKER_ID) {
+            return;
+        }
+        let options = self.er_picker_options(cx);
+        if options.is_empty() {
+            return;
+        }
+        let hi = self
+            .er_diagram_state
+            .as_ref()
+            .map(|st| st.picker_highlight.min(options.len() - 1))
+            .unwrap_or(0);
+        let node_idx = options[hi];
+        self.select_er_picker_node(node_idx, window, cx);
+    }
+
+    pub(super) fn handle_er_picker_key(
+        &mut self,
+        key: &str,
+        window: &mut gpui::Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.data.open_dropdown != Some(ER_TABLE_PICKER_ID) {
+            return false;
+        }
+        match key {
+            "down" => {
+                let len = self.er_picker_options(cx).len();
+                if len > 0 {
+                    if let Some(st) = self.er_diagram_state.as_mut() {
+                        st.picker_highlight = (st.picker_highlight + 1) % len;
+                    }
+                    cx.notify();
+                }
+                true
+            }
+            "up" => {
+                let len = self.er_picker_options(cx).len();
+                if len > 0 {
+                    if let Some(st) = self.er_diagram_state.as_mut() {
+                        st.picker_highlight = (st.picker_highlight + len - 1) % len;
+                    }
+                    cx.notify();
+                }
+                true
+            }
+            "enter" => {
+                self.confirm_highlighted_er_picker_item(window, cx);
+                true
+            }
+            "escape" => {
+                self.data.open_dropdown = None;
+                self.focus_handle.focus(window, cx);
+                cx.notify();
+                true
+            }
+            _ => false,
         }
     }
 
@@ -926,10 +2008,11 @@ impl VeloDbApp {
                 if let Some(node) = st.nodes.get_mut(node_idx) {
                     node.x = orig_x + dx / st.zoom;
                     node.y = orig_y + dy / st.zoom;
+                    st.route_rev = st.route_rev.wrapping_add(1);
                 }
             }
         }
-        cx.notify();
+        self.notify_workspace(cx);
         true
     }
 
@@ -951,18 +2034,22 @@ impl VeloDbApp {
         }
     }
 
-    pub(super) fn clear_er_drag(&mut self) {
-        let was_node_drag = self
-            .er_diagram_state
-            .as_ref()
-            .and_then(|st| st.drag)
-            .is_some_and(|d| matches!(d.mode, ErDragMode::Node { .. }));
+    pub(super) fn clear_er_drag(&mut self) -> bool {
+        let drag = self.er_diagram_state.as_ref().and_then(|st| st.drag);
+        let Some(drag) = drag else {
+            return false;
+        };
+        let was_node_drag = matches!(drag.mode, ErDragMode::Node { .. });
         if let Some(st) = self.er_diagram_state.as_mut() {
             st.drag = None;
+            if was_node_drag {
+                st.has_custom_layout = true;
+            }
         }
         if was_node_drag {
             self.persist_er_layout();
         }
+        true
     }
 
     pub(super) fn render_er_diagram_view(
@@ -987,93 +2074,165 @@ impl VeloDbApp {
         let pan_y = st.pan_y;
         let only_related = st.only_related;
         let selected = st.selected_node;
+        let hovered = st.hovered_node;
+        let active_focus = selected.or(hovered);
         let is_dragging = st.drag.is_some();
         let compact_cards = zoom < ER_COMPACT_ZOOM_THRESHOLD;
 
         let mut related_indices: HashSet<usize> = HashSet::new();
+        let mut inferred_fk_cols: HashSet<(usize, usize)> = HashSet::new();
         for e in &st.edges {
             related_indices.insert(e.from_idx);
             related_indices.insert(e.to_idx);
+            if e.inferred {
+                inferred_fk_cols.insert((e.from_idx, e.from_col_idx));
+            }
         }
 
         let mut visible_set: HashSet<usize> = HashSet::new();
-        for (i, n) in st.nodes.iter().enumerate() {
+        for i in 0..st.nodes.len() {
             if only_related && !related_indices.contains(&i) {
-                continue;
-            }
-            if !query.trim().is_empty() && !matches_search_query(&n.schema, &n.table, &query) {
                 continue;
             }
             visible_set.insert(i);
         }
 
-        let mut highlighted_nodes: HashSet<usize> = HashSet::new();
-        let mut outgoing_neighbors: Vec<(usize, String, String)> = Vec::new();
-        let mut incoming_neighbors: Vec<(usize, String, String)> = Vec::new();
-        if let Some(sel) = selected {
-            highlighted_nodes.insert(sel);
+        let picker_open = self.data.open_dropdown == Some(ER_TABLE_PICKER_ID);
+        let picker_options = if picker_open {
+            self.er_picker_options(cx)
+        } else {
+            Vec::new()
+        };
+        let picker_hi = if picker_options.is_empty() {
+            0
+        } else {
+            st.picker_highlight.min(picker_options.len() - 1)
+        };
+        let mut edge_count_by_node: Vec<usize> = if picker_open {
+            let mut cnt = vec![0usize; st.nodes.len()];
             for e in &st.edges {
-                if e.from_idx == sel {
-                    highlighted_nodes.insert(e.to_idx);
-                    if let Some(target) = st.nodes.get(e.to_idx) {
-                        outgoing_neighbors.push((e.to_idx, target.table.clone(), e.from_col.clone()));
-                    }
+                if e.from_idx < cnt.len() {
+                    cnt[e.from_idx] += 1;
                 }
-                if e.to_idx == sel && e.from_idx != sel {
+                if e.to_idx < cnt.len() && e.to_idx != e.from_idx {
+                    cnt[e.to_idx] += 1;
+                }
+            }
+            cnt
+        } else {
+            Vec::new()
+        };
+        let _ = &mut edge_count_by_node;
+
+        let mut highlighted_nodes: HashSet<usize> = HashSet::new();
+        // (node_idx, col_idx) -> is_inferred (physical wins over inferred if both hit same col)
+        let mut highlighted_cols: HashMap<(usize, usize), bool> = HashMap::new();
+        let mut outgoing_neighbors: Vec<(usize, String, String, bool)> = Vec::new();
+        let mut incoming_neighbors: Vec<(usize, String, String, bool)> = Vec::new();
+        if let Some(focus_idx) = active_focus {
+            highlighted_nodes.insert(focus_idx);
+            for e in &st.edges {
+                if !visible_set.contains(&e.from_idx) || !visible_set.contains(&e.to_idx) {
+                    continue;
+                }
+                if e.from_idx == focus_idx || e.to_idx == focus_idx {
                     highlighted_nodes.insert(e.from_idx);
-                    if let Some(src) = st.nodes.get(e.from_idx) {
-                        incoming_neighbors.push((e.from_idx, src.table.clone(), e.from_col.clone()));
+                    highlighted_nodes.insert(e.to_idx);
+                    highlighted_cols
+                        .entry((e.from_idx, e.from_col_idx))
+                        .and_modify(|inf| *inf &= e.inferred)
+                        .or_insert(e.inferred);
+                    highlighted_cols
+                        .entry((e.to_idx, e.to_col_idx))
+                        .and_modify(|inf| *inf &= e.inferred)
+                        .or_insert(e.inferred);
+                }
+                if selected == Some(focus_idx) {
+                    if e.from_idx == focus_idx {
+                        if let Some(target) = st.nodes.get(e.to_idx) {
+                            outgoing_neighbors.push((
+                                e.to_idx,
+                                target.table.clone(),
+                                e.from_col.clone(),
+                                e.inferred,
+                            ));
+                        }
+                    }
+                    if e.to_idx == focus_idx && e.from_idx != focus_idx {
+                        if let Some(src) = st.nodes.get(e.from_idx) {
+                            incoming_neighbors.push((
+                                e.from_idx,
+                                src.table.clone(),
+                                e.from_col.clone(),
+                                e.inferred,
+                            ));
+                        }
                     }
                 }
             }
         }
 
-        // (x1, y1, x2, y2, is_highlighted, same_right_side, arrow_dir_x)
-        let edge_draw_list: Vec<(f32, f32, f32, f32, bool, bool, f32, bool)> = st
-            .edges
-            .iter()
-            .filter(|e| visible_set.contains(&e.from_idx) && visible_set.contains(&e.to_idx))
-            .filter_map(|e| {
-                let from = st.nodes.get(e.from_idx)?;
-                let to = st.nodes.get(e.to_idx)?;
-                let from_left = from.x * zoom + pan_x;
-                let from_right = (from.x + CARD_WIDTH) * zoom + pan_x;
-                let to_left = to.x * zoom + pan_x;
-                let to_right = (to.x + CARD_WIDTH) * zoom + pan_x;
+        // Obstacle-aware orthogonal routed edges in world space (O(1) cached across pan/zoom/hover/search)
+        let routed_edges: Rc<Vec<RoutedEdge>> = {
+            let mut cache = st.route_cache.borrow_mut();
+            if cache.rev == st.route_rev
+                && cache.compact == compact_cards
+                && cache.only_related == only_related
+            {
+                Rc::clone(&cache.routes)
+            } else {
+                let computed = Rc::new(route_er_edges(
+                    &st.nodes,
+                    &visible_set,
+                    &st.edges,
+                    compact_cards,
+                ));
+                cache.rev = st.route_rev;
+                cache.compact = compact_cards;
+                cache.only_related = only_related;
+                cache.routes = Rc::clone(&computed);
+                computed
+            }
+        };
+        let visible_edge_count = routed_edges.len();
+        let has_physical_edges = routed_edges.iter().any(|r| !r.inferred);
+        let has_inferred_edges = routed_edges.iter().any(|r| r.inferred);
+        let dense_edges = visible_edge_count > 24;
 
-                let (x1, x2, same_right_side, arrow_dir_x) = if e.from_idx == e.to_idx {
-                    (from_right, to_right, true, -1.0)
-                } else if from_right + 12.0 <= to_left {
-                    (from_right, to_left, false, 1.0)
-                } else if to_right + 12.0 <= from_left {
-                    (from_left, to_right, false, -1.0)
-                } else {
-                    (from_right, to_right, true, -1.0)
+        // Lightweight highlight bitmask matching `routed_edges` indices so canvas paint closure
+        // reuses the cached `Rc<Vec<RoutedEdge>>` with zero polyline cloning.
+        let edge_highlights: Vec<bool> = routed_edges
+            .iter()
+            .map(|r| {
+                let Some(e) = st.edges.get(r.edge_idx) else {
+                    return false;
                 };
-                let y1 = col_anchor_y(from, e.from_col_idx, zoom) + pan_y;
-                let y2 = col_anchor_y(to, e.to_col_idx, zoom) + pan_y;
-                let is_hi = selected.is_some_and(|s| e.from_idx == s || e.to_idx == s);
-                Some((
-                    x1,
-                    y1,
-                    x2,
-                    y2,
-                    is_hi,
-                    same_right_side,
-                    arrow_dir_x,
-                    e.inferred,
-                ))
+                active_focus.is_some_and(|f| e.from_idx == f || e.to_idx == f)
             })
             .collect();
+        let routed_edges_for_canvas = Rc::clone(&routed_edges);
 
         let accent_color = t.accent;
         let inferred_color = t.purple;
-        let line_color = if selected.is_some() {
-            with_alpha(t.border_strong, 0.30)
+        let muted_phys_color = if selected.is_some() {
+            with_alpha(t.text_3, if t.is_dark { 0.16 } else { 0.14 })
+        } else if active_focus.is_some() {
+            with_alpha(t.text_3, if t.is_dark { 0.22 } else { 0.18 })
+        } else if dense_edges {
+            with_alpha(t.text_3, if t.is_dark { 0.44 } else { 0.40 })
         } else {
-            with_alpha(t.border_strong, 0.85)
+            with_alpha(t.text_3, if t.is_dark { 0.58 } else { 0.52 })
         };
-        let dot_color = with_alpha(t.text_3, if t.is_dark { 0.16 } else { 0.20 });
+        let muted_inf_color = if selected.is_some() {
+            with_alpha(inferred_color, if t.is_dark { 0.14 } else { 0.11 })
+        } else if active_focus.is_some() {
+            with_alpha(inferred_color, if t.is_dark { 0.19 } else { 0.15 })
+        } else if dense_edges {
+            with_alpha(inferred_color, if t.is_dark { 0.34 } else { 0.28 })
+        } else {
+            with_alpha(inferred_color, if t.is_dark { 0.46 } else { 0.40 })
+        };
+        let dot_color = with_alpha(t.text_3, if t.is_dark { 0.15 } else { 0.18 });
         let multi_schema = st
             .nodes
             .first()
@@ -1098,6 +2257,256 @@ impl VeloDbApp {
                 .child(label)
         };
 
+        let selected_trigger_label = selected
+            .and_then(|idx| st.nodes.get(idx))
+            .map(|n| {
+                if multi_schema && !n.schema.is_empty() {
+                    format!("{}.{}", n.schema, n.table)
+                } else {
+                    n.table.clone()
+                }
+            });
+        let has_selected_trigger = selected_trigger_label.is_some();
+
+        let table_picker = div()
+            .relative()
+            .w(px(230.0))
+            .child(
+                div()
+                    .id("er-table-picker-trigger")
+                    .h(px(26.0))
+                    .px(px(8.0))
+                    .rounded(px(5.0))
+                    .bg(t.panel_bg)
+                    .border_1()
+                    .border_color(if picker_open { t.accent } else { t.border })
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(6.0))
+                    .cursor_pointer()
+                    .hover(|s| s.border_color(t.border_strong))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, window, cx| {
+                            cx.stop_propagation();
+                            if this.data.open_dropdown == Some(ER_TABLE_PICKER_ID) {
+                                this.data.open_dropdown = None;
+                                this.focus_handle.focus(window, cx);
+                            } else {
+                                this.data.open_dropdown = Some(ER_TABLE_PICKER_ID);
+                                if let Some(st) = this.er_diagram_state.as_mut() {
+                                    st.picker_highlight = 0;
+                                    let search_inp = st.search_input.clone();
+                                    search_inp.update(cx, |s, cx| s.set_value("", window, cx));
+                                    search_inp.focus_handle(cx).focus(window, cx);
+                                }
+                            }
+                            cx.notify();
+                        }),
+                    )
+                    .on_click(|_, _, cx| cx.stop_propagation())
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(hgi(
+                                "search",
+                                12.0,
+                                if picker_open || has_selected_trigger {
+                                    t.accent
+                                } else {
+                                    t.text_3
+                                },
+                            ))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(t.fs_xs())
+                                    .text_color(if has_selected_trigger {
+                                        t.text_1
+                                    } else {
+                                        t.text_3
+                                    })
+                                    .child(
+                                        selected_trigger_label
+                                            .unwrap_or_else(|| "定位数据表…".to_string()),
+                                    ),
+                            ),
+                    )
+                    .child(hgi("arrow-down", 11.0, t.text_3)),
+            )
+            .when(picker_open, |d| {
+                let query_empty = query.trim().is_empty();
+                d.child(
+                    deferred(
+                        div()
+                            .id("er-table-picker-menu")
+                            .absolute()
+                            .top(px(30.0))
+                            .left_0()
+                            .w(px(280.0))
+                            .occlude()
+                            .rounded(px(8.0))
+                            .bg(t.panel_bg)
+                            .border_1()
+                            .border_color(t.border_strong)
+                            .shadow_lg()
+                            .flex()
+                            .flex_col()
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_click(|_, _, cx| cx.stop_propagation())
+                            .child(
+                                div()
+                                    .px(px(8.0))
+                                    .py(px(6.0))
+                                    .border_b_1()
+                                    .border_color(t.border)
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .child(hgi("search", 12.0, t.text_3))
+                                    .child(
+                                        div().flex_1().min_w_0().child(
+                                            Input::new(&st.search_input)
+                                                .appearance(false)
+                                                .cleanable(true)
+                                                .px_0()
+                                                .py_0()
+                                                .h(px(22.0))
+                                                .text_size(t.fs_sm()),
+                                        ),
+                                    )
+                                    .when(!query_empty, |d| {
+                                        d.child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .text_size(px(10.5))
+                                                .text_color(t.text_3)
+                                                .child(format!("{} 项", picker_options.len())),
+                                        )
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .id("er-table-picker-scroll")
+                                    .max_h(px(280.0))
+                                    .overflow_y_scrollbar()
+                                    .p(px(4.0))
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(2.0))
+                                    .when(picker_options.is_empty(), |d| {
+                                        d.child(
+                                            div()
+                                                .px(px(8.0))
+                                                .py(px(14.0))
+                                                .text_center()
+                                                .text_size(t.fs_xs())
+                                                .text_color(t.text_3)
+                                                .child("没有匹配的数据表"),
+                                        )
+                                    })
+                                    .children(picker_options.iter().enumerate().map(
+                                        |(opt_idx, &node_idx)| {
+                                            let node = &st.nodes[node_idx];
+                                            let is_sel = selected == Some(node_idx);
+                                            let is_hi = opt_idx == picker_hi;
+                                            let label = if multi_schema && !node.schema.is_empty() {
+                                                format!("{}.{}", node.schema, node.table)
+                                            } else {
+                                                node.table.clone()
+                                            };
+                                            let rel_cnt = edge_count_by_node
+                                                .get(node_idx)
+                                                .copied()
+                                                .unwrap_or(0);
+                                            let meta = if rel_cnt > 0 {
+                                                format!("{} 列 · {} 关联", node.columns.len(), rel_cnt)
+                                            } else {
+                                                format!("{} 列", node.columns.len())
+                                            };
+                                            div()
+                                                .id(("er-picker-opt", opt_idx))
+                                                .px(px(8.0))
+                                                .py(px(5.0))
+                                                .rounded(px(5.0))
+                                                .bg(if is_hi {
+                                                    t.surface_2
+                                                } else if is_sel {
+                                                    t.accent_soft
+                                                } else {
+                                                    gpui::transparent_black()
+                                                })
+                                                .flex()
+                                                .items_center()
+                                                .justify_between()
+                                                .gap(px(8.0))
+                                                .cursor_pointer()
+                                                .hover(|s| s.bg(t.surface_2))
+                                                .on_click(cx.listener(
+                                                    move |this, _, window, cx| {
+                                                        cx.stop_propagation();
+                                                        this.select_er_picker_node(
+                                                            node_idx, window, cx,
+                                                        );
+                                                    },
+                                                ))
+                                                .child(
+                                                    div()
+                                                        .flex_1()
+                                                        .min_w_0()
+                                                        .flex()
+                                                        .items_center()
+                                                        .gap(px(6.0))
+                                                        .child(hgi(
+                                                            "table",
+                                                            12.0,
+                                                            if is_sel {
+                                                                t.accent
+                                                            } else {
+                                                                t.text_3
+                                                            },
+                                                        ))
+                                                        .child(
+                                                            div()
+                                                                .flex_1()
+                                                                .min_w_0()
+                                                                .truncate()
+                                                                .text_size(t.fs_xs())
+                                                                .font_weight(if is_sel {
+                                                                    gpui::FontWeight::SEMIBOLD
+                                                                } else {
+                                                                    gpui::FontWeight::NORMAL
+                                                                })
+                                                                .text_color(if is_sel {
+                                                                    t.accent
+                                                                } else {
+                                                                    t.text_1
+                                                                })
+                                                                .child(label),
+                                                        ),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .flex_shrink_0()
+                                                        .text_size(px(10.5))
+                                                        .text_color(t.text_3)
+                                                        .child(meta),
+                                                )
+                                        },
+                                    )),
+                            ),
+                    )
+                    .with_priority(1),
+                )
+            });
+
         let toolbar = div()
             .px(px(12.0))
             .py(px(8.0))
@@ -1113,31 +2522,7 @@ impl VeloDbApp {
                     .flex()
                     .items_center()
                     .gap(px(8.0))
-                    .child(
-                        div()
-                            .w(px(220.0))
-                            .h(px(26.0))
-                            .px(px(8.0))
-                            .rounded(px(5.0))
-                            .bg(t.panel_bg)
-                            .border_1()
-                            .border_color(t.border)
-                            .flex()
-                            .items_center()
-                            .gap(px(6.0))
-                            .child(hgi("search", 12.0, t.text_3))
-                            .child(
-                                div().flex_1().min_w_0().child(
-                                    Input::new(&st.search_input)
-                                        .appearance(false)
-                                        .cleanable(true)
-                                        .px_0()
-                                        .py_0()
-                                        .h(px(22.0))
-                                        .text_size(t.fs_sm()),
-                                ),
-                            ),
-                    )
+                    .child(table_picker)
                     .child(
                         checkbox_control(
                             "er-only-related",
@@ -1148,13 +2533,12 @@ impl VeloDbApp {
                                 if let Some(st) = this.er_diagram_state.as_mut() {
                                     st.only_related = checked;
                                 }
-                                this.fit_er_diagram_to_view(cx);
+                                this.frame_er_diagram_readable(cx);
                             }),
                         )
                         .h(px(26.0))
                         .px(px(6.0))
-                        .text_size(t.fs_xs())
-                        .hover(|s| s.bg(t.surface_2)),
+                        .text_size(t.fs_xs()),
                     )
                     .child(
                         checkbox_control(
@@ -1163,33 +2547,52 @@ impl VeloDbApp {
                             st.infer_logical_fks,
                             t,
                             cx.listener(|this, &checked, _, cx| {
-                                if let Some(st) = this.er_diagram_state.as_mut() {
+                                let should_relayout = if let Some(st) =
+                                    this.er_diagram_state.as_mut()
+                                {
                                     st.infer_logical_fks = checked;
                                     st.edges.retain(|e| !e.inferred);
                                     if checked {
                                         let extra = infer_logical_edges(&st.nodes, &st.edges);
                                         st.edges.extend(extra);
                                     }
+                                    st.route_rev = st.route_rev.wrapping_add(1);
+                                    if !st.has_custom_layout {
+                                        let edges = st.edges.clone();
+                                        layout_er_graph(&mut st.nodes, &edges);
+                                        true
+                                    } else {
+                                        false
+                                    }
+                                } else {
+                                    false
+                                };
+                                if should_relayout {
+                                    this.frame_er_diagram_readable(cx);
+                                } else {
+                                    cx.notify();
                                 }
-                                cx.notify();
                             }),
                         )
                         .h(px(26.0))
                         .px(px(6.0))
-                        .text_size(t.fs_xs())
-                        .hover(|s| s.bg(t.surface_2)),
+                        .text_size(t.fs_xs()),
                     )
                     .child(
                         div()
+                            .px(px(7.0))
+                            .py(px(2.0))
+                            .rounded(px(4.0))
+                            .bg(t.surface_2)
                             .text_size(t.fs_xs())
-                            .text_color(t.text_3)
+                            .text_color(t.text_2)
                             .child(if st.loading {
                                 format!("正在加载表结构 {} / {}…", st.loaded_count, st.total_count)
                             } else {
                                 format!(
-                                    "{} 张表 · {} 条外键 · 滚轮/双指缩放 · 双指/拖拽平移 · 双击卡片打开表",
+                                    "{} 张表 · {} 条关系",
                                     visible_set.len(),
-                                    edge_draw_list.len()
+                                    visible_edge_count
                                 )
                             }),
                     ),
@@ -1205,9 +2608,17 @@ impl VeloDbApp {
                                 if let Some(st) = this.er_diagram_state.as_mut() {
                                     let edges = st.edges.clone();
                                     layout_er_graph(&mut st.nodes, &edges);
+                                    st.has_custom_layout = false;
+                                    st.route_rev = st.route_rev.wrapping_add(1);
                                 }
                                 this.persist_er_layout();
-                                this.fit_er_diagram_to_view(cx);
+                                let fit_whole = this.frame_er_diagram_readable(cx);
+                                if !fit_whole {
+                                    this.show_toast(
+                                        "已按拓扑关系重新排版并保持可读比例（按 0 或「适应画布」查看全局）",
+                                        cx,
+                                    );
+                                }
                             },
                         )),
                     )
@@ -1282,15 +2693,15 @@ impl VeloDbApp {
                 let bw = f32::from(bounds.size.width);
                 let bh = f32::from(bounds.size.height);
 
-                // Subtle dot-grid background scaled with zoom
-                let mut step = 28.0 * zoom;
-                while step < 18.0 {
+                // Subtle dot-grid background scaled with zoom (kept >= 28px pitch for low quad count)
+                let mut step = 32.0 * zoom;
+                while step < 28.0 {
                     step *= 2.0;
                 }
                 while step > 64.0 {
                     step *= 0.5;
                 }
-                if step >= 16.0 && bw > 0.0 && bh > 0.0 {
+                if step >= 24.0 && bw > 0.0 && bh > 0.0 {
                     let dot_sz = if zoom >= 0.7 { 2.0 } else { 1.5 };
                     let start_x = pan_x.rem_euclid(step);
                     let start_y = pan_y.rem_euclid(step);
@@ -1314,97 +2725,195 @@ impl VeloDbApp {
                     }
                 }
 
-                // FK relationship curves, anchor dots, and target arrowheads
-                for (x1, y1, x2, y2, is_hi, same_right_side, arrow_dir_x, is_inferred) in
-                    &edge_draw_list
-                {
-                    let stroke_color = if *is_hi {
-                        if *is_inferred {
-                            inferred_color
-                        } else {
-                            accent_color
-                        }
-                    } else if *is_inferred {
-                        with_alpha(inferred_color, 0.72)
-                    } else {
-                        line_color
-                    };
-                    let stroke_w = if *is_hi { 2.2 } else { 1.35 };
-                    let p1 = point(px(ox + x1), px(oy + y1));
-                    let p2 = point(px(ox + x2), px(oy + y2));
-                    let (c1, c2) = if *same_right_side {
-                        let arch = ((y2 - y1).abs() * 0.28).clamp(48.0, 120.0) * zoom.clamp(0.6, 1.3);
-                        let ctrl_x = ox + x1.max(*x2) + arch;
-                        (point(px(ctrl_x), px(oy + y1)), point(px(ctrl_x), px(oy + y2)))
-                    } else {
-                        let dx = (x2 - x1).abs();
-                        let curve = (dx * 0.45).clamp(38.0, 140.0);
-                        let (c1x, c2x) = if x2 >= x1 {
-                            (ox + x1 + curve, ox + x2 - curve)
-                        } else {
-                            (ox + x1 - curve, ox + x2 + curve)
-                        };
-                        (point(px(c1x), px(oy + y1)), point(px(c2x), px(oy + y2)))
-                    };
+                // Paint orthogonal connectors directly with viewport-clipped GPU quads
+                // (muted pass first, then highlighted pass on top) — zero CPU path dashing.
+                let dash_scale = zoom.clamp(0.65, 1.25);
+                let dash_len = (6.0 * dash_scale).clamp(4.0, 9.0);
+                let gap_len = (4.5 * dash_scale).clamp(3.0, 7.0);
+                let marker_scale = zoom.clamp(0.55, 1.20);
+                let draw_markers = zoom >= 0.42;
 
-                    if *is_inferred {
-                        // Draw dashed cubic bezier segments for inferred logical foreign keys
-                        let eval = |t: f32| {
-                            let mt = 1.0 - t;
-                            let x = mt * mt * mt * (ox + x1)
-                                + 3.0 * mt * mt * t * f32::from(c1.x)
-                                + 3.0 * mt * t * t * f32::from(c2.x)
-                                + t * t * t * (ox + x2);
-                            let y = mt * mt * mt * (oy + y1)
-                                + 3.0 * mt * mt * t * f32::from(c1.y)
-                                + 3.0 * mt * t * t * f32::from(c2.y)
-                                + t * t * t * (oy + y2);
-                            point(px(x), px(y))
+                let make_prong_pb = |width: f32| {
+                    PathBuilder::stroke(px(width)).with_style(PathStyle::Stroke(StrokeOptions {
+                        line_width: width,
+                        line_cap: LineCap::Butt,
+                        line_join: LineJoin::Miter,
+                        miter_limit: 4.0,
+                    }))
+                };
+                let mut mk_muted_phys = make_prong_pb(1.25);
+                let mut mk_muted_inf = make_prong_pb(1.15);
+                let mut mk_hi_phys = make_prong_pb(1.75);
+                let mut mk_hi_inf = make_prong_pb(1.70);
+                let mut any_mk_muted_phys = false;
+                let mut any_mk_muted_inf = false;
+                let mut any_mk_hi_phys = false;
+                let mut any_mk_hi_inf = false;
+
+                let mut hi_dots: Vec<(f32, f32, gpui::Hsla)> = Vec::new();
+                let ep_pad = 16.0_f32;
+                let bar_h = 8.4 * marker_scale;
+                let bar_w_muted = 1.35_f32;
+                let bar_w_hi = 1.85_f32;
+
+                // Pass 0: muted edges; Pass 1: highlighted edges on top
+                for want_hi in [false, true] {
+                    for (idx, r) in routed_edges_for_canvas.iter().enumerate() {
+                        let is_hi = edge_highlights.get(idx).copied().unwrap_or(false);
+                        if is_hi != want_hi || r.points.len() < 2 {
+                            continue;
+                        }
+                        let (color, stroke_w) = match (is_hi, r.inferred) {
+                            (false, false) => (muted_phys_color, 1.3),
+                            (false, true) => (muted_inf_color, 1.2),
+                            (true, false) => (accent_color, 2.0),
+                            (true, true) => (inferred_color, 1.9),
                         };
-                        let segments = 24usize;
-                        for s in (0..segments).step_by(2) {
-                            let t0 = s as f32 / segments as f32;
-                            let t1 = (s + 1) as f32 / segments as f32;
-                            let mut seg = PathBuilder::stroke(px(stroke_w));
-                            seg.move_to(eval(t0));
-                            seg.line_to(eval(t1));
-                            if let Ok(path) = seg.build() {
-                                window.paint_path(path, stroke_color);
+                        paint_orthogonal_edge_quads(
+                            window,
+                            &r.points,
+                            zoom,
+                            pan_x,
+                            pan_y,
+                            ox,
+                            oy,
+                            bw,
+                            bh,
+                            stroke_w,
+                            color,
+                            r.inferred,
+                            dash_len,
+                            gap_len,
+                        );
+
+                        let (Some(&(wsx, wsy)), Some(&(wtx, wty))) =
+                            (r.points.first(), r.points.last())
+                        else {
+                            continue;
+                        };
+                        let sx = wsx * zoom + pan_x;
+                        let sy = wsy * zoom + pan_y;
+                        let tx = wtx * zoom + pan_x;
+                        let ty = wty * zoom + pan_y;
+
+                        let src_vis = sx >= -ep_pad
+                            && sx <= bw + ep_pad
+                            && sy >= -ep_pad
+                            && sy <= bh + ep_pad;
+                        let dst_vis = tx >= -ep_pad
+                            && tx <= bw + ep_pad
+                            && ty >= -ep_pad
+                            && ty <= bh + ep_pad;
+
+                        if draw_markers {
+                            if src_vis {
+                                match (is_hi, r.inferred) {
+                                    (false, false) => {
+                                        append_crows_foot_prongs(
+                                            &mut mk_muted_phys,
+                                            ox + sx,
+                                            oy + sy,
+                                            r.from_out_dir,
+                                            marker_scale,
+                                        );
+                                        any_mk_muted_phys = true;
+                                    }
+                                    (false, true) => {
+                                        append_crows_foot_prongs(
+                                            &mut mk_muted_inf,
+                                            ox + sx,
+                                            oy + sy,
+                                            r.from_out_dir,
+                                            marker_scale,
+                                        );
+                                        any_mk_muted_inf = true;
+                                    }
+                                    (true, false) => {
+                                        append_crows_foot_prongs(
+                                            &mut mk_hi_phys,
+                                            ox + sx,
+                                            oy + sy,
+                                            r.from_out_dir,
+                                            marker_scale,
+                                        );
+                                        any_mk_hi_phys = true;
+                                    }
+                                    (true, true) => {
+                                        append_crows_foot_prongs(
+                                            &mut mk_hi_inf,
+                                            ox + sx,
+                                            oy + sy,
+                                            r.from_out_dir,
+                                            marker_scale,
+                                        );
+                                        any_mk_hi_inf = true;
+                                    }
+                                }
+                            }
+                            if dst_vis {
+                                // PK target ("one" side) perpendicular tick bar as a single quad
+                                let bw_tick = if is_hi { bar_w_hi } else { bar_w_muted };
+                                let bar_x = ox + tx + r.to_out_dir * (6.5 * marker_scale);
+                                window.paint_quad(
+                                    gpui::fill(
+                                        Bounds::new(
+                                            point(
+                                                px(bar_x - bw_tick * 0.5),
+                                                px(oy + ty - bar_h * 0.5),
+                                            ),
+                                            size(px(bw_tick), px(bar_h)),
+                                        ),
+                                        color,
+                                    )
+                                    .corner_radii(px(bw_tick * 0.5)),
+                                );
                             }
                         }
-                    } else {
-                        let mut pb = PathBuilder::stroke(px(stroke_w));
-                        pb.move_to(p1);
-                        pb.cubic_bezier_to(p2, c1, c2);
-                        if let Ok(path) = pb.build() {
-                            window.paint_path(path, stroke_color);
+
+                        if is_hi {
+                            if src_vis {
+                                hi_dots.push((ox + sx, oy + sy, color));
+                            }
+                            if dst_vis {
+                                hi_dots.push((ox + tx, oy + ty, color));
+                            }
                         }
                     }
+                }
 
-                    // Source anchor dot
-                    let dot_r = (3.0 * zoom.clamp(0.65, 1.2)).max(2.0);
-                    window.paint_quad(
-                        gpui::fill(
-                            Bounds::new(
-                                point(px(ox + x1 - dot_r), px(oy + y1 - dot_r)),
-                                size(px(dot_r * 2.0), px(dot_r * 2.0)),
-                            ),
-                            stroke_color,
-                        )
-                        .corner_radii(px(dot_r)),
-                    );
-
-                    // Target arrowhead pointing into referenced table edge
-                    let ah = (6.0 * zoom.clamp(0.65, 1.2)).max(4.0);
-                    let aw = ah * 0.65;
-                    let tip = p2;
-                    let back_x = ox + x2 - arrow_dir_x * ah;
-                    let mut arrow = PathBuilder::stroke(px(stroke_w));
-                    arrow.move_to(point(px(back_x), px(oy + y2 - aw)));
-                    arrow.line_to(tip);
-                    arrow.line_to(point(px(back_x), px(oy + y2 + aw)));
-                    if let Ok(path) = arrow.build() {
-                        window.paint_path(path, stroke_color);
+                if any_mk_muted_phys {
+                    if let Ok(path) = mk_muted_phys.build() {
+                        window.paint_path(path, muted_phys_color);
+                    }
+                }
+                if any_mk_muted_inf {
+                    if let Ok(path) = mk_muted_inf.build() {
+                        window.paint_path(path, muted_inf_color);
+                    }
+                }
+                if any_mk_hi_phys {
+                    if let Ok(path) = mk_hi_phys.build() {
+                        window.paint_path(path, accent_color);
+                    }
+                }
+                if any_mk_hi_inf {
+                    if let Ok(path) = mk_hi_inf.build() {
+                        window.paint_path(path, inferred_color);
+                    }
+                }
+                if !hi_dots.is_empty() {
+                    let dot_r = (2.8 * zoom.clamp(0.65, 1.2)).max(2.0);
+                    for (dx, dy, col) in hi_dots {
+                        window.paint_quad(
+                            gpui::fill(
+                                Bounds::new(
+                                    point(px(dx - dot_r), px(dy - dot_r)),
+                                    size(px(dot_r * 2.0), px(dot_r * 2.0)),
+                                ),
+                                col,
+                            )
+                            .corner_radii(px(dot_r)),
+                        );
                     }
                 }
             },
@@ -1412,17 +2921,37 @@ impl VeloDbApp {
         .absolute()
         .inset_0();
 
+        let (_, _, vp_w, vp_h) = st.viewport_bounds.get();
+        let dragging_node_idx = st.drag.and_then(|d| match d.mode {
+            ErDragMode::Node { node_idx, .. } => Some(node_idx),
+            ErDragMode::Pan { .. } => None,
+        });
+        let card_cull_pad = 64.0_f32;
+
         let cards: Vec<AnyElement> = st
             .nodes
             .iter()
             .enumerate()
             .filter(|(i, _)| visible_set.contains(i))
-            .map(|(i, node)| {
-                let is_selected = selected == Some(i);
-                let is_connected = selected.is_none() || highlighted_nodes.contains(&i);
+            .filter_map(|(i, node)| {
                 let card_x = node.x * zoom + pan_x;
                 let card_y = node.y * zoom + pan_y;
                 let card_w = CARD_WIDTH * zoom;
+                let card_h = node_height(node.columns.len()) * zoom;
+                if dragging_node_idx != Some(i)
+                    && vp_w > 40.0
+                    && vp_h > 40.0
+                    && (card_x + card_w < -card_cull_pad
+                        || card_x > vp_w + card_cull_pad
+                        || card_y + card_h < -card_cull_pad
+                        || card_y > vp_h + card_cull_pad)
+                {
+                    return None;
+                }
+                let is_selected = selected == Some(i);
+                let is_hovered = selected.is_none() && hovered == Some(i);
+                let is_focused = is_selected || is_hovered;
+                let is_connected = active_focus.is_none() || highlighted_nodes.contains(&i);
                 let orig_x = node.x;
                 let orig_y = node.y;
                 let title = if multi_schema && !node.schema.is_empty() {
@@ -1436,30 +2965,55 @@ impl VeloDbApp {
                 let dbl_tbl = node.table.clone();
                 let open_tip_theme = *t;
                 let hidden_cols = node.columns.len().saturating_sub(MAX_VISIBLE_COLS);
+                let total_cols = node.columns.len();
 
-                div()
+                let el = div()
                     .id(("er-node", i))
                     .absolute()
                     .left(px(card_x))
                     .top(px(card_y))
                     .w(px(card_w))
+                    .when(compact_cards, |d| d.h(px(card_h.max(26.0))))
                     .rounded(px((8.0 * zoom).clamp(4.0, 12.0)))
                     .bg(t.panel_bg)
                     .border_1()
-                    .border_color(if is_selected {
+                    .border_color(if is_focused {
                         t.accent
-                    } else if selected.is_some() && is_connected {
+                    } else if active_focus.is_some() && is_connected {
                         with_alpha(t.accent, 0.55)
                     } else {
                         t.border_strong
                     })
                     .shadow_md()
                     .overflow_hidden()
-                    .when(!is_connected, |d| d.opacity(0.35))
+                    .when(!is_connected, |d| {
+                        d.opacity(if selected.is_some() { 0.36 } else { 0.52 })
+                    })
+                    .on_hover(cx.listener(move |this, hovered_now: &bool, _, cx| {
+                        if let Some(st) = this.er_diagram_state.as_mut() {
+                            if st.drag.is_some() {
+                                return;
+                            }
+                            let next = if *hovered_now {
+                                Some(i)
+                            } else if st.hovered_node == Some(i) {
+                                None
+                            } else {
+                                return;
+                            };
+                            if st.hovered_node != next {
+                                st.hovered_node = next;
+                                this.notify_workspace(cx);
+                            }
+                        }
+                    }))
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |this, ev: &gpui::MouseDownEvent, window, cx| {
                             cx.stop_propagation();
+                            if this.data.open_dropdown == Some(ER_TABLE_PICKER_ID) {
+                                this.data.open_dropdown = None;
+                            }
                             if ev.click_count >= 2 {
                                 this.open_table_tab(&dbl_sch, &dbl_tbl, None, window, cx);
                                 return;
@@ -1476,19 +3030,24 @@ impl VeloDbApp {
                                     },
                                 });
                             }
-                            cx.notify();
+                            this.notify_workspace(cx);
                         }),
                     )
                     .child(
                         div()
-                            .h(px((CARD_HEADER_H * zoom).max(20.0)))
+                            .h(px(if compact_cards {
+                                (CARD_HEADER_H * zoom).max(16.0)
+                            } else {
+                                CARD_HEADER_H * zoom
+                            }))
                             .px(px((10.0 * zoom).clamp(4.0, 14.0)))
-                            .bg(if is_selected {
+                            .bg(if is_focused {
                                 t.accent_soft
                             } else {
                                 t.surface_1
                             })
-                            .when(!compact_cards, |d| d.border_b_1().border_color(t.border))
+                            .border_b_1()
+                            .border_color(t.border)
                             .flex()
                             .items_center()
                             .justify_between()
@@ -1504,8 +3063,8 @@ impl VeloDbApp {
                                     .when(!compact_cards, |d| {
                                         d.child(hgi(
                                             "table",
-                                            (12.0 * zoom).clamp(9.0, 16.0),
-                                            if is_selected { t.accent } else { t.text_2 },
+                                            (12.0 * zoom).clamp(8.5, 16.0),
+                                            if is_focused { t.accent } else { t.text_2 },
                                         ))
                                     })
                                     .child(
@@ -1513,9 +3072,9 @@ impl VeloDbApp {
                                             .flex_1()
                                             .min_w_0()
                                             .truncate()
-                                            .text_size(px((12.5 * zoom).clamp(9.5, 18.0)))
+                                            .text_size(px((12.5 * zoom).clamp(8.5, 18.0)))
                                             .font_weight(gpui::FontWeight::SEMIBOLD)
-                                            .text_color(if is_selected { t.accent } else { t.text_1 })
+                                            .text_color(if is_focused { t.accent } else { t.text_1 })
                                             .child(title),
                                     ),
                             )
@@ -1523,8 +3082,8 @@ impl VeloDbApp {
                                 d.child(
                                     div()
                                         .id(("er-open-tbl", i))
-                                        .w(px((20.0 * zoom).clamp(16.0, 26.0)))
-                                        .h(px((20.0 * zoom).clamp(16.0, 26.0)))
+                                        .w(px((20.0 * zoom).clamp(14.0, 26.0)))
+                                        .h(px((20.0 * zoom).clamp(14.0, 26.0)))
                                         .rounded(px(4.0))
                                         .flex()
                                         .items_center()
@@ -1551,43 +3110,68 @@ impl VeloDbApp {
                                         }))
                                         .child(hgi(
                                             "link-up",
-                                            (11.0 * zoom).clamp(8.0, 14.0),
+                                            (11.0 * zoom).clamp(7.5, 14.0),
                                             t.text_3,
                                         )),
                                 )
                             }),
                     )
+                    .when(compact_cards, |card| {
+                        card.child(
+                            div()
+                                .flex_1()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .px(px(4.0))
+                                .text_size(px((10.0 * zoom).clamp(7.5, 11.0)))
+                                .text_color(t.text_3)
+                                .child(format!("{total_cols} 列")),
+                        )
+                    })
                     .when(!compact_cards, |card| {
                         card.child(
                             div()
-                                .py(px((4.0 * zoom).clamp(2.0, 8.0)))
+                                .py(px(CARD_BODY_PAD_Y * zoom))
                                 .flex()
                                 .flex_col()
-                                .children(node.columns.iter().take(MAX_VISIBLE_COLS).map(
-                                    |c: &ColumnDef| {
+                                .children(node.columns.iter().take(MAX_VISIBLE_COLS).enumerate().map(
+                                    |(col_idx, c): (usize, &ColumnDef)| {
                                         let is_fk = c.fk_table.is_some();
+                                        let is_inferred_fk =
+                                            !is_fk && inferred_fk_cols.contains(&(i, col_idx));
+                                        let col_hi = highlighted_cols.get(&(i, col_idx)).copied();
+                                        let badge_fs = (8.5 * zoom).clamp(6.5, 12.0);
                                         div()
                                             .h(px(CARD_ROW_H * zoom))
-                                            .px(px((10.0 * zoom).clamp(5.0, 14.0)))
+                                            .px(px((10.0 * zoom).clamp(4.0, 14.0)))
+                                            .when_some(col_hi, |d, is_inf| {
+                                                d.bg(if is_inf {
+                                                    t.purple_soft
+                                                } else {
+                                                    t.accent_soft
+                                                })
+                                            })
                                             .flex()
                                             .items_center()
                                             .justify_between()
-                                            .gap(px(6.0))
-                                            .text_size(px((11.5 * zoom).clamp(8.5, 16.0)))
+                                            .gap(px(5.0))
+                                            .text_size(px((11.5 * zoom).clamp(7.0, 16.0)))
                                             .child(
                                                 div()
                                                     .flex_1()
                                                     .min_w_0()
                                                     .flex()
                                                     .items_center()
-                                                    .gap(px(4.0))
+                                                    .gap(px((4.0 * zoom).clamp(2.0, 6.0)))
                                                     .when(c.is_pk, |d| {
                                                         d.child(
                                                             div()
                                                                 .flex_shrink_0()
-                                                                .text_size(px(
-                                                                    (9.5 * zoom).clamp(7.5, 13.0),
-                                                                ))
+                                                                .px(px((3.5 * zoom).clamp(2.0, 5.0)))
+                                                                .rounded(px(3.0))
+                                                                .bg(t.amber_soft)
+                                                                .text_size(px(badge_fs))
                                                                 .font_weight(
                                                                     gpui::FontWeight::BOLD,
                                                                 )
@@ -1599,13 +3183,29 @@ impl VeloDbApp {
                                                         d.child(
                                                             div()
                                                                 .flex_shrink_0()
-                                                                .text_size(px(
-                                                                    (9.5 * zoom).clamp(7.5, 13.0),
-                                                                ))
+                                                                .px(px((3.5 * zoom).clamp(2.0, 5.0)))
+                                                                .rounded(px(3.0))
+                                                                .bg(t.accent_soft)
+                                                                .text_size(px(badge_fs))
                                                                 .font_weight(
                                                                     gpui::FontWeight::BOLD,
                                                                 )
                                                                 .text_color(t.accent)
+                                                                .child("FK"),
+                                                        )
+                                                    })
+                                                    .when(is_inferred_fk, |d| {
+                                                        d.child(
+                                                            div()
+                                                                .flex_shrink_0()
+                                                                .px(px((3.5 * zoom).clamp(2.0, 5.0)))
+                                                                .rounded(px(3.0))
+                                                                .bg(t.purple_soft)
+                                                                .text_size(px(badge_fs))
+                                                                .font_weight(
+                                                                    gpui::FontWeight::BOLD,
+                                                                )
+                                                                .text_color(t.purple)
                                                                 .child("FK"),
                                                         )
                                                     })
@@ -1614,18 +3214,24 @@ impl VeloDbApp {
                                                             .flex_1()
                                                             .min_w_0()
                                                             .truncate()
-                                                            .text_color(if c.is_pk || is_fk {
-                                                                t.text_1
-                                                            } else {
-                                                                t.text_2
-                                                            })
+                                                            .text_color(
+                                                                if col_hi.is_some()
+                                                                    || c.is_pk
+                                                                    || is_fk
+                                                                    || is_inferred_fk
+                                                                {
+                                                                    t.text_1
+                                                                } else {
+                                                                    t.text_2
+                                                                },
+                                                            )
                                                             .child(c.name.clone()),
                                                     ),
                                             )
                                             .child(
                                                 div()
                                                     .flex_shrink_0()
-                                                    .text_size(px((10.0 * zoom).clamp(7.5, 14.0)))
+                                                    .text_size(px((10.0 * zoom).clamp(6.5, 14.0)))
                                                     .text_color(t.text_3)
                                                     .child(
                                                         c.data_type
@@ -1641,111 +3247,233 @@ impl VeloDbApp {
                                     d.child(
                                         div()
                                             .h(px(CARD_ROW_H * zoom))
-                                            .px(px((10.0 * zoom).clamp(5.0, 14.0)))
+                                            .px(px((10.0 * zoom).clamp(4.0, 14.0)))
                                             .flex()
                                             .items_center()
-                                            .text_size(px((10.5 * zoom).clamp(8.0, 14.0)))
+                                            .text_size(px((10.5 * zoom).clamp(6.5, 14.0)))
                                             .text_color(t.text_3)
                                             .child(format!("… 其余 {hidden_cols} 列")),
                                     )
                                 }),
                         )
                     })
-                    .into_any_element()
+                    .into_any_element();
+                Some(el)
             })
             .collect();
 
-        // Bottom-left selected table relationship HUD
-        let selected_hud = selected.and_then(|sel_idx| st.nodes.get(sel_idx)).map(|node| {
+        // Bottom-left HUD: selected table relationship inspector, or subtle legend pill when idle
+        let bottom_left_hud = if let Some(node) = selected.and_then(|sel_idx| st.nodes.get(sel_idx))
+        {
             let tbl_name = node.table.clone();
             let sch_open = node.schema.clone();
             let tbl_open = node.table.clone();
             let col_count = node.columns.len();
-            div()
-                .id("er-selected-hud")
-                .absolute()
-                .left(px(14.0))
-                .bottom(px(14.0))
-                .max_w(px(520.0))
-                .px(px(10.0))
-                .py(px(7.0))
-                .rounded(px(8.0))
-                .bg(with_alpha(t.panel_bg, 0.94))
-                .border_1()
-                .border_color(t.border_strong)
-                .shadow_md()
-                .flex()
-                .flex_wrap()
-                .items_center()
-                .gap(px(6.0))
-                .text_size(t.fs_xs())
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .child(
-                    div()
-                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .text_color(t.accent)
-                        .child(format!("{tbl_name} ({col_count} 列)")),
-                )
-                .when(!outgoing_neighbors.is_empty(), |d| {
-                    d.child(div().text_color(t.text_3).child("→ 引用"))
-                        .children(outgoing_neighbors.into_iter().take(5).enumerate().map(
-                            |(idx, (target_idx, name, col_name))| {
-                                div()
-                                    .id(("er-out-chip", idx))
-                                    .px(px(6.0))
-                                    .py(px(2.0))
-                                    .rounded(px(4.0))
-                                    .bg(t.surface_1)
-                                    .border_1()
-                                    .border_color(t.border)
-                                    .text_color(t.text_1)
-                                    .cursor_pointer()
-                                    .hover(|s| s.border_color(t.accent).text_color(t.accent))
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.focus_er_node(target_idx, cx);
-                                    }))
-                                    .child(format!("{name} ({col_name})"))
-                            },
-                        ))
-                })
-                .when(!incoming_neighbors.is_empty(), |d| {
-                    d.child(div().text_color(t.text_3).child("← 被引用"))
-                        .children(incoming_neighbors.into_iter().take(5).enumerate().map(
-                            |(idx, (src_idx, name, col_name))| {
-                                div()
-                                    .id(("er-in-chip", idx))
-                                    .px(px(6.0))
-                                    .py(px(2.0))
-                                    .rounded(px(4.0))
-                                    .bg(t.surface_1)
-                                    .border_1()
-                                    .border_color(t.border)
-                                    .text_color(t.text_1)
-                                    .cursor_pointer()
-                                    .hover(|s| s.border_color(t.accent).text_color(t.accent))
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.focus_er_node(src_idx, cx);
-                                    }))
-                                    .child(format!("{name}.{col_name}"))
-                            },
-                        ))
-                })
-                .child(
-                    div()
-                        .id("er-hud-open")
-                        .px(px(7.0))
-                        .py(px(2.0))
-                        .rounded(px(4.0))
-                        .bg(t.accent_soft)
-                        .text_color(t.accent)
-                        .cursor_pointer()
-                        .hover(|s| s.opacity(0.85))
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.open_table_tab(&sch_open, &tbl_open, None, window, cx);
-                        }))
-                        .child("打开表 ↗"),
-                )
-        });
+            let out_total = outgoing_neighbors.len();
+            let in_total = incoming_neighbors.len();
+            Some(
+                div()
+                    .id("er-selected-hud")
+                    .absolute()
+                    .left(px(14.0))
+                    .bottom(px(14.0))
+                    .max_w(px(560.0))
+                    .px(px(10.0))
+                    .py(px(7.0))
+                    .rounded(px(8.0))
+                    .bg(with_alpha(t.panel_bg, 0.95))
+                    .border_1()
+                    .border_color(t.border_strong)
+                    .shadow_md()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(6.0))
+                    .text_size(t.fs_xs())
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(
+                        div()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(t.accent)
+                            .child(format!("{tbl_name} ({col_count} 列)")),
+                    )
+                    .when(!outgoing_neighbors.is_empty(), |d| {
+                        d.child(div().text_color(t.text_3).child("→ 引用"))
+                            .children(outgoing_neighbors.into_iter().take(5).enumerate().map(
+                                |(idx, (target_idx, name, col_name, is_inf))| {
+                                    div()
+                                        .id(("er-out-chip", idx))
+                                        .px(px(6.0))
+                                        .py(px(2.0))
+                                        .rounded(px(4.0))
+                                        .bg(t.surface_1)
+                                        .border_1()
+                                        .border_color(t.border)
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(4.0))
+                                        .text_color(t.text_1)
+                                        .cursor_pointer()
+                                        .hover(|s| s.border_color(t.accent).text_color(t.accent))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.focus_er_node(target_idx, cx);
+                                        }))
+                                        .child(
+                                            div()
+                                                .w(px(5.0))
+                                                .h(px(5.0))
+                                                .rounded_full()
+                                                .bg(if is_inf { t.purple } else { t.accent }),
+                                        )
+                                        .child(format!("{name} ({col_name})"))
+                                },
+                            ))
+                            .when(out_total > 5, |d| {
+                                d.child(
+                                    div()
+                                        .text_color(t.text_3)
+                                        .child(format!("+{}", out_total - 5)),
+                                )
+                            })
+                    })
+                    .when(!incoming_neighbors.is_empty(), |d| {
+                        d.child(div().text_color(t.text_3).child("← 被引用"))
+                            .children(incoming_neighbors.into_iter().take(5).enumerate().map(
+                                |(idx, (src_idx, name, col_name, is_inf))| {
+                                    div()
+                                        .id(("er-in-chip", idx))
+                                        .px(px(6.0))
+                                        .py(px(2.0))
+                                        .rounded(px(4.0))
+                                        .bg(t.surface_1)
+                                        .border_1()
+                                        .border_color(t.border)
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(4.0))
+                                        .text_color(t.text_1)
+                                        .cursor_pointer()
+                                        .hover(|s| s.border_color(t.accent).text_color(t.accent))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.focus_er_node(src_idx, cx);
+                                        }))
+                                        .child(
+                                            div()
+                                                .w(px(5.0))
+                                                .h(px(5.0))
+                                                .rounded_full()
+                                                .bg(if is_inf { t.purple } else { t.accent }),
+                                        )
+                                        .child(format!("{name}.{col_name}"))
+                                },
+                            ))
+                            .when(in_total > 5, |d| {
+                                d.child(
+                                    div()
+                                        .text_color(t.text_3)
+                                        .child(format!("+{}", in_total - 5)),
+                                )
+                            })
+                    })
+                    .child(
+                        div()
+                            .id("er-hud-open")
+                            .px(px(7.0))
+                            .py(px(2.0))
+                            .rounded(px(4.0))
+                            .bg(t.accent_soft)
+                            .text_color(t.accent)
+                            .cursor_pointer()
+                            .hover(|s| s.opacity(0.85))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.open_table_tab(&sch_open, &tbl_open, None, window, cx);
+                            }))
+                            .child("打开表 ↗"),
+                    )
+                    .child(
+                        div()
+                            .id("er-hud-clear")
+                            .px(px(5.0))
+                            .py(px(2.0))
+                            .rounded(px(4.0))
+                            .text_color(t.text_3)
+                            .cursor_pointer()
+                            .hover(|s| s.bg(t.surface_2).text_color(t.text_1))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if let Some(st) = this.er_diagram_state.as_mut() {
+                                    st.selected_node = None;
+                                }
+                                cx.notify();
+                            }))
+                            .child("×"),
+                    )
+                    .into_any_element(),
+            )
+        } else if !st.nodes.is_empty() && !st.loading {
+            Some(
+                div()
+                    .id("er-legend-hud")
+                    .absolute()
+                    .left(px(14.0))
+                    .bottom(px(14.0))
+                    .px(px(10.0))
+                    .py(px(6.0))
+                    .rounded(px(8.0))
+                    .bg(with_alpha(t.panel_bg, 0.90))
+                    .border_1()
+                    .border_color(t.border)
+                    .shadow_sm()
+                    .flex()
+                    .items_center()
+                    .gap(px(10.0))
+                    .text_size(t.fs_xs())
+                    .text_color(t.text_3)
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .when(has_physical_edges, |d| {
+                        d.child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(5.0))
+                                .child(div().w(px(14.0)).h(px(2.0)).rounded_full().bg(t.accent))
+                                .child("物理外键"),
+                        )
+                    })
+                    .when(has_inferred_edges, |d| {
+                        d.child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(5.0))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(2.0))
+                                        .child(
+                                            div()
+                                                .w(px(5.0))
+                                                .h(px(2.0))
+                                                .rounded_full()
+                                                .bg(t.purple),
+                                        )
+                                        .child(
+                                            div()
+                                                .w(px(5.0))
+                                                .h(px(2.0))
+                                                .rounded_full()
+                                                .bg(t.purple),
+                                        ),
+                                )
+                                .child("推断外键"),
+                        )
+                    })
+                    .child("悬停或点击表聚焦关系 · 双击打开表")
+                    .into_any_element(),
+            )
+        } else {
+            None
+        };
 
         // Bottom-right floating Zoom HUD
         let zoom_hud = div()
@@ -1871,14 +3599,20 @@ impl VeloDbApp {
                                     // Two-finger trackpad scroll -> smooth pan
                                     st.pan_x += dx;
                                     st.pan_y += dy;
-                                    cx.notify();
+                                    this.notify_workspace(cx);
                                 }
                             }
                         }
                     }))
                     .on_mouse_down(
                         MouseButton::Left,
-                        cx.listener(|this, ev: &gpui::MouseDownEvent, _, cx| {
+                        cx.listener(|this, ev: &gpui::MouseDownEvent, window, cx| {
+                            if this.data.open_dropdown == Some(ER_TABLE_PICKER_ID) {
+                                this.data.open_dropdown = None;
+                                this.focus_handle.focus(window, cx);
+                                this.notify_workspace(cx);
+                                return;
+                            }
                             if ev.click_count >= 2 {
                                 this.fit_er_diagram_to_view(cx);
                                 return;
@@ -1894,7 +3628,7 @@ impl VeloDbApp {
                                     },
                                 });
                             }
-                            cx.notify();
+                            this.notify_workspace(cx);
                         }),
                     )
                     .on_mouse_down(
@@ -1911,19 +3645,19 @@ impl VeloDbApp {
                                     },
                                 });
                             }
-                            cx.notify();
+                            this.notify_workspace(cx);
                         }),
                     )
                     .on_mouse_up(
                         MouseButton::Middle,
                         cx.listener(|this, _, _, cx| {
                             this.clear_er_drag();
-                            cx.notify();
+                            this.notify_workspace(cx);
                         }),
                     )
                     .child(lines_canvas)
                     .children(cards)
-                    .when_some(selected_hud, |d, hud| d.child(hud))
+                    .when_some(bottom_left_hud, |d, hud| d.child(hud))
                     .child(zoom_hud)
                     .when(!st.loading && visible_set.is_empty(), |d| {
                         d.child(
@@ -2049,14 +3783,14 @@ mod tests {
             ErNode {
                 schema: "public".into(),
                 table: "a".into(),
-                columns: vec![col("id", "int", true, None)],
+                columns: vec![col("id", "int", true, None)].into(),
                 x: 0.0,
                 y: 0.0,
             },
             ErNode {
                 schema: "public".into(),
                 table: "b".into(),
-                columns: vec![col("id", "int", true, None)],
+                columns: vec![col("id", "int", true, None)].into(),
                 x: 1200.0,
                 y: 800.0,
             },
@@ -2076,7 +3810,7 @@ mod tests {
             ErNode {
                 schema: "public".into(),
                 table: "users".into(),
-                columns: vec![col("id", "bigint", true, None)],
+                columns: vec![col("id", "bigint", true, None)].into(),
                 x: 10.0,
                 y: 20.0,
             },
@@ -2086,14 +3820,15 @@ mod tests {
                 columns: vec![
                     col("id", "bigint", true, None),
                     col("user_id", "bigint", false, None),
-                ],
+                ]
+                .into(),
                 x: 320.0,
                 y: 20.0,
             },
             ErNode {
                 schema: "public".into(),
                 table: "audit_logs".into(),
-                columns: vec![col("id", "bigint", true, None)],
+                columns: vec![col("id", "bigint", true, None)].into(),
                 x: 640.0,
                 y: 20.0,
             },
@@ -2115,5 +3850,210 @@ mod tests {
         apply_saved_er_layout(&mut nodes, &saved);
         assert_eq!((nodes[0].x, nodes[0].y), (500.0, 250.0));
         assert!(nodes[1].y > nodes[0].y);
+    }
+
+    #[test]
+    fn layered_layout_places_parents_left_of_children_without_overlap() {
+        let mut nodes = vec![
+            ErNode {
+                schema: "public".into(),
+                table: "user".into(),
+                columns: vec![
+                    col("id", "bigint", true, None),
+                    col("email", "varchar", false, None),
+                ]
+                .into(),
+                x: 0.0,
+                y: 0.0,
+            },
+            ErNode {
+                schema: "public".into(),
+                table: "node".into(),
+                columns: vec![
+                    col("id", "bigint", true, None),
+                    col("user_id", "bigint", false, None),
+                ]
+                .into(),
+                x: 0.0,
+                y: 0.0,
+            },
+            ErNode {
+                schema: "public".into(),
+                table: "node_log".into(),
+                columns: vec![
+                    col("id", "bigint", true, None),
+                    col("node_id", "bigint", false, None),
+                ]
+                .into(),
+                x: 0.0,
+                y: 0.0,
+            },
+        ];
+        // Add 10 extra child tables referencing user to exercise high fan-out wrapping
+        for k in 0..10 {
+            nodes.push(ErNode {
+                schema: "public".into(),
+                table: format!("user_ext_{k}"),
+                columns: vec![
+                    col("id", "bigint", true, None),
+                    col("user_id", "bigint", false, None),
+                ]
+                .into(),
+                x: 0.0,
+                y: 0.0,
+            });
+        }
+        let edges = infer_logical_edges(&nodes, &[]);
+        layout_er_graph(&mut nodes, &edges);
+
+        // Parent `user` (0) sits to the left of `node` (1), which sits left of `node_log` (2)
+        assert!(nodes[0].x < nodes[1].x);
+        assert!(nodes[1].x < nodes[2].x);
+
+        // Verify zero pairwise bounding-box overlap across all cards
+        for i in 0..nodes.len() {
+            for j in (i + 1)..nodes.len() {
+                let hi = node_height(nodes[i].columns.len());
+                let hj = node_height(nodes[j].columns.len());
+                let overlap_x = nodes[i].x < nodes[j].x + CARD_WIDTH
+                    && nodes[j].x < nodes[i].x + CARD_WIDTH;
+                let overlap_y = nodes[i].y < nodes[j].y + hj && nodes[j].y < nodes[i].y + hi;
+                assert!(
+                    !(overlap_x && overlap_y),
+                    "nodes {} and {} overlap",
+                    nodes[i].table,
+                    nodes[j].table
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn orthogonal_router_avoids_blocking_cards_and_keeps_segments_axis_aligned() {
+        // Place A (left), Blocker (middle), B (right) on the same horizontal line
+        let nodes = vec![
+            ErNode {
+                schema: "public".into(),
+                table: "a".into(),
+                columns: vec![col("id", "bigint", true, None)].into(),
+                x: 40.0,
+                y: 100.0,
+            },
+            ErNode {
+                schema: "public".into(),
+                table: "blocker".into(),
+                columns: vec![
+                    col("id", "bigint", true, None),
+                    col("c1", "text", false, None),
+                    col("c2", "text", false, None),
+                ]
+                .into(),
+                x: 400.0,
+                y: 100.0,
+            },
+            ErNode {
+                schema: "public".into(),
+                table: "b".into(),
+                columns: vec![
+                    col("id", "bigint", true, None),
+                    col("a_id", "bigint", false, None),
+                ]
+                .into(),
+                x: 760.0,
+                y: 100.0,
+            },
+        ];
+        let edges = vec![ErEdge {
+            from_idx: 2,
+            from_col: "a_id".into(),
+            from_col_idx: 1,
+            to_idx: 0,
+            to_col: "id".into(),
+            to_col_idx: 0,
+            inferred: true,
+        }];
+        let vis: HashSet<usize> = [0, 1, 2].into_iter().collect();
+        let routed = route_er_edges(&nodes, &vis, &edges, false);
+        assert_eq!(routed.len(), 1);
+        let pts = &routed[0].points;
+        assert!(pts.len() >= 4, "expected detour around blocking card");
+        let blocker_h = node_height(nodes[1].columns.len());
+        for seg in pts.windows(2) {
+            let (ax, ay) = seg[0];
+            let (bx, by) = seg[1];
+            // Every segment must be strictly horizontal or vertical
+            assert!(
+                (ax - bx).abs() < 1e-3 || (ay - by).abs() < 1e-3,
+                "non-orthogonal segment: ({ax},{ay}) -> ({bx},{by})"
+            );
+            // Must not pass through blocker card interior
+            let min_x = ax.min(bx);
+            let max_x = ax.max(bx);
+            let min_y = ay.min(by);
+            let max_y = ay.max(by);
+            let cuts_blocker = max_x > nodes[1].x + 1.0
+                && min_x < nodes[1].x + CARD_WIDTH - 1.0
+                && max_y > nodes[1].y + 1.0
+                && min_y < nodes[1].y + blocker_h - 1.0;
+            assert!(
+                !cuts_blocker,
+                "segment ({ax},{ay})->({bx},{by}) cuts through blocker card"
+            );
+        }
+    }
+
+    #[test]
+    fn readable_frame_keeps_large_schemas_above_compact_threshold() {
+        let mut nodes = Vec::new();
+        for i in 0..24 {
+            nodes.push(ErNode {
+                schema: "public".into(),
+                table: format!("tbl_{i}"),
+                columns: vec![
+                    col("id", "bigint", true, None),
+                    col("name", "varchar", false, None),
+                    col("status", "int", false, None),
+                    col("created_at", "timestamp", false, None),
+                ]
+                .into(),
+                x: (i % 6) as f32 * (CARD_WIDTH + LAYOUT_COL_GAP_X),
+                y: (i / 6) as f32 * 220.0,
+            });
+        }
+        let vis: Vec<usize> = (0..nodes.len()).collect();
+        let (fit_z, _, _) = compute_fit_transform(&nodes, &vis, 1100.0, 680.0).unwrap();
+        let (read_z, _, _) = compute_readable_frame_transform(&nodes, &vis, 1100.0, 680.0).unwrap();
+        assert!(fit_z < ER_READABLE_MIN_ZOOM);
+        assert!(read_z >= ER_READABLE_MIN_ZOOM);
+        assert!(read_z > ER_COMPACT_ZOOM_THRESHOLD);
+    }
+
+    #[test]
+    fn search_ranks_exact_then_prefix_then_substring_matches() {
+        let nodes = vec![
+            ErNode {
+                schema: "public".into(),
+                table: "admin_user_log".into(),
+                columns: vec![col("id", "bigint", true, None)].into(),
+                x: 0.0,
+                y: 0.0,
+            },
+            ErNode {
+                schema: "public".into(),
+                table: "user_role".into(),
+                columns: vec![col("id", "bigint", true, None)].into(),
+                x: 0.0,
+                y: 0.0,
+            },
+            ErNode {
+                schema: "public".into(),
+                table: "user".into(),
+                columns: vec![col("id", "bigint", true, None)].into(),
+                x: 0.0,
+                y: 0.0,
+            },
+        ];
+        let matches = rank_er_search_matches(&nodes, None, "user");
+        assert_eq!(matches, vec![2, 1, 0]);
     }
 }

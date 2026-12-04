@@ -34,6 +34,8 @@ impl MongoAdapter {
                     .await
                     .map_err(|e| AdapterError::Connection(format!("MongoDB URI 解析失败: {e}")))?;
                 opts.server_selection_timeout = Some(Duration::from_secs(15));
+                opts.max_pool_size = Some(4);
+                opts.max_idle_time = Some(Duration::from_secs(60));
                 Client::with_options(opts)
                     .map_err(|e| AdapterError::Connection(format!("初始化 MongoDB 客户端失败: {e}")))
             })
@@ -56,7 +58,7 @@ impl MongoAdapter {
         asc: bool,
         offset: usize,
         limit: usize,
-    ) -> AdapterResult<Vec<String>> {
+    ) -> AdapterResult<Vec<Value>> {
         let client = self.get_client().await?;
         let db = client.database(self.active_db_name());
         let filter: Document = if where_map.is_empty() {
@@ -76,14 +78,13 @@ impl MongoAdapter {
         let mut cursor = find
             .await
             .map_err(|e| AdapterError::Query(format!("查询集合失败: {e}")))?;
-        let mut docs = Vec::new();
+        let mut docs = Vec::with_capacity(limit.min(512));
         while let Some(doc) = cursor
             .try_next()
             .await
             .map_err(|e| AdapterError::Query(format!("读取文档失败: {e}")))?
         {
-            let json_val = Bson::Document(doc).into_relaxed_extjson();
-            docs.push(serde_json::to_string(&json_val).unwrap_or_else(|_| json_val.to_string()));
+            docs.push(Bson::Document(doc).into_relaxed_extjson());
         }
         Ok(docs)
     }
@@ -147,18 +148,18 @@ fn format_mongo_cell(val: &Value) -> Option<String> {
     }
 }
 
-fn infer_mongo_columns(docs: &[String]) -> Vec<(String, String)> {
+fn infer_mongo_columns_values(docs: &[Value]) -> Vec<(String, String)> {
     let mut field_order: Vec<String> = Vec::new();
-    let mut field_types: std::collections::HashMap<String, String> =
+    let mut field_types: std::collections::HashMap<String, &'static str> =
         std::collections::HashMap::new();
-    for raw in docs {
-        if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(raw) {
+    for val in docs {
+        if let Some(map) = val.as_object() {
             for (k, v) in map {
-                if !field_types.contains_key(&k) {
+                if !field_types.contains_key(k) {
                     field_order.push(k.clone());
-                    field_types.insert(k, infer_bson_type(&v).to_string());
-                } else if field_types.get(&k).map(String::as_str) == Some("Null") && !v.is_null() {
-                    field_types.insert(k, infer_bson_type(&v).to_string());
+                    field_types.insert(k.clone(), infer_bson_type(v));
+                } else if field_types.get(k.as_str()).copied() == Some("Null") && !v.is_null() {
+                    field_types.insert(k.clone(), infer_bson_type(v));
                 }
             }
         }
@@ -172,38 +173,43 @@ fn infer_mongo_columns(docs: &[String]) -> Vec<(String, String)> {
         .into_iter()
         .map(|name| {
             let data_type = field_types
-                .get(&name)
-                .cloned()
-                .unwrap_or_else(|| "String".into());
+                .get(name.as_str())
+                .copied()
+                .unwrap_or("String")
+                .to_string();
             (name, data_type)
         })
         .collect()
 }
 
-fn project_mongo_docs<'a>(
-    docs: &[String],
+fn project_mongo_values<'a>(
+    docs: &[Value],
     col_names: impl Iterator<Item = &'a str> + Clone,
-) -> Vec<Vec<Option<String>>> {
-    docs.iter()
-        .map(|raw| {
-            let parsed = serde_json::from_str::<Value>(raw).ok();
-            let map = parsed.as_ref().and_then(Value::as_object);
+) -> RowStore {
+    let mut store = RowStore::with_capacity(docs.len(), 8, docs.len().saturating_mul(64));
+    for val in docs {
+        let map = val.as_object();
+        store.push_row_iter(
             col_names
                 .clone()
-                .map(|col_name| map.and_then(|m| m.get(col_name)).and_then(format_mongo_cell))
-                .collect()
-        })
-        .collect()
+                .map(|col_name| map.and_then(|m| m.get(col_name)).and_then(format_mongo_cell)),
+        );
+    }
+    store
 }
 
-fn build_mongo_query_result(docs: &[String], elapsed_ms: f64) -> QueryResult {
-    let inferred = infer_mongo_columns(docs);
+fn build_mongo_query_result_values(docs: &[Value], elapsed_ms: f64) -> QueryResult {
+    let inferred = infer_mongo_columns_values(docs);
     if inferred.is_empty() {
-        return super::doc_common::build_doc_query_result(docs.to_vec(), elapsed_ms);
+        let raw_docs = docs
+            .iter()
+            .map(|v| serde_json::to_string(v).unwrap_or_else(|_| v.to_string()))
+            .collect();
+        return super::doc_common::build_doc_query_result(raw_docs, elapsed_ms);
     }
     let columns: Vec<String> = inferred.iter().map(|(n, _)| n.clone()).collect();
     let column_types: Vec<String> = inferred.into_iter().map(|(_, t)| t).collect();
-    let rows = project_mongo_docs(docs, columns.iter().map(String::as_str));
+    let rows = project_mongo_values(docs, columns.iter().map(String::as_str));
     let count = rows.len() as u64;
     QueryResult {
         columns,
@@ -213,6 +219,15 @@ fn build_mongo_query_result(docs: &[String], elapsed_ms: f64) -> QueryResult {
         elapsed_ms,
         message: format!("✓ 返回 {count} 条记录 ({elapsed_ms:.1} ms)"),
     }
+}
+
+#[cfg(test)]
+fn build_mongo_query_result(docs: &[String], elapsed_ms: f64) -> QueryResult {
+    let parsed: Vec<Value> = docs
+        .iter()
+        .filter_map(|raw| serde_json::from_str::<Value>(raw).ok())
+        .collect();
+    build_mongo_query_result_values(&parsed, elapsed_ms)
 }
 
 fn parse_mongo_id_bson(raw: &Value) -> Bson {
@@ -327,11 +342,41 @@ impl DatabaseAdapter for MongoAdapter {
     }
 
     async fn get_table_structure(&self, _schema: &str, table: &str) -> AdapterResult<TableStructure> {
-        let docs = self
-            .fetch_docs(table, Map::new(), None, true, 0, 50)
-            .await
-            .unwrap_or_default();
-        let inferred = infer_mongo_columns(&docs);
+        let docs_fut = self.fetch_docs(table, Map::new(), None, true, 0, 50);
+        let idx_fut = async {
+            let mut indexes = Vec::new();
+            if let Ok(client) = self.get_client().await {
+                let coll = client.database(self.active_db_name()).collection::<Document>(table);
+                if let Ok(mut cursor) = coll.list_indexes().await {
+                    while let Ok(Some(idx)) = cursor.try_next().await {
+                        let name = idx
+                            .options
+                            .as_ref()
+                            .and_then(|o| o.name.clone())
+                            .unwrap_or_else(|| "index".to_string());
+                        let unique = idx
+                            .options
+                            .as_ref()
+                            .and_then(|o| o.unique)
+                            .unwrap_or(false)
+                            || name == "_id_";
+                        let cols: Vec<String> = idx.keys.keys().cloned().collect();
+                        indexes.push(IndexDef {
+                            name,
+                            columns: cols.join(", "),
+                            is_unique: unique,
+                            method: "B-Tree".to_string(),
+                            size: String::new(),
+                            scans: String::new(),
+                        });
+                    }
+                }
+            }
+            indexes
+        };
+        let (docs_res, indexes) = tokio::join!(docs_fut, idx_fut);
+        let docs = docs_res.unwrap_or_default();
+        let inferred = infer_mongo_columns_values(&docs);
         if inferred.is_empty() {
             return Ok(json_document_structure(self.active_db_name(), table));
         }
@@ -353,34 +398,6 @@ impl DatabaseAdapter for MongoAdapter {
                 }
             })
             .collect();
-        let mut indexes = Vec::new();
-        if let Ok(client) = self.get_client().await {
-            let coll = client.database(self.active_db_name()).collection::<Document>(table);
-            if let Ok(mut cursor) = coll.list_indexes().await {
-                while let Ok(Some(idx)) = cursor.try_next().await {
-                    let name = idx
-                        .options
-                        .as_ref()
-                        .and_then(|o| o.name.clone())
-                        .unwrap_or_else(|| "index".to_string());
-                    let unique = idx
-                        .options
-                        .as_ref()
-                        .and_then(|o| o.unique)
-                        .unwrap_or(false)
-                        || name == "_id_";
-                    let cols: Vec<String> = idx.keys.keys().cloned().collect();
-                    indexes.push(IndexDef {
-                        name,
-                        columns: cols.join(", "),
-                        is_unique: unique,
-                        method: "B-Tree".to_string(),
-                        size: String::new(),
-                        scans: String::new(),
-                    });
-                }
-            }
-        }
         Ok(TableStructure {
             schema: self.active_db_name().to_string(),
             table: table.to_string(),
@@ -404,20 +421,18 @@ impl DatabaseAdapter for MongoAdapter {
                 "请在 JSON 查询中指定具体排序字段".into(),
             ));
         }
-        let mut docs = self
-            .fetch_docs(
-                &query.table,
-                where_map,
-                query.sort_col.as_deref(),
-                query.sort_asc,
-                query.offset,
-                query.limit.saturating_add(1),
-            )
-            .await?;
-        let is_single_doc_col = columns.is_empty()
-            || (columns.len() == 1 && columns[0].name == "document");
-        let has_more = docs.len() > query.limit;
-        let est_total = if has_more && where_empty {
+        let docs_fut = self.fetch_docs(
+            &query.table,
+            where_map,
+            query.sort_col.as_deref(),
+            query.sort_asc,
+            query.offset,
+            query.limit.saturating_add(1),
+        );
+        let est_fut = async {
+            if !where_empty {
+                return 0i64;
+            }
             if let Ok(client) = self.get_client().await {
                 let coll = client
                     .database(self.active_db_name())
@@ -431,12 +446,19 @@ impl DatabaseAdapter for MongoAdapter {
             } else {
                 0
             }
-        } else {
-            0
         };
+        let (docs_res, est_total) = tokio::join!(docs_fut, est_fut);
+        let mut docs = docs_res?;
+        let is_single_doc_col = columns.is_empty()
+            || (columns.len() == 1 && columns[0].name == "document");
+        let has_more = docs.len() > query.limit;
         if is_single_doc_col {
+            let raw_docs = docs
+                .into_iter()
+                .map(|v| serde_json::to_string(&v).unwrap_or_else(|_| v.to_string()))
+                .collect();
             let mut page = build_doc_page(
-                docs,
+                raw_docs,
                 query.limit,
                 query.offset,
                 start.elapsed().as_secs_f64() * 1000.0,
@@ -452,7 +474,7 @@ impl DatabaseAdapter for MongoAdapter {
         } else {
             est_total
         };
-        let rows = project_mongo_docs(&docs, columns.iter().map(|c| c.name.as_str()));
+        let rows = project_mongo_values(&docs, columns.iter().map(|c| c.name.as_str()));
         Ok(TablePage {
             rows,
             has_more,
@@ -509,10 +531,12 @@ impl DatabaseAdapter for MongoAdapter {
                             .await
                             .map_err(|e| AdapterError::Query(format!("统计文档数失败: {e}")))?;
                         let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
+                        let mut rows = RowStore::new();
+                        rows.push_row_iter([Some(total.to_string())]);
                         return Ok(QueryResult {
                             columns: vec!["count".into()],
                             column_types: vec!["Number".into()],
-                            rows: vec![vec![Some(total.to_string())]],
+                            rows,
                             affected_rows: total,
                             elapsed_ms,
                             message: format!("✓ 集合 {collection} 共 {total} 条匹配文档 ({elapsed_ms:.1} ms)"),
@@ -533,10 +557,12 @@ impl DatabaseAdapter for MongoAdapter {
                         let rendered =
                             serde_json::to_string_pretty(&json_val).unwrap_or_else(|_| json_val.to_string());
                         let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
+                        let mut rows = RowStore::new();
+                        rows.push_row_iter([Some(rendered)]);
                         return Ok(QueryResult {
                             columns: vec!["document".into()],
                             column_types: vec!["JSON".into()],
-                            rows: vec![vec![Some(rendered)]],
+                            rows,
                             affected_rows: 1,
                             elapsed_ms,
                             message: "✓ 已加载文档".into(),
@@ -555,10 +581,12 @@ impl DatabaseAdapter for MongoAdapter {
                             .map_err(|e| AdapterError::Query(format!("插入文档失败: {e}")))?;
                         let id_str = format!("{}", res.inserted_id);
                         let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
+                        let mut rows = RowStore::new();
+                        rows.push_row_iter([Some(id_str.as_str())]);
                         return Ok(QueryResult {
                             columns: vec!["inserted_id".into()],
                             column_types: vec!["String".into()],
-                            rows: vec![vec![Some(id_str.clone())]],
+                            rows,
                             affected_rows: 1,
                             elapsed_ms,
                             message: format!("✓ 已插入文档 ({id_str})"),
@@ -586,13 +614,15 @@ impl DatabaseAdapter for MongoAdapter {
                             ));
                         }
                         let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
+                        let mut rows = RowStore::new();
+                        rows.push_row_iter([
+                            Some(res.matched_count.to_string()),
+                            Some(res.modified_count.to_string()),
+                        ]);
                         return Ok(QueryResult {
                             columns: vec!["matched".into(), "modified".into()],
                             column_types: vec!["Number".into(), "Number".into()],
-                            rows: vec![vec![
-                                Some(res.matched_count.to_string()),
-                                Some(res.modified_count.to_string()),
-                            ]],
+                            rows,
                             affected_rows: res.modified_count,
                             elapsed_ms,
                             message: format!("✓ 已更新 {} 条文档", res.modified_count),
@@ -614,10 +644,12 @@ impl DatabaseAdapter for MongoAdapter {
                             ));
                         }
                         let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
+                        let mut rows = RowStore::new();
+                        rows.push_row_iter([Some(res.deleted_count.to_string())]);
                         return Ok(QueryResult {
                             columns: vec!["deleted".into()],
                             column_types: vec!["Number".into()],
-                            rows: vec![vec![Some(res.deleted_count.to_string())]],
+                            rows,
                             affected_rows: res.deleted_count,
                             elapsed_ms,
                             message: format!("✓ 已删除 {} 条文档", res.deleted_count),
@@ -631,7 +663,7 @@ impl DatabaseAdapter for MongoAdapter {
                         return Ok(QueryResult {
                             columns: Vec::new(),
                             column_types: Vec::new(),
-                            rows: Vec::new(),
+                            rows: RowStore::new(),
                             affected_rows: 1,
                             elapsed_ms,
                             message: format!("✓ 已创建集合 {collection}"),
@@ -646,7 +678,7 @@ impl DatabaseAdapter for MongoAdapter {
                         return Ok(QueryResult {
                             columns: Vec::new(),
                             column_types: Vec::new(),
-                            rows: Vec::new(),
+                            rows: RowStore::new(),
                             affected_rows: 1,
                             elapsed_ms,
                             message: format!("✓ 已删除集合 {collection}"),
@@ -669,7 +701,7 @@ impl DatabaseAdapter for MongoAdapter {
                 spec.limit,
             )
             .await?;
-        Ok(build_mongo_query_result(
+        Ok(build_mongo_query_result_values(
             &docs,
             start.elapsed().as_secs_f64() * 1000.0,
         ))
@@ -722,9 +754,9 @@ impl MongoAdapter {
                 truncated = true;
                 break;
             }
-            docs.push(Bson::Document(doc).into_relaxed_extjson().to_string());
+            docs.push(Bson::Document(doc).into_relaxed_extjson());
         }
-        let mut res = build_mongo_query_result(&docs, start.elapsed().as_secs_f64() * 1000.0);
+        let mut res = build_mongo_query_result_values(&docs, start.elapsed().as_secs_f64() * 1000.0);
         if truncated {
             res.message.push_str("（仅显示前 1000 条）");
         }
@@ -797,7 +829,7 @@ mod tests {
         );
         assert_eq!(res.rows.len(), 2);
         assert_eq!(
-            res.rows[0],
+            res.rows.get(0).unwrap(),
             vec![
                 Some("6b0faf586344260282d7dffd".into()),
                 Some("velodb-architecture".into()),
@@ -807,7 +839,7 @@ mod tests {
             ]
         );
         assert_eq!(
-            res.rows[1],
+            res.rows.get(1).unwrap(),
             vec![
                 Some("6b0faf586344260282d7dffe".into()),
                 None,

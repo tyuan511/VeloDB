@@ -38,6 +38,8 @@ impl SearchAdapter {
         let password = parsed.password().map(percent_decode);
         let client = Client::builder()
             .timeout(Duration::from_secs(30))
+            .pool_max_idle_per_host(4)
+            .pool_idle_timeout(Duration::from_secs(60))
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|e| AdapterError::Connection(format!("HTTP 客户端初始化失败: {e}")))?;

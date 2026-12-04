@@ -24,14 +24,15 @@ async fn query_rows(client: &tokio_postgres::Client, sql: &str, start: Instant) 
         .map(|c| c.type_().name().to_owned())
         .collect();
     let decoders = column_decoders(statement.columns());
-    let rows: Vec<_> = client
+    let mut rows = RowStore::with_capacity(64, decoders.len(), 4096);
+    let stream = client
         .query_raw(&statement, std::iter::empty::<&(dyn ToSql + Sync)>())
         .await
-        .map_err(query_error)?
-        .map_ok(|row| pg_row_values(&row, &decoders))
-        .try_collect()
-        .await
         .map_err(query_error)?;
+    let mut stream = std::pin::pin!(stream);
+    while let Some(row) = stream.try_next().await.map_err(query_error)? {
+        rows.push_row(pg_row_values(&row, &decoders));
+    }
     let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
     let count = rows.len() as u64;
     Ok(QueryResult {
@@ -81,6 +82,8 @@ impl PostgresAdapter {
         pg_cfg.manager = Some(ManagerConfig {
             recycling_method: RecyclingMethod::Fast,
         });
+        // Cap pool size for desktop usage (instead of deadpool's default `logical_cpus * 2`).
+        pg_cfg.pool = Some(deadpool_postgres::PoolConfig::new(6));
 
         pg_cfg.ssl_mode = Some(match config.ssl_mode {
             SslMode::Disable => deadpool_postgres::SslMode::Disable,
@@ -566,6 +569,31 @@ impl<'a> FromSql<'a> for EnumLabel {
     }
 }
 
+/// Zero-parse PostgreSQL JSON/JSONB decoder: reads raw UTF-8 directly instead of
+/// deserializing into a full `serde_json::Value` DOM tree and re-serializing it.
+struct RawJson(String);
+
+impl<'a> FromSql<'a> for RawJson {
+    fn accepts(ty: &Type) -> bool {
+        matches!(*ty, Type::JSON | Type::JSONB)
+    }
+
+    fn from_sql(
+        ty: &Type,
+        raw: &'a [u8],
+    ) -> Result<Self, Box<dyn std::error::Error + Sync + Send>> {
+        let bytes = if *ty == Type::JSONB {
+            if raw.first() != Some(&1) {
+                return Err("unsupported JSONB format version".into());
+            }
+            &raw[1..]
+        } else {
+            raw
+        };
+        Ok(Self(std::str::from_utf8(bytes)?.to_owned()))
+    }
+}
+
 fn cell_decoder(ty: &Type) -> CellDecoder {
     match *ty {
         Type::BOOL => display_cell::<bool>,
@@ -576,7 +604,7 @@ fn cell_decoder(ty: &Type) -> CellDecoder {
         Type::FLOAT4 => display_cell::<f32>,
         Type::FLOAT8 => display_cell::<f64>,
         Type::UUID => display_cell::<uuid::Uuid>,
-        Type::JSON | Type::JSONB => display_cell::<serde_json::Value>,
+        Type::JSON | Type::JSONB => |r, i| r.try_get::<_, Option<RawJson>>(i).ok().flatten().map(|v| v.0),
         Type::DATE => display_cell::<chrono::NaiveDate>,
         Type::TIMESTAMPTZ => |r, i| {
             r.try_get::<_, Option<chrono::DateTime<chrono::Utc>>>(i)
@@ -1213,41 +1241,44 @@ impl DatabaseAdapter for PostgresAdapter {
         let read_page = async {
             let stream = Self::page_stream(&client, sql, query).await?;
             let mut stream = std::pin::pin!(stream);
-            let mut rows = Vec::new();
+            let mut rows = RowStore::with_capacity(query.limit.min(2048), columns.len().max(4), 4096);
             let mut decoders = None;
             let mut has_more = false;
             while let Some(row) = stream.try_next().await.map_err(query_error)? {
                 if rows.len() < query.limit {
                     let decoders = decoders.get_or_insert_with(|| column_decoders(row.columns()));
-                    rows.push(pg_row_values(&row, decoders));
+                    rows.push_row(pg_row_values(&row, decoders));
                 } else {
                     has_more = true;
                 }
             }
             Ok::<_, AdapterError>((rows, has_more))
         };
-        let (page, estimate) = tokio::join!(
-            read_page,
-            client.query_typed_opt(
-                "SELECT GREATEST(c.reltuples, 0)::bigint
-                 FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
-                 WHERE n.nspname = $1 AND c.relname = $2",
-                params,
-            ),
-        );
-        let (rows, has_more) = page?;
         let where_empty = query
             .where_clause
             .as_deref()
             .unwrap_or("")
             .trim()
             .is_empty();
+        let (page, estimate) = if where_empty {
+            let (p, est) = tokio::join!(
+                read_page,
+                client.query_typed_opt(
+                    "SELECT GREATEST(c.reltuples, 0)::bigint
+                     FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+                     WHERE n.nspname = $1 AND c.relname = $2",
+                    params,
+                ),
+            );
+            (p, est.ok().flatten())
+        } else {
+            (read_page.await, None)
+        };
+        let (rows, has_more) = page?;
         let total_estimate = if !has_more {
             (query.offset + rows.len()) as i64
         } else if where_empty {
             estimate
-                .ok()
-                .flatten()
                 .map(|r| r.get::<_, i64>(0))
                 .filter(|&n| n > 0)
                 .unwrap_or(0)
@@ -1300,7 +1331,7 @@ impl DatabaseAdapter for PostgresAdapter {
             Ok(QueryResult {
                 columns: Vec::new(),
                 column_types: Vec::new(),
-                rows: Vec::new(),
+                rows: RowStore::new(),
                 affected_rows: affected,
                 elapsed_ms,
                 message: format!("✓ Statement executed ({affected} rows affected) in {elapsed_ms:.1} ms."),
@@ -1440,8 +1471,10 @@ impl DatabaseAdapter for PostgresAdapter {
     async fn get_server_metrics(&self) -> AdapterResult<ServerMetrics> {
         let client = self.get_client().await?;
 
-        let conn_row = client
-            .query_one(
+        // Pipeline all 4 catalog/stat queries concurrently over the same PG connection
+        // using query_typed to avoid sequential round-trips (8 RTTs -> 1 pipelined round).
+        let (conn_res, db_res, sess_res, storage_res) = tokio::join!(
+            client.query_typed_one(
                 "SELECT
                     COUNT(*)::bigint AS total,
                     COUNT(*) FILTER (WHERE state = 'active')::bigint AS active,
@@ -1450,12 +1483,8 @@ impl DatabaseAdapter for PostgresAdapter {
                     (SELECT setting::bigint FROM pg_settings WHERE name = 'max_connections') AS max_conn
                  FROM pg_stat_activity",
                 &[],
-            )
-            .await
-            .map_err(query_error)?;
-
-        let db_row = client
-            .query_one(
+            ),
+            client.query_typed_one(
                 "SELECT
                     CASE WHEN (blks_hit + blks_read) = 0 THEN 100.0
                          ELSE ROUND((blks_hit::numeric / (blks_hit + blks_read)) * 100.0, 2)::float8
@@ -1465,12 +1494,8 @@ impl DatabaseAdapter for PostgresAdapter {
                  FROM pg_stat_database
                  WHERE datname = current_database()",
                 &[],
-            )
-            .await
-            .map_err(query_error)?;
-
-        let sess_rows = client
-            .query(
+            ),
+            client.query_typed(
                 "SELECT
                     pid,
                     COALESCE(usename, 'system') AS usename,
@@ -1482,9 +1507,24 @@ impl DatabaseAdapter for PostgresAdapter {
                  ORDER BY query_start DESC NULLS LAST
                  LIMIT 30",
                 &[],
-            )
-            .await
-            .unwrap_or_default();
+            ),
+            client.query_typed(
+                "SELECT
+                    schemaname,
+                    relname,
+                    pg_size_pretty(pg_total_relation_size(relid)) AS total_size,
+                    pg_size_pretty(pg_relation_size(relid)) AS data_size,
+                    pg_size_pretty(pg_indexes_size(relid)) AS idx_size
+                 FROM pg_stat_user_tables
+                 ORDER BY pg_total_relation_size(relid) DESC
+                 LIMIT 10",
+                &[],
+            ),
+        );
+
+        let conn_row = conn_res.map_err(query_error)?;
+        let db_row = db_res.map_err(query_error)?;
+        let sess_rows = sess_res.unwrap_or_default();
 
         let sessions = sess_rows
             .into_iter()
@@ -1497,21 +1537,7 @@ impl DatabaseAdapter for PostgresAdapter {
             })
             .collect();
 
-        let storage_rows = client
-            .query(
-                "SELECT
-                    schemaname,
-                    relname,
-                    pg_size_pretty(pg_total_relation_size(relid)) AS total_size,
-                    pg_size_pretty(pg_relation_size(relid)) AS data_size,
-                    pg_size_pretty(pg_indexes_size(relid)) AS idx_size
-                 FROM pg_stat_user_tables
-                 ORDER BY pg_total_relation_size(relid) DESC
-                 LIMIT 10",
-                &[],
-            )
-            .await
-            .unwrap_or_default();
+        let storage_rows = storage_res.unwrap_or_default();
 
         let top_tables = storage_rows
             .into_iter()
@@ -1633,7 +1659,7 @@ mod tests {
         .unwrap();
         assert_eq!(page.rows.len(), 5000);
         assert!(page.has_more);
-        assert_eq!(page.rows[4999][1].as_deref(), Some("active"));
+        assert_eq!(page.rows.cell(4999, 1), Some("active"));
         drop(page);
 
         let client = adapter.get_client().await.unwrap();

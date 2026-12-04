@@ -1,3 +1,4 @@
+use crate::ui::syntax_highlighter::fast_highlighter_factory;
 use crate::ui::theme::VeloTheme;
 use gpui::{div, prelude::*, px, AnyElement, App, Context, Entity, Hsla, Pixels, Window};
 use gpui_component::input::{Editor, EditorState};
@@ -73,6 +74,7 @@ pub fn build_code_editor_state(
         .folding(options.folding)
         .soft_wrap(options.soft_wrap)
         .searchable(options.searchable);
+    state.set_highlighter_factory(fast_highlighter_factory(), cx);
     if let Some(placeholder) = options.placeholder {
         state = state.placeholder(placeholder);
     }

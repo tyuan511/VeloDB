@@ -573,6 +573,9 @@ impl VeloDbApp {
     ) {
         self.data.row_form_editing_col = None;
         if !self.data.drawer_open {
+            self.inspector_editor_input = None;
+            self.inspector_cache = InspectorCache::default();
+            self.inspector_tree.reset(false);
             return;
         }
         self.inspector_tree.reset(false);
@@ -613,7 +616,8 @@ impl VeloDbApp {
             self.data.inspector_view_mode = InspectorViewMode::Editor;
         }
         self.data.inspector_is_null = is_null;
-        self.inspector_editor_input.update(cx, |ed, cx| {
+        let editor = self.ensure_inspector_editor(window, cx);
+        editor.update(cx, |ed, cx| {
             ed.set_placeholder(
                 if is_null {
                     "NULL"
@@ -627,7 +631,7 @@ impl VeloDbApp {
         });
         // Pretty-printing only changes whitespace. Reuse the analysis for this editor snapshot.
         *self.inspector_cache.0.get_mut() = Some(Rc::new(InspectorSnapshot {
-            text: self.inspector_editor_input.read(cx).text().clone(),
+            text: editor.read(cx).text().clone(),
             json_column,
             is_null,
             content,
@@ -637,9 +641,12 @@ impl VeloDbApp {
     }
 
     pub fn refresh_inspector_diagnostics(&mut self, cx: &mut Context<Self>) {
+        let Some(editor) = self.inspector_editor_input.clone() else {
+            return;
+        };
         let json_column = is_json_col_type(self.active_inspector_col_type());
         let snapshot = self.inspector_cache.snapshot(
-            self.inspector_editor_input.read(cx).text(),
+            editor.read(cx).text(),
             json_column,
             self.data.inspector_is_null,
         );
@@ -658,7 +665,7 @@ impl VeloDbApp {
             }),
             _ => None,
         };
-        self.inspector_editor_input.update(cx, |ed, cx| {
+        editor.update(cx, |ed, cx| {
             apply_json_editor_state(ed, json, diagnostic.as_ref(), cx);
         });
     }
@@ -724,7 +731,7 @@ impl VeloDbApp {
                 d.cursor_pointer()
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.inspector_tree.toggle(&path_for_toggle);
-                        cx.notify();
+                        this.notify_inspector(cx);
                     }))
             })
             .child(if is_container {
@@ -795,7 +802,13 @@ impl VeloDbApp {
             .into_any_element()
     }
 
-    pub fn render_inspector(&self, t: &VeloTheme, cx: &mut Context<Self>) -> AnyElement {
+    pub fn render_inspector(
+        &mut self,
+        t: &VeloTheme,
+        window: &mut gpui::Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let inspector_editor = self.ensure_inspector_editor(window, cx);
         let Some(active_tab) = self.active_tab() else {
             return div().into_any_element();
         };
@@ -875,7 +888,7 @@ impl VeloDbApp {
         let body: AnyElement = if is_cell {
             let is_null = self.data.inspector_is_null;
             let snapshot = self.inspector_cache.snapshot(
-                self.inspector_editor_input.read(cx).text(),
+                inspector_editor.read(cx).text(),
                 is_json_col_type(self.active_inspector_col_type()),
                 is_null,
             );
@@ -1052,7 +1065,7 @@ impl VeloDbApp {
                         .into_any_element()
                 }
                 _ => render_code_editor_box(
-                    &self.inspector_editor_input,
+                    &inspector_editor,
                     CodeEditorBoxOptions::from_theme(t)
                         .bg(t.panel_bg)
                         .border_color(if matches!(
@@ -1235,11 +1248,10 @@ impl VeloDbApp {
                                             )
                                             .when(!format_disabled, |b| {
                                                 b.on_click(cx.listener(|this, _, window, cx| {
-                                                    let raw = this
-                                                        .inspector_editor_input
-                                                        .read(cx)
-                                                        .text()
-                                                        .to_string();
+                                                    let Some(ed) = this.inspector_editor_input.clone() else {
+                                                        return;
+                                                    };
+                                                    let raw = ed.read(cx).text().to_string();
                                                     match serde_json::from_str::<serde_json::Value>(
                                                         &raw,
                                                     )
@@ -1247,13 +1259,10 @@ impl VeloDbApp {
                                                     {
                                                         Ok(pretty) => {
                                                             this.data.inspector_is_null = false;
-                                                            this.inspector_editor_input.update(
-                                                                cx,
-                                                                |s, cx| {
-                                                                    s.set_highlighter("json", cx);
-                                                                    s.set_value(pretty, window, cx);
-                                                                },
-                                                            );
+                                                            ed.update(cx, |s, cx| {
+                                                                s.set_highlighter("json", cx);
+                                                                s.set_value(pretty, window, cx);
+                                                            });
                                                             this.refresh_inspector_diagnostics(cx);
                                                             this.show_toast("JSON 已格式化", cx);
                                                         }
@@ -1274,11 +1283,10 @@ impl VeloDbApp {
                                             )
                                             .when(!minify_disabled, |b| {
                                                 b.on_click(cx.listener(|this, _, window, cx| {
-                                                    let raw = this
-                                                        .inspector_editor_input
-                                                        .read(cx)
-                                                        .text()
-                                                        .to_string();
+                                                    let Some(ed) = this.inspector_editor_input.clone() else {
+                                                        return;
+                                                    };
+                                                    let raw = ed.read(cx).text().to_string();
                                                     match serde_json::from_str::<serde_json::Value>(
                                                         &raw,
                                                     )
@@ -1286,15 +1294,10 @@ impl VeloDbApp {
                                                     {
                                                         Ok(compact) => {
                                                             this.data.inspector_is_null = false;
-                                                            this.inspector_editor_input.update(
-                                                                cx,
-                                                                |s, cx| {
-                                                                    s.set_highlighter("json", cx);
-                                                                    s.set_value(
-                                                                        compact, window, cx,
-                                                                    );
-                                                                },
-                                                            );
+                                                            ed.update(cx, |s, cx| {
+                                                                s.set_highlighter("json", cx);
+                                                                s.set_value(compact, window, cx);
+                                                            });
                                                             this.refresh_inspector_diagnostics(cx);
                                                             this.show_toast("JSON 已压缩", cx);
                                                         }
@@ -1318,11 +1321,12 @@ impl VeloDbApp {
                                                     this.data.inspector_soft_wrap =
                                                         !this.data.inspector_soft_wrap;
                                                     let wrap = this.data.inspector_soft_wrap;
-                                                    this.inspector_editor_input.update(
-                                                        cx,
-                                                        |ed, cx| ed.set_soft_wrap(wrap, window, cx),
-                                                    );
-                                                    cx.notify();
+                                                    if let Some(ed) = this.inspector_editor_input.as_ref() {
+                                                        ed.update(cx, |ed, cx| {
+                                                            ed.set_soft_wrap(wrap, window, cx)
+                                                        });
+                                                    }
+                                                    this.notify_inspector(cx);
                                                 })),
                                         )
                                     },
@@ -1335,14 +1339,14 @@ impl VeloDbApp {
                                             mini_btn("tree-expand-all-btn", "展开", false, false)
                                                 .on_click(cx.listener(|this, _, _, cx| {
                                                     this.inspector_tree.reset(false);
-                                                    cx.notify();
+                                                    this.notify_inspector(cx);
                                                 })),
                                         )
                                         .child(
                                             mini_btn("tree-collapse-all-btn", "折叠", false, false)
                                                 .on_click(cx.listener(|this, _, _, cx| {
                                                     this.inspector_tree.reset(true);
-                                                    cx.notify();
+                                                    this.notify_inspector(cx);
                                                 })),
                                         )
                                     },
@@ -1352,7 +1356,10 @@ impl VeloDbApp {
                                         let val = if this.data.inspector_is_null {
                                             "NULL".to_string()
                                         } else {
-                                            this.inspector_editor_input.read(cx).text().to_string()
+                                            this.inspector_editor_input
+                                                .as_ref()
+                                                .map(|ed| ed.read(cx).text().to_string())
+                                                .unwrap_or_default()
                                         };
                                         cx.write_to_clipboard(gpui::ClipboardItem::new_string(val));
                                         this.show_toast("已复制检视器内容", cx);
@@ -1454,7 +1461,7 @@ impl VeloDbApp {
                         let ts_preview = if is_null {
                             None
                         } else {
-                            let ed = self.inspector_editor_input.read(cx);
+                            let ed = inspector_editor.read(cx);
                             let rope = ed.text();
                             if rope.len() <= 64 {
                                 let short_text = rope.to_string();
@@ -1534,12 +1541,11 @@ impl VeloDbApp {
                                                         move |this, _, window, cx| {
                                                             this.data.inspector_is_null = false;
                                                             let v = now_val.clone();
-                                                            this.inspector_editor_input.update(
-                                                                cx,
-                                                                |ed, cx| {
+                                                            if let Some(ed) = this.inspector_editor_input.as_ref() {
+                                                                ed.update(cx, |ed, cx| {
                                                                     ed.set_value(v, window, cx);
-                                                                },
-                                                            );
+                                                                });
+                                                            }
                                                             this.show_toast(
                                                                 "已填入当前时间，点击「应用到暂存区」生效",
                                                                 cx,
@@ -1598,9 +1604,9 @@ impl VeloDbApp {
                                         }
                                         let val = this
                                             .inspector_editor_input
-                                            .read(cx)
-                                            .text()
-                                            .to_string();
+                                            .as_ref()
+                                            .map(|ed| ed.read(cx).text().to_string())
+                                            .unwrap_or_default();
                                         if is_json_col_type(&stage_col_type) {
                                             match serde_json::from_str::<serde_json::Value>(&val)
                                                 .and_then(|v| serde_json::to_string(&v))
@@ -2320,7 +2326,7 @@ impl VeloDbApp {
                             .cursor_pointer()
                             .hover(|s| s.bg(t.surface_2))
                             .on_click(cx.listener(|this, _, _, cx| {
-                                this.data.drawer_open = false;
+                                this.close_inspector();
                                 cx.notify();
                             }))
                             .child(hgi("cancel", 14.0, t.text_2)),

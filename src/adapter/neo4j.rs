@@ -53,6 +53,7 @@ impl Neo4jAdapter {
                     .user(&self.username)
                     .password(&self.password)
                     .db(self.database.as_str())
+                    .max_connections(4)
                     .build()
                     .map_err(|e| AdapterError::Connection(format!("Neo4j 配置错误: {e}")))?;
                 Graph::connect(cfg)
@@ -71,9 +72,22 @@ impl Neo4jAdapter {
         offset: usize,
         limit: usize,
     ) -> AdapterResult<Vec<String>> {
+        if label.is_empty() {
+            return Ok(Vec::new());
+        }
         let graph = self.get_graph().await?;
-        let mut cypher = String::from("MATCH (n) WHERE $label IN labels(n)");
-        let mut params: Vec<(String, BoltType)> = vec![("label".into(), label.into())];
+        let mut params: Vec<(String, BoltType)> = Vec::new();
+        // Use label-index scan when `label` is a pure ASCII identifier (immune to
+        // Cypher pre-parser Unicode escapes like `\u0060`); otherwise stay parameterized.
+        let mut cypher = if label
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        {
+            format!("MATCH (n:`{label}`) WHERE true")
+        } else {
+            params.push(("label".into(), label.into()));
+            "MATCH (n) WHERE $label IN labels(n)".to_string()
+        };
         for (idx, (k, v)) in where_map.iter().enumerate() {
             let p_key = format!("k{idx}");
             let p_val = format!("v{idx}");
@@ -442,7 +456,7 @@ impl DatabaseAdapter for Neo4jAdapter {
         Ok(QueryResult {
             columns,
             column_types: Vec::new(),
-            rows,
+            rows: rows.into(),
             affected_rows: 0,
             elapsed_ms,
             message,

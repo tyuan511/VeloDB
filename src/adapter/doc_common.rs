@@ -148,7 +148,10 @@ pub(crate) fn build_doc_page(
     } else {
         (offset + docs.len()) as i64
     };
-    let rows = docs.into_iter().map(|d| vec![Some(d)]).collect();
+    let mut rows = RowStore::with_capacity(docs.len(), 1, docs.iter().map(String::len).sum());
+    for d in docs {
+        rows.push_row_iter([Some(d)]);
+    }
     TablePage {
         rows,
         has_more,
@@ -159,7 +162,10 @@ pub(crate) fn build_doc_page(
 
 pub(crate) fn build_doc_query_result(docs: Vec<String>, elapsed_ms: f64) -> QueryResult {
     let count = docs.len() as u64;
-    let rows = docs.into_iter().map(|d| vec![Some(d)]).collect();
+    let mut rows = RowStore::with_capacity(docs.len(), 1, docs.iter().map(String::len).sum());
+    for d in docs {
+        rows.push_row_iter([Some(d)]);
+    }
     QueryResult {
         columns: vec!["document".to_string()],
         column_types: vec!["JSON".to_string()],

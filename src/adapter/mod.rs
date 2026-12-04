@@ -6,10 +6,13 @@ pub mod mysql;
 pub mod neo4j;
 pub mod postgres;
 pub mod redis;
+pub mod row_store;
 pub mod search;
 pub mod sqlite;
 pub mod sqlserver;
 pub mod ssh_tunnel;
+
+pub use row_store::{RowBuilder, RowRef, RowStore};
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
@@ -505,14 +508,14 @@ pub struct TableDataQuery {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TableDataResult {
     pub columns: Arc<[ColumnDef]>,
-    pub rows: Vec<Vec<Option<String>>>,
+    pub rows: RowStore,
     pub total_estimate: i64,
     pub elapsed_ms: f64,
 }
 
 #[derive(serde::Deserialize)]
 pub struct TablePage {
-    pub rows: Vec<Vec<Option<String>>>,
+    pub rows: RowStore,
     pub has_more: bool,
     pub total_estimate: i64,
     pub elapsed_ms: f64,
@@ -522,7 +525,7 @@ pub struct TablePage {
 pub struct QueryResult {
     pub columns: Vec<String>,
     pub column_types: Vec<String>,
-    pub rows: Vec<Vec<Option<String>>>,
+    pub rows: RowStore,
     pub affected_rows: u64,
     pub elapsed_ms: f64,
     pub message: String,

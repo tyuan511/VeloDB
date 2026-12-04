@@ -19,9 +19,9 @@ path = "src/bin/velodb_mcp.rs"
 
 [dependencies]
 gpui = { package = "gpui-fast", version = "0.1.19" }
-gpui_platform = { package = "gpui-fast-platform", version = "0.1.19", features = ["font-kit"] }
+gpui_platform = { package = "gpui-fast-platform", version = "0.1.19", features = ["font-kit", "runtime_shaders"] }
 gpui-base = { version = "0.11.0", features = ["gpui-fast"] }
-gpui-component = { version = "0.11.0", features = ["gpui-fast", "tree-sitter-sql"] }
+gpui-component = { version = "0.11.0", features = ["gpui-fast"] }
 ropey = { version = "=2.0.0-beta.1", default-features = false }
 anyhow = "1"
 lsp-types = "0.97"
@@ -70,8 +70,8 @@ rust_xlsxwriter = "0.105"
 accesskit_macos = { git = "https://github.com/sheprd-labs/accesskit", rev = "d7919c53f9a9667486ba61e946c44be57c3dabe7" }
 
 [profile.release]
-opt-level = "s"
-lto = true
+opt-level = "z"
+lto = "fat"
 codegen-units = 1
-strip = "symbols"
+strip = true
 panic = "abort"

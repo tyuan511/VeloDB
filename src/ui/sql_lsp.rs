@@ -123,7 +123,14 @@ impl SqlLspCatalog {
     }
 
     pub fn update_table_columns(&mut self, table: &str, columns: Arc<[ColumnDef]>) {
+        const MAX_CACHED_TABLES: usize = 256;
         let tbl_lower = table.to_lowercase();
+        if self.columns_by_table.len() >= MAX_CACHED_TABLES
+            && !self.columns_by_table.contains_key(&tbl_lower)
+        {
+            self.columns_by_table.clear();
+            self.columns_by_schema_table.clear();
+        }
         let sch_lower = self.current_schema.to_lowercase();
         if !sch_lower.is_empty() {
             self.columns_by_schema_table
@@ -138,10 +145,18 @@ impl SqlLspCatalog {
         table: &str,
         columns: Arc<[ColumnDef]>,
     ) {
+        const MAX_CACHED_TABLES: usize = 256;
         let sch_lower = schema.to_lowercase();
         let tbl_lower = table.to_lowercase();
+        let key = (sch_lower.clone(), tbl_lower.clone());
+        if self.columns_by_schema_table.len() >= MAX_CACHED_TABLES
+            && !self.columns_by_schema_table.contains_key(&key)
+        {
+            self.columns_by_table.clear();
+            self.columns_by_schema_table.clear();
+        }
         self.columns_by_schema_table
-            .insert((sch_lower.clone(), tbl_lower.clone()), Arc::clone(&columns));
+            .insert(key, Arc::clone(&columns));
         if sch_lower.is_empty()
             || self.current_schema.is_empty()
             || sch_lower == self.current_schema.to_lowercase()
@@ -803,11 +818,13 @@ impl CompletionProvider for SqlLspProvider {
     ) -> Task<Result<CompletionResponse>> {
         let (qualifier, prefix) = extract_prefix_and_qualifier(text, offset);
         let full_sql = text.to_string();
-        let end = text.floor_char_boundary(offset.min(text.len()));
-        let before = text.slice(0..end).to_string();
+        let end = full_sql.floor_char_boundary(offset.min(full_sql.len()));
         let should_run = qualifier.is_some()
             || !prefix.is_empty()
-            || detect_sql_clause(&before) == SqlClauseContext::OnClause;
+            || detect_sql_clause(&full_sql[..end]) == SqlClauseContext::OnClause;
+        if !should_run {
+            return Task::ready(Ok(CompletionResponse::Array(Vec::new())));
+        }
         let (aliases, mut candidate_tables) = extract_sql_aliases(&full_sql);
         if let Some(ref qual) = qualifier {
             let resolved = aliases.get(qual).cloned().unwrap_or_else(|| qual.clone());
@@ -816,15 +833,11 @@ impl CompletionProvider for SqlLspProvider {
             }
         }
         self.lookup_with_lazy_tables(
-            should_run,
-            if should_run {
-                candidate_tables
-            } else {
-                Vec::new()
-            },
+            true,
+            candidate_tables,
             CompletionResponse::Array(Vec::new()),
             cx,
-            move |cat| cat.complete_with_context(qualifier, &prefix, &full_sql, &before),
+            move |cat| cat.complete_with_context(qualifier, &prefix, &full_sql, &full_sql[..end]),
         )
     }
 

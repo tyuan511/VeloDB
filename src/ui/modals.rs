@@ -46,7 +46,20 @@ pub(super) fn dialog_button(
 }
 
 impl VeloDbApp {
-    pub fn render_active_modal(&self, t: &VeloTheme, cx: &mut Context<Self>) -> AnyElement {
+    pub fn render_active_modal(
+        &mut self,
+        t: &VeloTheme,
+        window: &mut gpui::Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        if self.data.active_modal == ActiveModal::Settings
+            && self.data.settings_cat == SettingsCategory::Sync
+        {
+            let _ = self.ensure_sync_inputs(window, cx);
+        }
+        if matches!(self.data.active_modal, ActiveModal::NewConnection { .. }) {
+            let _ = self.ensure_nc_inputs(window, cx);
+        }
         let content: AnyElement = match &self.data.active_modal {
             ActiveModal::None => return div().into_any_element(),
             ActiveModal::CommandPalette => self.modal_cmd_palette(t, cx),
@@ -261,7 +274,7 @@ impl VeloDbApp {
                 );
                 if is_fav {
                     fav_objects.push(entry);
-                } else {
+                } else if other_objects.len() < 80 {
                     other_objects.push(entry);
                 }
             }
@@ -271,6 +284,7 @@ impl VeloDbApp {
 
         // 3. Databases & Schemas switchers (when connected)
         if self.data.is_connected && self.data.databases.len() > 1 {
+            let mut db_added = 0usize;
             for db in &self.data.databases {
                 if db == &self.data.current_db {
                     continue;
@@ -286,6 +300,10 @@ impl VeloDbApp {
                         "切库",
                         Box::new(move |app, _, cx| app.switch_database(db_c.clone(), cx)),
                     ));
+                    db_added += 1;
+                    if db_added >= 40 {
+                        break;
+                    }
                 }
             }
         }
@@ -1628,7 +1646,10 @@ impl VeloDbApp {
     }
 
     fn database_picker(&self, t: &VeloTheme, cx: &mut Context<Self>) -> AnyElement {
-        let search = self.driver_search_input.read(cx).value();
+        let Some(ni) = self.nc_inputs.as_ref() else {
+            return div().into_any_element();
+        };
+        let search = ni.driver_search.read(cx).value();
         let (recent, catalog) = self.recent_drivers.matching_choices(&search);
         let mut list = div()
             .id("driver-results")
@@ -1679,7 +1700,9 @@ impl VeloDbApp {
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.recent_drivers.record(drv);
                                 if this.data.new_conn.driver != drv || this.data.new_conn.editing_id.is_none() {
-                                    this.nc_uri_input.update(cx, |s, cx| s.set_value("", window, cx));
+                                    if let Some(ni) = this.nc_inputs.as_ref() {
+                                        ni.uri.update(cx, |s, cx| s.set_value("", window, cx));
+                                    }
                                     let nc = &mut this.data.new_conn;
                                     nc.driver = drv;
                                     nc.port = drv.default_port().to_string();
@@ -1725,7 +1748,7 @@ impl VeloDbApp {
                     .px(px(16.0))
                     .pt(px(16.0))
                     .pb(px(10.0))
-                    .child(Input::new(&self.driver_search_input)),
+                    .child(Input::new(&ni.driver_search)),
             )
             .child(list)
             .into_any_element();
@@ -1738,6 +1761,9 @@ impl VeloDbApp {
             return self.database_picker(t, cx);
         }
 
+        let Some(ni) = self.nc_inputs.as_ref() else {
+            return div().into_any_element();
+        };
         let swatches = [
             "#ef4444", "#f59e0b", "#10b981", "#3b82f6", "#6366f1", "#8b5cf6", "#06b6d4",
         ];
@@ -1775,17 +1801,20 @@ impl VeloDbApp {
             .gap(px(12.0))
             .when(is_editing, |d| d.child(div().id("change-driver").cursor_pointer().text_color(t.accent)
                 .on_click(cx.listener(|this, _, window, cx| {
-                    this.data.new_conn.name = this.nc_name_input.read(cx).value().to_string();
-                    this.data.new_conn.group = this.nc_group_input.read(cx).value().to_string();
-                    this.data.new_conn.tag = this.nc_tag_input.read(cx).value().to_string();
-                    this.driver_search_input.update(cx, |s, cx| s.set_value("", window, cx));
-                    this.driver_search_input.focus_handle(cx).focus(window, cx);
+                    if let Some(ni) = this.nc_inputs.as_ref() {
+                        this.data.new_conn.name = ni.name.read(cx).value().to_string();
+                        this.data.new_conn.group = ni.group.read(cx).value().to_string();
+                        this.data.new_conn.tag = ni.tag.read(cx).value().to_string();
+                        let ds = ni.driver_search.clone();
+                        ds.update(cx, |s, cx| s.set_value("", window, cx));
+                        ds.focus_handle(cx).focus(window, cx);
+                    }
                     this.data.active_modal = ActiveModal::NewConnection { step: 1 };
                     cx.notify();
                 })).child("更改数据库类型…")))
             .child(field_box(
                 if nc.driver.uses_uri_form() && !nc.driver.is_file_based() { "连接 URI" } else { "快捷粘贴连接 URI（可选）" },
-                Input::new(&self.nc_uri_input).appearance(false).px_0().py_0().h(t.control_h()).text_size(t.fs_md()).into_any_element(),
+                Input::new(&ni.uri).appearance(false).px_0().py_0().h(t.control_h()).text_size(t.fs_md()).into_any_element(),
             ))
             .when(nc.driver.uses_uri_form(), |d| d.child(div().text_size(t.fs_sm()).text_color(t.text_2).child(nc.driver.uri_placeholder())))
             .child(
@@ -1795,16 +1824,16 @@ impl VeloDbApp {
                     .gap(px(10.0))
                     .child(field_box(
                         "连接名称",
-                        Input::new(&self.nc_name_input).appearance(false).px_0().py_0().h(t.control_h()).text_size(t.fs_md()).into_any_element(),
+                        Input::new(&ni.name).appearance(false).px_0().py_0().h(t.control_h()).text_size(t.fs_md()).into_any_element(),
                     ))
                     .child(field_box(
                         "环境标签（自定义）",
-                        Input::new(&self.nc_tag_input).appearance(false).px_0().py_0().h(t.control_h()).text_size(t.fs_md()).into_any_element(),
+                        Input::new(&ni.tag).appearance(false).px_0().py_0().h(t.control_h()).text_size(t.fs_md()).into_any_element(),
                     )),
             )
             // Group picker & input
             .child({
-                let current_group = self.nc_group_input.read(cx).value().trim().to_string();
+                let current_group = ni.group.read(cx).value().trim().to_string();
                 let groups = self.data.connection_groups.clone();
                 div()
                     .flex()
@@ -1812,7 +1841,7 @@ impl VeloDbApp {
                     .gap(px(6.0))
                     .child(field_box(
                         "所属分组（可选）",
-                        Input::new(&self.nc_group_input)
+                        Input::new(&ni.group)
                             .appearance(false)
                             .px_0()
                             .py_0()
@@ -1843,9 +1872,11 @@ impl VeloDbApp {
                                         .hover(|s| s.border_color(t.accent))
                                         .on_click(cx.listener(|this, _, window, cx| {
                                             this.data.new_conn.group.clear();
-                                            this.nc_group_input.update(cx, |s, cx| {
-                                                s.set_value("", window, cx)
-                                            });
+                                            if let Some(ni) = this.nc_inputs.as_ref() {
+                                                ni.group.update(cx, |s, cx| {
+                                                    s.set_value("", window, cx)
+                                                });
+                                            }
                                             cx.notify();
                                         }))
                                         .child("未分组")
@@ -1870,9 +1901,11 @@ impl VeloDbApp {
                                         .hover(|s| s.border_color(t.accent))
                                         .on_click(cx.listener(move |this, _, window, cx| {
                                             this.data.new_conn.group = grp_click.clone();
-                                            this.nc_group_input.update(cx, |s, cx| {
-                                                s.set_value(grp_click.clone(), window, cx)
-                                            });
+                                            if let Some(ni) = this.nc_inputs.as_ref() {
+                                                ni.group.update(cx, |s, cx| {
+                                                    s.set_value(grp_click.clone(), window, cx)
+                                                });
+                                            }
                                             cx.notify();
                                         }))
                                         .child(hgi("folder", 10.0, if active { t.accent } else { t.text_3 }))
@@ -1943,7 +1976,7 @@ impl VeloDbApp {
             .when(nc.driver.is_file_based(), |d| d.child(field_box(
                 "数据库文件",
                 div().flex().items_center().gap(px(8.0))
-                    .child(div().flex_1().min_w_0().child(Input::new(&self.nc_path_input)
+                    .child(div().flex_1().min_w_0().child(Input::new(&ni.path)
                         .appearance(false).px_0().py_0().h(t.control_h()).text_size(t.fs_md())))
                     .child(div().id("choose-sqlite-file").cursor_pointer().text_color(t.accent)
                         .on_click(cx.listener(|_, _, _, cx| {
@@ -1954,7 +1987,9 @@ impl VeloDbApp {
                                 if let Ok(Ok(Some(paths))) = picker.await {
                                     if let Some(path) = paths.first() {
                                         let _ = this.update_in(cx, |app, window, cx| {
-                                            app.nc_path_input.update(cx, |s, cx| s.set_value(path.to_string_lossy().into_owned(), window, cx));
+                                            if let Some(ni) = app.nc_inputs.as_ref() {
+                                                ni.path.update(cx, |s, cx| s.set_value(path.to_string_lossy().into_owned(), window, cx));
+                                            }
                                         });
                                     }
                                 }
@@ -1969,23 +2004,23 @@ impl VeloDbApp {
                     .gap(px(10.0))
                     .child(field_box(
                         "主机地址",
-                        Input::new(&self.nc_host_input).appearance(false).px_0().py_0().h(t.control_h()).text_size(t.fs_md()).into_any_element(),
+                        Input::new(&ni.host).appearance(false).px_0().py_0().h(t.control_h()).text_size(t.fs_md()).into_any_element(),
                     ))
                     .child(field_box(
                         "端口",
-                        Input::new(&self.nc_port_input).appearance(false).px_0().py_0().h(t.control_h()).text_size(t.fs_md()).into_any_element(),
+                        Input::new(&ni.port).appearance(false).px_0().py_0().h(t.control_h()).text_size(t.fs_md()).into_any_element(),
                     ))
                     .child(field_box(
                         "数据库名",
-                        Input::new(&self.nc_db_input).appearance(false).px_0().py_0().h(t.control_h()).text_size(t.fs_md()).into_any_element(),
+                        Input::new(&ni.db).appearance(false).px_0().py_0().h(t.control_h()).text_size(t.fs_md()).into_any_element(),
                     ))
                     .child(field_box(
                         "用户名",
-                        Input::new(&self.nc_user_input).appearance(false).px_0().py_0().h(t.control_h()).text_size(t.fs_md()).into_any_element(),
+                        Input::new(&ni.user).appearance(false).px_0().py_0().h(t.control_h()).text_size(t.fs_md()).into_any_element(),
                     ))
                     .child(field_box(
                         "密码",
-                        Input::new(&self.nc_pass_input).appearance(false).px_0().py_0().h(t.control_h()).text_size(t.fs_md()).into_any_element(),
+                        Input::new(&ni.pass).appearance(false).px_0().py_0().h(t.control_h()).text_size(t.fs_md()).into_any_element(),
                     ))
                     .child(
                         div()
@@ -2204,20 +2239,24 @@ impl VeloDbApp {
                                                                                     let h = entry.host_name.clone();
                                                                                     let p = entry.port.to_string();
                                                                                     let u = entry.user.clone();
-                                                                                    this.nc_ssh_host_input.update(cx, |s, cx| {
-                                                                                        s.set_value(h, window, cx);
-                                                                                    });
-                                                                                    this.nc_ssh_port_input.update(cx, |s, cx| {
-                                                                                        s.set_value(p, window, cx);
-                                                                                    });
-                                                                                    this.nc_ssh_user_input.update(cx, |s, cx| {
-                                                                                        s.set_value(u, window, cx);
-                                                                                    });
+                                                                                    if let Some(ni) = this.nc_inputs.as_ref() {
+                                                                                        ni.ssh_host.update(cx, |s, cx| {
+                                                                                            s.set_value(h, window, cx);
+                                                                                        });
+                                                                                        ni.ssh_port.update(cx, |s, cx| {
+                                                                                            s.set_value(p, window, cx);
+                                                                                        });
+                                                                                        ni.ssh_user.update(cx, |s, cx| {
+                                                                                            s.set_value(u, window, cx);
+                                                                                        });
+                                                                                    }
                                                                                     if let Some(id_file) = entry.identity_file.clone() {
                                                                                         this.data.new_conn.ssh_auth = "key".to_string();
-                                                                                        this.nc_ssh_key_input.update(cx, |s, cx| {
-                                                                                            s.set_value(id_file, window, cx);
-                                                                                        });
+                                                                                        if let Some(ni) = this.nc_inputs.as_ref() {
+                                                                                            ni.ssh_key.update(cx, |s, cx| {
+                                                                                                s.set_value(id_file, window, cx);
+                                                                                            });
+                                                                                        }
                                                                                     } else if this.data.new_conn.ssh_agent_socket.is_some() {
                                                                                         this.data.new_conn.ssh_auth = "agent".to_string();
                                                                                     }
@@ -2291,11 +2330,13 @@ impl VeloDbApp {
                                                             .on_click(cx.listener(|this, _, window, cx| {
                                                                 if this.data.new_conn.ssh_auth != "key" {
                                                                     if this.data.new_conn.ssh_auth == "password" {
-                                                                        this.data.new_conn.ssh_password = this
-                                                                            .nc_ssh_secret_input
-                                                                            .read(cx)
-                                                                            .value()
-                                                                            .to_string();
+                                                                        if let Some(ni) = this.nc_inputs.as_ref() {
+                                                                            this.data.new_conn.ssh_password = ni
+                                                                                .ssh_secret
+                                                                                .read(cx)
+                                                                                .value()
+                                                                                .to_string();
+                                                                        }
                                                                     }
                                                                     this.data.new_conn.ssh_auth =
                                                                         "key".to_string();
@@ -2304,15 +2345,11 @@ impl VeloDbApp {
                                                                         .new_conn
                                                                         .ssh_passphrase
                                                                         .clone();
-                                                                    this.nc_ssh_secret_input.update(
-                                                                        cx,
-                                                                        |s, cx| {
-                                                                            s.set_value(
-                                                                                next_val, window,
-                                                                                cx,
-                                                                            )
-                                                                        },
-                                                                    );
+                                                                    if let Some(ni) = this.nc_inputs.as_ref() {
+                                                                        ni.ssh_secret.update(cx, |s, cx| {
+                                                                            s.set_value(next_val, window, cx)
+                                                                        });
+                                                                    }
                                                                     cx.notify();
                                                                 }
                                                             }))
@@ -2338,18 +2375,20 @@ impl VeloDbApp {
                                                             })
                                                             .on_click(cx.listener(|this, _, _, cx| {
                                                                 if this.data.new_conn.ssh_auth != "agent" {
-                                                                    if this.data.new_conn.ssh_auth == "password" {
-                                                                        this.data.new_conn.ssh_password = this
-                                                                            .nc_ssh_secret_input
-                                                                            .read(cx)
-                                                                            .value()
-                                                                            .to_string();
-                                                                    } else {
-                                                                        this.data.new_conn.ssh_passphrase = this
-                                                                            .nc_ssh_secret_input
-                                                                            .read(cx)
-                                                                            .value()
-                                                                            .to_string();
+                                                                    if let Some(ni) = this.nc_inputs.as_ref() {
+                                                                        if this.data.new_conn.ssh_auth == "password" {
+                                                                            this.data.new_conn.ssh_password = ni
+                                                                                .ssh_secret
+                                                                                .read(cx)
+                                                                                .value()
+                                                                                .to_string();
+                                                                        } else {
+                                                                            this.data.new_conn.ssh_passphrase = ni
+                                                                                .ssh_secret
+                                                                                .read(cx)
+                                                                                .value()
+                                                                                .to_string();
+                                                                        }
                                                                     }
                                                                     this.data.new_conn.ssh_auth =
                                                                         "agent".to_string();
@@ -2379,11 +2418,13 @@ impl VeloDbApp {
                                                             .on_click(cx.listener(|this, _, window, cx| {
                                                                 if this.data.new_conn.ssh_auth != "password" {
                                                                     if this.data.new_conn.ssh_auth == "key" {
-                                                                        this.data.new_conn.ssh_passphrase = this
-                                                                            .nc_ssh_secret_input
-                                                                            .read(cx)
-                                                                            .value()
-                                                                            .to_string();
+                                                                        if let Some(ni) = this.nc_inputs.as_ref() {
+                                                                            this.data.new_conn.ssh_passphrase = ni
+                                                                                .ssh_secret
+                                                                                .read(cx)
+                                                                                .value()
+                                                                                .to_string();
+                                                                        }
                                                                     }
                                                                     this.data.new_conn.ssh_auth =
                                                                         "password".to_string();
@@ -2392,15 +2433,11 @@ impl VeloDbApp {
                                                                         .new_conn
                                                                         .ssh_password
                                                                         .clone();
-                                                                    this.nc_ssh_secret_input.update(
-                                                                        cx,
-                                                                        |s, cx| {
-                                                                            s.set_value(
-                                                                                next_val, window,
-                                                                                cx,
-                                                                            )
-                                                                        },
-                                                                    );
+                                                                    if let Some(ni) = this.nc_inputs.as_ref() {
+                                                                        ni.ssh_secret.update(cx, |s, cx| {
+                                                                            s.set_value(next_val, window, cx)
+                                                                        });
+                                                                    }
                                                                     cx.notify();
                                                                 }
                                                             }))
@@ -2415,7 +2452,7 @@ impl VeloDbApp {
                                             .gap(px(10.0))
                                             .child(field_box(
                                                 "跳板机地址 (SSH Host)",
-                                                Input::new(&self.nc_ssh_host_input)
+                                                Input::new(&ni.ssh_host)
                                                     .appearance(false)
                                                     .px_0()
                                                     .py_0()
@@ -2425,7 +2462,7 @@ impl VeloDbApp {
                                             ))
                                             .child(field_box(
                                                 "SSH 端口",
-                                                Input::new(&self.nc_ssh_port_input)
+                                                Input::new(&ni.ssh_port)
                                                     .appearance(false)
                                                     .px_0()
                                                     .py_0()
@@ -2435,7 +2472,7 @@ impl VeloDbApp {
                                             ))
                                             .child(field_box(
                                                 "SSH 用户名",
-                                                Input::new(&self.nc_ssh_user_input)
+                                                Input::new(&ni.ssh_user)
                                                     .appearance(false)
                                                     .px_0()
                                                     .py_0()
@@ -2452,7 +2489,7 @@ impl VeloDbApp {
                                                         .gap(px(6.0))
                                                         .child(
                                                             div().flex_1().min_w_0().child(
-                                                                Input::new(&self.nc_ssh_key_input)
+                                                                Input::new(&ni.ssh_key)
                                                                     .appearance(false)
                                                                     .px_0()
                                                                     .py_0()
@@ -2479,9 +2516,11 @@ impl VeloDbApp {
                                                                         if let Ok(Ok(Some(paths))) = picker.await {
                                                                             if let Some(path) = paths.first() {
                                                                                 let _ = this.update_in(cx, |app, window, cx| {
-                                                                                    app.nc_ssh_key_input.update(cx, |s, cx| {
-                                                                                        s.set_value(path.to_string_lossy().into_owned(), window, cx);
-                                                                                    });
+                                                                                    if let Some(ni) = app.nc_inputs.as_ref() {
+                                                                                        ni.ssh_key.update(cx, |s, cx| {
+                                                                                            s.set_value(path.to_string_lossy().into_owned(), window, cx);
+                                                                                        });
+                                                                                    }
                                                                                 });
                                                                             }
                                                                         }
@@ -2500,7 +2539,7 @@ impl VeloDbApp {
                                                     } else {
                                                         "私钥口令（可选）"
                                                     },
-                                                    Input::new(&self.nc_ssh_secret_input)
+                                                    Input::new(&ni.ssh_secret)
                                                         .appearance(false)
                                                         .px_0()
                                                         .py_0()
@@ -2635,6 +2674,7 @@ impl VeloDbApp {
                     } else {
                         ActiveModal::None
                     };
+                    this.nc_inputs = None;
                     cx.notify();
                 }))
                 .child("取消")
@@ -4279,6 +4319,9 @@ impl VeloDbApp {
                 let sync = &self.data.sync_config;
                 let busy = self.data.sync_busy;
                 let conn_count = self.data.connections.len();
+                let Some(si) = self.sync_inputs.as_ref() else {
+                    return div().into_any_element();
+                };
 
                 let field_box = |label: &'static str, input_el: AnyElement| {
                     div()
@@ -4328,7 +4371,7 @@ impl VeloDbApp {
                                 .gap(px(10.0))
                                 .child(field_box(
                                     "Endpoint 地址",
-                                    Input::new(&self.sync_s3_endpoint_input)
+                                    Input::new(&si.s3_endpoint)
                                         .appearance(false)
                                         .px_0()
                                         .py_0()
@@ -4338,7 +4381,7 @@ impl VeloDbApp {
                                 ))
                                 .child(field_box(
                                     "Region 区域",
-                                    Input::new(&self.sync_s3_region_input)
+                                    Input::new(&si.s3_region)
                                         .appearance(false)
                                         .px_0()
                                         .py_0()
@@ -4348,7 +4391,7 @@ impl VeloDbApp {
                                 ))
                                 .child(field_box(
                                     "Bucket 存储桶",
-                                    Input::new(&self.sync_s3_bucket_input)
+                                    Input::new(&si.s3_bucket)
                                         .appearance(false)
                                         .px_0()
                                         .py_0()
@@ -4358,7 +4401,7 @@ impl VeloDbApp {
                                 ))
                                 .child(field_box(
                                     "远端对象路径 (Object Key)",
-                                    Input::new(&self.sync_s3_key_input)
+                                    Input::new(&si.s3_key)
                                         .appearance(false)
                                         .px_0()
                                         .py_0()
@@ -4368,7 +4411,7 @@ impl VeloDbApp {
                                 ))
                                 .child(field_box(
                                     "Access Key ID",
-                                    Input::new(&self.sync_s3_ak_input)
+                                    Input::new(&si.s3_ak)
                                         .appearance(false)
                                         .px_0()
                                         .py_0()
@@ -4378,7 +4421,7 @@ impl VeloDbApp {
                                 ))
                                 .child(field_box(
                                     "Secret Access Key",
-                                    Input::new(&self.sync_s3_sk_input)
+                                    Input::new(&si.s3_sk)
                                         .appearance(false)
                                         .px_0()
                                         .py_0()
@@ -4389,7 +4432,7 @@ impl VeloDbApp {
                         )
                         .child(field_box(
                             "Session Token（可选，临时凭证使用）",
-                            Input::new(&self.sync_s3_token_input)
+                            Input::new(&si.s3_token)
                                 .appearance(false)
                                 .px_0()
                                 .py_0()
@@ -4455,7 +4498,7 @@ impl VeloDbApp {
                         )
                         .child(field_box(
                             "WebDAV 服务地址 (Endpoint URL)",
-                            Input::new(&self.sync_dav_endpoint_input)
+                            Input::new(&si.dav_endpoint)
                                 .appearance(false)
                                 .px_0()
                                 .py_0()
@@ -4470,7 +4513,7 @@ impl VeloDbApp {
                                 .gap(px(10.0))
                                 .child(field_box(
                                     "用户名",
-                                    Input::new(&self.sync_dav_user_input)
+                                    Input::new(&si.dav_user)
                                         .appearance(false)
                                         .px_0()
                                         .py_0()
@@ -4480,7 +4523,7 @@ impl VeloDbApp {
                                 ))
                                 .child(field_box(
                                     "密码 / 应用专用密码",
-                                    Input::new(&self.sync_dav_pass_input)
+                                    Input::new(&si.dav_pass)
                                         .appearance(false)
                                         .px_0()
                                         .py_0()
@@ -4491,7 +4534,7 @@ impl VeloDbApp {
                         )
                         .child(field_box(
                             "远端文件路径（自动创建父目录）",
-                            Input::new(&self.sync_dav_path_input)
+                            Input::new(&si.dav_path)
                                 .appearance(false)
                                 .px_0()
                                 .py_0()

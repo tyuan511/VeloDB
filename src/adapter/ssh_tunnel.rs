@@ -539,6 +539,7 @@ pub async fn open_tunnel_for_config(
     let session_ref = Arc::clone(&session_slot);
     let accept_join = tokio::spawn(async move {
         while let Ok((mut stream, peer_addr)) = listener.accept().await {
+            let _ = stream.set_nodelay(true);
             let slot = Arc::clone(&session_ref);
             let cfg_retry = ssh_cfg.clone();
             let dst_host = target_host.clone();

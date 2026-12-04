@@ -157,7 +157,9 @@ impl RedisAdapter {
         for (idx, (_, ktype, _)) in types_and_ttls.iter().enumerate() {
             let raw_key = &slice[idx];
             match ktype.as_str() {
-                "string" => preview_pipe.cmd("GET").arg(raw_key),
+                // Only fetch the first 480 bytes (~120 UTF-8 chars) instead of downloading
+                // multi-MB string values just to render a 120-character sidebar preview.
+                "string" => preview_pipe.cmd("GETRANGE").arg(raw_key).arg(0).arg(480),
                 "hash" => preview_pipe.cmd("HLEN").arg(raw_key),
                 "list" => preview_pipe.cmd("LLEN").arg(raw_key),
                 "set" => preview_pipe.cmd("SCARD").arg(raw_key),
@@ -176,8 +178,9 @@ impl RedisAdapter {
             let preview = match previews.get(idx) {
                 Some(redis_rs::Value::BulkString(bytes)) if ktype == "string" => {
                     let s = String::from_utf8_lossy(bytes);
-                    let trimmed: String = s.chars().take(120).collect();
-                    if s.chars().count() > 120 {
+                    let mut chars = s.chars();
+                    let trimmed: String = chars.by_ref().take(120).collect();
+                    if chars.next().is_some() || bytes.len() > 480 {
                         format!("{trimmed}…")
                     } else {
                         trimmed
@@ -221,13 +224,8 @@ impl RedisAdapter {
             }
         }
         let name = args[0].to_ascii_uppercase();
-        const READ_ONLY_CMDS: &[&str] = &[
-            "GET", "MGET", "TYPE", "TTL", "PTTL", "EXISTS", "STRLEN", "HGET", "HMGET", "HGETALL",
-            "HSCAN", "LLEN", "LRANGE", "SCARD", "SMEMBERS", "SSCAN", "ZCARD", "ZRANGE", "SCAN",
-            "XLEN", "XRANGE", "DBSIZE", "PING", "INFO",
-        ];
         let enforce_ro = self.config.read_only || read_only_override;
-        if enforce_ro && !READ_ONLY_CMDS.contains(&name.as_str()) {
+        if enforce_ro && !is_read_only_redis_cmd(&name) {
             return Err(AdapterError::ReadOnlyViolation);
         }
         if matches!(name.as_str(), "SHUTDOWN" | "DEBUG" | "SLAVEOF" | "REPLICAOF") {
@@ -262,10 +260,12 @@ impl RedisAdapter {
             .map_err(|e| AdapterError::Query(format!("命令执行失败: {e}")))?;
         let rendered = redis_value_to_json(&val).to_string();
         let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
+        let mut rows = RowStore::new();
+        rows.push_row_iter([Some(rendered)]);
         Ok(QueryResult {
             columns: vec!["result".to_string()],
             column_types: vec!["JSON".to_string()],
-            rows: vec![vec![Some(rendered)]],
+            rows,
             affected_rows: 1,
             elapsed_ms,
             message: format!("✓ 命令 {name} 执行完成 ({elapsed_ms:.1} ms)"),
@@ -305,15 +305,26 @@ impl RedisAdapter {
         let rendered = Value::Array(results.iter().map(redis_value_to_json).collect()).to_string();
         let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
         let count = parsed.len() as u64;
+        let mut rows = RowStore::new();
+        rows.push_row_iter([Some(rendered)]);
         Ok(QueryResult {
             columns: vec!["result".to_string()],
             column_types: vec!["JSON".to_string()],
-            rows: vec![vec![Some(rendered)]],
+            rows,
             affected_rows: count,
             elapsed_ms,
             message: format!("✓ 事务 {count} 条命令执行完成 ({elapsed_ms:.1} ms)"),
         })
     }
+}
+
+fn is_read_only_redis_cmd(name: &str) -> bool {
+    const READ_ONLY_CMDS: &[&str] = &[
+        "GET", "MGET", "TYPE", "TTL", "PTTL", "EXISTS", "STRLEN", "HGET", "HMGET", "HGETALL",
+        "HSCAN", "LLEN", "LRANGE", "SCARD", "SMEMBERS", "SSCAN", "ZCARD", "ZRANGE", "SCAN",
+        "XLEN", "XRANGE", "DBSIZE", "PING", "INFO",
+    ];
+    READ_ONLY_CMDS.contains(&name)
 }
 
 fn redis_value_to_json(val: &redis_rs::Value) -> Value {
@@ -510,19 +521,44 @@ impl DatabaseAdapter for RedisAdapter {
                 return self.run_command(&cli_cmds[0], read_only_override, start).await;
             }
             let mut conn = self.get_conn().await?;
-            let mut rows = Vec::with_capacity(validated.len());
-            for (name, args) in &validated {
-                let mut cmd = redis_rs::cmd(name);
-                for arg in &args[1..] {
-                    cmd.arg(arg);
+            let mut rows = RowStore::with_capacity(validated.len(), 2, validated.len() * 64);
+            let all_read_only = validated
+                .iter()
+                .all(|(name, _)| is_read_only_redis_cmd(name));
+            if all_read_only {
+                let mut pipe = redis_rs::pipe();
+                for (name, args) in &validated {
+                    let mut cmd = redis_rs::cmd(name);
+                    for arg in &args[1..] {
+                        cmd.arg(arg);
+                    }
+                    pipe.add_command(cmd);
                 }
-                let val: redis_rs::Value = cmd
+                let values: Vec<redis_rs::Value> = pipe
                     .query_async(&mut conn)
                     .await
-                    .map_err(|e| AdapterError::Query(format!("命令 {name} 执行失败: {e}")))?;
-                let cmd_str = args.join(" ");
-                let res_str = redis_value_to_json(&val).to_string();
-                rows.push(vec![Some(cmd_str), Some(res_str)]);
+                    .map_err(|e| AdapterError::Query(format!("Redis 批量命令执行失败: {e}")))?;
+                for ((_, args), val) in validated.iter().zip(values.iter()) {
+                    let cmd_str = args.join(" ");
+                    let res_str = redis_value_to_json(val).to_string();
+                    rows.push_row_iter([Some(cmd_str), Some(res_str)]);
+                }
+            } else {
+                // Execute write batches sequentially so a failure stops immediately
+                // instead of silently mutating subsequent keys.
+                for (name, args) in &validated {
+                    let mut cmd = redis_rs::cmd(name);
+                    for arg in &args[1..] {
+                        cmd.arg(arg);
+                    }
+                    let val: redis_rs::Value = cmd
+                        .query_async(&mut conn)
+                        .await
+                        .map_err(|e| AdapterError::Query(format!("命令 {name} 执行失败: {e}")))?;
+                    let cmd_str = args.join(" ");
+                    let res_str = redis_value_to_json(&val).to_string();
+                    rows.push_row_iter([Some(cmd_str), Some(res_str)]);
+                }
             }
             let count = rows.len() as u64;
             let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
@@ -590,16 +626,16 @@ impl DatabaseAdapter for RedisAdapter {
     async fn get_server_metrics(&self) -> AdapterResult<ServerMetrics> {
         let start = Instant::now();
         let mut conn = self.get_conn().await?;
-        let info_text: String = redis_rs::cmd("INFO")
-            .query_async(&mut conn)
-            .await
-            .map_err(|e| AdapterError::Query(format!("获取 Redis INFO 失败: {e}")))?;
+        let mut pipe = redis_rs::pipe();
+        pipe.ignore_errors().cmd("INFO").cmd("CLIENT").arg("LIST");
+        let (info_res, clients_res): (redis_rs::RedisResult<String>, redis_rs::RedisResult<String>) =
+            pipe.query_async(&mut conn)
+                .await
+                .map_err(|e| AdapterError::Query(format!("获取 Redis INFO 失败: {e}")))?;
+        let info_text =
+            info_res.map_err(|e| AdapterError::Query(format!("获取 Redis INFO 失败: {e}")))?;
+        let clients_text = clients_res.unwrap_or_default();
         let rtt_ms = start.elapsed().as_secs_f64() * 1000.0;
-        let clients_text: String = redis_rs::cmd("CLIENT")
-            .arg("LIST")
-            .query_async(&mut conn)
-            .await
-            .unwrap_or_default();
         let (metrics, id_map) = parse_redis_metrics(&info_text, &clients_text, rtt_ms);
         if let Ok(mut guard) = self.client_id_map.lock() {
             *guard = id_map;

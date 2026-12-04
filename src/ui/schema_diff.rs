@@ -758,7 +758,7 @@ impl VeloDbApp {
                     if let Some(st) = this.schema_diff_state.as_mut() {
                         st.picker_highlight = 0;
                     }
-                    cx.notify();
+                    this.notify_modal(cx);
                 }
                 InputEvent::PressEnter { .. } => {
                     this.confirm_highlighted_schema_diff_item(cx);

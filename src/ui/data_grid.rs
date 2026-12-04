@@ -24,6 +24,106 @@ use std::rc::Rc;
 
 pub(super) const ROW_NUMBER_WIDTH: f32 = 44.0;
 
+fn hash_visible_cols(visible_cols: &[usize]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    visible_cols.hash(&mut h);
+    h.finish()
+}
+
+fn cached_grid_search_and_rows(
+    ts: &TableTabState,
+    visible_cols: &[usize],
+) -> (Rc<Vec<(usize, usize)>>, Rc<Vec<usize>>) {
+    let rows_ptr = ts.rows.cache_ptr();
+    let rows_len = ts.rows.len();
+    let added_len = ts.added_rows.len();
+    let cols_hash = hash_visible_cols(visible_cols);
+    let mut cache = ts.render_cache.borrow_mut();
+    if !cache.search_valid
+        || cache.search_data_revision != ts.data_revision
+        || cache.search_rows_ptr != rows_ptr
+        || cache.search_rows_len != rows_len
+        || cache.search_added_len != added_len
+        || cache.search_open != ts.grid_search_open
+        || cache.search_query != ts.grid_search_query
+        || cache.search_filter_rows != ts.grid_search_filter_rows
+        || cache.hidden_cols_hash != cols_hash
+    {
+        let needle = ts.grid_search_query.trim();
+        let matches = if ts.grid_search_open && !needle.is_empty() {
+            collect_grid_search_matches(&ts.rows, visible_cols, needle)
+        } else {
+            Vec::new()
+        };
+        let displayed = if ts.grid_search_open && ts.grid_search_filter_rows && !needle.is_empty() {
+            let mut rows_out: Vec<usize> = matches.iter().map(|(r, _)| *r).collect();
+            for &added_ri in &ts.added_rows {
+                if added_ri < rows_len {
+                    rows_out.push(added_ri);
+                }
+            }
+            rows_out.sort_unstable();
+            rows_out.dedup();
+            rows_out
+        } else {
+            (0..rows_len).collect()
+        };
+        cache.search_data_revision = ts.data_revision;
+        cache.search_rows_ptr = rows_ptr;
+        cache.search_rows_len = rows_len;
+        cache.search_added_len = added_len;
+        cache.search_valid = true;
+        cache.search_open = ts.grid_search_open;
+        cache.search_query.clone_from(&ts.grid_search_query);
+        cache.search_filter_rows = ts.grid_search_filter_rows;
+        cache.hidden_cols_hash = cols_hash;
+        cache.search_matches = Rc::new(matches);
+        cache.displayed_rows = Rc::new(displayed);
+    }
+    (Rc::clone(&cache.search_matches), Rc::clone(&cache.displayed_rows))
+}
+
+fn cached_table_col_summary(ts: &TableTabState) -> Option<String> {
+    let col = ts.columns.get(ts.selected_col_idx)?;
+    let rows_ptr = ts.rows.cache_ptr();
+    let rows_len = ts.rows.len();
+    let mut cache = ts.render_cache.borrow_mut();
+    if cache.summary_data_revision != ts.data_revision
+        || cache.summary_rows_ptr != rows_ptr
+        || cache.summary_rows_len != rows_len
+        || cache.summary_col_idx != Some(ts.selected_col_idx)
+    {
+        cache.summary_data_revision = ts.data_revision;
+        cache.summary_rows_ptr = rows_ptr;
+        cache.summary_rows_len = rows_len;
+        cache.summary_col_idx = Some(ts.selected_col_idx);
+        cache.summary_text =
+            super::sql_workbench::summarize_column(&col.name, &ts.rows, ts.selected_col_idx);
+    }
+    cache.summary_text.clone()
+}
+
+fn build_mongo_doc_json(ts: &TableTabState, row_idx: usize, include_id: bool) -> String {
+    let Some(row) = ts.rows.get(row_idx) else {
+        return "{}".to_string();
+    };
+    let mut map = serde_json::Map::new();
+    for (ci, col) in ts.columns.iter().enumerate() {
+        if !include_id && col.name == "_id" {
+            continue;
+        }
+        if let Some(val) = row.cell(ci) {
+            let json_v = serde_json::from_str::<serde_json::Value>(val)
+                .unwrap_or_else(|_| serde_json::Value::String(val.to_string()));
+            map.insert(col.name.clone(), json_v);
+        } else if include_id {
+            map.insert(col.name.clone(), serde_json::Value::Null);
+        }
+    }
+    serde_json::to_string_pretty(&map).unwrap_or_else(|_| "{}".to_string())
+}
+
 struct TableRowLayout {
     height: Pixels,
     font_size: Pixels,
@@ -303,7 +403,8 @@ fn extract_redis_row_info(
     ts: &crate::ui::state::TableTabState,
     row_idx: usize,
 ) -> Option<(String, String, String)> {
-    parse_redis_row_info(&ts.columns, ts.rows.get(row_idx)?)
+    let row = ts.rows.get(row_idx)?.to_owned_vec();
+    parse_redis_row_info(&ts.columns, &row)
 }
 
 fn is_clickhouse_numeric_type(data_type: &str) -> bool {
@@ -620,7 +721,7 @@ impl VeloDbApp {
         let Some(col) = ts.columns.get(col_idx) else {
             return;
         };
-        let Some(cell) = ts.rows.get(row_idx).and_then(|r| r.get(col_idx)) else {
+        let Some(cell) = ts.rows.cell_opt(row_idx, col_idx) else {
             return;
         };
         let col_q = driver.quote_ident(&col.name);
@@ -640,7 +741,7 @@ impl VeloDbApp {
                 {
                     raw.trim().to_string()
                 } else {
-                    driver.sql_literal(cell)
+                    driver.sql_literal(&Some(raw.to_string()))
                 };
                 format!("{col_q} {op} {literal}")
             }
@@ -1096,6 +1197,7 @@ impl VeloDbApp {
                                 let schema = ts.schema.clone();
                                 let table = ts.table.clone();
                                 ts.rows.push(new_row);
+                                ts.data_revision = ts.data_revision.wrapping_add(1);
                                 ts.added_rows.insert(row_idx);
                                 ts.selected_row = row_idx;
                                 this.data.staged_changes.push(StagedChange {
@@ -1158,10 +1260,15 @@ impl VeloDbApp {
                                                 count += 1;
                                                 continue;
                                             }
+                                            let row_vec = ts
+                                                .rows
+                                                .get(i)
+                                                .map(|r| r.to_owned_vec())
+                                                .unwrap_or_default();
                                             if let Some((pk_col, pk_val, extra_pk)) =
                                                 StagedChange::extract_row_pks(
                                                     &ts.columns,
-                                                    &ts.rows[i],
+                                                    &row_vec,
                                                     &tab_id,
                                                     &schema,
                                                     &table,
@@ -1479,7 +1586,7 @@ impl VeloDbApp {
             .map(|(i, _)| i)
             .collect();
         let needle = ts.grid_search_query.trim();
-        let matches = collect_grid_search_matches(&ts.rows, &visible_cols, needle);
+        let (matches, _) = cached_grid_search_and_rows(ts, &visible_cols);
         let match_count = matches.len();
         let matched_row_count = {
             let mut rows_set: Vec<usize> = matches.iter().map(|(r, _)| *r).collect();
@@ -2339,29 +2446,23 @@ impl VeloDbApp {
         let cards = ts.rows.iter().enumerate().map(|(ri, row)| {
             let is_sel = ts.selected_row == ri;
             let doc_id = id_col_idx
-                .and_then(|i| row.get(i))
-                .and_then(|v| v.as_deref())
+                .and_then(|i| row.cell(i))
                 .unwrap_or("—")
                 .to_string();
-            let mut full_json = serde_json::Map::new();
-            let mut edit_json_map = serde_json::Map::new();
-            let mut kv_rows: Vec<(String, String, String, bool)> = Vec::new();
+            let mut kv_rows: Vec<(String, String, String, bool)> =
+                Vec::with_capacity(ts.columns.len());
             for (ci, col) in ts.columns.iter().enumerate() {
-                if let Some(Some(val)) = row.get(ci) {
-                    let json_v = serde_json::from_str::<serde_json::Value>(val)
-                        .unwrap_or_else(|_| serde_json::Value::String(val.clone()));
-                    full_json.insert(col.name.clone(), json_v.clone());
-                    if col.name != "_id" {
-                        edit_json_map.insert(col.name.clone(), json_v);
-                    }
-                    kv_rows.push((col.name.clone(), col.data_type.clone(), val.clone(), false));
+                if let Some(val) = row.cell(ci) {
+                    kv_rows.push((col.name.clone(), col.data_type.clone(), val.to_string(), false));
                 } else {
-                    full_json.insert(col.name.clone(), serde_json::Value::Null);
-                    kv_rows.push((col.name.clone(), col.data_type.clone(), self.data.settings.null_label.clone(), true));
+                    kv_rows.push((
+                        col.name.clone(),
+                        col.data_type.clone(),
+                        self.data.settings.null_label.clone(),
+                        true,
+                    ));
                 }
             }
-            let copy_json = serde_json::to_string_pretty(&full_json).unwrap_or_default();
-            let edit_json = serde_json::to_string_pretty(&edit_json_map).unwrap_or_else(|_| "{}".into());
             let edit_coll = coll_name.clone();
             let edit_id = doc_id.clone();
             let del_coll = coll_name.clone();
@@ -2441,10 +2542,15 @@ impl VeloDbApp {
                                             .cursor_pointer()
                                             .on_click(cx.listener(move |this, _, window, cx| {
                                                 cx.stop_propagation();
+                                                let edit_json = this
+                                                    .active_tab()
+                                                    .and_then(|tab| tab.table_state.as_ref())
+                                                    .map(|ts| build_mongo_doc_json(ts, ri, false))
+                                                    .unwrap_or_else(|| "{}".into());
                                                 this.open_mongo_edit_doc_modal(
                                                     edit_coll.clone(),
                                                     edit_id.clone(),
-                                                    edit_json.clone(),
+                                                    edit_json,
                                                     window,
                                                     cx,
                                                 );
@@ -2487,8 +2593,13 @@ impl VeloDbApp {
                                         .hover(|s| s.bg(t.surface_3).text_color(t.text_1))
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             cx.stop_propagation();
+                                            let copy_json = this
+                                                .active_tab()
+                                                .and_then(|tab| tab.table_state.as_ref())
+                                                .map(|ts| build_mongo_doc_json(ts, ri, true))
+                                                .unwrap_or_default();
                                             cx.write_to_clipboard(gpui::ClipboardItem::new_string(
-                                                copy_json.clone(),
+                                                copy_json,
                                             ));
                                             this.show_toast("已复制完整文档 JSON", cx);
                                         }))
@@ -2571,17 +2682,12 @@ impl VeloDbApp {
         } else {
             None
         };
-        let search_matches = if let Some(ref q) = search_needle {
-            collect_grid_search_matches(&ts.rows, &visible_col_indices, q)
-        } else {
-            Vec::new()
-        };
+        let (search_matches, displayed_rows) = cached_grid_search_and_rows(ts, &visible_col_indices);
         let active_search_cell = if !search_matches.is_empty() {
             Some(search_matches[ts.grid_search_match_idx % search_matches.len()])
         } else {
             None
         };
-        let displayed_rows: Rc<Vec<usize>> = Rc::new(compute_displayed_table_rows(ts));
 
         let mut layout = TableRowLayout {
             height: t.table_row_h(&self.data.settings.row_density),
@@ -2640,9 +2746,7 @@ impl VeloDbApp {
         .size_full()
         .track_scroll(&ts.vertical_scroll);
 
-        let col_stats = ts.columns.get(ts.selected_col_idx).and_then(|col| {
-            super::sql_workbench::summarize_column(&col.name, &ts.rows, ts.selected_col_idx)
-        });
+        let col_stats = cached_table_col_summary(ts);
 
         let row_summary = if ts.is_loading() {
             format!("正在加载第 {} 页…", ts.page + 1)
@@ -3222,7 +3326,9 @@ impl VeloDbApp {
         t: &VeloTheme,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let row = &ts.rows[ri];
+        let Some(row) = ts.rows.get(ri) else {
+            return div().into_any_element();
+        };
         let updated_columns = layout.updated_columns.get(&ri);
         let is_sel_row = ts.selected_row == ri;
         let is_checked = ts.checked_rows.contains(&ri);
@@ -3310,14 +3416,14 @@ impl VeloDbApp {
             let col_idx = column.index;
             let w = column.width;
             let col = &ts.columns[col_idx];
-            let val = row.get(col_idx).and_then(|v| v.as_ref());
+            let val = row.cell(col_idx);
             let is_sel_cell = ts.selected_row == ri && ts.selected_col_idx == col_idx;
             let is_editing = ts.editing_cell == Some((ri, col_idx));
             let is_dirty = updated_columns.is_some_and(|cols| cols.contains(&col.name));
             let is_search_hit = layout
                 .search_needle
                 .as_deref()
-                .is_some_and(|needle| cell_matches_needle(val.map(String::as_str), needle));
+                .is_some_and(|needle| cell_matches_needle(val, needle));
             let is_active_search_hit = layout.active_search_cell == Some((ri, col_idx));
 
             let cell_content: AnyElement = if is_editing {
@@ -3361,7 +3467,7 @@ impl VeloDbApp {
                     .into_any_element()
             } else if self.is_grid_writable() && is_boolean_col_type(&col.data_type) {
                 let nullable = col.nullable;
-                let cur_opt = val.cloned();
+                let cur_opt = val.map(str::to_owned);
                 let (badge_bg, badge_fg, badge_text) = match cur_opt
                     .as_deref()
                     .map(|s| s.trim().to_ascii_lowercase())
@@ -3407,10 +3513,8 @@ impl VeloDbApp {
                         let Some(value) = this
                             .active_tab()
                             .and_then(|tab| tab.table_state.as_ref())
-                            .and_then(|ts| ts.rows.get(ri))
-                            .and_then(|row| row.get(col_idx))
-                            .and_then(Option::as_ref)
-                            .cloned()
+                            .and_then(|ts| ts.rows.cell(ri, col_idx))
+                            .map(str::to_owned)
                         else {
                             return;
                         };
@@ -3429,7 +3533,7 @@ impl VeloDbApp {
                 render_typed_cell_content(
                     &col.name,
                     &col.data_type,
-                    val.map(String::as_str),
+                    val,
                     &self.data.settings.null_label,
                     self.data.settings.thousand_sep,
                     t,
@@ -3937,17 +4041,13 @@ impl VeloDbApp {
                         this.active_tab()
                             .and_then(|t| t.sql_state.as_ref())
                             .and_then(|ss| ss.active_result())
-                            .and_then(|r| r.rows.get(row_idx))
-                            .and_then(|row| row.get(col_idx))
-                            .and_then(|v| v.as_deref())
+                            .and_then(|r| r.rows.cell(row_idx, col_idx))
                             .unwrap_or("NULL")
                             .to_string()
                     } else {
                         this.active_tab()
                             .and_then(|t| t.table_state.as_ref())
-                            .and_then(|ts| ts.rows.get(row_idx))
-                            .and_then(|r| r.get(col_idx))
-                            .and_then(|v| v.as_deref())
+                            .and_then(|ts| ts.rows.cell(row_idx, col_idx))
                             .unwrap_or("NULL")
                             .to_string()
                     };
@@ -4100,12 +4200,13 @@ impl VeloDbApp {
                             {
                                 let dt = res.column_types.get(col_idx).map(String::as_str);
                                 for row in &res.rows {
-                                    if let Some(Some(v)) = row.get(col_idx) {
-                                        if seen.insert(v.clone()) {
+                                    if let Some(v) = row.cell(col_idx) {
+                                        let v_owned = v.to_string();
+                                        if seen.insert(v_owned.clone()) {
                                             literals.push(sql_literal_for_col(
                                                 driver,
                                                 dt,
-                                                &Some(v.clone()),
+                                                &Some(v_owned),
                                             ));
                                         }
                                     }
@@ -4128,14 +4229,13 @@ impl VeloDbApp {
                                 compute_displayed_table_rows(ts)
                             };
                             for ri in indices {
-                                if let Some(Some(v)) =
-                                    ts.rows.get(ri).and_then(|r| r.get(col_idx))
-                                {
-                                    if seen.insert(v.clone()) {
+                                if let Some(v) = ts.rows.cell(ri, col_idx) {
+                                    let v_owned = v.to_string();
+                                    if seen.insert(v_owned.clone()) {
                                         literals.push(sql_literal_for_col(
                                             driver,
                                             dt,
-                                            &Some(v.clone()),
+                                            &Some(v_owned),
                                         ));
                                     }
                                 }
@@ -4204,7 +4304,7 @@ impl VeloDbApp {
                                     .and_then(|t| t.table_state.as_ref())
                                     .and_then(|ts| {
                                         let id_idx = ts.columns.iter().position(|c| c.name == "_id")?;
-                                        let id = ts.rows.get(row_idx)?.get(id_idx)?.clone()?;
+                                        let id = ts.rows.cell(row_idx, id_idx)?.to_string();
                                         Some((ts.table.clone(), id))
                                     })
                                 {
@@ -4229,7 +4329,7 @@ impl VeloDbApp {
                                     .and_then(|t| t.table_state.as_ref())
                                     .and_then(|ts| {
                                         let id_idx = ts.columns.iter().position(|c| c.name == "_id")?;
-                                        let id = ts.rows.get(row_idx)?.get(id_idx)?.clone()?;
+                                        let id = ts.rows.cell(row_idx, id_idx)?.to_string();
                                         Some((ts.table.clone(), id))
                                     })
                                 {
@@ -4248,7 +4348,7 @@ impl VeloDbApp {
                                     .and_then(|t| t.table_state.as_ref())
                                     .and_then(|ts| {
                                         let id_idx = ts.columns.iter().position(|c| c.name == "_id")?;
-                                        let id = ts.rows.get(row_idx)?.get(id_idx)?.clone()?;
+                                        let id = ts.rows.cell(row_idx, id_idx)?.to_string();
                                         Some((ts.table.clone(), id))
                                     })
                                 {
@@ -4434,10 +4534,8 @@ impl VeloDbApp {
                                 let cur_val = this
                                     .active_tab()
                                     .and_then(|tab| tab.table_state.as_ref())
-                                    .and_then(|ts| ts.rows.get(row_idx))
-                                    .and_then(|r| r.get(col_idx))
-                                    .cloned()
-                                    .flatten();
+                                    .and_then(|ts| ts.rows.cell(row_idx, col_idx))
+                                    .map(str::to_owned);
                                 this.batch_update_checked_rows_col(col_idx, cur_val, cx);
                             })),
                         ))
@@ -4566,10 +4664,15 @@ impl VeloDbApp {
                                         cx.notify();
                                         return;
                                     }
+                                    let row_vec = ts
+                                        .rows
+                                        .get(row_idx)
+                                        .map(|r| r.to_owned_vec())
+                                        .unwrap_or_default();
                                     let Some((pk_col, pk_val, extra_pk)) =
                                         StagedChange::extract_row_pks(
                                             &ts.columns,
-                                            &ts.rows[row_idx],
+                                            &row_vec,
                                             &tab_id,
                                             &schema,
                                             &table,
@@ -4645,7 +4748,7 @@ fn extract_ctx_copy_rows(
             .active_tab()
             .and_then(|t| t.sql_state.as_ref())
             .and_then(|ss| ss.active_result())?;
-        let row = res.rows.get(row_idx)?.clone();
+        let row = res.rows.get(row_idx)?.to_owned_vec();
         let types = (!res.column_types.is_empty()).then(|| res.column_types.clone());
         Some((res.columns.clone(), types, vec![row], None))
     } else {
@@ -4660,7 +4763,7 @@ fn extract_ctx_copy_rows(
         };
         let rows: Vec<Vec<Option<String>>> = indices
             .into_iter()
-            .filter_map(|ri| ts.rows.get(ri).cloned())
+            .filter_map(|ri| ts.rows.get(ri).map(|r| r.to_owned_vec()))
             .collect();
         if rows.is_empty() {
             return None;
@@ -4707,13 +4810,13 @@ pub(crate) fn next_limit_step(current: usize) -> usize {
 pub(crate) fn compute_auto_fit_col_width(
     col_name: &str,
     data_type: &str,
-    rows: &[Vec<Option<String>>],
+    rows: &crate::adapter::RowStore,
     col_idx: usize,
 ) -> f32 {
     let header_chars = col_name.chars().count() + data_type.chars().count().min(12) + 6;
     let mut max_chars = header_chars;
     for row in rows.iter().take(200) {
-        if let Some(Some(val)) = row.get(col_idx) {
+        if let Some(val) = row.cell(col_idx) {
             let line_len = val
                 .lines()
                 .next()
@@ -4748,7 +4851,7 @@ pub(crate) fn cell_matches_needle(cell: Option<&str>, needle_lower: &str) -> boo
 }
 
 pub(crate) fn collect_grid_search_matches(
-    rows: &[Vec<Option<String>>],
+    rows: &crate::adapter::RowStore,
     visible_cols: &[usize],
     query: &str,
 ) -> Vec<(usize, usize)> {
@@ -4759,7 +4862,7 @@ pub(crate) fn collect_grid_search_matches(
     let mut hits = Vec::new();
     for (ri, row) in rows.iter().enumerate() {
         for &ci in visible_cols {
-            let cell = row.get(ci).and_then(|v| v.as_deref());
+            let cell = row.cell(ci);
             if cell_matches_needle(cell, &needle) {
                 hits.push((ri, ci));
             }
@@ -5519,11 +5622,11 @@ mod tests {
         assert_eq!(next_limit_step(2000), 50);
 
         // Auto-fit width & in-grid search
-        let rows = vec![
+        let rows = crate::adapter::RowStore::from_vecs(vec![
             vec![Some("1".into()), Some("alice@example.com".into())],
             vec![Some("2".into()), None],
             vec![Some("3".into()), Some("ALICE_ADMIN".into())],
-        ];
+        ]);
         let w_short = compute_auto_fit_col_width("id", "int", &rows, 0);
         let w_email = compute_auto_fit_col_width("email", "text", &rows, 1);
         assert!(w_email > w_short);

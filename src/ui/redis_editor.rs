@@ -9,13 +9,13 @@ use crate::ui::modals::dialog_button;
 use crate::ui::state::{ActiveModal, RedisKeyItem, RedisKeyModalState, TableTabState};
 use crate::ui::theme::{with_alpha, VeloTheme};
 use gpui::{
-    div, prelude::*, px, AnyElement, Context, Focusable, Hsla, InteractiveElement, ParentElement,
-    Styled, Window,
+    div, prelude::*, px, uniform_list, AnyElement, Context, Focusable, Hsla, InteractiveElement,
+    ParentElement, Styled, UniformListScrollHandle, Window,
 };
 use gpui_component::input::{Input, InputEvent, InputState};
-use gpui_component::scroll::ScrollableElement;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashSet};
+use std::rc::Rc;
 
 fn redis_type_requires_json(key_type: &str) -> bool {
     matches!(key_type, "hash" | "list" | "set" | "zset")
@@ -322,12 +322,7 @@ impl VeloDbApp {
                     st.loading = false;
                     match res {
                         Ok(Ok(qres)) => {
-                            let raw = qres
-                                .rows
-                                .first()
-                                .and_then(|r| r.first())
-                                .and_then(|c| c.as_deref())
-                                .unwrap_or("");
+                            let raw = qres.rows.cell(0, 0).unwrap_or("");
                             let formatted = format_loaded_redis_value(&normalized_type, raw);
                             value_input.update(cx, |ed, cx| ed.set_value(formatted, window, cx));
                             sync_json_editor(
@@ -800,23 +795,18 @@ impl VeloDbApp {
                         app.redis_browser.keys_elapsed_ms = page.elapsed_ms;
                         app.redis_browser.keys = page
                             .rows
-                            .into_iter()
+                            .iter()
                             .filter_map(|row| {
-                                let key = row.first().and_then(|v| v.clone())?;
+                                let key = row.cell(0)?.to_string();
                                 if key.is_empty() {
                                     return None;
                                 }
                                 let key_type = row
-                                    .get(1)
-                                    .and_then(|v| v.clone())
-                                    .unwrap_or_else(|| "string".into())
+                                    .cell(1)
+                                    .unwrap_or("string")
                                     .to_ascii_lowercase();
-                                let preview =
-                                    row.get(2).and_then(|v| v.clone()).unwrap_or_default();
-                                let ttl = row
-                                    .get(3)
-                                    .and_then(|v| v.clone())
-                                    .unwrap_or_else(|| "-1".into());
+                                let preview = row.cell(2).unwrap_or_default().to_string();
+                                let ttl = row.cell(3).unwrap_or("-1").to_string();
                                 Some(RedisKeyItem {
                                     key,
                                     key_type,
@@ -942,12 +932,7 @@ impl VeloDbApp {
                     match res {
                         Ok((Ok(qres), ttl_res)) => {
                             if let Some(tq) = ttl_res {
-                                if let Some(t_str) = tq
-                                    .rows
-                                    .first()
-                                    .and_then(|r| r.first())
-                                    .and_then(|c| c.as_deref())
-                                {
+                                if let Some(t_str) = tq.rows.cell(0, 0) {
                                     app.redis_browser.selected_ttl = t_str.to_string();
                                     if let Some(inp) = app.redis_browser.ttl_input.clone() {
                                         inp.update(cx, |s, cx| {
@@ -956,12 +941,7 @@ impl VeloDbApp {
                                     }
                                 }
                             }
-                            let raw = qres
-                                .rows
-                                .first()
-                                .and_then(|r| r.first())
-                                .and_then(|c| c.as_deref())
-                                .unwrap_or("");
+                            let raw = qres.rows.cell(0, 0).unwrap_or("");
                             let formatted = format_loaded_redis_value(&normalized_type, raw);
                             app.redis_browser.raw_value = formatted.clone();
                             populate_parsed_redis_structures(
@@ -1148,176 +1128,223 @@ impl VeloDbApp {
             type_options.push((Some(ty.clone()), ty.to_ascii_uppercase(), *cnt));
         }
 
-        let tree_nodes = if rb.tree_mode {
+        let filtered_count = filtered_keys.len();
+        let tree_nodes = Rc::new(if rb.tree_mode {
             build_redis_key_tree(&filtered_keys, &rb.collapsed_prefixes)
         } else {
             filtered_keys
-                .iter()
+                .into_iter()
                 .map(|item| RedisTreeRow::Leaf {
                     depth: 0,
                     label: item.key.clone(),
-                    item: item.clone(),
+                    item,
                 })
                 .collect()
-        };
-
+        });
+        let row_count = tree_nodes.len();
+        let theme = *t;
+        let nodes_for_list = Rc::clone(&tree_nodes);
         let key_list = div()
             .flex_1()
             .min_h_0()
-            .overflow_y_scrollbar()
             .p(px(6.0))
-            .flex()
-            .flex_col()
-            .gap(px(2.0))
-            .children(tree_nodes.into_iter().enumerate().map(|(idx, node)| match node {
-                RedisTreeRow::Folder {
-                    depth,
-                    prefix,
-                    label,
-                    count,
-                    collapsed,
-                } => {
-                    let prefix_click = prefix.clone();
-                    div()
-                        .id(("rd-folder", idx))
-                        .h(px(28.0))
-                        .pl(px(6.0 + depth as f32 * 13.0))
-                        .pr(px(6.0))
-                        .rounded(px(6.0))
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .cursor_pointer()
-                        .hover(|s| s.bg(t.row_hover))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            if !this.redis_browser.collapsed_prefixes.remove(&prefix_click) {
-                                this.redis_browser
-                                    .collapsed_prefixes
-                                    .insert(prefix_click.clone());
-                            }
-                            cx.notify();
-                        }))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .flex()
-                                .items_center()
-                                .gap(px(5.0))
-                                .child(div().text_size(t.fs_xs()).text_color(t.text_3).child(
-                                    if collapsed { "▸" } else { "▾" },
-                                ))
-                                .child(hgi("folder", 13.0, t.amber))
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .truncate()
-                                        .text_size(t.fs_sm())
-                                        .font_weight(gpui::FontWeight::MEDIUM)
-                                        .text_color(t.text_1)
-                                        .child(label),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .px(px(5.0))
-                                .py(px(1.0))
-                                .rounded(px(99.0))
-                                .bg(t.surface_2)
-                                .text_size(t.fs_xs())
-                                .text_color(t.text_3)
-                                .child(count.to_string()),
-                        )
-                        .into_any_element()
-                }
-                RedisTreeRow::Leaf { depth, label, item } => {
-                    let is_sel = rb.selected_key.as_deref() == Some(item.key.as_str());
-                    let (short_ty, bg, fg) = redis_type_badge(&item.key_type, t);
-                    let ttl_badge = format_short_ttl(&item.ttl);
-                    let k_click = item.key.clone();
-                    let ty_click = item.key_type.clone();
-                    let ttl_click = item.ttl.clone();
-                    div()
-                        .id(("rd-leaf", idx))
-                        .h(px(28.0))
-                        .pl(px(6.0 + depth as f32 * 13.0))
-                        .pr(px(6.0))
-                        .rounded(px(6.0))
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(5.0))
-                        .cursor_pointer()
-                        .bg(if is_sel {
-                            t.row_selected
-                        } else {
-                            gpui::transparent_black()
-                        })
-                        .hover(|s| {
-                            s.bg(if is_sel {
-                                t.row_selected
-                            } else {
-                                t.row_hover
+            .child(
+                uniform_list(
+                    "redis-key-list",
+                    row_count,
+                    cx.processor(move |this, range: std::ops::Range<usize>, _, cx| {
+                        let sel_key = this.redis_browser.selected_key.as_deref();
+                        range
+                            .filter_map(|idx| {
+                                let node = nodes_for_list.get(idx)?;
+                                Some(match node {
+                                    RedisTreeRow::Folder {
+                                        depth,
+                                        prefix,
+                                        label,
+                                        count,
+                                        collapsed,
+                                    } => {
+                                        let prefix_click = prefix.clone();
+                                        div()
+                                            .h(px(30.0))
+                                            .pb(px(2.0))
+                                            .child(
+                                                div()
+                                                    .id(("rd-folder", idx))
+                                                    .h(px(28.0))
+                                                    .pl(px(6.0 + *depth as f32 * 13.0))
+                                                    .pr(px(6.0))
+                                                    .rounded(px(6.0))
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_between()
+                                                    .cursor_pointer()
+                                                    .hover(move |s| s.bg(theme.row_hover))
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        if !this
+                                                            .redis_browser
+                                                            .collapsed_prefixes
+                                                            .remove(&prefix_click)
+                                                        {
+                                                            this.redis_browser
+                                                                .collapsed_prefixes
+                                                                .insert(prefix_click.clone());
+                                                        }
+                                                        cx.notify();
+                                                    }))
+                                                    .child(
+                                                        div()
+                                                            .flex_1()
+                                                            .min_w_0()
+                                                            .flex()
+                                                            .items_center()
+                                                            .gap(px(5.0))
+                                                            .child(
+                                                                div()
+                                                                    .text_size(theme.fs_xs())
+                                                                    .text_color(theme.text_3)
+                                                                    .child(if *collapsed {
+                                                                        "▸"
+                                                                    } else {
+                                                                        "▾"
+                                                                    }),
+                                                            )
+                                                            .child(hgi("folder", 13.0, theme.amber))
+                                                            .child(
+                                                                div()
+                                                                    .flex_1()
+                                                                    .min_w_0()
+                                                                    .truncate()
+                                                                    .text_size(theme.fs_sm())
+                                                                    .font_weight(
+                                                                        gpui::FontWeight::MEDIUM,
+                                                                    )
+                                                                    .text_color(theme.text_1)
+                                                                    .child(label.clone()),
+                                                            ),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .px(px(5.0))
+                                                            .py(px(1.0))
+                                                            .rounded(px(99.0))
+                                                            .bg(theme.surface_2)
+                                                            .text_size(theme.fs_xs())
+                                                            .text_color(theme.text_3)
+                                                            .child(count.to_string()),
+                                                    ),
+                                            )
+                                            .into_any_element()
+                                    }
+                                    RedisTreeRow::Leaf { depth, label, item } => {
+                                        let is_sel = sel_key == Some(item.key.as_str());
+                                        let (short_ty, bg, fg) =
+                                            redis_type_badge(&item.key_type, &theme);
+                                        let ttl_badge = format_short_ttl(&item.ttl);
+                                        let k_click = item.key.clone();
+                                        let ty_click = item.key_type.clone();
+                                        let ttl_click = item.ttl.clone();
+                                        div()
+                                            .h(px(30.0))
+                                            .pb(px(2.0))
+                                            .child(
+                                                div()
+                                                    .id(("rd-leaf", idx))
+                                                    .h(px(28.0))
+                                                    .pl(px(6.0 + *depth as f32 * 13.0))
+                                                    .pr(px(6.0))
+                                                    .rounded(px(6.0))
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_between()
+                                                    .gap(px(5.0))
+                                                    .cursor_pointer()
+                                                    .bg(if is_sel {
+                                                        theme.row_selected
+                                                    } else {
+                                                        gpui::transparent_black()
+                                                    })
+                                                    .hover(move |s| {
+                                                        s.bg(if is_sel {
+                                                            theme.row_selected
+                                                        } else {
+                                                            theme.row_hover
+                                                        })
+                                                    })
+                                                    .on_click(cx.listener(
+                                                        move |this, _, window, cx| {
+                                                            this.select_redis_key(
+                                                                k_click.clone(),
+                                                                ty_click.clone(),
+                                                                ttl_click.clone(),
+                                                                window,
+                                                                cx,
+                                                            );
+                                                        },
+                                                    ))
+                                                    .child(
+                                                        div()
+                                                            .flex_1()
+                                                            .min_w_0()
+                                                            .flex()
+                                                            .items_center()
+                                                            .gap(px(5.0))
+                                                            .child(
+                                                                div()
+                                                                    .flex_shrink_0()
+                                                                    .w(px(32.0))
+                                                                    .py(px(1.0))
+                                                                    .rounded(px(4.0))
+                                                                    .bg(bg)
+                                                                    .text_color(fg)
+                                                                    .text_size(px(9.0))
+                                                                    .font_weight(
+                                                                        gpui::FontWeight::SEMIBOLD,
+                                                                    )
+                                                                    .flex()
+                                                                    .justify_center()
+                                                                    .child(short_ty),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .flex_1()
+                                                                    .min_w_0()
+                                                                    .truncate()
+                                                                    .text_size(theme.fs_sm())
+                                                                    .text_color(if is_sel {
+                                                                        theme.text_1
+                                                                    } else {
+                                                                        theme.text_2
+                                                                    })
+                                                                    .font_weight(if is_sel {
+                                                                        gpui::FontWeight::MEDIUM
+                                                                    } else {
+                                                                        gpui::FontWeight::NORMAL
+                                                                    })
+                                                                    .child(label.clone()),
+                                                            ),
+                                                    )
+                                                    .when_some(ttl_badge, |d, tb| {
+                                                        d.child(
+                                                            div()
+                                                                .flex_shrink_0()
+                                                                .text_size(theme.fs_xs())
+                                                                .text_color(theme.amber)
+                                                                .child(tb),
+                                                        )
+                                                    }),
+                                            )
+                                            .into_any_element()
+                                    }
+                                })
                             })
-                        })
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.select_redis_key(
-                                k_click.clone(),
-                                ty_click.clone(),
-                                ttl_click.clone(),
-                                window,
-                                cx,
-                            );
-                        }))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .flex()
-                                .items_center()
-                                .gap(px(5.0))
-                                .child(
-                                    div()
-                                        .flex_shrink_0()
-                                        .w(px(32.0))
-                                        .py(px(1.0))
-                                        .rounded(px(4.0))
-                                        .bg(bg)
-                                        .text_color(fg)
-                                        .text_size(px(9.0))
-                                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                                        .flex()
-                                        .justify_center()
-                                        .child(short_ty),
-                                )
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .truncate()
-                                        .text_size(t.fs_sm())
-                                        .text_color(if is_sel { t.text_1 } else { t.text_2 })
-                                        .font_weight(if is_sel {
-                                            gpui::FontWeight::MEDIUM
-                                        } else {
-                                            gpui::FontWeight::NORMAL
-                                        })
-                                        .child(label),
-                                ),
-                        )
-                        .when_some(ttl_badge, |d, tb| {
-                            d.child(
-                                div()
-                                    .flex_shrink_0()
-                                    .text_size(t.fs_xs())
-                                    .text_color(t.amber)
-                                    .child(tb),
-                            )
-                        })
-                        .into_any_element()
-                }
-            }));
+                            .collect()
+                    }),
+                )
+                .size_full()
+                .track_scroll(&rb.key_list_scroll),
+            );
 
         div()
             .flex_1()
@@ -1632,7 +1659,7 @@ impl VeloDbApp {
                     .gap(px(6.0))
                     .text_size(t.fs_xs())
                     .text_color(t.text_3)
-                    .child(format!("{} / {} 键", filtered_keys.len(), total_loaded))
+                    .child(format!("{} / {} 键", filtered_count, total_loaded))
                     .child(
                         div()
                             .flex()
@@ -2179,9 +2206,10 @@ impl VeloDbApp {
                     "Value",
                     &key_owned,
                     "hash",
-                    &rb.parsed_hash,
+                    rb.parsed_hash.len(),
                     false,
                     !is_ro,
+                    &rb.kv_list_scroll,
                     t,
                     cx,
                 ),
@@ -2190,17 +2218,19 @@ impl VeloDbApp {
                     "Score",
                     &key_owned,
                     "zset",
-                    &rb.parsed_zset,
+                    rb.parsed_zset.len(),
                     true,
                     !is_ro,
+                    &rb.kv_list_scroll,
                     t,
                     cx,
                 ),
                 "list" | "set" => render_redis_list_table(
                     &key_owned,
                     key_type == "list",
-                    &rb.parsed_list,
+                    rb.parsed_list.len(),
                     !is_ro,
+                    &rb.list_scroll,
                     t,
                     cx,
                 ),
@@ -2310,9 +2340,7 @@ impl VeloDbApp {
                         Ok(Ok(qres)) => {
                             let renamed = qres
                                 .rows
-                                .first()
-                                .and_then(|r| r.first())
-                                .and_then(|c| c.as_deref())
+                                .cell(0, 0)
                                 .is_some_and(|v| v.trim() == "1" || v.trim().eq_ignore_ascii_case("true"));
                             if renamed {
                                 app.show_toast(format!("已重命名为 {new_key}"), cx);
@@ -2689,13 +2717,15 @@ fn render_redis_kv_table(
     col2: &'static str,
     key_name: &str,
     key_type: &'static str,
-    rows: &[(String, String)],
+    row_count: usize,
     right_align_val: bool,
     writable: bool,
+    scroll: &UniformListScrollHandle,
     t: &VeloTheme,
     cx: &mut Context<VeloDbApp>,
 ) -> AnyElement {
     let key_owned = key_name.to_string();
+    let theme = *t;
     div()
         .flex_1()
         .min_h_0()
@@ -2728,83 +2758,114 @@ fn render_redis_kv_table(
             div()
                 .flex_1()
                 .min_h_0()
-                .overflow_y_scrollbar()
-                .flex()
-                .flex_col()
-                .children(rows.iter().enumerate().map(|(i, (k, v))| {
-                    let copy_val = v.clone();
-                    let del_key = key_owned.clone();
-                    let del_member = k.clone();
-                    div()
-                        .id(("rd-kv-row", i))
-                        .min_h(px(32.0))
-                        .px(px(14.0))
-                        .py(px(6.0))
-                        .border_b_1()
-                        .border_color(t.border)
-                        .bg(if i % 2 == 1 {
-                            t.zebra_row
-                        } else {
-                            gpui::transparent_black()
-                        })
-                        .hover(|s| s.bg(t.row_hover))
-                        .flex()
-                        .items_center()
-                        .gap(px(12.0))
-                        .text_size(t.fs_sm())
-                        .cursor_pointer()
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            cx.write_to_clipboard(gpui::ClipboardItem::new_string(
-                                copy_val.clone(),
-                            ));
-                            this.show_toast("已复制该字段值", cx);
-                        }))
-                        .child(div().w(px(40.0)).text_color(t.text_3).child((i + 1).to_string()))
-                        .child(
-                            div()
-                                .w(px(200.0))
-                                .truncate()
-                                .text_color(t.accent)
-                                .font_weight(gpui::FontWeight::MEDIUM)
-                                .child(k.clone()),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .when(right_align_val, |d| {
-                                    d.flex().justify_end().text_color(t.amber)
+                .child(
+                    uniform_list(
+                        ("redis-kv-rows", if right_align_val { 1usize } else { 0usize }),
+                        row_count,
+                        cx.processor(move |this, range: std::ops::Range<usize>, _, cx| {
+                            let rows = if right_align_val {
+                                &this.redis_browser.parsed_zset
+                            } else {
+                                &this.redis_browser.parsed_hash
+                            };
+                            range
+                                .filter_map(|i| {
+                                    let (k, v) = rows.get(i)?;
+                                    let copy_val = v.clone();
+                                    let del_key = key_owned.clone();
+                                    let del_member = k.clone();
+                                    Some(
+                                        div()
+                                            .id(("rd-kv-row", i))
+                                            .h(px(34.0))
+                                            .px(px(14.0))
+                                            .border_b_1()
+                                            .border_color(theme.border)
+                                            .bg(if i % 2 == 1 {
+                                                theme.zebra_row
+                                            } else {
+                                                gpui::transparent_black()
+                                            })
+                                            .hover(move |s| s.bg(theme.row_hover))
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(12.0))
+                                            .text_size(theme.fs_sm())
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                cx.write_to_clipboard(
+                                                    gpui::ClipboardItem::new_string(
+                                                        copy_val.clone(),
+                                                    ),
+                                                );
+                                                this.show_toast("已复制该字段值", cx);
+                                            }))
+                                            .child(
+                                                div()
+                                                    .w(px(40.0))
+                                                    .text_color(theme.text_3)
+                                                    .child((i + 1).to_string()),
+                                            )
+                                            .child(
+                                                div()
+                                                    .w(px(200.0))
+                                                    .truncate()
+                                                    .text_color(theme.accent)
+                                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                                    .child(k.clone()),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .truncate()
+                                                    .when(right_align_val, |d| {
+                                                        d.flex()
+                                                            .justify_end()
+                                                            .text_color(theme.amber)
+                                                    })
+                                                    .when(!right_align_val, |d| {
+                                                        d.text_color(theme.text_1)
+                                                    })
+                                                    .child(v.clone()),
+                                            )
+                                            .when(writable, |d| {
+                                                d.child(
+                                                    div()
+                                                        .id(("rd-kv-del", i))
+                                                        .w(px(24.0))
+                                                        .h(px(24.0))
+                                                        .rounded(px(5.0))
+                                                        .flex()
+                                                        .items_center()
+                                                        .justify_center()
+                                                        .cursor_pointer()
+                                                        .hover(move |s| s.bg(theme.red_soft))
+                                                        .on_click(cx.listener(
+                                                            move |this, _, window, cx| {
+                                                                cx.stop_propagation();
+                                                                this.remove_redis_collection_item(
+                                                                    del_key.clone(),
+                                                                    key_type.to_string(),
+                                                                    del_member.clone(),
+                                                                    None,
+                                                                    window,
+                                                                    cx,
+                                                                );
+                                                            },
+                                                        ))
+                                                        .child(hgi("trash", 12.0, theme.text_3)),
+                                                )
+                                            })
+                                            .into_any_element(),
+                                    )
                                 })
-                                .when(!right_align_val, |d| d.text_color(t.text_1))
-                                .child(v.clone()),
-                        )
-                        .when(writable, |d| {
-                            d.child(
-                                div()
-                                    .id(("rd-kv-del", i))
-                                    .w(px(24.0))
-                                    .h(px(24.0))
-                                    .rounded(px(5.0))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .cursor_pointer()
-                                    .hover(|s| s.bg(t.red_soft))
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        cx.stop_propagation();
-                                        this.remove_redis_collection_item(
-                                            del_key.clone(),
-                                            key_type.to_string(),
-                                            del_member.clone(),
-                                            None,
-                                            window,
-                                            cx,
-                                        );
-                                    }))
-                                    .child(hgi("trash", 12.0, t.text_3)),
-                            )
-                        })
-                })),
+                                .collect()
+                        }),
+                    )
+                    .size_full()
+                    .track_scroll(scroll),
+                ),
         )
         .into_any_element()
 }
@@ -2812,13 +2873,15 @@ fn render_redis_kv_table(
 fn render_redis_list_table(
     key_name: &str,
     is_list: bool,
-    items: &[String],
+    item_count: usize,
     writable: bool,
+    scroll: &UniformListScrollHandle,
     t: &VeloTheme,
     cx: &mut Context<VeloDbApp>,
 ) -> AnyElement {
     let key_owned = key_name.to_string();
     let key_type = if is_list { "list" } else { "set" };
+    let theme = *t;
     div()
         .flex_1()
         .min_h_0()
@@ -2845,75 +2908,99 @@ fn render_redis_list_table(
             div()
                 .flex_1()
                 .min_h_0()
-                .overflow_y_scrollbar()
-                .flex()
-                .flex_col()
-                .children(items.iter().enumerate().map(|(i, item)| {
-                    let copy_val = item.clone();
-                    let del_key = key_owned.clone();
-                    let del_member = item.clone();
-                    div()
-                        .id(("rd-list-row", i))
-                        .min_h(px(32.0))
-                        .px(px(14.0))
-                        .py(px(6.0))
-                        .border_b_1()
-                        .border_color(t.border)
-                        .bg(if i % 2 == 1 {
-                            t.zebra_row
-                        } else {
-                            gpui::transparent_black()
-                        })
-                        .hover(|s| s.bg(t.row_hover))
-                        .flex()
-                        .items_center()
-                        .gap(px(12.0))
-                        .text_size(t.fs_sm())
-                        .cursor_pointer()
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            cx.write_to_clipboard(gpui::ClipboardItem::new_string(
-                                copy_val.clone(),
-                            ));
-                            this.show_toast("已复制元素值", cx);
-                        }))
-                        .child(
-                            div()
-                                .w(px(56.0))
-                                .text_color(t.text_3)
-                                .child(if is_list {
-                                    format!("[{i}]")
-                                } else {
-                                    (i + 1).to_string()
-                                }),
-                        )
-                        .child(div().flex_1().min_w_0().text_color(t.text_1).child(item.clone()))
-                        .when(writable, |d| {
-                            d.child(
-                                div()
-                                    .id(("rd-list-del", i))
-                                    .w(px(24.0))
-                                    .h(px(24.0))
-                                    .rounded(px(5.0))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .cursor_pointer()
-                                    .hover(|s| s.bg(t.red_soft))
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        cx.stop_propagation();
-                                        this.remove_redis_collection_item(
-                                            del_key.clone(),
-                                            key_type.to_string(),
-                                            del_member.clone(),
-                                            is_list.then_some(i),
-                                            window,
-                                            cx,
-                                        );
-                                    }))
-                                    .child(hgi("trash", 12.0, t.text_3)),
-                            )
-                        })
-                })),
+                .child(
+                    uniform_list(
+                        ("redis-list-rows", if is_list { 1usize } else { 0usize }),
+                        item_count,
+                        cx.processor(move |this, range: std::ops::Range<usize>, _, cx| {
+                            let items = &this.redis_browser.parsed_list;
+                            range
+                                .filter_map(|i| {
+                                    let item = items.get(i)?;
+                                    let copy_val = item.clone();
+                                    let del_key = key_owned.clone();
+                                    let del_member = item.clone();
+                                    Some(
+                                        div()
+                                            .id(("rd-list-row", i))
+                                            .h(px(34.0))
+                                            .px(px(14.0))
+                                            .border_b_1()
+                                            .border_color(theme.border)
+                                            .bg(if i % 2 == 1 {
+                                                theme.zebra_row
+                                            } else {
+                                                gpui::transparent_black()
+                                            })
+                                            .hover(move |s| s.bg(theme.row_hover))
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(12.0))
+                                            .text_size(theme.fs_sm())
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                cx.write_to_clipboard(
+                                                    gpui::ClipboardItem::new_string(
+                                                        copy_val.clone(),
+                                                    ),
+                                                );
+                                                this.show_toast("已复制元素值", cx);
+                                            }))
+                                            .child(
+                                                div()
+                                                    .w(px(56.0))
+                                                    .text_color(theme.text_3)
+                                                    .child(if is_list {
+                                                        format!("[{i}]")
+                                                    } else {
+                                                        (i + 1).to_string()
+                                                    }),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .truncate()
+                                                    .text_color(theme.text_1)
+                                                    .child(item.clone()),
+                                            )
+                                            .when(writable, |d| {
+                                                d.child(
+                                                    div()
+                                                        .id(("rd-list-del", i))
+                                                        .w(px(24.0))
+                                                        .h(px(24.0))
+                                                        .rounded(px(5.0))
+                                                        .flex()
+                                                        .items_center()
+                                                        .justify_center()
+                                                        .cursor_pointer()
+                                                        .hover(move |s| s.bg(theme.red_soft))
+                                                        .on_click(cx.listener(
+                                                            move |this, _, window, cx| {
+                                                                cx.stop_propagation();
+                                                                this.remove_redis_collection_item(
+                                                                    del_key.clone(),
+                                                                    key_type.to_string(),
+                                                                    del_member.clone(),
+                                                                    is_list.then_some(i),
+                                                                    window,
+                                                                    cx,
+                                                                );
+                                                            },
+                                                        ))
+                                                        .child(hgi("trash", 12.0, theme.text_3)),
+                                                )
+                                            })
+                                            .into_any_element(),
+                                    )
+                                })
+                                .collect()
+                        }),
+                    )
+                    .size_full()
+                    .track_scroll(scroll),
+                ),
         )
         .into_any_element()
 }

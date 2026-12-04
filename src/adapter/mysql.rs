@@ -1,8 +1,8 @@
 use super::*;
 use mysql_async::prelude::*;
-use mysql_async::{OptsBuilder, Pool, Row, SslOpts, TxOpts, Value};
+use mysql_async::{OptsBuilder, Pool, PoolConstraints, PoolOpts, Row, SslOpts, TxOpts, Value};
 use std::collections::{BTreeMap, HashMap};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 pub struct MySqlAdapter {
     config: ConnectionConfig,
@@ -58,6 +58,15 @@ impl MySqlAdapter {
             )),
             SslMode::VerifyFull => builder.ssl_opts(Some(SslOpts::default())),
         };
+
+        // Desktop pool: keep at most 1 warm idle connection and cap at 6 concurrent
+        // connections (instead of mysql_async's server default of min=10, max=100).
+        if let Some(constraints) = PoolConstraints::new(1, 6) {
+            let pool_opts = PoolOpts::new()
+                .with_constraints(constraints)
+                .with_inactive_connection_ttl(Duration::from_secs(60));
+            builder = builder.pool_opts(pool_opts);
+        }
 
         let pool = Pool::new(builder);
         Ok(Self {
@@ -203,6 +212,24 @@ fn mysql_value_to_string(val: Value) -> Option<String> {
                 Some(format!("0x{preview} ({}B)", raw.len()))
             }
         },
+        other => mysql_value_ref_to_string(&other),
+    }
+}
+
+fn mysql_value_ref_to_string(val: &Value) -> Option<String> {
+    match val {
+        Value::NULL => None,
+        Value::Bytes(bytes) => match std::str::from_utf8(bytes) {
+            Ok(s) => Some(s.to_owned()),
+            Err(_) => {
+                let preview: String = bytes
+                    .iter()
+                    .take(32)
+                    .map(|b| format!("{b:02x}"))
+                    .collect();
+                Some(format!("0x{preview} ({}B)", bytes.len()))
+            }
+        },
         Value::Int(i) => Some(i.to_string()),
         Value::UInt(u) => Some(u.to_string()),
         Value::Float(f) => Some(f.to_string()),
@@ -215,9 +242,9 @@ fn mysql_value_to_string(val: Value) -> Option<String> {
             Some(format!("{y:04}-{m:02}-{d:02} {hh:02}:{mm:02}:{ss:02}.{us:06}"))
         }
         Value::Time(neg, days, hh, mm, ss, us) => {
-            let total_hours = days as u64 * 24 + hh as u64;
-            let sign = if neg { "-" } else { "" };
-            if us == 0 {
+            let total_hours = *days as u64 * 24 + *hh as u64;
+            let sign = if *neg { "-" } else { "" };
+            if *us == 0 {
                 Some(format!("{sign}{total_hours:02}:{mm:02}:{ss:02}"))
             } else {
                 Some(format!("{sign}{total_hours:02}:{mm:02}:{ss:02}.{us:06}"))
@@ -227,7 +254,7 @@ fn mysql_value_to_string(val: Value) -> Option<String> {
 }
 
 fn row_str(row: &Row, idx: usize) -> Option<String> {
-    row.as_ref(idx).cloned().and_then(mysql_value_to_string)
+    row.as_ref(idx).and_then(mysql_value_ref_to_string)
 }
 
 fn mysql_query_error(error: mysql_async::Error) -> AdapterError {
@@ -249,8 +276,11 @@ async fn collect_query_result<P: Protocol>(
         .collect();
 
     let affected_rows = result_set.affected_rows();
-    let rows = result_set
-        .map(into_cells)
+    let mut rows = RowStore::with_capacity(64, columns.len(), 4096);
+    result_set
+        .for_each(|row| {
+            rows.push_row(into_cells(row));
+        })
         .await
         .map_err(|e| AdapterError::Query(e.to_string()))?;
 
@@ -586,36 +616,126 @@ impl DatabaseAdapter for MySqlAdapter {
     }
 
     async fn get_table_structure(&self, schema: &str, table: &str) -> AdapterResult<TableStructure> {
-        let mut conn = self.get_conn().await?;
+        let fq = format!("{}.{}", quote_ident(schema), quote_ident(table));
+        // Use at most 2 pooled connections concurrently (falling back to 1 when
+        // server `max_user_connections` is tight) so metadata is never silently dropped.
+        let mut conn1 = self.get_conn().await?;
+        let conn2_opt = self.get_conn().await.ok();
 
-        // Foreign keys
-        let fk_rows: Vec<Row> = conn
-            .exec(
-                "SELECT COLUMN_NAME, REFERENCED_TABLE_NAME, REFERENCED_COLUMN_NAME \
-                 FROM information_schema.KEY_COLUMN_USAGE \
-                 WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? AND REFERENCED_TABLE_NAME IS NOT NULL",
-                (schema, table),
-            )
-            .await
-            .unwrap_or_default();
+        let (col_rows, fk_rows, idx_rows, con_rows, ddl_opt) = if let Some(mut conn2) = conn2_opt {
+            let fut1 = async {
+                let cols = conn1
+                    .exec::<Row, _, _>(
+                        "SELECT COLUMN_NAME, COLUMN_TYPE, IS_NULLABLE, COLUMN_DEFAULT, COLUMN_KEY, COLUMN_COMMENT, EXTRA \
+                         FROM information_schema.COLUMNS \
+                         WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? \
+                         ORDER BY ORDINAL_POSITION",
+                        (schema, table),
+                    )
+                    .await
+                    .map_err(|e| AdapterError::Query(e.to_string()))?;
+                let fks = conn1
+                    .exec::<Row, _, _>(
+                        "SELECT COLUMN_NAME, REFERENCED_TABLE_NAME, REFERENCED_COLUMN_NAME \
+                         FROM information_schema.KEY_COLUMN_USAGE \
+                         WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? AND REFERENCED_TABLE_NAME IS NOT NULL",
+                        (schema, table),
+                    )
+                    .await
+                    .ok();
+                Ok::<_, AdapterError>((cols, fks))
+            };
+            let fut2 = async {
+                let idxs = conn2
+                    .exec::<Row, _, _>(
+                        "SELECT INDEX_NAME, NON_UNIQUE, INDEX_TYPE, \
+                                GROUP_CONCAT(COLUMN_NAME ORDER BY SEQ_IN_INDEX SEPARATOR ', ') \
+                         FROM information_schema.STATISTICS \
+                         WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? \
+                         GROUP BY INDEX_NAME, NON_UNIQUE, INDEX_TYPE \
+                         ORDER BY INDEX_NAME",
+                        (schema, table),
+                    )
+                    .await
+                    .ok();
+                let cons = conn2
+                    .exec::<Row, _, _>(
+                        "SELECT CONSTRAINT_NAME, CONSTRAINT_TYPE \
+                         FROM information_schema.TABLE_CONSTRAINTS \
+                         WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? \
+                         ORDER BY CONSTRAINT_NAME",
+                        (schema, table),
+                    )
+                    .await
+                    .ok();
+                let ddl = conn2
+                    .query_first::<Row, _>(format!("SHOW CREATE TABLE {fq}"))
+                    .await
+                    .ok()
+                    .flatten()
+                    .and_then(|r| row_str(&r, 1));
+                (idxs, cons, ddl)
+            };
+            let (res1, (idxs, cons, ddl)) = tokio::join!(fut1, fut2);
+            let (cols, fks) = res1?;
+            (cols, fks, idxs, cons, ddl)
+        } else {
+            let cols = conn1
+                .exec::<Row, _, _>(
+                    "SELECT COLUMN_NAME, COLUMN_TYPE, IS_NULLABLE, COLUMN_DEFAULT, COLUMN_KEY, COLUMN_COMMENT, EXTRA \
+                     FROM information_schema.COLUMNS \
+                     WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? \
+                     ORDER BY ORDINAL_POSITION",
+                    (schema, table),
+                )
+                .await
+                .map_err(|e| AdapterError::Query(e.to_string()))?;
+            let fks = conn1
+                .exec::<Row, _, _>(
+                    "SELECT COLUMN_NAME, REFERENCED_TABLE_NAME, REFERENCED_COLUMN_NAME \
+                     FROM information_schema.KEY_COLUMN_USAGE \
+                     WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? AND REFERENCED_TABLE_NAME IS NOT NULL",
+                    (schema, table),
+                )
+                .await
+                .ok();
+            let idxs = conn1
+                .exec::<Row, _, _>(
+                    "SELECT INDEX_NAME, NON_UNIQUE, INDEX_TYPE, \
+                            GROUP_CONCAT(COLUMN_NAME ORDER BY SEQ_IN_INDEX SEPARATOR ', ') \
+                     FROM information_schema.STATISTICS \
+                     WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? \
+                     GROUP BY INDEX_NAME, NON_UNIQUE, INDEX_TYPE \
+                     ORDER BY INDEX_NAME",
+                    (schema, table),
+                )
+                .await
+                .ok();
+            let cons = conn1
+                .exec::<Row, _, _>(
+                    "SELECT CONSTRAINT_NAME, CONSTRAINT_TYPE \
+                     FROM information_schema.TABLE_CONSTRAINTS \
+                     WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? \
+                     ORDER BY CONSTRAINT_NAME",
+                    (schema, table),
+                )
+                .await
+                .ok();
+            let ddl = conn1
+                .query_first::<Row, _>(format!("SHOW CREATE TABLE {fq}"))
+                .await
+                .ok()
+                .flatten()
+                .and_then(|r| row_str(&r, 1));
+            (cols, fks, idxs, cons, ddl)
+        };
+
         let mut fk_map: HashMap<String, (String, String)> = HashMap::new();
-        for r in &fk_rows {
-            if let (Some(col), Some(rt), Some(rc)) = (row_str(r, 0), row_str(r, 1), row_str(r, 2)) {
+        for r in fk_rows.unwrap_or_default() {
+            if let (Some(col), Some(rt), Some(rc)) = (row_str(&r, 0), row_str(&r, 1), row_str(&r, 2)) {
                 fk_map.insert(col, (rt, rc));
             }
         }
-
-        // Columns
-        let col_rows: Vec<Row> = conn
-            .exec(
-                "SELECT COLUMN_NAME, COLUMN_TYPE, IS_NULLABLE, COLUMN_DEFAULT, COLUMN_KEY, COLUMN_COMMENT, EXTRA \
-                 FROM information_schema.COLUMNS \
-                 WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? \
-                 ORDER BY ORDINAL_POSITION",
-                (schema, table),
-            )
-            .await
-            .map_err(|e| AdapterError::Query(e.to_string()))?;
 
         let columns: Vec<ColumnDef> = col_rows
             .iter()
@@ -649,20 +769,8 @@ impl DatabaseAdapter for MySqlAdapter {
             })
             .collect();
 
-        // Indexes
-        let idx_rows: Vec<Row> = conn
-            .exec(
-                "SELECT INDEX_NAME, NON_UNIQUE, INDEX_TYPE, \
-                        GROUP_CONCAT(COLUMN_NAME ORDER BY SEQ_IN_INDEX SEPARATOR ', ') \
-                 FROM information_schema.STATISTICS \
-                 WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? \
-                 GROUP BY INDEX_NAME, NON_UNIQUE, INDEX_TYPE \
-                 ORDER BY INDEX_NAME",
-                (schema, table),
-            )
-            .await
-            .unwrap_or_default();
         let indexes: Vec<IndexDef> = idx_rows
+            .unwrap_or_default()
             .iter()
             .map(|r| IndexDef {
                 name: row_str(r, 0).unwrap_or_default(),
@@ -674,18 +782,8 @@ impl DatabaseAdapter for MySqlAdapter {
             })
             .collect();
 
-        // Constraints
-        let con_rows: Vec<Row> = conn
-            .exec(
-                "SELECT CONSTRAINT_NAME, CONSTRAINT_TYPE \
-                 FROM information_schema.TABLE_CONSTRAINTS \
-                 WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? \
-                 ORDER BY CONSTRAINT_NAME",
-                (schema, table),
-            )
-            .await
-            .unwrap_or_default();
         let constraints: Vec<ConstraintDef> = con_rows
+            .unwrap_or_default()
             .iter()
             .map(|r| {
                 let cname = row_str(r, 0).unwrap_or_default();
@@ -698,12 +796,7 @@ impl DatabaseAdapter for MySqlAdapter {
             })
             .collect();
 
-        // DDL via SHOW CREATE TABLE
-        let fq = format!("{}.{}", quote_ident(schema), quote_ident(table));
-        let ddl = match conn.query_first::<Row, _>(format!("SHOW CREATE TABLE {fq}")).await {
-            Ok(Some(r)) => row_str(&r, 1).unwrap_or_default(),
-            _ => format!("-- Unable to fetch DDL for {fq}"),
-        };
+        let ddl = ddl_opt.unwrap_or_else(|| format!("-- Unable to fetch DDL for {fq}"));
 
         Ok(TableStructure {
             schema: schema.to_string(),
@@ -765,14 +858,18 @@ impl DatabaseAdapter for MySqlAdapter {
 
         let mut has_more = false;
         let rows = conn
-            .query_fold(&sql, Vec::new(), |mut rows, row| {
-                if rows.len() < query.limit {
-                    rows.push(into_cells(row));
-                } else {
-                    has_more = true;
-                }
-                rows
-            })
+            .query_fold(
+                &sql,
+                RowStore::with_capacity(query.limit.min(2048), columns.len().max(4), 4096),
+                |mut rows, row| {
+                    if rows.len() < query.limit {
+                        rows.push_row(into_cells(row));
+                    } else {
+                        has_more = true;
+                    }
+                    rows
+                },
+            )
             .await
             .map_err(|e| AdapterError::Query(e.to_string()))?;
 
@@ -1145,7 +1242,7 @@ mod tests {
             };
             assert_eq!(adapter.commit_staged_changes(&[change]).await?, 1);
             let sql = format!("SELECT name FROM {name}");
-            assert_eq!(adapter.execute_sql(&sql, true).await?.rows[0][0].as_deref(), Some("样例"));
+            assert_eq!(adapter.execute_sql(&sql, true).await?.rows.cell(0, 0), Some("样例"));
             assert!(!adapter.explain_sql(&sql).await?.nodes.is_empty());
             assert!(adapter.execute_sql(&format!("DELETE FROM {name}"), true).await.is_err());
             anyhow::Ok(())

@@ -24,6 +24,7 @@ pub mod sql_lsp;
 pub mod sql_workbench;
 pub mod state;
 pub mod structure_view;
+pub(crate) mod syntax_highlighter;
 pub mod theme;
 mod updates;
 mod where_autocomplete;

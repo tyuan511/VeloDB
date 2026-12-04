@@ -476,13 +476,24 @@ impl TableTabState {
     pub(super) fn sync_ddl_editor(
         &mut self,
         tab_size: u8,
+        show_line_numbers: bool,
+        uses_json: bool,
         window: &mut gpui::Window,
         cx: &mut Context<VeloDbApp>,
     ) {
-        if !self.ddl_needs_update
-            || self.subview != TableSubview::Structure
-            || self.struct_tab != StructTab::Ddl
-        {
+        if self.subview != TableSubview::Structure || self.struct_tab != StructTab::Ddl {
+            return;
+        }
+        let editor = self.ddl_editor.get_or_insert_with(|| {
+            crate::ui::code_editor::new_code_editor_state(
+                crate::ui::code_editor::CodeEditorOptions::json(show_line_numbers)
+                    .language(if uses_json { "json" } else { "sql" })
+                    .soft_wrap(self.ddl_soft_wrap),
+                window,
+                cx,
+            )
+        });
+        if !self.ddl_needs_update {
             return;
         }
         let Some(st) = &self.structure else {
@@ -493,8 +504,7 @@ impl TableTabState {
         } else {
             st.ddl.clone()
         };
-        self.ddl_editor
-            .update(cx, |ed, cx| ed.set_value(text, window, cx));
+        editor.update(cx, |ed, cx| ed.set_value(text, window, cx));
         self.ddl_needs_update = false;
     }
 }
@@ -542,9 +552,11 @@ impl VeloDbApp {
                 .text_color(if active { t.text_1 } else { t.text_2 })
                 .on_click(cx.listener(move |this, _, window, cx| {
                     let tab_size = this.data.settings.tab_size;
+                    let show_lines = this.data.settings.show_line_numbers;
+                    let uses_json = this.active_driver().uses_json();
                     if let Some(ts) = this.active_tab_mut().and_then(|t| t.table_state.as_mut()) {
                         ts.struct_tab = target;
-                        ts.sync_ddl_editor(tab_size, window, cx);
+                        ts.sync_ddl_editor(tab_size, show_lines, uses_json, window, cx);
                     }
                     cx.notify();
                 }))
@@ -919,13 +931,15 @@ impl VeloDbApp {
                 .flex_1()
                 .min_h_0()
                 .p(px(12.0))
-                .child(render_code_editor_box(
-                    &ts.ddl_editor,
-                    CodeEditorBoxOptions::from_theme(t)
-                        .bg(t.panel_bg)
-                        .radius(px(8.0))
-                        .readonly(true),
-                ))
+                .when_some(ts.ddl_editor.as_ref(), |d, editor| {
+                    d.child(render_code_editor_box(
+                        editor,
+                        CodeEditorBoxOptions::from_theme(t)
+                            .bg(t.panel_bg)
+                            .radius(px(8.0))
+                            .readonly(true),
+                    ))
+                })
                 .into_any_element(),
 
             (None, _) => div()
@@ -999,12 +1013,14 @@ impl VeloDbApp {
                                         .hover(|s| s.bg(if ddl_formatted { t.accent_soft } else { t.surface_3 }))
                                         .on_click(cx.listener(move |this, _, window, cx| {
                                             let tab_size = this.data.settings.tab_size;
+                                            let show_lines = this.data.settings.show_line_numbers;
+                                            let uses_json = this.active_driver().uses_json();
                                             let Some(ts) = this.active_tab_mut().and_then(|t| t.table_state.as_mut()) else {
                                                 return;
                                             };
                                             ts.ddl_formatted = !ts.ddl_formatted;
                                             ts.ddl_needs_update = true;
-                                            ts.sync_ddl_editor(tab_size, window, cx);
+                                            ts.sync_ddl_editor(tab_size, show_lines, uses_json, window, cx);
                                             cx.notify();
                                         }))
                                         .child(hgi("magic", 12.0, if ddl_formatted { t.accent } else { t.text_2 }))
@@ -1031,9 +1047,11 @@ impl VeloDbApp {
                                             };
                                             ts.ddl_soft_wrap = !ts.ddl_soft_wrap;
                                             let wrap = ts.ddl_soft_wrap;
-                                            ts.ddl_editor.update(cx, |ed, cx| {
-                                                ed.set_soft_wrap(wrap, window, cx);
-                                            });
+                                            if let Some(ed) = ts.ddl_editor.as_ref() {
+                                                ed.update(cx, |ed, cx| {
+                                                    ed.set_soft_wrap(wrap, window, cx);
+                                                });
+                                            }
                                             cx.notify();
                                         }))
                                         .child("换行"),
@@ -1057,7 +1075,12 @@ impl VeloDbApp {
                                             let Some(ts) = this.active_tab().and_then(|tab| tab.table_state.as_ref()) else {
                                                 return;
                                             };
-                                            let ddl = ts.ddl_editor.read(cx).text().to_string();
+                                            let ddl = ts
+                                                .ddl_editor
+                                                .as_ref()
+                                                .map(|ed| ed.read(cx).text().to_string())
+                                                .or_else(|| ts.structure.as_ref().map(|s| s.ddl.clone()))
+                                                .unwrap_or_default();
                                             if ddl.is_empty() {
                                                 return;
                                             }

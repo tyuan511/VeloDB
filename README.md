@@ -1,196 +1,218 @@
 <p align="center">
-  <img src="assets/app_icon_256.png" width="96" height="96" alt="VeloDB 应用图标">
+  <img src="assets/app_icon_256.png" width="96" height="96" alt="VeloDB App Icon">
 </p>
 
 <h1 align="center">VeloDB</h1>
-<p align="center"><strong>为 macOS、Windows 和 Linux 打造的原生数据库工作台，内置 15 种纯 Rust 数据库驱动</strong></p>
+<p align="center"><strong>Native cross-platform database GUI &amp; SQL client built with Rust and GPUI — 15 built-in pure-Rust drivers &amp; native MCP server</strong></p>
 <p align="center">
-  <a href="https://github.com/tyuan511/VeloDB/releases/latest">下载最新版本（macOS / Windows / Linux）</a> ·
-  <a href="#快速上手">快速上手</a> ·
-  <a href="#接入-mcp">接入 MCP</a> ·
-  <a href="#从源码运行">从源码运行</a>
+  <strong>English</strong> · <a href="README.zh-CN.md">简体中文</a>
+</p>
+<p align="center">
+  <a href="https://velodb.fastvibe.dev">Website</a> ·
+  <a href="https://github.com/tyuan511/VeloDB/releases/latest">Download (macOS / Windows / Linux)</a> ·
+  <a href="#supported-databases-15-built-in-pure-rust-drivers">15 Databases</a> ·
+  <a href="#mcp-server-for-ai-agents">MCP Setup</a> ·
+  <a href="#build-from-source">Build from Source</a>
 </p>
 
-VeloDB 用 Rust 和 GPUI 构建。你可以沿外键找到关联记录，在右侧逐层展开 JSON，或在修改数据后核对即将提交的事务 SQL。支持 MCP 的编辑器和 AI 助手也可以复用已保存的数据库连接。
+**VeloDB** is a fast, lightweight, GPU-accelerated desktop database client and SQL workbench for **macOS, Windows, and Linux**, written in **Rust** with **GPUI** — no Electron, no JVM, ~15 MB download, and ~21 MB resident memory.
 
-![VeloDB 数据浏览器，左侧为 PostgreSQL 数据库对象，中间为 orders 订单表，右侧为选中单元格的 JSONB 内容](docs/screenshots/data-browser.png)
+Navigate relational data via foreign-key links, inspect nested JSONB trees, preview staged transactional SQL before committing, compare schemas with Schema Diff, visualize ER diagrams, or share your saved connections directly with AI coding agents via the built-in **Model Context Protocol (MCP)** server.
 
-*图中为 VeloDB 原生窗口，连接本地测试 PostgreSQL（`velodb_demo`）的 `orders` 订单表，展示外键跳转链接、状态标签与右侧 JSONB 检视器。*
+![VeloDB data browser showing PostgreSQL objects on the left, the orders table in the center, and the JSONB cell inspector on the right](docs/screenshots/data-browser.png)
 
-## 快速上手
+*VeloDB native window connected to a local PostgreSQL (`velodb_demo`) `orders` table, featuring foreign-key jump links, status badges, and the right-hand JSONB inspector.*
 
-1. 在 [Releases 页面](https://github.com/tyuan511/VeloDB/releases/latest)下载对应系统的安装包：Apple 芯片 Mac 选以 `macos-arm64.dmg` 结尾的包，Intel 芯片 Mac 选 `macos-x86_64.dmg`，Windows 选 `windows-x86_64.zip`，Linux 选 `linux-x86_64.tar.gz`。macOS 打开后将 VeloDB 拖入「应用程序」；Windows 解压后直接运行 `velodb.exe`；Linux 解压后运行其中的 `velodb`。
-2. 打开 **新建数据库连接**，按类别浏览，或输入名称、别名（如 `mssql`、`atlas`）或类别（如「文档」）。选择数据库后填写连接信息，点击 **测试连接** 或 **保存并连接**。SQLite 可以直接选择已有文件。
-3. 从侧栏打开表、集合、索引或键空间。按 **⌘T** 新建查询，按 **⌘↩** 执行。SQL 数据库可运行 `SELECT 1`，MongoDB 可运行 `{"collection":"orders","filter":{"status":"paid"},"limit":20}`，Redis 和 Valkey 可运行 `{"command":["GET","sample"]}`。
+## Why VeloDB
 
-VeloDB 默认在启动时检查更新。macOS 上点击标题栏的 **发现新版**，或进入 **偏好设置 → 软件更新**，即可下载新版；保存当前工作后，点击 **重启并安装** 完成升级。Windows 和 Linux 上发现新版后会打开发布页，请手动下载安装。也可以在这里关闭启动检查，或手动检查更新。
+- **15 databases, zero driver downloads** — PostgreSQL, MySQL, MariaDB, SQL Server, CockroachDB, Supabase, SQLite, ClickHouse, MongoDB, Redis, Valkey, Elasticsearch, OpenSearch, Neo4j, and Apache Cassandra compiled directly into a single pure-Rust binary.
+- **Native speed & tiny footprint** — GPU-rendered GPUI interface, ~15 MB installer, ~21 MB idle memory, and 0.0% idle CPU. No Chromium or JRE overhead.
+- **Built-in MCP server for AI agents** — Expose saved database connections to **Claude Desktop, Cursor, Codex, Claude Code, Windsurf, and Zed** over stdio with read-only guards and automatic PII masking (`sample_table_rows`).
+- **One-click migration** — Import existing connections from **TablePlus, DBeaver, DataGrip / JetBrains IDEs, Navicat, MySQL Workbench, pgAdmin 4, Sequel Ace, and Sequel Pro**.
 
-### 从其他应用导入连接
+## Quick Start
 
-在启动页或「数据库连接管理」点 **导入连接**，从下拉菜单选择来源应用。找到连接后，在预览中勾选需要的条目，再点 **导入**。如果该应用没有已保存的连接，VeloDB 会在当前页面提示。
+1. Download the latest build from [GitHub Releases](https://github.com/tyuan511/VeloDB/releases/latest):
+   - **macOS (Apple Silicon)**: `*-macos-arm64.dmg` — open and drag VeloDB to `Applications`
+   - **macOS (Intel)**: `*-macos-x86_64.dmg`
+   - **Windows (x64)**: `*-windows-x86_64.zip` — extract and run `velodb.exe`
+   - **Linux (x64)**: `*-linux-x86_64.tar.gz` — extract and run `velodb`
+2. Open **New Connection**, browse by category or search by name/alias (such as `mssql` or `atlas`), enter credentials, and click **Test Connection** or **Save & Connect**. For SQLite, pick an existing `.db` / `.sqlite` file directly.
+3. Open any table, collection, index, or keyspace from the sidebar. Press **⌘T** (`Ctrl+T`) for a new query and **⌘↩** (`Ctrl+Enter`) to execute:
+   - SQL engines: `SELECT 1`
+   - MongoDB: `{"collection":"orders","filter":{"status":"paid"},"limit":20}`
+   - Redis / Valkey: `{"command":["GET","sample"]}` (or plain Redis CLI commands)
 
-| 来源 | VeloDB 读取的位置 |
+VeloDB checks for updates on startup by default. On macOS, updates can be downloaded and applied in-app via **Preferences → Software Update**. On Windows and Linux, update notifications open the Releases page.
+
+### Import Connections from Other Database Clients
+
+Switching from **TablePlus, DBeaver, DataGrip, Navicat, pgAdmin 4, MySQL Workbench, Sequel Ace, or Sequel Pro**? Click **Import Connections** on the welcome screen or in Connection Manager, pick the source app, review detected connections, and import in one click.
+
+| Source Client | Configuration Location Read by VeloDB |
 | --- | --- |
-| DBeaver | 工作区各项目的连接配置。支持默认工作区及通过 `DBEAVER_WORKSPACE` 或 `DBEAVER_DATA` 指定的位置。[DBeaver 工作区说明](https://dbeaver.com/docs/dbeaver/Workspace-Location/) |
-| DataGrip / JetBrains IDE | IDE 全局数据源、DataGrip 项目目录，以及 IDE 最近打开的项目。[JetBrains 数据源说明](https://www.jetbrains.com/help/datagrip/managing-data-sources.html) |
-| Navicat | macOS 本地连接资料库 `conn.plist` 和旧版应用的连接偏好设置。[Navicat 存储说明](https://help.navicat.com/hc/en-us/articles/219566088-How-secure-is-Navicat) |
-| TablePlus | macOS 独立版和 Setapp 版的本地 `Connections.plist`。数据库和 SSH 密码保存在系统钥匙串中。[TablePlus 连接说明](https://tableplus.com/docs/gui-tools/manage-connections) |
-| MySQL Workbench | `~/Library/Application Support/MySQL/Workbench/connections.xml` 中的标准 TCP/IP 连接。[Workbench 配置文件说明](https://dev.mysql.com/doc/workbench/en/wb-configuring-files.html) |
-| pgAdmin 4 | 桌面版默认配置库 `~/.pgadmin/pgadmin4.db` 中为默认桌面用户注册的服务器。[pgAdmin 配置说明](https://www.pgadmin.org/docs/pgadmin4/latest/config_py.html) |
-| Sequel Ace | macOS 沙盒内的 `Sequel Ace/Data/Favorites.plist`，包含子文件夹里的收藏。[Sequel Ace 收藏位置](https://sequel-ace.com/get-started/migrating-from-sequel-pro.html) |
-| Sequel Pro | `~/Library/Application Support/Sequel Pro/Data/Favorites.plist`，包含子文件夹里的收藏。[Sequel Pro 收藏位置](https://sequel-ace.com/get-started/migrating-from-sequel-pro.html) |
+| DBeaver | Workspace project connection configs (default workspace or `DBEAVER_WORKSPACE` / `DBEAVER_DATA`). [DBeaver docs](https://dbeaver.com/docs/dbeaver/Workspace-Location/) |
+| DataGrip / JetBrains IDE | Global IDE data sources, DataGrip project directories, and recently opened IDE projects. [JetBrains docs](https://www.jetbrains.com/help/datagrip/managing-data-sources.html) |
+| Navicat | macOS local connection store `conn.plist` and legacy preferences. [Navicat docs](https://help.navicat.com/hc/en-us/articles/219566088-How-secure-is-Navicat) |
+| TablePlus | macOS standalone & Setapp `Connections.plist` (passwords stay in system Keychain). [TablePlus docs](https://tableplus.com/docs/gui-tools/manage-connections) |
+| MySQL Workbench | Standard TCP/IP connections in `~/Library/Application Support/MySQL/Workbench/connections.xml`. [Workbench docs](https://dev.mysql.com/doc/workbench/en/wb-configuring-files.html) |
+| pgAdmin 4 | Registered desktop servers in `~/.pgadmin/pgadmin4.db`. [pgAdmin docs](https://www.pgadmin.org/docs/pgadmin4/latest/config_py.html) |
+| Sequel Ace | Sandboxed `Sequel Ace/Data/Favorites.plist` (including subfolders). [Sequel Ace docs](https://sequel-ace.com/get-started/migrating-from-sequel-pro.html) |
+| Sequel Pro | `~/Library/Application Support/Sequel Pro/Data/Favorites.plist` (including subfolders). [Sequel Pro docs](https://sequel-ace.com/get-started/migrating-from-sequel-pro.html) |
 
-可迁移 PostgreSQL、CockroachDB、MySQL、MariaDB、SQLite、SQL Server、ClickHouse、MongoDB、Redis 和 Valkey 的基本连接设置。预览只列出可直接导入的新连接。首次连接前，在「编辑连接」中补全用户名和密码。
+Supports migrating basic connection settings for PostgreSQL, CockroachDB, MySQL, MariaDB, SQLite, SQL Server, ClickHouse, MongoDB, Redis, and Valkey. Complete usernames/passwords in **Edit Connection** before the first connect if they are stored in external keychains.
 
-## 支持的数据库（15 种原生驱动）
+## Supported Databases (15 Built-in Pure-Rust Drivers)
 
 <table>
   <thead>
     <tr>
       <th>Logo</th>
-      <th>数据库 / 服务</th>
-      <th>类别</th>
-      <th>核心能力</th>
+      <th>Database / Service</th>
+      <th>Category</th>
+      <th>Key Capabilities</th>
     </tr>
   </thead>
   <tbody>
     <tr>
       <td align="center"><img src="assets/databases/postgresql.svg" width="24" height="24" alt="PostgreSQL"></td>
       <td><strong>PostgreSQL</strong></td>
-      <td>关系型</td>
-      <td>网格暂存编辑、DDL/改结构、Schema Diff、EXPLAIN、会话监控、SSH 隧道</td>
+      <td>Relational</td>
+      <td>Staged grid editing, DDL &amp; structure editor, Schema Diff, ER diagram, EXPLAIN, live session monitor, SSH tunnel</td>
     </tr>
     <tr>
       <td align="center"><img src="assets/databases/mysql.svg" width="24" height="24" alt="MySQL"></td>
       <td><strong>MySQL</strong></td>
-      <td>关系型</td>
-      <td>网格暂存编辑、DDL/改结构、Schema Diff、EXPLAIN、导入导出、SSH 隧道</td>
+      <td>Relational</td>
+      <td>Staged grid editing, DDL &amp; structure editor, Schema Diff, EXPLAIN, import/export, SSH tunnel</td>
     </tr>
     <tr>
       <td align="center"><img src="assets/databases/mariadb.png" width="24" height="24" alt="MariaDB"></td>
       <td><strong>MariaDB</strong></td>
-      <td>关系型</td>
-      <td>网格暂存编辑、DDL/改结构、Schema Diff、EXPLAIN、导入导出、SSH 隧道</td>
+      <td>Relational</td>
+      <td>Staged grid editing, DDL &amp; structure editor, Schema Diff, EXPLAIN, import/export, SSH tunnel</td>
     </tr>
     <tr>
       <td align="center"><img src="assets/databases/sqlserver.svg" width="24" height="24" alt="Microsoft SQL Server"></td>
       <td><strong>Microsoft SQL Server</strong></td>
-      <td>关系型</td>
-      <td>对象浏览、分页筛选、DDL 与 SQL 查询执行、Schema Diff、跨表搜索</td>
+      <td>Relational</td>
+      <td>Object browser, paginated filtering, T-SQL &amp; DDL execution, Schema Diff, cross-table search</td>
     </tr>
     <tr>
       <td align="center"><img src="assets/databases/cockroachdb.png" width="24" height="24" alt="CockroachDB"></td>
       <td><strong>CockroachDB</strong></td>
-      <td>关系型</td>
-      <td>网格暂存编辑、DDL、Schema Diff、EXPLAIN、跨表搜索</td>
+      <td>Relational</td>
+      <td>Staged grid editing, DDL, Schema Diff, EXPLAIN, cross-table search</td>
     </tr>
     <tr>
       <td align="center"><img src="assets/databases/supabase.svg" width="24" height="24" alt="Supabase"></td>
-      <td><strong>Supabase（Postgres）</strong></td>
-      <td>关系型</td>
-      <td>网格暂存编辑、DDL、Schema Diff、EXPLAIN、会话监控</td>
+      <td><strong>Supabase (Postgres)</strong></td>
+      <td>Relational</td>
+      <td>Staged grid editing, DDL, Schema Diff, EXPLAIN, live session monitor</td>
     </tr>
     <tr>
       <td align="center"><img src="assets/databases/sqlite.gif" width="24" height="24" alt="SQLite"></td>
       <td><strong>SQLite</strong></td>
-      <td>嵌入式</td>
-      <td>本地文件直连、网格暂存编辑、DDL、EXPLAIN、导入导出</td>
+      <td>Embedded</td>
+      <td>Direct local file access, staged grid editing, DDL, EXPLAIN, import/export</td>
     </tr>
     <tr>
       <td align="center"><img src="assets/databases/clickhouse.svg" width="24" height="24" alt="ClickHouse"></td>
       <td><strong>ClickHouse</strong></td>
-      <td>分析与数仓</td>
-      <td>对象浏览、DDL 与写入 SQL 执行、服务监控、跨表搜索</td>
+      <td>Analytics / OLAP</td>
+      <td>Object browser, DDL &amp; write SQL execution, server monitoring, cross-table search</td>
     </tr>
     <tr>
       <td align="center"><img src="assets/databases/mongodb.png" width="24" height="24" alt="MongoDB"></td>
-      <td><strong>MongoDB（含 Atlas）</strong></td>
-      <td>文档</td>
-      <td>字段自动推断多列表格、文档卡片视图、文档无损增删改、索引查看</td>
+      <td><strong>MongoDB (incl. Atlas)</strong></td>
+      <td>Document</td>
+      <td>Auto-inferred table view, document card view, aggregation pipelines, lossless document CRUD, index viewer</td>
     </tr>
     <tr>
       <td align="center"><img src="assets/databases/redis.png" width="24" height="24" alt="Redis"></td>
       <td><strong>Redis</strong></td>
-      <td>键值</td>
-      <td>左侧命名空间键树、类型下拉筛选、TTL/键值内联编辑、原子事务保存、监控</td>
+      <td>Key-Value</td>
+      <td>Colon-delimited namespace tree, plain-text CLI, type &amp; SCAN MATCH filters, inline TTL/value editing, atomic save, monitor</td>
     </tr>
     <tr>
       <td align="center"><img src="assets/databases/valkey.png" width="24" height="24" alt="Valkey"></td>
       <td><strong>Valkey</strong></td>
-      <td>键值</td>
-      <td>左侧命名空间键树、类型下拉筛选、TTL/键值内联编辑、原子事务保存、监控</td>
+      <td>Key-Value</td>
+      <td>Colon-delimited namespace tree, plain-text CLI, type filter, inline TTL/value editing, atomic save, monitor</td>
     </tr>
     <tr>
       <td align="center"><img src="assets/databases/elasticsearch.svg" width="24" height="24" alt="Elasticsearch"></td>
       <td><strong>Elasticsearch</strong></td>
-      <td>搜索</td>
-      <td>索引浏览、Query DSL 只读查询、JSON 文档检视（默认 HTTPS）</td>
+      <td>Search</td>
+      <td>Index browser, Query DSL read-only queries, JSON document inspector (HTTPS by default)</td>
     </tr>
     <tr>
       <td align="center"><img src="assets/databases/opensearch.webp" width="24" height="24" alt="OpenSearch"></td>
       <td><strong>OpenSearch</strong></td>
-      <td>搜索</td>
-      <td>索引浏览、Query DSL 只读查询、JSON 文档检视（默认 HTTPS）</td>
+      <td>Search</td>
+      <td>Index browser, Query DSL read-only queries, JSON document inspector (HTTPS by default)</td>
     </tr>
     <tr>
       <td align="center"><img src="assets/databases/neo4j.png" width="24" height="24" alt="Neo4j"></td>
       <td><strong>Neo4j</strong></td>
-      <td>图数据库</td>
-      <td>节点/标签浏览、筛选与 Cypher/JSON 只读查询</td>
+      <td>Graph</td>
+      <td>Native Cypher passthrough with multi-column results, node/label browsing, read-only guard</td>
     </tr>
     <tr>
       <td align="center"><img src="assets/databases/cassandra.png" width="24" height="24" alt="Apache Cassandra"></td>
       <td><strong>Apache Cassandra</strong></td>
-      <td>宽列</td>
-      <td>Keyspace/表浏览、字段等值筛选与 JSON 只读查询</td>
+      <td>Wide-Column</td>
+      <td>Native CQL passthrough, keyspace/table browser, partition &amp; clustering key inspection</td>
     </tr>
   </tbody>
 </table>
 
-所有 15 种数据库驱动均以纯 Rust 原生内置，开箱即用，无需外部运行时或联网下载驱动。Elasticsearch 和 OpenSearch 默认使用 HTTPS，本地 HTTP 服务可用 `elasticsearch+http://localhost:9200` 或 `opensearch+http://localhost:9200`。
+All 15 drivers are compiled in pure Rust with no external runtime or plugin downloads. Elasticsearch and OpenSearch default to HTTPS; for local HTTP instances use `elasticsearch+http://localhost:9200` or `opensearch+http://localhost:9200`.
 
-## 工作区功能
+## Workspace Features
 
-| 任务 | 在 VeloDB 中的操作 |
+| Workflow | How VeloDB Helps |
 | --- | --- |
-| 管理连接 | 用颜色和标签区分开发、测试和生产库。多台 Mac 之间可以通过 S3 兼容存储或 WebDAV 同步连接和偏好设置。 |
-| 查找记录 | 在侧栏搜索或收藏表，按列排序，用 `WHERE` 条件筛选行。点击外键值旁的箭头可打开关联记录。 |
-| 检查复杂字段 | 在单元格检视器中格式化、校验 JSON，或切换到树形视图逐层展开。查看宽表时，可用行表单纵向阅读整条记录。 |
-| 修改数据 | 在数据网格中编辑、新增或删除行。暂存区汇总这些改动，支持预览事务 SQL、丢弃或提交。 |
-| 核对表结构 | 在同一张表的「表结构」页签中查看字段、索引、约束和建表 DDL。 |
-| 排查 PostgreSQL 会话 | 在监控页查看活跃会话的 PID、状态、已运行时间和 SQL，以及数据库的连接数和缓存命中率。 |
+| Connection Management | Color-code and tag dev, staging, and production environments. Sync connections and preferences across devices via S3-compatible storage or WebDAV. |
+| Data Exploration | Search and pin tables in the sidebar, sort columns, filter with `WHERE` autocomplete, and jump across foreign-key relationships in one click. |
+| Complex Field Inspection | Format, validate, and browse JSON/JSONB as an interactive tree in the side inspector, or switch to the vertical Row Form for wide tables. |
+| Safe Data Editing | Edit, insert, or delete rows inline. Changes collect in a staging bar so you can inspect the exact transactional SQL before committing or discarding. |
+| Schema, ER & Diff | Inspect columns, indexes, constraints, and `CREATE TABLE` DDL alongside data; explore interactive ER diagrams and run full-database Schema Diff. |
+| Live Database Monitoring | Monitor PostgreSQL active sessions (PID, state, duration, SQL), cancel queries, and track connection counts, cache hit ratio, and table storage rankings. |
 
 > [!TIP]
-> 按 **⌘K** 打开命令面板，输入表名即可跳转，也可以从这里新建查询或打开数据库监控。
+> Press **⌘K** (`Ctrl+K`) to open the Command Palette to jump to tables, switch connections/databases, create queries, or open server monitoring.
 
-## 典型数据库视图（PostgreSQL · MongoDB · Redis）
+## Engine-Tailored Views (PostgreSQL · MongoDB · Redis)
 
-VeloDB 会根据引擎特性提供贴合的浏览与编辑视图：关系型数据库支持外键跳转、实时性能监控与执行计划分析；MongoDB 支持自动推断多列表格与文档卡片视图；Redis 提供按冒号分层的命名空间键树与结构化键值、TTL 编辑器。
+VeloDB adapts its browsing and editing experience to each engine: relational databases get foreign-key navigation, live metrics, and query plans; MongoDB gets auto-inferred tables and document cards; Redis and Valkey get hierarchical namespace trees with structured value and TTL editors.
 
-| PostgreSQL 实时监控 | MongoDB 文档卡片视图 |
+| PostgreSQL Live Monitor | MongoDB Document Card View |
 | --- | --- |
-| [![PostgreSQL 实时监控显示活跃连接、缓存命中率、会话与表存储排行](docs/screenshots/pg-monitor.png)](docs/screenshots/pg-monitor.png) | [![MongoDB 文档卡片视图展示 orders 集合的嵌套数组与对象字段](docs/screenshots/mongodb-documents.png)](docs/screenshots/mongodb-documents.png) |
-| 实时采样 `pg_stat_activity` 与 `pg_stat_database`，查看连接数、缓存命中率与存储占用排行。 | 切换到「文档」视图直接阅读 `items` 数组与 `shipping` 嵌套对象，支持单文档编辑与复制 JSON。 |
+| [![PostgreSQL live monitor showing active connections, cache hit ratio, sessions, and table storage](docs/screenshots/pg-monitor.png)](docs/screenshots/pg-monitor.png) | [![MongoDB document card view showing nested arrays and objects in the orders collection](docs/screenshots/mongodb-documents.png)](docs/screenshots/mongodb-documents.png) |
+| Live polling of `pg_stat_activity` and `pg_stat_database` for connections, cache hit rate, and table/index storage size. | Switch to Document view to inspect nested `items` arrays and `shipping` objects with inline editing and JSON copy. |
 
-| MongoDB 自动推断表格视图 | Redis 命名空间键树与 Hash 编辑 |
+| MongoDB Auto-Inferred Table View | Redis Namespace Tree & Hash Editor |
 | --- | --- |
-| [![MongoDB 表格视图展示 users 集合的多列类型推断与数组字段](docs/screenshots/mongodb-table.png)](docs/screenshots/mongodb-table.png) | [![Redis 键空间浏览器展示按冒号分层的命名空间树与 Hash 字段表格](docs/screenshots/redis-browser.png)](docs/screenshots/redis-browser.png) |
-| 自动推断集合字段类型（Number / String / Array），支持 `FILTER` 条件筛选与状态标签着色。 | 左侧按冒号自动折叠键空间（`product` / `session` / `user:profile`），右侧可直接编辑 Hash 字段与 TTL。 |
+| [![MongoDB table view showing inferred column types and array fields in the users collection](docs/screenshots/mongodb-table.png)](docs/screenshots/mongodb-table.png) | [![Redis keyspace browser showing colon-delimited namespace tree and Hash field editor](docs/screenshots/redis-browser.png)](docs/screenshots/redis-browser.png) |
+| Automatically infers column types (`Number` / `String` / `Array`) with `FILTER` support and color-coded status tags. | Collapses keys by colon prefix (`product` / `session` / `user:profile`) with inline Hash field and TTL editing. |
 
-## SQL 工作台
+## SQL Workbench & Query Plan Analyzer
 
-编辑器会根据当前数据库补全对象名，打开过的表还可补全列名。查询执行后，结果、耗时和历史记录都在编辑器下方。常用 SQL 可以保存为片段。分析查询时，点击 **EXPLAIN** 查看数据库采用的执行计划。
+The SQL editor offers database-aware LSP autocompletion (table names, lazy-loaded columns, alias resolution, and `JOIN ON` foreign-key hints), query history, reusable snippets, column summary statistics, and Markdown/TSV/JSONL/CSV export. Click **EXPLAIN** to inspect execution plans visually.
 
-| 查询结果 | 执行计划 |
+| Query Results | Visual EXPLAIN Plan |
 | --- | --- |
-| [![SQL 编辑器和按商品分类汇总的六行查询结果](docs/screenshots/sql-workbench.png)](docs/screenshots/sql-workbench.png) | [![PostgreSQL 执行计划显示 Sort、Aggregate、Gather Merge、Hash Join 与 Seq Scan 算子](docs/screenshots/query-plan.png)](docs/screenshots/query-plan.png) |
-| 关联 `order_items` 与 `products` 表，按商品分类统计订单明细数、销售件数与销售额（6 行结果）。 | 同一条查询展示并行执行树、各算子耗时占比、缓存命中与全表扫描提示。 |
+| [![SQL editor and query results aggregating order items by product category](docs/screenshots/sql-workbench.png)](docs/screenshots/sql-workbench.png) | [![PostgreSQL EXPLAIN plan showing Sort, Aggregate, Gather Merge, Hash Join, and Seq Scan operators](docs/screenshots/query-plan.png)](docs/screenshots/query-plan.png) |
+| Joins `order_items` and `products` to summarize order lines, units sold, and revenue by category. | Visualizes operator trees, actual rows, timing shares, cache hits, and full-table scan (`Seq Scan`) index hints. |
 
-## 接入 MCP
+## MCP Server for AI Agents
 
-打开 **偏好设置 → MCP 服务 → 客户端接入**，选择客户端后复制配置。MCP 服务通过 stdio 由客户端启动，VeloDB 本身不需要保持运行，退出应用后客户端仍然可以使用。
+VeloDB includes a native **Model Context Protocol (MCP)** stdio server so AI assistants (**Claude Desktop, Cursor, Codex, Claude Code, Windsurf, Zed**) can safely query and inspect your saved connections without keeping the VeloDB GUI open.
 
-例如，Codex 可使用以下配置，`command` 为 VeloDB 可执行文件的路径。
+Open **Preferences → MCP Server → Client Setup**, select your AI client, and copy the generated configuration.
+
+Example for **Codex** (`~/.codex/config.toml`):
 
 ```toml
 [mcp_servers.velodb]
@@ -198,25 +220,62 @@ command = "/Applications/VeloDB.app/Contents/MacOS/velodb"
 args = ["--mcp-stdio", "--read-only"]
 ```
 
-在「访问与工具」中可以关闭接入或调整只读设置。更改只读模式后，需要重新复制配置并在客户端中重启 MCP 服务。macOS 之外，`command` 也可以填 Windows 解压目录中的 `velodb.exe`，或 Linux 解压目录中的 `velodb`。
+Example for **Claude Desktop / Cursor / Windsurf**:
 
-客户端先用 `list_connections` 获取连接 ID，再用 `list_databases` 查看该连接上的数据库。例如，调用 `connect_database` 并传入 `{"connection_id":"<连接 ID>","database":"analytics"}` 后，本次会话的 `list_schemas`、`describe_table`、`run_read_query` 和 `explain_query` 都使用 `analytics`。省略 `database` 会使用连接中保存的默认库。SQLite 连接固定使用所选文件，默认 schema 为 `main`。
+```json
+{
+  "mcpServers": {
+    "velodb": {
+      "command": "/Applications/VeloDB.app/Contents/MacOS/velodb",
+      "args": ["--mcp-stdio", "--read-only"]
+    }
+  }
+}
+```
 
-原有的独立命令 `velodb-mcp` 也支持这套流程。旧配置中的 `--connection` 会继续将访问范围限定到原来的数据库，移除该参数并重启 MCP 客户端即可启用多连接模式。
+Example for **Claude Code**:
 
-## 从源码运行
+```sh
+claude mcp add velodb -- /Applications/VeloDB.app/Contents/MacOS/velodb --mcp-stdio --read-only
+```
 
-准备 Rust stable 即可。macOS 还需要 Xcode 和 Metal 工具链；Windows 需要 MSVC 工具链（Visual Studio Build Tools）；Linux 需要以下系统库：
+On Windows, point `command` to `velodb.exe`; on Linux, point it to the extracted `velodb` binary. Toggle read-only mode or allowed connections anytime under **Preferences → MCP Server → Access & Tools**.
+
+### Available MCP Tools
+
+- `list_connections` — List connections authorized for AI agent access
+- `list_databases` — Discover databases available on a connection
+- `connect_database` — Bind the MCP session to a specific `connection_id` and `database`
+- `list_schemas` / `search_objects` — Browse schemas and search tables, views, or collections
+- `describe_table` — Inspect columns, data types, primary/foreign keys, and indexes
+- `sample_table_rows` — Sample rows with automatic PII masking (`password`, `token`, `email`, `phone`)
+- `run_read_query` — Execute read-only queries safely under read-only enforcement
+- `explain_query` — Analyze query execution plans to diagnose slow queries
+- `get_server_health` — Inspect active/slow queries, connection health, and cache hit ratio
+
+The standalone `velodb-mcp` binary supports the same workflow (remove any legacy `--connection` flag to enable multi-connection mode).
+
+## Build from Source
+
+Requires **Rust stable**. Platform prerequisites:
+
+- **macOS**: Xcode + Metal toolchain
+- **Windows**: MSVC toolchain (Visual Studio Build Tools)
+- **Linux** (Debian/Ubuntu):
 
 ```sh
 sudo apt install libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev \
   wayland-protocols libfontconfig1-dev libfreetype6-dev libssl-dev pkg-config
 ```
 
-然后运行以下命令。
+Clone and run:
 
 ```sh
 git clone https://github.com/tyuan511/VeloDB.git
 cd VeloDB
 cargo run --locked --bin velodb
 ```
+
+## License
+
+VeloDB is licensed under the [MIT License](LICENSE).

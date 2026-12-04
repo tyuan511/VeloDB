@@ -3,7 +3,10 @@ name = "velodb"
 version = "0.8.0"
 edition = "2021"
 default-run = "velodb"
-description = "VeloDB — macOS Vibrant Native Database Workbench built with Rust + GPUI"
+description = "Native cross-platform database GUI & SQL client built with Rust and GPUI — 15 pure-Rust drivers & built-in MCP server"
+license = "MIT"
+homepage = "https://velodb.fastvibe.dev"
+repository = "https://github.com/tyuan511/VeloDB"
 
 [lib]
 name = "velodb"

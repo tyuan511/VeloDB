@@ -8,11 +8,11 @@ use crate::ui::data_grid::{
 use crate::ui::icons::hgi;
 use crate::ui::sidebar::{build_sidebar_tooltip, SIDEBAR_TOOLTIP_DELAY};
 use crate::ui::state::{
-    ActiveModal, ColResizeState, ColResizeTarget, DrawerTab, SqlResultTab, SqlTabState,
+    ColResizeState, ColResizeTarget, DrawerTab, SqlResultTab, SqlTabState,
 };
 use crate::ui::theme::VeloTheme;
 use gpui::{
-    div, prelude::*, px, AnyElement, Context, InteractiveElement, MouseButton,
+    div, prelude::*, px, AnyElement, Context, Focusable, InteractiveElement, MouseButton,
     ParentElement, Styled,
 };
 use gpui_component::input::Editor;
@@ -26,11 +26,7 @@ pub(super) fn format_markdown_table(
     if columns.is_empty() {
         return String::new();
     }
-    let esc = |s: &str| {
-        s.replace('|', "\\|")
-            .replace('\r', "")
-            .replace('\n', "<br>")
-    };
+    let esc = crate::adapter::escape_markdown_cell;
     let mut lines = Vec::with_capacity(rows.len() + 2);
     lines.push(format!(
         "| {} |",
@@ -73,6 +69,8 @@ pub(super) fn summarize_column(
     let mut non_null = 0usize;
     let mut numeric_count = 0usize;
     let mut sum = 0.0_f64;
+    let mut min_val = f64::INFINITY;
+    let mut max_val = f64::NEG_INFINITY;
     let mut distinct = std::collections::HashSet::new();
     for r in rows {
         if let Some(Some(val)) = r.get(col_idx) {
@@ -82,20 +80,34 @@ pub(super) fn summarize_column(
                 if num.is_finite() {
                     numeric_count += 1;
                     sum += num;
+                    if num < min_val {
+                        min_val = num;
+                    }
+                    if num > max_val {
+                        max_val = num;
+                    }
                 }
             }
         }
     }
+    let null_count = rows.len().saturating_sub(non_null);
+    let null_suffix = if null_count > 0 {
+        format!(" · NULL {null_count}")
+    } else {
+        String::new()
+    };
     if non_null > 0 && numeric_count == non_null {
         let avg = sum / numeric_count as f64;
         Some(format!(
-            "{col_name}: 非空 {non_null} · SUM {} · AVG {}",
+            "{col_name}: 非空 {non_null}{null_suffix} · SUM {} · AVG {} · MIN {} · MAX {}",
             fmt_stat_num(sum),
-            fmt_stat_num(avg)
+            fmt_stat_num(avg),
+            fmt_stat_num(min_val),
+            fmt_stat_num(max_val),
         ))
     } else {
         Some(format!(
-            "{col_name}: 非空 {non_null}/{} · 去重 {}",
+            "{col_name}: 非空 {non_null}/{}{null_suffix} · 去重 {}",
             rows.len(),
             distinct.len()
         ))
@@ -150,6 +162,10 @@ fn parse_dollar_tag(bytes: &[u8], idx: usize) -> Option<(usize, Vec<u8>)> {
         return None;
     }
     let mut j = idx + 1;
+    // PostgreSQL dollar-quote tags cannot start with an ASCII digit (e.g. `$1$` is invalid).
+    if bytes.get(j).is_some_and(|b| b.is_ascii_digit()) {
+        return None;
+    }
     while j < bytes.len() {
         let b = bytes[j];
         if b == b'$' {
@@ -320,34 +336,94 @@ pub fn detect_dangerous_sql(statements: &[String], uses_json: bool) -> Vec<Strin
             continue;
         }
         if uses_json {
-            if let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) {
-                if let Some(cmd) = val
-                    .get("command")
-                    .and_then(|c| c.as_array())
-                    .and_then(|arr| arr.first())
-                    .and_then(|v| v.as_str())
-                {
-                    let upper = cmd.to_ascii_uppercase();
-                    if matches!(upper.as_str(), "FLUSHDB" | "FLUSHALL") {
-                        push_unique(format!("包含高危 Redis 命令 {upper}（将清空大量数据）"));
+            if trimmed.starts_with('{') {
+                if let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) {
+                    let mut check_redis_cmd = |arr: &[serde_json::Value]| {
+                        if let Some(cmd) = arr.first().and_then(|v| v.as_str()) {
+                            let upper = cmd.to_ascii_uppercase();
+                            if matches!(
+                                upper.as_str(),
+                                "FLUSHDB" | "FLUSHALL" | "SHUTDOWN" | "SWAPDB" | "EVAL" | "EVALSHA"
+                            ) {
+                                push_unique(format!(
+                                    "包含高危 Redis 命令 {upper}（可能清空/替换数据、执行脚本或停服）"
+                                ));
+                            }
+                        }
+                    };
+                    if let Some(arr) = val.get("command").and_then(|c| c.as_array()) {
+                        check_redis_cmd(arr);
+                    }
+                    if let Some(cmds) = val.get("commands").and_then(|c| c.as_array()) {
+                        for item in cmds {
+                            if let Some(arr) = item.as_array() {
+                                check_redis_cmd(arr);
+                            }
+                        }
+                    }
+                    let pipeline_stages = val
+                        .get("aggregate")
+                        .or_else(|| val.get("pipeline"))
+                        .and_then(|p| p.as_array());
+                    if let Some(stages) = pipeline_stages {
+                        if stages.iter().any(|stage| {
+                            stage.as_object().is_some_and(|obj| {
+                                obj.contains_key("$out") || obj.contains_key("$merge")
+                            })
+                        }) {
+                            push_unique(
+                                "聚合管道包含 $out / $merge 写阶段（可能覆盖目标集合数据）"
+                                    .to_string(),
+                            );
+                        }
+                    }
+                    if val.get("drop").is_some()
+                        || val
+                            .get("op")
+                            .and_then(|o| o.as_str())
+                            .is_some_and(|o| o.eq_ignore_ascii_case("drop_collection"))
+                        || val
+                            .get("action")
+                            .and_then(|a| a.as_str())
+                            .is_some_and(|a| a.eq_ignore_ascii_case("drop"))
+                    {
+                        push_unique("包含删除集合/数据库操作".to_string());
                     }
                 }
-                if val.get("drop").is_some()
-                    || val
-                        .get("action")
-                        .and_then(|a| a.as_str())
-                        .is_some_and(|a| a.eq_ignore_ascii_case("drop"))
-                {
-                    push_unique("包含删除集合/数据库操作".to_string());
+            } else if let Ok(cmds) = crate::adapter::redis::parse_redis_cli_commands(trimmed) {
+                for argv in cmds {
+                    if let Some(first) = argv.first().and_then(|v| v.as_str()) {
+                        let upper = first.to_ascii_uppercase();
+                        if matches!(
+                            upper.as_str(),
+                            "FLUSHDB" | "FLUSHALL" | "SHUTDOWN" | "SWAPDB" | "EVAL" | "EVALSHA"
+                        ) {
+                            push_unique(format!(
+                                "包含高危 Redis 命令 {upper}（可能清空/替换数据、执行脚本或停服）"
+                            ));
+                        }
+                    }
                 }
             } else {
-                let first = trimmed
-                    .split_whitespace()
-                    .next()
-                    .unwrap_or("")
-                    .to_ascii_uppercase();
-                if matches!(first.as_str(), "FLUSHDB" | "FLUSHALL") {
-                    push_unique(format!("包含高危 Redis 命令 {first}（将清空大量数据）"));
+                for line in trimmed.lines() {
+                    let l = line.trim();
+                    if l.is_empty() || l.starts_with('#') || l.starts_with("--") {
+                        continue;
+                    }
+                    let first = l
+                        .split_whitespace()
+                        .next()
+                        .unwrap_or("")
+                        .trim_matches(|c| c == '"' || c == '\'')
+                        .to_ascii_uppercase();
+                    if matches!(
+                        first.as_str(),
+                        "FLUSHDB" | "FLUSHALL" | "SHUTDOWN" | "SWAPDB" | "EVAL" | "EVALSHA"
+                    ) {
+                        push_unique(format!(
+                            "包含高危 Redis 命令 {first}（可能清空/替换数据、执行脚本或停服）"
+                        ));
+                    }
                 }
             }
             continue;
@@ -583,11 +659,416 @@ impl SqlTabState {
     }
 }
 
+pub(crate) fn extract_sql_parameters(
+    statements: &[String],
+    backslash_escapes: bool,
+) -> Vec<(String, String)> {
+    let mut found = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for sql in statements {
+        for (_, _, token, name) in scan_sql_parameter_spans(sql, backslash_escapes) {
+            if seen.insert(token.clone()) {
+                found.push((token, name));
+            }
+        }
+    }
+    found
+}
+
+fn scan_sql_parameter_spans(
+    sql: &str,
+    backslash_escapes: bool,
+) -> Vec<(usize, usize, String, String)> {
+    let bytes = sql.as_bytes();
+    let mut spans = Vec::new();
+    // Each entry tracks whether the current `[` opened a subscript/slice (e.g. `arr[:n]`)
+    // rather than an array literal (e.g. `ARRAY[:a, :b]` or `IN [:a, :b]`).
+    let mut bracket_is_slice: Vec<bool> = Vec::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        // Line comment --
+        if b == b'-' && bytes.get(i + 1) == Some(&b'-') {
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        // MySQL/MariaDB `# ...` line comment
+        if backslash_escapes && b == b'#' {
+            i += 1;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        // Block comment /* ... */
+        if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
+            i += 2;
+            let mut depth = 1usize;
+            while i < bytes.len() && depth > 0 {
+                if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
+                    depth += 1;
+                    i += 2;
+                } else if bytes[i] == b'*' && bytes.get(i + 1) == Some(&b'/') {
+                    depth -= 1;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        // Quoted literals/identifiers (including PostgreSQL E'...' backslash escapes)
+        if matches!(b, b'\'' | b'"' | b'`') {
+            let quote = b;
+            let is_pg_escape_str = quote == b'\''
+                && i > 0
+                && matches!(bytes[i - 1], b'E' | b'e')
+                && (i == 1 || !(bytes[i - 2].is_ascii_alphanumeric() || bytes[i - 2] == b'_'));
+            let allow_backslash = quote == b'\'' && (backslash_escapes || is_pg_escape_str);
+            i += 1;
+            while i < bytes.len() {
+                if allow_backslash && bytes[i] == b'\\' {
+                    i = (i + 2).min(bytes.len());
+                    continue;
+                }
+                if bytes[i] == quote {
+                    if bytes.get(i + 1) == Some(&quote) {
+                        i += 2;
+                        continue;
+                    }
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            continue;
+        }
+        // Distinguish PostgreSQL array subscripts (`arr[:n]`, `arr[1 : m]`) from array literals
+        // (`ARRAY[:a, :b]`, ClickHouse `IN [:a, :b]`).
+        if b == b'[' {
+            let is_slice = if i > 0 && (bytes[i - 1] == b')' || bytes[i - 1] == b']') {
+                true
+            } else if i > 0 && (bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_') {
+                let mut ws = i;
+                while ws > 0 && (bytes[ws - 1].is_ascii_alphanumeric() || bytes[ws - 1] == b'_') {
+                    ws -= 1;
+                }
+                !&sql[ws..i].eq_ignore_ascii_case("ARRAY")
+            } else {
+                false
+            };
+            bracket_is_slice.push(is_slice);
+            i += 1;
+            continue;
+        }
+        if b == b']' {
+            bracket_is_slice.pop();
+            i += 1;
+            continue;
+        }
+        // PostgreSQL dollar-quoted string ($tag$...$tag$) vs positional $1
+        if b == b'$' {
+            if let Some((after_tag, tag)) = parse_dollar_tag(bytes, i) {
+                i = after_tag;
+                let mut closed = false;
+                while i + tag.len() <= bytes.len() {
+                    if &bytes[i..i + tag.len()] == tag.as_slice() {
+                        i += tag.len();
+                        closed = true;
+                        break;
+                    }
+                    i += 1;
+                }
+                if !closed {
+                    i = bytes.len();
+                }
+                continue;
+            }
+            let prev_is_ident = i > 0 && (bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
+            if !prev_is_ident {
+                let mut j = i + 1;
+                while j < bytes.len() && bytes[j].is_ascii_digit() {
+                    j += 1;
+                }
+                if j > i + 1 && !bytes.get(j).is_some_and(|c| c.is_ascii_alphabetic() || *c == b'_')
+                {
+                    let token = sql[i..j].to_string();
+                    spans.push((i, j, token.clone(), token));
+                    i = j;
+                    continue;
+                }
+            }
+            i += 1;
+            continue;
+        }
+        // Mustache parameter {{name}} (normalize inner whitespace so `{{ status }}` and `{{status}}` share one key)
+        if b == b'{' && bytes.get(i + 1) == Some(&b'{') {
+            if let Some(rel_end) = sql[i + 2..].find("}}") {
+                let inner = sql[i + 2..i + 2 + rel_end].trim();
+                if !inner.is_empty()
+                    && inner
+                        .bytes()
+                        .all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'.')
+                {
+                    let end = i + 2 + rel_end + 2;
+                    let canonical_token = format!("{{{{{inner}}}}}");
+                    spans.push((i, end, canonical_token, inner.to_string()));
+                    i = end;
+                    continue;
+                }
+            }
+            i += 2;
+            continue;
+        }
+        // Named colon parameter :name (excluding PostgreSQL ::cast, array slices arr[:n], and time literals like 12:30)
+        if b == b':' {
+            if bytes.get(i + 1) == Some(&b':') {
+                i += 2;
+                continue;
+            }
+            if bracket_is_slice.last().copied().unwrap_or(false) {
+                i += 1;
+                continue;
+            }
+            let prev_blocks = i > 0
+                && (bytes[i - 1].is_ascii_alphanumeric()
+                    || bytes[i - 1] == b'_'
+                    || bytes[i - 1] == b':');
+            if !prev_blocks
+                && bytes
+                    .get(i + 1)
+                    .is_some_and(|c| c.is_ascii_alphabetic() || *c == b'_')
+            {
+                let mut j = i + 2;
+                while j < bytes.len() && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_') {
+                    j += 1;
+                }
+                let token = sql[i..j].to_string();
+                let name = sql[i + 1..j].to_string();
+                spans.push((i, j, token, name));
+                i = j;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+        i += 1;
+    }
+    spans
+}
+
+fn format_sql_param_value(raw: &str, as_raw: bool, driver: crate::adapter::DbDriver) -> String {
+    if as_raw {
+        let trimmed = raw.trim();
+        return if trimmed.is_empty() {
+            "NULL".to_string()
+        } else {
+            trimmed.to_string()
+        };
+    }
+    let trimmed = raw.trim();
+    if trimmed.eq_ignore_ascii_case("null") {
+        return "NULL".to_string();
+    }
+    // Preserve leading-zero numeric codes and `+`-prefixed strings (phone/country codes) as strings.
+    let is_plain_decimal = |s: &str| -> bool {
+        let unsigned = s.strip_prefix('-').unwrap_or(s);
+        if unsigned.is_empty() {
+            return false;
+        }
+        let mut parts = unsigned.split('.');
+        let int_part = parts.next().unwrap_or("");
+        let frac_part = parts.next();
+        if parts.next().is_some() || int_part.is_empty() {
+            return false;
+        }
+        if !int_part.bytes().all(|b| b.is_ascii_digit()) {
+            return false;
+        }
+        if int_part.len() > 1 && int_part.starts_with('0') {
+            return false;
+        }
+        if let Some(frac) = frac_part {
+            if frac.is_empty() || !frac.bytes().all(|b| b.is_ascii_digit()) {
+                return false;
+            }
+        }
+        true
+    };
+    if is_plain_decimal(trimmed) {
+        return trimmed.to_string();
+    }
+    driver.sql_literal(&Some(raw.to_string()))
+}
+
+pub(crate) fn substitute_sql_parameters(
+    statements: &[String],
+    bindings: &[(String, String, bool)],
+    driver: crate::adapter::DbDriver,
+    backslash_escapes: bool,
+) -> Vec<String> {
+    let map: std::collections::HashMap<&str, (&str, bool)> = bindings
+        .iter()
+        .map(|(tok, val, raw)| (tok.as_str(), (val.as_str(), *raw)))
+        .collect();
+    statements
+        .iter()
+        .map(|sql| {
+            let spans = scan_sql_parameter_spans(sql, backslash_escapes);
+            if spans.is_empty() {
+                return sql.clone();
+            }
+            let mut out = String::with_capacity(sql.len() + 32);
+            let mut last = 0usize;
+            for (start, end, token, _) in spans {
+                out.push_str(&sql[last..start]);
+                if let Some(&(val, as_raw)) = map.get(token.as_str()) {
+                    out.push_str(&format_sql_param_value(val, as_raw, driver));
+                } else {
+                    out.push_str(&sql[start..end]);
+                }
+                last = end;
+            }
+            out.push_str(&sql[last..]);
+            out
+        })
+        .collect()
+}
+
+#[derive(Clone, Copy)]
+enum SqlSortKey<'a> {
+    Int(i128, &'a str),
+    Float(f64, &'a str),
+    Text(&'a str),
+}
+
+impl<'a> SqlSortKey<'a> {
+    fn parse(raw: &'a str) -> Self {
+        let trimmed = raw.trim();
+        if let Ok(n) = trimmed.parse::<i128>() {
+            return Self::Int(n, raw);
+        }
+        if let Ok(f) = trimmed.parse::<f64>() {
+            if f.is_finite() {
+                return Self::Float(f, raw);
+            }
+        }
+        Self::Text(raw)
+    }
+
+    fn cmp_total(&self, other: &Self) -> std::cmp::Ordering {
+        use std::cmp::Ordering;
+        match (*self, *other) {
+            (Self::Int(a, ra), Self::Int(b, rb)) => a.cmp(&b).then_with(|| ra.cmp(rb)),
+            (Self::Float(a, ra), Self::Float(b, rb)) => a.total_cmp(&b).then_with(|| ra.cmp(rb)),
+            (Self::Int(a, ra), Self::Float(b, rb)) => {
+                // Compare exact integer against finite float without violating transitivity.
+                let ord = if b.is_nan() || b >= 170141183460469231731687303715884105728.0 {
+                    Ordering::Less
+                } else if b < -170141183460469231731687303715884105728.0 {
+                    Ordering::Greater
+                } else {
+                    let b_trunc = b.trunc() as i128;
+                    match a.cmp(&b_trunc) {
+                        Ordering::Equal => {
+                            let frac = b.fract();
+                            if frac > 0.0 {
+                                Ordering::Less
+                            } else if frac < 0.0 {
+                                Ordering::Greater
+                            } else {
+                                Ordering::Equal
+                            }
+                        }
+                        non_eq => non_eq,
+                    }
+                };
+                ord.then_with(|| ra.cmp(rb))
+            }
+            (Self::Float(_, _), Self::Int(_, _)) => other.cmp_total(self).reverse(),
+            (Self::Int(_, _) | Self::Float(_, _), Self::Text(_)) => Ordering::Less,
+            (Self::Text(_), Self::Int(_, _) | Self::Float(_, _)) => Ordering::Greater,
+            (Self::Text(ra), Self::Text(rb)) => {
+                // Allocation-free ASCII case-insensitive comparison with exact tie-breaker.
+                let mut ca = ra.chars().flat_map(char::to_lowercase);
+                let mut cb = rb.chars().flat_map(char::to_lowercase);
+                loop {
+                    match (ca.next(), cb.next()) {
+                        (Some(xa), Some(xb)) => match xa.cmp(&xb) {
+                            Ordering::Equal => continue,
+                            non_eq => return non_eq,
+                        },
+                        (None, None) => return ra.cmp(rb),
+                        (None, Some(_)) => return Ordering::Less,
+                        (Some(_), None) => return Ordering::Greater,
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub(crate) fn compute_sql_result_row_order(
+    rows: &[Vec<Option<String>>],
+    sort_col: Option<usize>,
+    sort_asc: bool,
+    search_query: &str,
+) -> Vec<usize> {
+    let needle = search_query.trim().to_lowercase();
+    let mut indices: Vec<usize> = if needle.is_empty() {
+        (0..rows.len()).collect()
+    } else {
+        rows.iter()
+            .enumerate()
+            .filter_map(|(ri, row)| {
+                let matched = row.iter().any(|cell| {
+                    super::data_grid::cell_matches_needle(cell.as_deref(), &needle)
+                });
+                matched.then_some(ri)
+            })
+            .collect()
+    };
+    if let Some(ci) = sort_col {
+        // Pre-parse sort keys once per row (O(N)) and use a strict total order comparator
+        // so Rust's driftsort can never panic on mixed numeric/text columns.
+        let keys: Vec<Option<SqlSortKey<'_>>> = rows
+            .iter()
+            .map(|r| r.get(ci).and_then(|v| v.as_deref()).map(SqlSortKey::parse))
+            .collect();
+        indices.sort_by(|&a, &b| match (keys[a], keys[b]) {
+            (None, None) => a.cmp(&b),
+            (None, Some(_)) => std::cmp::Ordering::Greater,
+            (Some(_), None) => std::cmp::Ordering::Less,
+            (Some(ka), Some(kb)) => {
+                let ord = ka.cmp_total(&kb);
+                let ordered = if sort_asc { ord } else { ord.reverse() };
+                ordered.then_with(|| a.cmp(&b))
+            }
+        });
+    }
+    indices
+}
+
 impl VeloDbApp {
     pub(super) fn format_active_sql(&mut self, window: &mut gpui::Window, cx: &mut Context<Self>) {
         let Some(editor) = self.active_sql_editor() else { return };
         if self.active_driver().uses_json() {
-            match serde_json::from_str::<serde_json::Value>(&editor.read(cx).text().to_string()) {
+            let text = editor.read(cx).text().to_string();
+            let trimmed = text.trim();
+            if matches!(
+                self.active_driver(),
+                crate::adapter::DbDriver::Redis | crate::adapter::DbDriver::Valkey
+            ) && !trimmed.is_empty()
+                && !trimmed.starts_with('{')
+                && !trimmed.starts_with('[')
+            {
+                self.show_toast("纯文本 Redis CLI 命令无需 JSON 格式化", cx);
+                return;
+            }
+            match serde_json::from_str::<serde_json::Value>(&text) {
                 Ok(v) => editor.update(cx, |s, cx| s.set_value(serde_json::to_string_pretty(&v).unwrap(), window, cx)),
                 Err(e) => self.show_toast(format!("JSON 格式错误：{e}"), cx),
             }
@@ -608,13 +1089,14 @@ impl VeloDbApp {
         t: &VeloTheme,
         cx: &Context<Self>,
     ) -> gpui::Div {
-        let Some(result) = self
-            .active_tab()
-            .and_then(|tab| tab.sql_state.as_ref())
-            .and_then(|ss| ss.active_result())
-        else {
+        let Some(ss) = self.active_tab().and_then(|tab| tab.sql_state.as_ref()) else {
             return div();
         };
+        let Some(result) = ss.active_result() else {
+            return div();
+        };
+        let sort_col_idx = ss.sort_col_idx;
+        let sort_asc = ss.sort_asc;
         let header_h = t.table_header_h();
         let mut header_cells: Vec<AnyElement> = vec![div()
             .w(px(ROW_NUMBER_WIDTH))
@@ -663,6 +1145,11 @@ impl VeloDbApp {
                     ..
                 }) if *col_idx == ci
             );
+            let sort_arrow = if sort_col_idx == Some(ci) {
+                if sort_asc { " ↑" } else { " ↓" }
+            } else {
+                ""
+            };
             header_cells.push(
                 div()
                     .id(("sql-th", ci))
@@ -677,15 +1164,40 @@ impl VeloDbApp {
                     .items_center()
                     .justify_between()
                     .gap(px(6.0))
+                    .cursor_pointer()
                     .hover(|s| s.bg(t.surface_2))
                     .text_size(t.fs_md())
                     .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .text_color(t.text_1)
+                    .text_color(if sort_col_idx == Some(ci) { t.accent } else { t.text_1 })
                     .tooltip_show_delay(SIDEBAR_TOOLTIP_DELAY)
                     .tooltip(move |window, cx| {
                         build_sidebar_tooltip(col_tip.clone(), col_tip_theme, window, cx)
                     })
-                    .child(div().flex_1().min_w_0().truncate().child(name.clone()))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if let Some(ss) = this.active_tab_mut().and_then(|t| t.sql_state.as_mut()) {
+                            match (ss.sort_col_idx, ss.sort_asc) {
+                                (Some(c), true) if c == ci => ss.sort_asc = false,
+                                (Some(c), false) if c == ci => {
+                                    ss.sort_col_idx = None;
+                                    ss.sort_asc = true;
+                                }
+                                _ => {
+                                    ss.sort_col_idx = Some(ci);
+                                    ss.sort_asc = true;
+                                }
+                            }
+                            ss.vertical_scroll
+                                .scroll_to_item(0, gpui::ScrollStrategy::Top);
+                        }
+                        cx.notify();
+                    }))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .child(format!("{name}{sort_arrow}")),
+                    )
                     .when_some(col_type, |d, ty| {
                         d.child(
                             div()
@@ -759,6 +1271,7 @@ impl VeloDbApp {
         &self,
         ss: &SqlTabState,
         res: &crate::adapter::QueryResult,
+        vis_i: usize,
         ri: usize,
         row: &[Option<String>],
         visible: VisibleColumns<'_>,
@@ -780,7 +1293,7 @@ impl VeloDbApp {
             .justify_center()
             .text_size(t.fs_sm())
             .text_color(t.text_3)
-            .child((ri + 1).to_string())
+            .child((vis_i + 1).to_string())
             .into_any_element()];
 
         if visible.leading_space > px(0.0) {
@@ -853,6 +1366,7 @@ impl VeloDbApp {
                             }
                             this.data.sidebar_ctx_menu.open = false;
                             this.data.tab_ctx_menu.open = false;
+                            this.data.header_ctx_menu.open = false;
                             this.data.ctx_menu.open = true;
                             this.data.ctx_menu.is_sql = true;
                             this.data.ctx_menu.x = ev.position.x.into();
@@ -883,7 +1397,7 @@ impl VeloDbApp {
             .items_center()
             .bg(if is_sel_row {
                 t.row_selected
-            } else if ri % 2 == 1 {
+            } else if vis_i % 2 == 1 {
                 t.zebra_row
             } else {
                 gpui::transparent_black()
@@ -992,6 +1506,8 @@ impl VeloDbApp {
                                             ss.col_summary_cache = None;
                                             ss.refresh_col_summary();
                                             ss.col_widths.clear();
+                                            ss.sort_col_idx = None;
+                                            ss.sort_asc = true;
                                         }
                                         this.sync_inspector_for_active_cell(window, cx);
                                         cx.notify();
@@ -1011,6 +1527,12 @@ impl VeloDbApp {
                             px(ROW_NUMBER_WIDTH),
                             (0..res.columns.len()).map(|ci| (ci, px(ss.column_width_for(ci, res)))),
                         ));
+                        let row_order = Rc::new(compute_sql_result_row_order(
+                            &res.rows,
+                            ss.sort_col_idx,
+                            ss.sort_asc,
+                            &ss.result_search_query,
+                        ));
                         let total_width = columns.width;
                         let header_h = t.table_header_h();
                         let row_h = t.table_row_h(&self.data.settings.row_density);
@@ -1023,12 +1545,13 @@ impl VeloDbApp {
                             cx,
                             Self::sql_header_cells,
                         );
+                        let order_for_list = Rc::clone(&row_order);
                         let list = grid_rows(
                             gpui::SharedString::from(format!(
                                 "sql-rows-{}-{}",
                                 self.data.active_tab_id, active_res_idx
                             )),
-                            res.rows.len(),
+                            row_order.len(),
                             cx.processor(move |this, range: std::ops::Range<usize>, window, cx| {
                                 let Some(ss) =
                                     this.active_tab().and_then(|tab| tab.sql_state.as_ref())
@@ -1040,10 +1563,15 @@ impl VeloDbApp {
                                 };
                                 let visible = columns.visible(&ss.horizontal_scroll, window);
                                 range
-                                    .map(|ri| {
+                                    .filter_map(|vis_i| {
+                                        order_for_list.get(vis_i).copied().map(|ri| (vis_i, ri))
+                                    })
+                                    .filter(|&(_, ri)| ri < res.rows.len())
+                                    .map(|(vis_i, ri)| {
                                         this.render_sql_row(
                                             ss,
                                             res,
+                                            vis_i,
                                             ri,
                                             &res.rows[ri],
                                             visible,
@@ -1337,21 +1865,133 @@ impl VeloDbApp {
                         .into_any_element()
                 }
             }
-            SqlResultTab::Messages => div()
-                .flex_1()
-                .overflow_y_scrollbar()
-                .p(px(12.0))
-                .child(
-                    div()
-                        .p(px(12.0))
-                        .rounded(px(6.0))
-                        .bg(t.panel_bg)
-                        .border_1()
-                        .border_color(t.border)
-                        .text_size(t.fs_sm())
-                        .child(ss.messages.join("\n")),
-                )
-                .into_any_element(),
+            SqlResultTab::Messages => {
+                let all_logs = ss.messages.join("\n");
+                let has_logs = !ss.messages.is_empty();
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .px(px(12.0))
+                            .py(px(6.0))
+                            .border_b_1()
+                            .border_color(t.border)
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_size(t.fs_xs())
+                                    .text_color(t.text_3)
+                                    .child(format!("共 {} 条消息", ss.messages.len())),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .when(has_logs, |d| {
+                                        d.child(
+                                            div()
+                                                .id("sql-msg-copy-btn")
+                                                .px(px(8.0))
+                                                .py(px(3.0))
+                                                .rounded(px(5.0))
+                                                .bg(t.panel_bg)
+                                                .border_1()
+                                                .border_color(t.border)
+                                                .text_size(t.fs_xs())
+                                                .text_color(t.text_2)
+                                                .cursor_pointer()
+                                                .hover(|s| s.bg(t.surface_2).text_color(t.text_1))
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    cx.write_to_clipboard(
+                                                        gpui::ClipboardItem::new_string(
+                                                            all_logs.clone(),
+                                                        ),
+                                                    );
+                                                    this.show_toast("已复制消息日志", cx);
+                                                }))
+                                                .child("复制日志"),
+                                        )
+                                        .child(
+                                            div()
+                                                .id("sql-msg-clear-btn")
+                                                .px(px(8.0))
+                                                .py(px(3.0))
+                                                .rounded(px(5.0))
+                                                .bg(t.panel_bg)
+                                                .border_1()
+                                                .border_color(t.border)
+                                                .text_size(t.fs_xs())
+                                                .text_color(t.text_2)
+                                                .cursor_pointer()
+                                                .hover(|s| s.bg(t.red_soft).text_color(t.red))
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    if let Some(ss) = this
+                                                        .active_tab_mut()
+                                                        .and_then(|t| t.sql_state.as_mut())
+                                                    {
+                                                        ss.messages.clear();
+                                                    }
+                                                    cx.notify();
+                                                }))
+                                                .child("清空"),
+                                        )
+                                    }),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .overflow_y_scrollbar()
+                            .p(px(12.0))
+                            .child(
+                                div()
+                                    .p(px(10.0))
+                                    .rounded(px(6.0))
+                                    .bg(t.panel_bg)
+                                    .border_1()
+                                    .border_color(t.border)
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(4.0))
+                                    .when(ss.messages.is_empty(), |d| {
+                                        d.child(
+                                            div()
+                                                .text_size(t.fs_sm())
+                                                .text_color(t.text_3)
+                                                .child("暂无执行日志"),
+                                        )
+                                    })
+                                    .children(ss.messages.iter().map(|line| {
+                                        let lower = line.to_ascii_lowercase();
+                                        let is_err = lower.contains("error")
+                                            || line.contains("错误")
+                                            || line.contains("失败")
+                                            || line.contains("超时");
+                                        let is_ok = line.contains("✓")
+                                            || line.contains("成功")
+                                            || line.contains("完成")
+                                            || line.contains("行");
+                                        div()
+                                            .text_size(t.fs_sm())
+                                            .text_color(if is_err {
+                                                t.red
+                                            } else if is_ok {
+                                                t.green
+                                            } else {
+                                                t.text_2
+                                            })
+                                            .child(line.clone())
+                                    })),
+                            ),
+                    )
+                    .into_any_element()
+            }
             SqlResultTab::History => {
                 let hist_query = self.history_search_input.read(cx).value();
                 let q_lower = hist_query.trim().to_ascii_lowercase();
@@ -1636,8 +2276,8 @@ impl VeloDbApp {
                                     .items_center()
                                     .gap(px(5.0))
                                     .cursor_pointer()
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.run_active_sql(cx);
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.run_active_sql(window, cx);
                                     }))
                                     .child(hgi("play", 13.0, gpui::white()))
                                     .child(if is_loading {
@@ -1684,8 +2324,8 @@ impl VeloDbApp {
                                     .gap(px(5.0))
                                     .cursor_pointer()
                                     .hover(|s| s.bg(t.surface_3))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.explain_active_sql(cx);
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.explain_active_sql(window, cx);
                                     }))
                                     .child(hgi("flash", 13.0, t.text_2))
                                     .child("EXPLAIN"),
@@ -1804,9 +2444,8 @@ impl VeloDbApp {
                                     .items_center()
                                     .gap(px(5.0))
                                     .cursor_pointer()
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.data.active_modal = ActiveModal::SnippetsManager;
-                                        cx.notify();
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.open_snippets_modal(window, cx);
                                     }))
                                     .child(hgi("code", 13.0, t.text_2))
                                     .child("代码片段")
@@ -1826,8 +2465,11 @@ impl VeloDbApp {
                                     .items_center()
                                     .gap(px(5.0))
                                     .cursor_pointer()
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.data.active_modal = ActiveModal::SnippetsManager;
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.open_snippets_modal(window, cx);
+                                        this.snippet_name_input
+                                            .focus_handle(cx)
+                                            .focus(window, cx);
                                         cx.notify();
                                     }))
                                     .child(hgi("plus", 13.0, t.text_2))
@@ -1959,6 +2601,39 @@ impl VeloDbApp {
                                                 .child(summary),
                                         )
                                     })
+                                    .when(has_tabular_result && ss.result_tab == SqlResultTab::Result, |d| {
+                                        d.child(
+                                            div()
+                                                .w(px(160.0))
+                                                .h(px(24.0))
+                                                .px(px(7.0))
+                                                .rounded(px(5.0))
+                                                .bg(t.panel_bg)
+                                                .border_1()
+                                                .border_color(if ss.result_search_query.is_empty() {
+                                                    t.border
+                                                } else {
+                                                    t.accent
+                                                })
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(5.0))
+                                                .child(hgi("search", 11.0, t.text_3))
+                                                .child(
+                                                    div().flex_1().min_w_0().h_full().flex().items_center().child(
+                                                        gpui_component::input::Input::new(
+                                                            &self.sql_result_search_input,
+                                                        )
+                                                        .appearance(false)
+                                                        .cleanable(true)
+                                                        .px_0()
+                                                        .py_0()
+                                                        .h_full()
+                                                        .text_size(t.fs_xs()),
+                                                    ),
+                                                ),
+                                        )
+                                    })
                                     .when(has_tabular_result, |d| {
                                         d.child(
                                             div()
@@ -1977,25 +2652,39 @@ impl VeloDbApp {
                                                 .cursor_pointer()
                                                 .hover(|s| s.bg(t.surface_3).text_color(t.text_1))
                                                 .on_click(cx.listener(|this, _, _, cx| {
-                                                    if let Some(res) = this
+                                                    if let Some(ss) = this
                                                         .active_tab()
                                                         .and_then(|t| t.sql_state.as_ref())
-                                                        .and_then(|ss| ss.active_result())
                                                     {
-                                                        let md = format_markdown_table(
-                                                            &res.columns,
-                                                            &res.rows,
-                                                        );
-                                                        cx.write_to_clipboard(
-                                                            gpui::ClipboardItem::new_string(md),
-                                                        );
-                                                        this.show_toast(
-                                                            format!(
-                                                                "已复制 Markdown 表格（{} 行）",
-                                                                res.rows.len()
-                                                            ),
-                                                            cx,
-                                                        );
+                                                        if let Some(res) = ss.active_result() {
+                                                            let order = compute_sql_result_row_order(
+                                                                &res.rows,
+                                                                ss.sort_col_idx,
+                                                                ss.sort_asc,
+                                                                &ss.result_search_query,
+                                                            );
+                                                            let ordered_rows: Vec<Vec<Option<String>>> =
+                                                                order
+                                                                    .into_iter()
+                                                                    .filter_map(|ri| {
+                                                                        res.rows.get(ri).cloned()
+                                                                    })
+                                                                    .collect();
+                                                            let md = format_markdown_table(
+                                                                &res.columns,
+                                                                &ordered_rows,
+                                                            );
+                                                            cx.write_to_clipboard(
+                                                                gpui::ClipboardItem::new_string(md),
+                                                            );
+                                                            this.show_toast(
+                                                                format!(
+                                                                    "已复制 Markdown 表格（{} 行）",
+                                                                    ordered_rows.len()
+                                                                ),
+                                                                cx,
+                                                            );
+                                                        }
                                                     }
                                                 }))
                                                 .child(hgi("copy", 11.0, t.text_2))
@@ -2064,11 +2753,11 @@ mod tests {
         );
         assert_eq!(
             summarize_column("id", &rows, 0).as_deref(),
-            Some("id: 非空 2 · SUM 30 · AVG 15")
+            Some("id: 非空 2 · SUM 30 · AVG 15 · MIN 10 · MAX 20")
         );
         assert_eq!(
             summarize_column("note", &rows, 1).as_deref(),
-            Some("note: 非空 1/2 · 去重 1")
+            Some("note: 非空 1/2 · NULL 1 · 去重 1")
         );
     }
 
@@ -2187,8 +2876,166 @@ SELECT 42
         )
         .is_empty());
 
-        // Redis FLUSHALL
+        // Redis FLUSHALL (JSON, plain CLI, and quoted CLI command)
         assert!(!detect_dangerous_sql(&[r#"{"command":["FLUSHALL"]}"#.into()], true).is_empty());
+        assert!(!detect_dangerous_sql(&["FLUSHDB".into()], true).is_empty());
+        assert!(!detect_dangerous_sql(&[r#""FLUSHALL""#.into()], true).is_empty());
         assert!(detect_dangerous_sql(&[r#"{"command":["GET","k"]}"#.into()], true).is_empty());
+    }
+
+    #[test]
+    fn ignores_pg_escape_strings_and_array_slices_in_parameter_scan() {
+        let sqls = vec![
+            r"SELECT E'it\'s :not_a_param', arr[:n], arr[1 : m], col FROM t WHERE id = :real_id"
+                .to_string(),
+        ];
+        let params = super::extract_sql_parameters(&sqls, false);
+        assert_eq!(params, vec![(":real_id".to_string(), "real_id".to_string())]);
+    }
+
+    #[test]
+    fn extracts_and_substitutes_sql_parameters_ignoring_casts_strings_and_comments() {
+        let sqls = vec![
+            "SELECT id::bigint, ':not_a_param' /* :ignored */ FROM orders WHERE user_id = :uid AND status = {{status}} AND total >= $1 AND created_at > '2026-01-01 12:30:00' -- $2\nAND tenant_id = :uid".to_string(),
+        ];
+        let params = super::extract_sql_parameters(&sqls, false);
+        assert_eq!(
+            params,
+            vec![
+                (":uid".to_string(), "uid".to_string()),
+                ("{{status}}".to_string(), "status".to_string()),
+                ("$1".to_string(), "$1".to_string()),
+            ]
+        );
+
+        let bound = super::substitute_sql_parameters(
+            &sqls,
+            &[
+                (":uid".into(), "42".into(), false),
+                ("{{status}}".into(), "paid".into(), false),
+                ("$1".into(), "100.5".into(), false),
+            ],
+            crate::adapter::DbDriver::Postgres,
+            false,
+        );
+        assert!(bound[0].contains("user_id = 42"));
+        assert!(bound[0].contains("status = 'paid'"));
+        assert!(bound[0].contains("total >= 100.5"));
+        assert!(bound[0].contains("tenant_id = 42"));
+        assert!(bound[0].contains("id::bigint"));
+        assert!(bound[0].contains("':not_a_param'"));
+
+        // Leading-zero codes remain strings; raw SQL mode inserts verbatim
+        let code_bound = super::substitute_sql_parameters(
+            &["SELECT * FROM t WHERE zip = :zip AND id IN (:ids) AND note = :note".into()],
+            &[
+                (":zip".into(), "00123".into(), false),
+                (":ids".into(), "1, 2, 3".into(), true),
+                (":note".into(), "NULL".into(), false),
+            ],
+            crate::adapter::DbDriver::Postgres,
+            false,
+        );
+        assert_eq!(
+            code_bound[0],
+            "SELECT * FROM t WHERE zip = '00123' AND id IN (1, 2, 3) AND note = NULL"
+        );
+    }
+
+    #[test]
+    fn sorts_and_filters_sql_results_numerically_with_nulls_last() {
+        let rows = vec![
+            vec![Some("10".into()), Some("Beta".into())],
+            vec![None, Some("Gamma".into())],
+            vec![Some("2".into()), Some("alpha".into())],
+        ];
+        assert_eq!(
+            super::compute_sql_result_row_order(&rows, Some(0), true, ""),
+            vec![2, 0, 1]
+        );
+        assert_eq!(
+            super::compute_sql_result_row_order(&rows, Some(0), false, ""),
+            vec![0, 2, 1]
+        );
+        assert_eq!(
+            super::compute_sql_result_row_order(&rows, Some(1), true, "a"),
+            vec![2, 0, 1]
+        );
+        assert_eq!(
+            super::compute_sql_result_row_order(&rows, None, true, "alp"),
+            vec![2]
+        );
+
+        // Regression: mixed numeric/text column must define a strict total order (no driftsort panic)
+        // and preserve 64-bit integer precision beyond f64's 2^53 mantissa.
+        let mut mixed = Vec::new();
+        for _ in 0..40 {
+            mixed.push(vec![Some("10".into())]);
+            mixed.push(vec![Some("2".into())]);
+            mixed.push(vec![Some("1a".into())]);
+            mixed.push(vec![None]);
+        }
+        mixed.push(vec![Some("9007199254740993".into())]);
+        mixed.push(vec![Some("9007199254740992".into())]);
+        let asc = super::compute_sql_result_row_order(&mixed, Some(0), true, "");
+        assert_eq!(asc.len(), mixed.len());
+        let vals: Vec<Option<&str>> = asc.iter().map(|&i| mixed[i][0].as_deref()).collect();
+        let pos_992 = vals.iter().position(|v| *v == Some("9007199254740992")).unwrap();
+        let pos_993 = vals.iter().position(|v| *v == Some("9007199254740993")).unwrap();
+        assert!(pos_992 < pos_993);
+        assert_eq!(vals.last().copied().flatten(), None);
+    }
+
+    #[test]
+    fn parameter_scan_handles_array_literals_clickhouse_escapes_phones_and_comments() {
+        // PostgreSQL ARRAY[:t1, :t2] and ClickHouse IN [:a, :b] must extract params,
+        // while arr[:n] slices remain ignored.
+        let pg_params = super::extract_sql_parameters(
+            &["SELECT arr[:n] FROM t WHERE tags && ARRAY[:t1, :t2] AND status = {{ status }} AND s2 = {{status}}".into()],
+            false,
+        );
+        assert_eq!(
+            pg_params,
+            vec![
+                (":t1".into(), "t1".into()),
+                (":t2".into(), "t2".into()),
+                ("{{status}}".into(), "status".into()),
+            ]
+        );
+
+        // ClickHouse backslash escaping in parameter substitution prevents quote breakout.
+        let ch_bound = super::substitute_sql_parameters(
+            &["SELECT * FROM t WHERE id IN [:a, :b] AND path = :p".into()],
+            &[
+                (":a".into(), "1".into(), false),
+                (":b".into(), "+8613800138000".into(), false),
+                (":p".into(), r"C:\logs\".into(), false),
+            ],
+            crate::adapter::DbDriver::Clickhouse,
+            true,
+        );
+        assert_eq!(
+            ch_bound[0],
+            r"SELECT * FROM t WHERE id IN [1, '+8613800138000'] AND path = 'C:\\logs\\'"
+        );
+
+        // Unclosed dollar tag & MySQL `#` comment must not leak false parameters; `$1$` is not a dollar tag.
+        assert!(super::extract_sql_parameters(&["SELECT $longtag$:hidden".into()], false).is_empty());
+        assert!(super::extract_sql_parameters(&["# filter :commented\nSELECT 1".into()], true).is_empty());
+
+        // Safe Mode catches MongoDB $out / $merge write pipelines and Redis SWAPDB / EVAL.
+        assert!(!detect_dangerous_sql(
+            &[r#"{"collection":"tmp","aggregate":[{"$out":"prod_users"}]}"#.into()],
+            true
+        )
+        .is_empty());
+        assert!(!detect_dangerous_sql(&["SWAPDB 0 1".into()], true).is_empty());
+
+        // Markdown escaping preserves `\|` without splitting GFM columns.
+        let md = super::format_markdown_table(
+            &["expr".into()],
+            &[vec![Some(r"a\|b".into())]],
+        );
+        assert!(md.contains(r"| a\\\|b |"), "unexpected markdown: {md}");
     }
 }

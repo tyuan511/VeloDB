@@ -735,6 +735,30 @@ impl VeloDbApp {
         )
     }
 
+    pub fn apply_redis_scan_pattern(
+        &mut self,
+        raw: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let trimmed = raw.trim();
+        let pattern = if trimmed.is_empty() {
+            String::new()
+        } else if trimmed.contains('*') || trimmed.contains('?') || trimmed.contains('[') {
+            trimmed.to_string()
+        } else {
+            format!("*{trimmed}*")
+        };
+        self.redis_browser.scan_pattern = pattern;
+        self.redis_browser.scan_limit = 500;
+        // Clear the local substring filter so glob patterns like `user:*` returned by
+        // server-side SCAN MATCH aren't hidden by a literal `.contains("user:*")` check.
+        self.data.sidebar_filter.clear();
+        self.sidebar_filter_input
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        self.load_redis_keys(cx);
+    }
+
     pub fn load_redis_keys(&mut self, cx: &mut Context<Self>) {
         let Some(adapter) = self.data.adapter.clone() else {
             return;
@@ -744,18 +768,22 @@ impl VeloDbApp {
         self.redis_browser.loading_keys = true;
         self.redis_browser.keys_error = None;
         let schema = self.data.current_db.clone();
+        let scan_pattern = self.redis_browser.scan_pattern.trim().to_string();
+        let limit = self.redis_browser.scan_limit.max(500);
         let session = self.session_generation;
         let rt = self.rt.clone();
         cx.notify();
 
         cx.spawn(async move |this, cx| {
+            let where_clause = (!scan_pattern.is_empty())
+                .then(|| json!({ "match": scan_pattern }).to_string());
             let query = TableDataQuery {
                 schema,
                 table: "keys".to_string(),
-                where_clause: None,
+                where_clause,
                 sort_col: None,
                 sort_asc: true,
-                limit: 500,
+                limit,
                 offset: 0,
             };
             let res = rt
@@ -768,6 +796,7 @@ impl VeloDbApp {
                 app.redis_browser.loading_keys = false;
                 match res {
                     Ok(Ok(page)) => {
+                        app.redis_browser.has_more_keys = page.has_more;
                         app.redis_browser.keys_elapsed_ms = page.elapsed_ms;
                         app.redis_browser.keys = page
                             .rows
@@ -832,6 +861,7 @@ impl VeloDbApp {
         self.redis_browser.selected_key = Some(key.clone());
         self.redis_browser.selected_type = normalized_type.clone();
         self.redis_browser.selected_ttl = ttl.clone();
+        self.redis_browser.renaming_key = false;
         self.redis_browser.loading_detail = true;
         self.redis_browser.saving_detail = false;
         self.redis_browser.detail_error = None;
@@ -1329,8 +1359,58 @@ impl VeloDbApp {
                                         .h_full()
                                         .text_size(t.fs_sm()),
                                 ),
-                            ),
+                            )
+                            .when(!query.is_empty(), |d| {
+                                // Preserve exact case for Redis SCAN MATCH (which is case-sensitive).
+                                let scan_q = self.data.sidebar_filter.trim().to_string();
+                                d.child(
+                                    div()
+                                        .id("rd-server-scan-btn")
+                                        .flex_shrink_0()
+                                        .px(px(6.0))
+                                        .py(px(2.0))
+                                        .rounded(px(4.0))
+                                        .bg(t.accent_soft)
+                                        .text_color(t.accent)
+                                        .text_size(t.fs_xs())
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(t.accent).text_color(gpui::white()))
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.apply_redis_scan_pattern(&scan_q, window, cx);
+                                        }))
+                                        .child("SCAN"),
+                                )
+                            }),
                     )
+                    .when(!rb.scan_pattern.is_empty(), |d| {
+                        let pat = rb.scan_pattern.clone();
+                        d.child(
+                            div()
+                                .px(px(7.0))
+                                .py(px(3.0))
+                                .rounded(px(5.0))
+                                .bg(t.accent_soft)
+                                .border_1()
+                                .border_color(with_alpha(t.accent, 0.35))
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(6.0))
+                                .text_size(t.fs_xs())
+                                .text_color(t.accent)
+                                .child(div().truncate().child(format!("SCAN MATCH {pat}")))
+                                .child(
+                                    div()
+                                        .id("rd-clear-scan-pat")
+                                        .cursor_pointer()
+                                        .hover(|s| s.text_color(t.red))
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.apply_redis_scan_pattern("", window, cx);
+                                        }))
+                                        .child("×"),
+                                ),
+                        )
+                    })
                     .child(
                         div()
                             .flex()
@@ -1542,17 +1622,49 @@ impl VeloDbApp {
             .child(key_list)
             .child(
                 div()
-                    .h(px(26.0))
+                    .h(px(28.0))
                     .px(px(10.0))
                     .border_t_1()
                     .border_color(t.border)
                     .flex()
                     .items_center()
                     .justify_between()
+                    .gap(px(6.0))
                     .text_size(t.fs_xs())
                     .text_color(t.text_3)
                     .child(format!("{} / {} 键", filtered_keys.len(), total_loaded))
-                    .child(format!("{:.0} ms", rb.keys_elapsed_ms)),
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .when(rb.has_more_keys, |d| {
+                                let cur_lim = rb.scan_limit.max(500);
+                                let next_lim = match cur_lim {
+                                    0..=999 => 1000,
+                                    1000..=1999 => 2000,
+                                    2000..=4999 => 5000,
+                                    _ => cur_lim + 2000,
+                                };
+                                d.child(
+                                    div()
+                                        .id("rd-load-more-keys")
+                                        .px(px(6.0))
+                                        .py(px(1.0))
+                                        .rounded(px(4.0))
+                                        .bg(t.accent_soft)
+                                        .text_color(t.accent)
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(t.accent).text_color(gpui::white()))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.redis_browser.scan_limit = next_lim;
+                                            this.load_redis_keys(cx);
+                                        }))
+                                        .child(format!("加载至 {next_lim}")),
+                                )
+                            })
+                            .child(format!("{:.0} ms", rb.keys_elapsed_ms)),
+                    ),
             )
             .into_any_element()
     }
@@ -1680,7 +1792,69 @@ impl VeloDbApp {
                                     .font_weight(gpui::FontWeight::SEMIBOLD)
                                     .child(short_ty),
                             )
-                            .child(
+                            .child(if rb.renaming_key {
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .when_some(rb.rename_input.as_ref(), |d, inp| {
+                                        d.child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .h(t.control_h())
+                                                .px(px(8.0))
+                                                .rounded(px(6.0))
+                                                .bg(t.panel_bg)
+                                                .border_1()
+                                                .border_color(t.accent)
+                                                .flex()
+                                                .items_center()
+                                                .child(
+                                                    Input::new(inp)
+                                                        .appearance(false)
+                                                        .px_0()
+                                                        .py_0()
+                                                        .h_full()
+                                                        .text_size(t.fs_md()),
+                                                ),
+                                        )
+                                    })
+                                    .child(
+                                        redis_detail_btn(
+                                            "rd-rename-confirm",
+                                            "确定",
+                                            t.control_h(),
+                                            px(6.0),
+                                            t.fs_sm(),
+                                            RedisBtnTone::Primary,
+                                            true,
+                                            t,
+                                        )
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.confirm_rename_redis_key(window, cx);
+                                        })),
+                                    )
+                                    .child(
+                                        redis_detail_btn(
+                                            "rd-rename-cancel",
+                                            "取消",
+                                            t.control_h(),
+                                            px(6.0),
+                                            t.fs_sm(),
+                                            RedisBtnTone::Neutral,
+                                            true,
+                                            t,
+                                        )
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.redis_browser.renaming_key = false;
+                                            cx.notify();
+                                        })),
+                                    )
+                                    .into_any_element()
+                            } else {
                                 div()
                                     .flex_1()
                                     .min_w_0()
@@ -1688,8 +1862,9 @@ impl VeloDbApp {
                                     .text_size(t.fs_lg())
                                     .font_weight(gpui::FontWeight::SEMIBOLD)
                                     .text_color(t.text_1)
-                                    .child(key_owned.clone()),
-                            ),
+                                    .child(key_owned.clone())
+                                    .into_any_element()
+                            }),
                     )
                     .child(
                         div()
@@ -1700,7 +1875,7 @@ impl VeloDbApp {
                             .child(
                                 redis_detail_btn(
                                     "rd-copy-key-name",
-                                    "复制",
+                                    "复制键名",
                                     t.control_h(),
                                     px(6.0),
                                     t.fs_sm(),
@@ -1715,6 +1890,51 @@ impl VeloDbApp {
                                     this.show_toast("已复制键名", cx);
                                 })),
                             )
+                            .child({
+                                let raw_val_copy = rb.raw_value.clone();
+                                let loading_detail = rb.loading_detail;
+                                redis_detail_btn(
+                                    "rd-copy-key-val",
+                                    "复制值",
+                                    t.control_h(),
+                                    px(6.0),
+                                    t.fs_sm(),
+                                    RedisBtnTone::Neutral,
+                                    !loading_detail,
+                                    t,
+                                )
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if loading_detail {
+                                        return;
+                                    }
+                                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(
+                                        raw_val_copy.clone(),
+                                    ));
+                                    this.show_toast("已复制键值", cx);
+                                }))
+                            })
+                            .when(!is_ro && !rb.renaming_key, |d| {
+                                let key_for_rename = key_owned.clone();
+                                d.child(
+                                    redis_detail_btn(
+                                        "rd-rename-key-btn",
+                                        "重命名",
+                                        t.control_h(),
+                                        px(6.0),
+                                        t.fs_sm(),
+                                        RedisBtnTone::Neutral,
+                                        true,
+                                        t,
+                                    )
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.start_rename_redis_key(
+                                            key_for_rename.clone(),
+                                            window,
+                                            cx,
+                                        );
+                                    })),
+                                )
+                            })
                             .child(
                                 redis_detail_btn(
                                     "rd-detail-reload",
@@ -1954,11 +2174,33 @@ impl VeloDbApp {
                 .into_any_element()
         } else {
             match key_type.as_str() {
-                "hash" => render_redis_kv_table("Field", "Value", &rb.parsed_hash, false, t, cx),
-                "zset" => render_redis_kv_table("Member", "Score", &rb.parsed_zset, true, t, cx),
+                "hash" => render_redis_kv_table(
+                    "Field",
+                    "Value",
+                    &key_owned,
+                    "hash",
+                    &rb.parsed_hash,
+                    false,
+                    !is_ro,
+                    t,
+                    cx,
+                ),
+                "zset" => render_redis_kv_table(
+                    "Member",
+                    "Score",
+                    &key_owned,
+                    "zset",
+                    &rb.parsed_zset,
+                    true,
+                    !is_ro,
+                    t,
+                    cx,
+                ),
                 "list" | "set" => render_redis_list_table(
+                    &key_owned,
                     key_type == "list",
                     &rb.parsed_list,
+                    !is_ro,
                     t,
                     cx,
                 ),
@@ -1992,6 +2234,182 @@ impl VeloDbApp {
             })
             .child(body)
             .into_any_element()
+    }
+
+    pub(super) fn start_rename_redis_key(
+        &mut self,
+        current_key: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.data.active_conn.as_ref().is_some_and(|c| c.read_only) {
+            return;
+        }
+        self.redis_browser.renaming_key = true;
+        let inp = match self.redis_browser.rename_input.clone() {
+            Some(inp) => {
+                inp.update(cx, |s, cx| s.set_value(current_key, window, cx));
+                inp
+            }
+            None => {
+                let inp = cx.new(|cx| InputState::new(window, cx).default_value(current_key));
+                cx.subscribe_in(&inp, window, |this, _, ev: &InputEvent, window, cx| {
+                    if matches!(ev, InputEvent::PressEnter { .. }) {
+                        this.confirm_rename_redis_key(window, cx);
+                    }
+                })
+                .detach();
+                self.redis_browser.rename_input = Some(inp.clone());
+                inp
+            }
+        };
+        inp.focus_handle(cx).focus(window, cx);
+        cx.notify();
+    }
+
+    pub(super) fn confirm_rename_redis_key(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(old_key) = self.redis_browser.selected_key.clone() else {
+            return;
+        };
+        let new_key = self
+            .redis_browser
+            .rename_input
+            .as_ref()
+            .map(|inp| inp.read(cx).value().trim().to_string())
+            .unwrap_or_default();
+        self.redis_browser.renaming_key = false;
+        if new_key.is_empty() || new_key == old_key {
+            cx.notify();
+            return;
+        }
+        let Some(adapter) = self.data.adapter.clone() else {
+            return;
+        };
+        let key_type = self.redis_browser.selected_type.clone();
+        let ttl = self.redis_browser.selected_ttl.clone();
+        // Use RENAMENX so we never silently overwrite an existing target key.
+        let payload = json!({ "command": ["RENAMENX", old_key, new_key] }).to_string();
+        let session = self.session_generation;
+        let rt = self.rt.clone();
+        let this = cx.weak_entity();
+        let _ = window;
+        self.window_cx
+            .spawn(async move |cx| {
+                let res = rt
+                    .spawn(async move { adapter.execute_sql(&payload, false).await })
+                    .await;
+                let _ = this.update_in(cx, |app, window, cx| {
+                    if app.session_generation != session {
+                        return;
+                    }
+                    match res {
+                        Ok(Ok(qres)) => {
+                            let renamed = qres
+                                .rows
+                                .first()
+                                .and_then(|r| r.first())
+                                .and_then(|c| c.as_deref())
+                                .is_some_and(|v| v.trim() == "1" || v.trim().eq_ignore_ascii_case("true"));
+                            if renamed {
+                                app.show_toast(format!("已重命名为 {new_key}"), cx);
+                                app.load_redis_keys(cx);
+                                if app.redis_browser.selected_key.as_deref() == Some(old_key.as_str())
+                                {
+                                    app.select_redis_key(new_key, key_type, ttl, window, cx);
+                                }
+                            } else {
+                                app.show_toast(
+                                    format!("目标键名 {new_key} 已存在，未覆盖"),
+                                    cx,
+                                );
+                            }
+                        }
+                        Ok(Err(e)) => app.show_toast(format!("重命名失败：{e}"), cx),
+                        Err(e) => app.show_toast(format!("重命名失败：{e}"), cx),
+                    }
+                });
+            })
+            .detach();
+    }
+
+    pub(super) fn remove_redis_collection_item(
+        &mut self,
+        key: String,
+        key_type: String,
+        member: String,
+        list_index: Option<usize>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.data.active_conn.as_ref().is_some_and(|c| c.read_only) {
+            self.show_toast("当前连接为只读模式", cx);
+            return;
+        }
+        if self.redis_browser.saving_detail {
+            return;
+        }
+        let Some(adapter) = self.data.adapter.clone() else {
+            return;
+        };
+        let cmd = match key_type.as_str() {
+            "hash" => json!({ "command": ["HDEL", key, member] }),
+            "zset" => json!({ "command": ["ZREM", key, member] }),
+            "set" => json!({ "command": ["SREM", key, member] }),
+            "list" => {
+                if let Some(idx) = list_index {
+                    // Atomically delete exact list index via unique sentinel (LSET + LREM in MULTI/EXEC)
+                    // so duplicate elements at earlier indices are not mistakenly removed.
+                    let sentinel = format!("__VELODB_DEL_{}__", uuid::Uuid::new_v4());
+                    json!({
+                        "commands": [
+                            ["LSET", key, idx.to_string(), sentinel],
+                            ["LREM", key, "1", sentinel]
+                        ]
+                    })
+                } else {
+                    json!({ "command": ["LREM", key, "1", member] })
+                }
+            }
+            _ => return,
+        };
+        self.redis_browser.saving_detail = true;
+        cx.notify();
+        let payload = cmd.to_string();
+        let ttl = self.redis_browser.selected_ttl.clone();
+        let session = self.session_generation;
+        let rt = self.rt.clone();
+        let this = cx.weak_entity();
+        let _ = window;
+        self.window_cx
+            .spawn(async move |cx| {
+                let res = rt
+                    .spawn(async move { adapter.execute_sql(&payload, false).await })
+                    .await;
+                let _ = this.update_in(cx, |app, window, cx| {
+                    if app.session_generation != session {
+                        return;
+                    }
+                    app.redis_browser.saving_detail = false;
+                    match res {
+                        Ok(Ok(_)) => {
+                            app.show_toast("已移除该项", cx);
+                            // Refresh sidebar keys because removing the last element auto-deletes the key in Redis.
+                            app.load_redis_keys(cx);
+                            if app.redis_browser.selected_key.as_deref() == Some(key.as_str()) {
+                                app.select_redis_key(key, key_type, ttl, window, cx);
+                            }
+                        }
+                        Ok(Err(e)) => app.show_toast(format!("移除失败：{e}"), cx),
+                        Err(e) => app.show_toast(format!("移除失败：{e}"), cx),
+                    }
+                    cx.notify();
+                });
+            })
+            .detach();
     }
 }
 
@@ -2265,14 +2683,19 @@ fn populate_parsed_redis_structures(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_redis_kv_table(
     col1: &'static str,
     col2: &'static str,
+    key_name: &str,
+    key_type: &'static str,
     rows: &[(String, String)],
     right_align_val: bool,
+    writable: bool,
     t: &VeloTheme,
     cx: &mut Context<VeloDbApp>,
 ) -> AnyElement {
+    let key_owned = key_name.to_string();
     div()
         .flex_1()
         .min_h_0()
@@ -2298,7 +2721,8 @@ fn render_redis_kv_table(
                         .flex_1()
                         .when(right_align_val, |d| d.flex().justify_end())
                         .child(col2),
-                ),
+                )
+                .when(writable, |d| d.child(div().w(px(28.0)))),
         )
         .child(
             div()
@@ -2309,6 +2733,8 @@ fn render_redis_kv_table(
                 .flex_col()
                 .children(rows.iter().enumerate().map(|(i, (k, v))| {
                     let copy_val = v.clone();
+                    let del_key = key_owned.clone();
+                    let del_member = k.clone();
                     div()
                         .id(("rd-kv-row", i))
                         .min_h(px(32.0))
@@ -2352,17 +2778,47 @@ fn render_redis_kv_table(
                                 .when(!right_align_val, |d| d.text_color(t.text_1))
                                 .child(v.clone()),
                         )
+                        .when(writable, |d| {
+                            d.child(
+                                div()
+                                    .id(("rd-kv-del", i))
+                                    .w(px(24.0))
+                                    .h(px(24.0))
+                                    .rounded(px(5.0))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(t.red_soft))
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        cx.stop_propagation();
+                                        this.remove_redis_collection_item(
+                                            del_key.clone(),
+                                            key_type.to_string(),
+                                            del_member.clone(),
+                                            None,
+                                            window,
+                                            cx,
+                                        );
+                                    }))
+                                    .child(hgi("trash", 12.0, t.text_3)),
+                            )
+                        })
                 })),
         )
         .into_any_element()
 }
 
 fn render_redis_list_table(
+    key_name: &str,
     is_list: bool,
     items: &[String],
+    writable: bool,
     t: &VeloTheme,
     cx: &mut Context<VeloDbApp>,
 ) -> AnyElement {
+    let key_owned = key_name.to_string();
+    let key_type = if is_list { "list" } else { "set" };
     div()
         .flex_1()
         .min_h_0()
@@ -2382,7 +2838,8 @@ fn render_redis_list_table(
                 .font_weight(gpui::FontWeight::SEMIBOLD)
                 .text_color(t.text_3)
                 .child(div().w(px(56.0)).child(if is_list { "Index" } else { "#" }))
-                .child(div().flex_1().child(if is_list { "Element" } else { "Member" })),
+                .child(div().flex_1().child(if is_list { "Element" } else { "Member" }))
+                .when(writable, |d| d.child(div().w(px(28.0)))),
         )
         .child(
             div()
@@ -2393,6 +2850,8 @@ fn render_redis_list_table(
                 .flex_col()
                 .children(items.iter().enumerate().map(|(i, item)| {
                     let copy_val = item.clone();
+                    let del_key = key_owned.clone();
+                    let del_member = item.clone();
                     div()
                         .id(("rd-list-row", i))
                         .min_h(px(32.0))
@@ -2428,6 +2887,32 @@ fn render_redis_list_table(
                                 }),
                         )
                         .child(div().flex_1().min_w_0().text_color(t.text_1).child(item.clone()))
+                        .when(writable, |d| {
+                            d.child(
+                                div()
+                                    .id(("rd-list-del", i))
+                                    .w(px(24.0))
+                                    .h(px(24.0))
+                                    .rounded(px(5.0))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(t.red_soft))
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        cx.stop_propagation();
+                                        this.remove_redis_collection_item(
+                                            del_key.clone(),
+                                            key_type.to_string(),
+                                            del_member.clone(),
+                                            is_list.then_some(i),
+                                            window,
+                                            cx,
+                                        );
+                                    }))
+                                    .child(hgi("trash", 12.0, t.text_3)),
+                            )
+                        })
                 })),
         )
         .into_any_element()

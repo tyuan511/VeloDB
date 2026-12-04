@@ -148,6 +148,7 @@ pub enum ExportScope {
 pub struct ExportModalState {
     pub target: ExportTarget,
     pub scope: ExportScope,
+    pub only_visible_cols: bool,
     pub busy: bool,
     pub status: Option<String>,
 }
@@ -157,6 +158,7 @@ impl Default for ExportModalState {
         Self {
             target: ExportTarget::Table,
             scope: ExportScope::CurrentRows,
+            only_visible_cols: false,
             busy: false,
             status: None,
         }
@@ -354,6 +356,11 @@ pub struct RedisBrowserState {
     pub keys_elapsed_ms: f64,
     pub keys_error: Option<String>,
     pub keys_req_id: u64,
+    pub scan_pattern: String,
+    pub scan_limit: usize,
+    pub has_more_keys: bool,
+    pub renaming_key: bool,
+    pub rename_input: Option<gpui::Entity<gpui_component::input::InputState>>,
     pub tree_mode: bool,
     pub collapsed_prefixes: std::collections::HashSet<String>,
     pub type_filter: Option<String>,
@@ -464,6 +471,21 @@ pub struct PendingDangerousSql {
     pub database: String,
 }
 
+#[derive(Clone, Debug)]
+pub struct SqlParamField {
+    pub token: String,
+    pub name: String,
+    pub input: gpui::Entity<gpui_component::input::InputState>,
+    pub as_raw: bool,
+}
+
+pub struct SqlParamModalState {
+    pub tab_id: String,
+    pub statements: Vec<String>,
+    pub fields: Vec<SqlParamField>,
+    pub is_explain: bool,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ActiveModal {
     None,
@@ -485,6 +507,7 @@ pub enum ActiveModal {
         table: String,
     },
     ConfirmDangerousSql,
+    SqlParameters,
     CreateTable,
     AlterStructure,
     RedisKeyEditor,
@@ -492,6 +515,10 @@ pub enum ActiveModal {
     SchemaDiff,
     GlobalSearch,
     CreateDatabase,
+    CreateMongoCollection,
+    ConfirmDropMongoCollection {
+        collection: String,
+    },
     DatabaseDump,
 }
 
@@ -604,6 +631,11 @@ pub struct TableTabState {
     pub deleted_rows: HashSet<usize>,
     pub editing_cell: Option<(usize, usize)>,
     pub col_widths: HashMap<String, f32>,
+    pub grid_search_open: bool,
+    pub grid_search_query: String,
+    pub grid_search_filter_rows: bool,
+    pub grid_search_match_idx: usize,
+    pub page_jump_open: bool,
     pub vertical_scroll: gpui::UniformListScrollHandle,
     pub horizontal_scroll: gpui::ScrollHandle,
 }
@@ -657,6 +689,9 @@ pub struct SqlTabState {
     pub selected_col_idx: Option<usize>,
     pub col_summary_cache: Option<(usize, usize, Option<String>)>,
     pub col_widths: HashMap<usize, f32>,
+    pub sort_col_idx: Option<usize>,
+    pub sort_asc: bool,
+    pub result_search_query: String,
     pub vertical_scroll: gpui::UniformListScrollHandle,
     pub horizontal_scroll: gpui::ScrollHandle,
 }
@@ -667,6 +702,29 @@ impl SqlTabState {
             .get(self.active_result_idx)
             .or_else(|| self.results.first())
     }
+}
+
+#[derive(Clone, Debug)]
+pub enum ClosedTabSnapshot {
+    Table {
+        schema: String,
+        table: String,
+        where_clause: String,
+        subview: TableSubview,
+    },
+    Sql {
+        title: String,
+        sql: String,
+        file_path: Option<std::path::PathBuf>,
+    },
+    Monitor,
+    ErDiagram,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DmlTemplateKind {
+    Insert,
+    Update,
 }
 
 #[derive(Clone, Debug)]
@@ -779,6 +837,15 @@ pub struct ContextMenuState {
     pub is_sql: bool,
 }
 
+#[derive(Clone, Debug, Default)]
+pub struct HeaderContextMenu {
+    pub open: bool,
+    pub x: f32,
+    pub y: f32,
+    pub col_idx: usize,
+    pub col_name: String,
+}
+
 #[derive(Clone, Debug)]
 pub struct SidebarContextMenu {
     pub open: bool,
@@ -855,6 +922,9 @@ pub struct AppData {
     pub inspector_is_null: bool,
 
     pub monitor_metrics: Option<ServerMetrics>,
+    pub monitor_refresh_secs: Option<u64>,
+    pub monitor_hide_idle: bool,
+    pub monitor_armed_terminate_pid: Option<i32>,
     pub settings: AppSettings,
     pub settings_cat: SettingsCategory,
     pub sync_config: SyncConfig,
@@ -873,6 +943,7 @@ pub struct AppData {
     pub import_state: ImportModalState,
     pub new_conn: NewConnForm,
     pub ctx_menu: ContextMenuState,
+    pub header_ctx_menu: HeaderContextMenu,
     pub sidebar_ctx_menu: SidebarContextMenu,
     pub tab_ctx_menu: TabContextMenu,
     pub toast: Option<String>,

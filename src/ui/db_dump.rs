@@ -137,6 +137,25 @@ enum DumpProgressEvent {
 }
 
 impl VeloDbApp {
+    pub fn open_db_dump_modal_for_table(
+        &mut self,
+        schema: &str,
+        table: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_db_dump_modal(DbDumpMode::Export, window, cx);
+        if let Some(st) = self.db_dump_state.as_mut() {
+            let key = (schema.to_string(), table.to_string());
+            st.selected_tables.clear();
+            st.selected_tables.insert(key.clone());
+            if !st.tables.contains(&key) {
+                st.tables.insert(0, key);
+            }
+        }
+        cx.notify();
+    }
+
     pub fn open_db_dump_modal(
         &mut self,
         mode: DbDumpMode,
@@ -1275,6 +1294,7 @@ mod tests {
             name: name.into(),
             data_type: data_type.into(),
             is_pk: name == "id",
+            is_auto_increment: false,
             fk_table: None,
             fk_column: None,
             nullable: true,

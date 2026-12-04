@@ -288,6 +288,23 @@ pub fn export_rows_for_driver(
             }
             out.join("\n")
         }
+        ExportFormat::Tsv => {
+            let clean = |s: &str| s.replace('\t', " ").replace('\r', "").replace('\n', " ");
+            let mut out = Vec::with_capacity(rows.len() + 1);
+            out.push(columns.iter().map(|c| clean(c)).collect::<Vec<_>>().join("\t"));
+            for r in rows {
+                let line: Vec<String> = (0..columns.len())
+                    .map(|idx| {
+                        r.get(idx)
+                            .and_then(|v| v.as_deref())
+                            .map(clean)
+                            .unwrap_or_default()
+                    })
+                    .collect();
+                out.push(line.join("\t"));
+            }
+            out.join("\n")
+        }
         ExportFormat::Json => {
             let json_rows: Vec<serde_json::Value> = rows
                 .iter()
@@ -305,6 +322,47 @@ pub fn export_rows_for_driver(
                 })
                 .collect();
             serde_json::to_string_pretty(&json_rows).unwrap_or_else(|_| "[]".to_string())
+        }
+        ExportFormat::Ndjson => rows
+            .iter()
+            .map(|r| {
+                let mut map = serde_json::Map::new();
+                for (idx, col) in columns.iter().enumerate() {
+                    let jv = match r.get(idx).and_then(|v| v.as_ref()) {
+                        None => serde_json::Value::Null,
+                        Some(s) => serde_json::Value::String(s.clone()),
+                    };
+                    map.insert(col.clone(), jv);
+                }
+                serde_json::to_string(&serde_json::Value::Object(map))
+                    .unwrap_or_else(|_| "{}".to_string())
+            })
+            .collect::<Vec<_>>()
+            .join("\n"),
+        ExportFormat::Markdown => {
+            if columns.is_empty() {
+                return String::new();
+            }
+            let esc = super::escape_markdown_cell;
+            let mut out = Vec::with_capacity(rows.len() + 2);
+            out.push(format!(
+                "| {} |",
+                columns.iter().map(|c| esc(c)).collect::<Vec<_>>().join(" | ")
+            ));
+            out.push(format!("| {} |", vec!["---"; columns.len()].join(" | ")));
+            for r in rows {
+                let line = (0..columns.len())
+                    .map(|idx| {
+                        r.get(idx)
+                            .and_then(|v| v.as_deref())
+                            .map(esc)
+                            .unwrap_or_else(|| "NULL".to_string())
+                    })
+                    .collect::<Vec<_>>()
+                    .join(" | ");
+                out.push(format!("| {line} |"));
+            }
+            out.join("\n")
         }
         ExportFormat::SqlInsert => {
             let fq = if schema.trim().is_empty() {
@@ -334,20 +392,137 @@ pub fn format_sql(sql: &str, uppercase_keywords: bool, indent_spaces: u8) -> Str
     sqlformat::format(sql, &sqlformat::QueryParams::None, &options)
 }
 
+fn contains_write_sql_keyword(sql: &str) -> bool {
+    let bytes = sql.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        // Line comment
+        if b == b'-' && i + 1 < bytes.len() && bytes[i + 1] == b'-' {
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        // Block comment (nested)
+        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+            i += 2;
+            let mut depth = 1usize;
+            while i < bytes.len() && depth > 0 {
+                if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+                    depth += 1;
+                    i += 2;
+                } else if i + 1 < bytes.len() && bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                    depth -= 1;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        // Single/double quoted literal or identifier
+        if b == b'\'' || b == b'"' {
+            let q = b;
+            i += 1;
+            while i < bytes.len() {
+                if bytes[i] == q {
+                    if i + 1 < bytes.len() && bytes[i + 1] == q {
+                        i += 2;
+                        continue;
+                    }
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            continue;
+        }
+        // Dollar-quoted string
+        if b == b'$' {
+            let mut j = i + 1;
+            if j < bytes.len() && !bytes[j].is_ascii_digit() {
+                while j < bytes.len() && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_') {
+                    j += 1;
+                }
+            }
+            if j < bytes.len() && bytes[j] == b'$' && (j == i + 1 || !bytes[i + 1].is_ascii_digit())
+            {
+                let tag = &bytes[i..=j];
+                i = j + 1;
+                let mut found = false;
+                while i + tag.len() <= bytes.len() {
+                    if &bytes[i..i + tag.len()] == tag {
+                        i += tag.len();
+                        found = true;
+                        break;
+                    }
+                    i += 1;
+                }
+                if !found {
+                    i = bytes.len();
+                }
+                continue;
+            }
+        }
+        if b.is_ascii_alphabetic() || b == b'_' {
+            let start = i;
+            i += 1;
+            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            let word = &sql[start..i];
+            if matches!(
+                word.to_ascii_uppercase().as_str(),
+                "INSERT"
+                    | "UPDATE"
+                    | "DELETE"
+                    | "MERGE"
+                    | "CREATE"
+                    | "ALTER"
+                    | "DROP"
+                    | "TRUNCATE"
+                    | "COPY"
+                    | "GRANT"
+                    | "REVOKE"
+                    | "CALL"
+                    | "DO"
+            ) {
+                return true;
+            }
+            continue;
+        }
+        i += 1;
+    }
+    false
+}
+
 pub fn is_read_only_sql(sql: &str) -> bool {
-    let trimmed = sql.trim_start();
-    let upper = trimmed
-        .lines()
-        .filter(|l| !l.trim_start().starts_with("--"))
-        .collect::<Vec<_>>()
-        .join(" ")
-        .trim_start()
-        .to_uppercase();
-    upper.starts_with("SELECT")
-        || upper.starts_with("WITH")
-        || upper.starts_with("EXPLAIN")
-        || upper.starts_with("SHOW")
-        || upper.starts_with("VALUES")
+    let stripped = super::strip_sql_leading_comments(sql);
+    let tok_end = stripped
+        .find(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+        .unwrap_or(stripped.len());
+    let first = stripped[..tok_end].to_ascii_uppercase();
+    match first.as_str() {
+        "SELECT" | "SHOW" | "VALUES" | "TABLE" => true,
+        "WITH" | "EXPLAIN" => !contains_write_sql_keyword(stripped),
+        _ => false,
+    }
+}
+
+/// Returns true when `sql` is a read-only statement that can safely be passed to `EXPLAIN (ANALYZE, ...)`.
+pub fn is_explainable_read_only_sql(sql: &str) -> bool {
+    let inner = super::strip_explain_prefix(sql);
+    let tok_end = inner
+        .find(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+        .unwrap_or(inner.len());
+    let first = inner[..tok_end].to_ascii_uppercase();
+    match first.as_str() {
+        "SELECT" | "VALUES" | "TABLE" => !contains_write_sql_keyword(inner),
+        "WITH" => !contains_write_sql_keyword(inner),
+        _ => false,
+    }
 }
 
 fn format_bytea(bytes: &[u8]) -> String {
@@ -812,7 +987,8 @@ impl DatabaseAdapter for PostgresAdapter {
                         JOIN pg_namespace n ON n.oid = t.typnamespace
                         WHERE t.typname = c.udt_name AND n.nspname = c.udt_schema
                         ORDER BY e.enumsortorder
-                    ) AS enum_values
+                    ) AS enum_values,
+                    c.is_identity = 'YES' AS is_identity
                  FROM information_schema.columns c
                  JOIN pg_namespace ns ON ns.nspname = c.table_schema
                  JOIN pg_class rel ON rel.relnamespace = ns.oid AND rel.relname = c.table_name
@@ -876,13 +1052,20 @@ impl DatabaseAdapter for PostgresAdapter {
         let mut columns = Vec::with_capacity(col_rows.len());
         for r in col_rows {
             let udt_name: String = r.get(1);
+            let default_expr: Option<String> = r.get(3);
+            let is_identity: bool = r.get(9);
+            let is_auto_increment = is_identity
+                || default_expr
+                    .as_deref()
+                    .is_some_and(|d| d.to_ascii_lowercase().contains("nextval("));
             columns.push(ColumnDef {
                 name: r.get(0),
                 data_type: udt_name,
                 nullable: r.get(2),
-                default_expr: r.get(3),
+                default_expr,
                 comment: r.get(4),
                 is_pk: r.get(5),
+                is_auto_increment,
                 fk_table: r.get(6),
                 fk_column: r.get(7),
                 enum_values: r.get(8),
@@ -1160,10 +1343,14 @@ impl DatabaseAdapter for PostgresAdapter {
                 raw_json,
             });
         }
-        let explain_stmt = if clean.to_uppercase().starts_with("EXPLAIN") {
-            clean.to_string()
+        let inner = super::strip_explain_prefix(clean);
+        // Only run `ANALYZE` for pure read-only queries on writable connections;
+        // for DML / data-modifying CTEs or read-only connections, plan without executing side effects.
+        let use_analyze = !self.config.read_only && is_explainable_read_only_sql(inner);
+        let explain_stmt = if use_analyze {
+            format!("EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) {inner}")
         } else {
-            format!("EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) {clean}")
+            format!("EXPLAIN (FORMAT JSON) {inner}")
         };
 
         let mut transaction = client.build_transaction();
@@ -1347,6 +1534,9 @@ impl DatabaseAdapter for PostgresAdapter {
     }
 
     async fn cancel_session(&self, pid: i32, terminate: bool) -> AdapterResult<bool> {
+        if self.config.read_only {
+            return Err(AdapterError::ReadOnlyViolation);
+        }
         let client = self.get_client().await?;
         let fn_name = if terminate {
             "pg_terminate_backend"
@@ -1493,6 +1683,7 @@ mod tests {
     fn test_staged_sql_generation() {
         let changes = vec![
             StagedChange {
+                tab_id: String::new(),
                 schema: "public".into(),
                 table: "users".into(),
                 row_idx: 0,
@@ -1506,6 +1697,7 @@ mod tests {
                 },
             },
             StagedChange {
+                tab_id: String::new(),
                 schema: "public".into(),
                 table: "order_items".into(),
                 row_idx: 1,
@@ -1534,9 +1726,24 @@ mod tests {
             sql,
             "INSERT INTO \"public\".\"users\" (\"id\", \"email\") VALUES ('1', 'a@b.com');"
         );
+        let tsv = export_rows(&cols, &rows, "public", "users", ExportFormat::Tsv);
+        assert_eq!(tsv, "id\temail\n1\ta@b.com");
+        let md = export_rows(&cols, &rows, "public", "users", ExportFormat::Markdown);
+        assert_eq!(md, "| id | email |\n| --- | --- |\n| 1 | a@b.com |");
+        let ndjson = export_rows(&cols, &rows, "public", "users", ExportFormat::Ndjson);
+        let parsed: serde_json::Value = serde_json::from_str(&ndjson).unwrap();
+        assert_eq!(parsed["email"], "a@b.com");
 
         assert!(is_read_only_sql("SELECT * FROM public.users"));
+        assert!(is_read_only_sql("/* leading comment */ SELECT 1"));
         assert!(is_read_only_sql("EXPLAIN ANALYZE SELECT 1"));
         assert!(!is_read_only_sql("DELETE FROM public.users"));
+        assert!(!is_read_only_sql("WITH d AS (DELETE FROM users RETURNING *) SELECT * FROM d"));
+        assert!(is_explainable_read_only_sql("WITH cte AS (SELECT 1) SELECT * FROM cte"));
+        assert!(!is_explainable_read_only_sql("SHOW search_path"));
+        assert!(!is_explainable_read_only_sql("WITH d AS (DELETE FROM users RETURNING *) SELECT * FROM d"));
+        assert_eq!(super::strip_explain_prefix("/* c */ EXPLAIN (ANALYZE) SELECT 1;"), "SELECT 1");
+        assert_eq!(super::strip_explain_prefix("EXPLAIN QUERY PLAN SELECT 1;"), "SELECT 1");
+        assert_eq!(super::strip_explain_prefix("EXPLAIN FORMAT=JSON SELECT 1"), "SELECT 1");
     }
 }

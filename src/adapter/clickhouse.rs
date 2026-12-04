@@ -327,6 +327,7 @@ impl DatabaseAdapter for ClickHouseAdapter {
                     name,
                     data_type,
                     is_pk,
+                    is_auto_increment: false,
                     fk_table: None,
                     fk_column: None,
                     nullable,
@@ -491,7 +492,7 @@ impl DatabaseAdapter for ClickHouseAdapter {
 
     async fn explain_sql(&self, sql: &str) -> AdapterResult<ExplainPlan> {
         let start = Instant::now();
-        let clean = sql.trim().trim_end_matches(';');
+        let clean = super::strip_explain_prefix(sql);
         let text = self
             .send_query(&format!("EXPLAIN {clean}"), None, true)
             .await?;

@@ -22,10 +22,12 @@ actions!(
         OpenSqlFile,
         SaveSqlFile,
         RunQuery,
+        CancelQuery,
         ExplainQuery,
         FormatQuery,
         SqlSnippets,
         CommandPalette,
+        GlobalSearch,
         Refresh,
         Monitor,
         ErDiagram,
@@ -36,6 +38,7 @@ actions!(
         Minimize,
         FullScreen,
         CloseTab,
+        ReopenClosedTab,
         CloseWindow,
     ]
 );
@@ -63,11 +66,18 @@ pub fn init(
         KeyBinding::new("cmd-o", OpenSqlFile, None),
         KeyBinding::new("cmd-s", SaveSqlFile, None),
         KeyBinding::new("cmd-enter", RunQuery, None),
+        KeyBinding::new("cmd-.", CancelQuery, None),
+        KeyBinding::new("cmd-shift-e", ExplainQuery, None),
+        KeyBinding::new("cmd-shift-l", FormatQuery, None),
         KeyBinding::new("cmd-k", CommandPalette, None),
+        KeyBinding::new("cmd-shift-f", GlobalSearch, None),
+        KeyBinding::new("cmd-b", ToggleSidebar, None),
+        KeyBinding::new("cmd-j", ToggleInspector, None),
         KeyBinding::new("cmd-r", Refresh, None),
         KeyBinding::new("cmd-m", Minimize, None),
         KeyBinding::new("ctrl-cmd-f", FullScreen, None),
         KeyBinding::new("cmd-w", CloseTab, None),
+        KeyBinding::new("cmd-shift-t", ReopenClosedTab, None),
         KeyBinding::new("cmd-shift-w", CloseWindow, None),
     ]);
 
@@ -105,12 +115,14 @@ pub fn init(
             MenuItem::action("保存 SQL 文件", SaveSqlFile),
             MenuItem::separator(),
             MenuItem::action("运行 SQL", RunQuery),
+            MenuItem::action("停止运行", CancelQuery),
             MenuItem::action("查看执行计划（EXPLAIN）", ExplainQuery),
             MenuItem::action("格式化 SQL", FormatQuery),
             MenuItem::action("SQL 片段…", SqlSnippets),
         ]),
         Menu::new("显示").items([
             MenuItem::action("命令面板…", CommandPalette),
+            MenuItem::action("全局跨表搜索…", GlobalSearch),
             MenuItem::action("刷新当前视图", Refresh),
             MenuItem::action("数据库监控", Monitor),
             MenuItem::action("表关系 ER 图", ErDiagram),
@@ -125,6 +137,7 @@ pub fn init(
             MenuItem::action("切换全屏", FullScreen),
             MenuItem::separator(),
             MenuItem::action("关闭标签页", CloseTab),
+            MenuItem::action("重新打开关闭的标签页", ReopenClosedTab),
             MenuItem::action("关闭窗口", CloseWindow),
         ]),
     ]);
@@ -184,6 +197,16 @@ impl VeloDbApp {
                 )
             })
             .on_action(cx.listener(|this, _: &ToggleSidebar, _, cx| this.toggle_sidebar(cx)))
+            .when(!self.active_driver().uses_json(), |el| {
+                el.on_action(cx.listener(|this, _: &GlobalSearch, window, cx| {
+                    this.open_global_search_modal(window, cx);
+                }))
+            })
+            .when(!self.recently_closed_tabs.is_empty(), |el| {
+                el.on_action(cx.listener(|this, _: &ReopenClosedTab, window, cx| {
+                    this.reopen_last_closed_tab(window, cx);
+                }))
+            })
             .when(tab.is_some(), |el| {
                 el.on_action(cx.listener(|this, _: &CloseTab, window, cx| {
                     let id = this.data.active_tab_id.clone();
@@ -223,17 +246,23 @@ impl VeloDbApp {
                     this.format_active_sql(window, cx);
                 }))
                 .on_action(cx.listener(|this, _: &SqlSnippets, window, cx| {
-                    this.focus_handle.focus(window, cx);
-                    this.data.active_modal = ActiveModal::SnippetsManager;
-                    cx.notify();
+                    this.open_snippets_modal(window, cx);
                 }))
+                .when(sql.is_loading, |el| {
+                    el.on_action(cx.listener(|this, _: &CancelQuery, _, cx| {
+                        this.cancel_active_sql(cx);
+                    }))
+                })
                 .when(!sql.is_loading, |el| {
-                    el.on_action(cx.listener(|this, _: &RunQuery, _, cx| this.run_active_sql(cx)))
-                        .on_action(
-                            cx.listener(|this, _: &ExplainQuery, _, cx| {
-                                this.explain_active_sql(cx)
-                            }),
-                        )
+                    let can_explain = self.active_driver().supports_explain();
+                    el.on_action(cx.listener(|this, _: &RunQuery, window, cx| {
+                        this.run_active_sql(window, cx)
+                    }))
+                    .when(can_explain, |el| {
+                        el.on_action(cx.listener(|this, _: &ExplainQuery, window, cx| {
+                            this.explain_active_sql(window, cx)
+                        }))
+                    })
                 })
             })
     }

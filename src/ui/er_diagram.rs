@@ -1522,6 +1522,7 @@ mod tests {
             name: name.into(),
             data_type: data_type.into(),
             is_pk,
+            is_auto_increment: false,
             fk_table: fk.map(|(t, _)| t.into()),
             fk_column: fk.map(|(_, c)| c.into()),
             nullable: false,

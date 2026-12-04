@@ -43,15 +43,43 @@ pub(super) fn build_table_search_sql(
     };
 
     let sql_lit = driver.sql_literal(&Some(kw.to_string()));
-    let escaped = kw
+    let mut escaped = kw
         .replace('\\', "\\\\")
         .replace('\'', "''")
         .replace('%', "\\%")
         .replace('_', "\\_");
+    if driver == DbDriver::Sqlserver {
+        // In T-SQL LIKE, `[` begins a character class wildcard and must be escaped.
+        escaped = escaped.replace('[', "\\[");
+    }
     let pattern = format!("'%{escaped}%'");
+
+    let is_mssql_non_castable = |data_type: &str| -> bool {
+        let base = data_type
+            .trim()
+            .split('(')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        matches!(
+            base.as_str(),
+            "image"
+                | "timestamp"
+                | "rowversion"
+                | "geometry"
+                | "geography"
+                | "hierarchyid"
+                | "binary"
+                | "varbinary"
+        )
+    };
 
     let mut predicates = Vec::new();
     for col in columns.iter().take(24) {
+        if driver == DbDriver::Sqlserver && is_mssql_non_castable(&col.data_type) {
+            continue;
+        }
         let q_col = driver.quote_ident(&col.name);
         let pred = if exact {
             if driver.is_postgres() {
@@ -60,6 +88,8 @@ pub(super) fn build_table_search_sql(
                 format!("toString({q_col}) = {sql_lit}")
             } else if driver.is_mysql_family() {
                 format!("CAST({q_col} AS CHAR) = {sql_lit}")
+            } else if driver == DbDriver::Sqlserver {
+                format!("CAST({q_col} AS NVARCHAR(MAX)) = N{sql_lit}")
             } else {
                 format!("CAST({q_col} AS TEXT) = {sql_lit}")
             }
@@ -70,6 +100,8 @@ pub(super) fn build_table_search_sql(
             format!("positionCaseInsensitive(toString({q_col}), '{safe_kw}') > 0")
         } else if driver.is_mysql_family() {
             format!("CAST({q_col} AS CHAR) LIKE {pattern}")
+        } else if driver == DbDriver::Sqlserver {
+            format!("CAST({q_col} AS NVARCHAR(MAX)) LIKE N{pattern} ESCAPE '\\'")
         } else {
             format!("CAST({q_col} AS TEXT) LIKE {pattern} ESCAPE '\\'")
         };
@@ -78,10 +110,17 @@ pub(super) fn build_table_search_sql(
     if predicates.is_empty() {
         return None;
     }
-    Some(format!(
-        "SELECT * FROM {q_tbl} WHERE {} LIMIT {limit}",
-        predicates.join(" OR ")
-    ))
+    if driver == DbDriver::Sqlserver {
+        Some(format!(
+            "SELECT TOP ({limit}) * FROM {q_tbl} WHERE {}",
+            predicates.join(" OR ")
+        ))
+    } else {
+        Some(format!(
+            "SELECT * FROM {q_tbl} WHERE {} LIMIT {limit}",
+            predicates.join(" OR ")
+        ))
+    }
 }
 
 fn cell_matches_keyword(val: &str, _kw: &str, kw_lower: &str, exact: bool) -> bool {
@@ -720,6 +759,7 @@ mod tests {
             name: "order_no".into(),
             data_type: "varchar".into(),
             is_pk: false,
+            is_auto_increment: false,
             fk_table: None,
             fk_column: None,
             nullable: false,
@@ -762,9 +802,75 @@ mod tests {
         )
         .unwrap();
         assert!(pg_exact.contains("CAST(\"order_no\" AS TEXT) = 'ORD-1'"));
+        let mssql = build_table_search_sql(
+            DbDriver::Sqlserver,
+            "dbo",
+            "orders",
+            &cols,
+            "ORD-1",
+            5,
+            false,
+        )
+        .unwrap();
+        assert!(mssql.starts_with("SELECT TOP (5) * FROM [dbo].[orders] WHERE "));
+        assert!(mssql.contains("CAST([order_no] AS NVARCHAR(MAX)) LIKE N'%ORD-1%'"));
+        assert!(!mssql.contains("LIMIT"));
         assert!(cell_matches_keyword("ORD-1", "ORD-1", "ord-1", true));
         assert!(cell_matches_keyword("ord-1", "ORD-1", "ord-1", true));
         assert!(!cell_matches_keyword("ORD-10", "ORD-1", "ord-1", true));
         assert!(cell_matches_keyword("ORD-10", "ORD-1", "ord-1", false));
+
+        // MSSQL escapes `[` wildcard in LIKE and skips non-NVARCHAR-castable column types
+        let mssql_cols = vec![
+            ColumnDef {
+                name: "payload".into(),
+                data_type: "image".into(),
+                is_pk: false,
+                is_auto_increment: false,
+                fk_table: None,
+                fk_column: None,
+                nullable: true,
+                default_expr: None,
+                comment: None,
+                enum_values: Vec::new(),
+            },
+            ColumnDef {
+                name: "rv".into(),
+                data_type: "rowversion".into(),
+                is_pk: false,
+                is_auto_increment: false,
+                fk_table: None,
+                fk_column: None,
+                nullable: false,
+                default_expr: None,
+                comment: None,
+                enum_values: Vec::new(),
+            },
+            ColumnDef {
+                name: "msg".into(),
+                data_type: "nvarchar(200)".into(),
+                is_pk: false,
+                is_auto_increment: false,
+                fk_table: None,
+                fk_column: None,
+                nullable: true,
+                default_expr: None,
+                comment: None,
+                enum_values: Vec::new(),
+            },
+        ];
+        let mssql_bracket = build_table_search_sql(
+            DbDriver::Sqlserver,
+            "dbo",
+            "logs",
+            &mssql_cols,
+            "[ERROR]",
+            5,
+            false,
+        )
+        .unwrap();
+        assert!(!mssql_bracket.contains("[payload]"));
+        assert!(!mssql_bracket.contains("[rv]"));
+        assert!(mssql_bracket.contains(r"LIKE N'%\[ERROR]%' ESCAPE '\'"));
     }
 }

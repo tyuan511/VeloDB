@@ -296,9 +296,57 @@ pub(super) fn compute_schema_diff(
         }
     }
 
-    // 3. Indexes diff (skip primary key constraint indexes like PRIMARY or *_pkey)
+    // 3. Indexes diff (skip primary key and SQLite autoindex constraint indexes)
     let is_pk_index = |name: &str| -> bool {
-        name.eq_ignore_ascii_case("PRIMARY") || name.to_ascii_lowercase().ends_with("_pkey")
+        let lower = name.to_ascii_lowercase();
+        lower == "primary"
+            || lower.ends_with("_pkey")
+            || lower.starts_with("sqlite_autoindex_")
+    };
+    let quote_index_cols = |cols_raw: &str| -> Option<String> {
+        let trimmed = cols_raw.trim();
+        if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("(expression)") {
+            return None;
+        }
+        let quoted: Vec<String> = trimmed
+            .split(',')
+            .filter_map(|part| {
+                let p = part.trim();
+                if p.is_empty() {
+                    return None;
+                }
+                // Preserve optional ASC/DESC modifier while quoting the column identifier.
+                let mut tokens = p.rsplitn(2, char::is_whitespace);
+                let last = tokens.next().unwrap_or("");
+                let (col_part, dir_suffix) = if (last.eq_ignore_ascii_case("ASC")
+                    || last.eq_ignore_ascii_case("DESC"))
+                    && tokens.clone().next().is_some()
+                {
+                    (tokens.next().unwrap_or(p).trim(), Some(last.to_ascii_uppercase()))
+                } else {
+                    (p, None)
+                };
+                if col_part.contains('(') || col_part.contains(')') {
+                    return None;
+                }
+                let unquoted = col_part
+                    .trim_matches(|ch| matches!(ch, '"' | '`' | '[' | ']'))
+                    .replace("\"\"", "\"")
+                    .replace("``", "`")
+                    .replace("]]", "]");
+                let mut q = driver.quote_ident(&unquoted);
+                if let Some(dir) = dir_suffix {
+                    q.push(' ');
+                    q.push_str(&dir);
+                }
+                Some(q)
+            })
+            .collect();
+        if quoted.is_empty() {
+            None
+        } else {
+            Some(quoted.join(", "))
+        }
     };
     let src_idx: BTreeMap<String, &IndexDef> = source
         .indexes
@@ -313,38 +361,86 @@ pub(super) fn compute_schema_diff(
         .map(|i| (i.name.to_ascii_lowercase(), i))
         .collect();
 
+    let drop_index_sql = |idx_name: &str| -> String {
+        let q_idx = driver.quote_ident(idx_name);
+        if driver.is_mysql_family() || driver == DbDriver::Sqlserver {
+            format!("DROP INDEX {q_idx} ON {q_tbl};")
+        } else if driver.is_postgres() && !target.schema.is_empty() {
+            format!("DROP INDEX {}.{};", driver.quote_ident(&target.schema), q_idx)
+        } else {
+            format!("DROP INDEX {q_idx};")
+        }
+    };
+
     for idx in source.indexes.iter().filter(|i| !is_pk_index(&i.name)) {
         let key = idx.name.to_ascii_lowercase();
-        if !dst_idx.contains_key(&key) {
-            let uniq = if idx.is_unique { "UNIQUE " } else { "" };
-            let q_idx = driver.quote_ident(&idx.name);
-            items.push(SchemaDiffItem {
-                kind: SchemaDiffKind::Added,
-                category: "索引",
-                name: idx.name.clone(),
-                detail: format!("{uniq}({})", idx.columns),
-            });
-            sql_lines.push(format!(
-                "CREATE {uniq}INDEX {q_idx} ON {q_tbl} ({});",
-                idx.columns
-            ));
+        let uniq = if idx.is_unique { "UNIQUE " } else { "" };
+        let q_idx = driver.quote_ident(&idx.name);
+        match dst_idx.get(&key) {
+            None => {
+                items.push(SchemaDiffItem {
+                    kind: SchemaDiffKind::Added,
+                    category: "索引",
+                    name: idx.name.clone(),
+                    detail: format!("{uniq}({})", idx.columns),
+                });
+                if let Some(q_cols) = quote_index_cols(&idx.columns) {
+                    sql_lines.push(format!("CREATE {uniq}INDEX {q_idx} ON {q_tbl} ({q_cols});"));
+                } else {
+                    sql_lines.push(format!(
+                        "-- 手动处理表达式索引：{q_idx} ON {q_tbl} ({})",
+                        idx.columns
+                    ));
+                }
+            }
+            Some(dst) => {
+                let norm_cols = |s: &str| {
+                    s.split(',')
+                        .map(|c| {
+                            c.trim()
+                                .trim_matches(|ch| matches!(ch, '"' | '`' | '[' | ']'))
+                                .to_ascii_lowercase()
+                        })
+                        .collect::<Vec<_>>()
+                        .join(",")
+                };
+                if idx.is_unique != dst.is_unique || norm_cols(&idx.columns) != norm_cols(&dst.columns)
+                {
+                    let dst_uniq = if dst.is_unique { "UNIQUE " } else { "" };
+                    items.push(SchemaDiffItem {
+                        kind: SchemaDiffKind::Changed,
+                        category: "索引",
+                        name: idx.name.clone(),
+                        detail: format!(
+                            "{dst_uniq}({}) → {uniq}({})",
+                            dst.columns, idx.columns
+                        ),
+                    });
+                    sql_lines.push(drop_index_sql(&dst.name));
+                    if let Some(q_cols) = quote_index_cols(&idx.columns) {
+                        sql_lines.push(format!(
+                            "CREATE {uniq}INDEX {q_idx} ON {q_tbl} ({q_cols});"
+                        ));
+                    } else {
+                        sql_lines.push(format!(
+                            "-- 手动处理表达式索引：{q_idx} ON {q_tbl} ({})",
+                            idx.columns
+                        ));
+                    }
+                }
+            }
         }
     }
     for idx in target.indexes.iter().filter(|i| !is_pk_index(&i.name)) {
         let key = idx.name.to_ascii_lowercase();
         if !src_idx.contains_key(&key) {
-            let q_idx = driver.quote_ident(&idx.name);
             items.push(SchemaDiffItem {
                 kind: SchemaDiffKind::Removed,
                 category: "索引",
                 name: idx.name.clone(),
                 detail: format!("目标表多余索引 ({})", idx.columns),
             });
-            if driver.is_mysql_family() {
-                sql_lines.push(format!("DROP INDEX {q_idx} ON {q_tbl};"));
-            } else {
-                sql_lines.push(format!("DROP INDEX {q_idx};"));
-            }
+            sql_lines.push(drop_index_sql(&idx.name));
         }
     }
 
@@ -1544,6 +1640,7 @@ mod tests {
             name: name.into(),
             data_type: data_type.into(),
             is_pk: name == "id",
+            is_auto_increment: false,
             fk_table: None,
             fk_column: None,
             nullable,
@@ -1688,5 +1785,91 @@ mod tests {
             .any(|i| i.kind == SchemaDiffKind::Added && i.name == "idx_users_email"));
         assert!(sql.contains("ADD COLUMN \"nickname\""));
         assert!(sql.contains("CREATE INDEX \"idx_users_email\""));
+
+        // Same-name index whose uniqueness/columns changed should emit DROP + CREATE
+        prod.execute_sql("CREATE UNIQUE INDEX idx_users_email ON users (email)", false)
+            .await
+            .unwrap();
+        let dst_st2 = prod.get_table_structure("main", "users").await.unwrap();
+        let (items2, sql2) = compute_schema_diff(&src_st, &dst_st2, DbDriver::Sqlite);
+        assert!(items2
+            .iter()
+            .any(|i| i.kind == SchemaDiffKind::Changed && i.name == "idx_users_email"));
+        assert!(sql2.contains("DROP INDEX \"idx_users_email\";"));
+        assert!(sql2.contains("CREATE INDEX \"idx_users_email\""));
+    }
+
+    #[test]
+    fn generates_dialect_accurate_drop_index_sql_for_mssql_mysql_and_postgres() {
+        let base_col = crate::adapter::ColumnDef {
+            name: "id".into(),
+            data_type: "int".into(),
+            is_pk: true,
+            is_auto_increment: false,
+            fk_table: None,
+            fk_column: None,
+            nullable: false,
+            default_expr: None,
+            comment: None,
+            enum_values: Vec::new(),
+        };
+        let src = TableStructure {
+            schema: "dbo".into(),
+            table: "orders".into(),
+            columns: std::sync::Arc::from(vec![base_col.clone()]),
+            indexes: Vec::new(),
+            constraints: Vec::new(),
+            ddl: String::new(),
+        };
+        let dst = TableStructure {
+            schema: "dbo".into(),
+            table: "orders".into(),
+            columns: std::sync::Arc::from(vec![base_col]),
+            indexes: vec![crate::adapter::IndexDef {
+                name: "idx_orders_code".into(),
+                columns: "[code]".into(),
+                method: "NONCLUSTERED".into(),
+                is_unique: false,
+                size: String::new(),
+                scans: String::new(),
+            }],
+            constraints: Vec::new(),
+            ddl: String::new(),
+        };
+
+        let (_, mssql_sql) = compute_schema_diff(&src, &dst, DbDriver::Sqlserver);
+        assert!(
+            mssql_sql.contains("DROP INDEX [idx_orders_code] ON [dbo].[orders];"),
+            "unexpected mssql drop index sql: {mssql_sql}"
+        );
+
+        let mut pg_dst = dst.clone();
+        pg_dst.schema = "analytics".into();
+        let (_, pg_sql) = compute_schema_diff(&src, &pg_dst, DbDriver::Postgres);
+        assert!(
+            pg_sql.contains("DROP INDEX \"analytics\".\"idx_orders_code\";"),
+            "unexpected pg drop index sql: {pg_sql}"
+        );
+
+        // Changed index with differing case must drop target name (`dst.name`) and quote columns.
+        let mut pg_src_changed = src.clone();
+        pg_src_changed.schema = "analytics".into();
+        pg_src_changed.indexes = vec![crate::adapter::IndexDef {
+            name: "Idx_Orders_Code".into(),
+            columns: "userId, createdAt".into(),
+            method: "btree".into(),
+            is_unique: true,
+            size: String::new(),
+            scans: String::new(),
+        }];
+        let (_, changed_sql) = compute_schema_diff(&pg_src_changed, &pg_dst, DbDriver::Postgres);
+        assert!(
+            changed_sql.contains("DROP INDEX \"analytics\".\"idx_orders_code\";"),
+            "must drop target index name: {changed_sql}"
+        );
+        assert!(
+            changed_sql.contains("CREATE UNIQUE INDEX \"Idx_Orders_Code\" ON \"analytics\".\"orders\" (\"userId\", \"createdAt\");"),
+            "must quote index columns: {changed_sql}"
+        );
     }
 }

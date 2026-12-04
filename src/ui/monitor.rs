@@ -113,25 +113,74 @@ impl VeloDbApp {
                     )
                     .child(
                         div()
-                            .id("refresh-monitor-btn")
-                            .h(px(28.0))
-                            .px(px(10.0))
-                            .rounded(px(6.0))
-                            .bg(t.surface_2)
-                            .border_1()
-                            .border_color(t.border)
-                            .text_size(t.fs_md())
                             .flex()
                             .items_center()
-                            .gap(px(5.0))
-                            .cursor_pointer()
-                            .hover(|s| s.bg(t.surface_3))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.refresh_monitor(cx);
-                                this.show_toast("已刷新实时指标", cx);
-                            }))
-                            .child(hgi("refresh", 13.0, t.text_2))
-                            .child("刷新"),
+                            .gap(px(8.0))
+                            .child({
+                                let cur = self.data.monitor_refresh_secs;
+                                let opts: &[(Option<u64>, &'static str)] = &[
+                                    (None, "手动"),
+                                    (Some(2), "2s"),
+                                    (Some(5), "5s"),
+                                    (Some(10), "10s"),
+                                    (Some(30), "30s"),
+                                ];
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .p(px(2.0))
+                                    .rounded(px(6.0))
+                                    .bg(t.surface_2)
+                                    .border_1()
+                                    .border_color(t.border)
+                                    .children(opts.iter().enumerate().map(|(idx, &(secs, label))| {
+                                        let active = cur == secs;
+                                        div()
+                                            .id(("mon-auto-opt", idx))
+                                            .px(px(7.0))
+                                            .py(px(3.0))
+                                            .rounded(px(4.0))
+                                            .text_size(t.fs_xs())
+                                            .font_weight(gpui::FontWeight::MEDIUM)
+                                            .cursor_pointer()
+                                            .bg(if active {
+                                                t.panel_bg
+                                            } else {
+                                                gpui::transparent_black()
+                                            })
+                                            .text_color(if active {
+                                                if secs.is_some() { t.green } else { t.text_1 }
+                                            } else {
+                                                t.text_2
+                                            })
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.set_monitor_refresh_interval(secs, cx);
+                                            }))
+                                            .child(label)
+                                    }))
+                            })
+                            .child(
+                                div()
+                                    .id("refresh-monitor-btn")
+                                    .h(px(28.0))
+                                    .px(px(10.0))
+                                    .rounded(px(6.0))
+                                    .bg(t.surface_2)
+                                    .border_1()
+                                    .border_color(t.border)
+                                    .text_size(t.fs_md())
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(5.0))
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(t.surface_3))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.refresh_monitor(cx);
+                                        this.show_toast("已刷新实时指标", cx);
+                                    }))
+                                    .child(hgi("refresh", 13.0, t.text_2))
+                                    .child("刷新"),
+                            ),
                     ),
             )
             .child(
@@ -173,12 +222,60 @@ impl VeloDbApp {
                         t.purple,
                     )),
             )
-            .child(
+            .child({
+                let total_sessions = m.map(|x| x.sessions.len()).unwrap_or(0);
+                let hide_idle = self.data.monitor_hide_idle;
+                let shown_sessions = m
+                    .map(|x| {
+                        x.sessions
+                            .iter()
+                            .filter(|s| !hide_idle || !is_idle_session_state(&s.state))
+                            .count()
+                    })
+                    .unwrap_or(0);
                 div()
-                    .text_size(t.fs_lg())
-                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .child("活跃会话"),
-            )
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .text_size(t.fs_lg())
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .child("活跃会话"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(t.fs_xs())
+                                    .text_color(t.text_3)
+                                    .child(format!("显示 {shown_sessions} / {total_sessions} · 点击语句可复制")),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("mon-hide-idle-btn")
+                            .h(px(24.0))
+                            .px(px(9.0))
+                            .rounded(px(5.0))
+                            .bg(if hide_idle { t.accent_soft } else { t.surface_2 })
+                            .border_1()
+                            .border_color(if hide_idle { t.accent } else { t.border })
+                            .text_size(t.fs_xs())
+                            .text_color(if hide_idle { t.accent } else { t.text_2 })
+                            .flex()
+                            .items_center()
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.data.monitor_hide_idle = !this.data.monitor_hide_idle;
+                                cx.notify();
+                            }))
+                            .child("隐藏空闲会话"),
+                    )
+            })
             .child(
                 div()
                     .border_1()
@@ -202,61 +299,174 @@ impl VeloDbApp {
                             .child(div().w(px(110.0)).child("状态"))
                             .child(div().w(px(80.0)).child("耗时"))
                             .child(div().flex_1().child("查询语句"))
-                            .child(div().w(px(84.0)).child("操作")),
+                            .child(div().w(px(136.0)).child("操作")),
                     )
                     .when_some(m, |d, metrics| {
-                        d.children(metrics.sessions.iter().enumerate().map(|(i, s)| {
-                            let pid = s.pid;
-                            let state_color = match s.state.as_str() {
-                                "active" => t.green,
-                                "idle" => t.amber,
-                                _ => t.red,
-                            };
-                            div()
-                                .flex()
-                                .items_center()
-                                .px(px(10.0))
-                                .py(px(7.0))
-                                .border_b_1()
-                                .border_color(t.border)
-                                .text_size(t.fs_md())
-                                .child(div().w(px(76.0)).child(format!("{pid}")))
-                                .child(div().w(px(110.0)).child(s.username.clone()))
-                                .child(
+                        let hide_idle = self.data.monitor_hide_idle;
+                        let armed_pid = self.data.monitor_armed_terminate_pid;
+                        let read_only = self
+                            .data
+                            .active_conn
+                            .as_ref()
+                            .is_some_and(|c| c.read_only);
+                        d.children(
+                            metrics
+                                .sessions
+                                .iter()
+                                .filter(|s| !hide_idle || !is_idle_session_state(&s.state))
+                                .enumerate()
+                                .map(|(i, s)| {
+                                    let pid = s.pid;
+                                    let query_copy = s.query.clone();
+                                    let is_armed = armed_pid == Some(pid);
+                                    let state_color = if s.state.eq_ignore_ascii_case("active") {
+                                        t.green
+                                    } else if is_idle_session_state(&s.state) {
+                                        t.amber
+                                    } else {
+                                        t.red
+                                    };
                                     div()
-                                        .w(px(110.0))
-                                        .text_color(state_color)
-                                        .child(format!("● {}", s.state)),
-                                )
-                                .child(div().w(px(80.0)).child(s.duration.clone()))
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .overflow_hidden()
-                                        .text_color(t.text_2)
-                                        .child(s.query.clone()),
-                                )
-                                .child(
-                                    div().w(px(84.0)).child(
-                                        div()
-                                            .id(("cancel-pid", i))
-                                            .h(px(22.0))
-                                            .px(px(8.0))
-                                            .rounded(px(5.0))
-                                            .bg(t.red_soft)
-                                            .text_color(t.red)
-                                            .text_size(t.fs_sm())
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .cursor_pointer()
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.cancel_session(pid, false, cx);
-                                            }))
-                                            .child("终止"),
-                                    ),
-                                )
-                        }))
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(6.0))
+                                        .px(px(10.0))
+                                        .py(px(7.0))
+                                        .border_b_1()
+                                        .border_color(t.border)
+                                        .text_size(t.fs_md())
+                                        .child(div().w(px(70.0)).child(format!("{pid}")))
+                                        .child(div().w(px(104.0)).truncate().child(s.username.clone()))
+                                        .child(
+                                            div()
+                                                .w(px(104.0))
+                                                .truncate()
+                                                .text_color(state_color)
+                                                .child(format!("● {}", s.state)),
+                                        )
+                                        .child(div().w(px(74.0)).child(s.duration.clone()))
+                                        .child(
+                                            div()
+                                                .id(("mon-copy-sql", i))
+                                                .flex_1()
+                                                .min_w_0()
+                                                .truncate()
+                                                .text_color(t.text_2)
+                                                .cursor_pointer()
+                                                .hover(|st| st.text_color(t.text_1))
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    cx.write_to_clipboard(
+                                                        gpui::ClipboardItem::new_string(
+                                                            query_copy.clone(),
+                                                        ),
+                                                    );
+                                                    this.show_toast("已复制会话查询语句", cx);
+                                                }))
+                                                .child(s.query.clone()),
+                                        )
+                                        .child(if read_only {
+                                            div()
+                                                .w(px(136.0))
+                                                .text_size(t.fs_xs())
+                                                .text_color(t.text_3)
+                                                .child("只读连接")
+                                                .into_any_element()
+                                        } else {
+                                            div()
+                                                .w(px(136.0))
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(5.0))
+                                                .when(!redis, |d| {
+                                                    d.child(
+                                                        div()
+                                                            .id(("cancel-pid", i))
+                                                            .h(px(22.0))
+                                                            .px(px(7.0))
+                                                            .rounded(px(5.0))
+                                                            .bg(t.amber_soft)
+                                                            .text_color(t.amber)
+                                                            .text_size(t.fs_xs())
+                                                            .flex()
+                                                            .items_center()
+                                                            .justify_center()
+                                                            .cursor_pointer()
+                                                            .hover(|s| s.opacity(0.85))
+                                                            .on_click(cx.listener(
+                                                                move |this, _, _, cx| {
+                                                                    this.data.monitor_armed_terminate_pid =
+                                                                        None;
+                                                                    this.cancel_session(
+                                                                        pid, false, cx,
+                                                                    );
+                                                                },
+                                                            ))
+                                                            .child("取消"),
+                                                    )
+                                                })
+                                                .when(!ch, |d| {
+                                                    d.child(
+                                                        div()
+                                                            .id(("term-pid", i))
+                                                            .h(px(22.0))
+                                                            .px(px(7.0))
+                                                            .rounded(px(5.0))
+                                                            .bg(if is_armed {
+                                                                t.red
+                                                            } else {
+                                                                t.red_soft
+                                                            })
+                                                            .text_color(if is_armed {
+                                                                gpui::white()
+                                                            } else {
+                                                                t.red
+                                                            })
+                                                            .text_size(t.fs_xs())
+                                                            .flex()
+                                                            .items_center()
+                                                            .justify_center()
+                                                            .cursor_pointer()
+                                                            .hover(|s| s.opacity(0.9))
+                                                            .on_mouse_down(
+                                                                gpui::MouseButton::Left,
+                                                                |_, _, cx| cx.stop_propagation(),
+                                                            )
+                                                            .on_click(cx.listener(
+                                                                move |this, _, _, cx| {
+                                                                    if this
+                                                                        .data
+                                                                        .monitor_armed_terminate_pid
+                                                                        == Some(pid)
+                                                                    {
+                                                                        this.data.monitor_armed_terminate_pid =
+                                                                            None;
+                                                                        this.cancel_session(
+                                                                            pid, true, cx,
+                                                                        );
+                                                                    } else {
+                                                                        this.data.monitor_armed_terminate_pid =
+                                                                            Some(pid);
+                                                                        this.show_toast(
+                                                                            format!(
+                                                                                "再次点击以强制断开会话 PID {pid}"
+                                                                            ),
+                                                                            cx,
+                                                                        );
+                                                                        cx.notify();
+                                                                    }
+                                                                },
+                                                            ))
+                                                            .child(if is_armed {
+                                                                "确认断开"
+                                                            } else {
+                                                                "断开"
+                                                            }),
+                                                    )
+                                                })
+                                                .into_any_element()
+                                        })
+                                }),
+                        )
                     }),
             )
             .when(
@@ -313,4 +523,11 @@ impl VeloDbApp {
             )
             .into_any_element()
     }
+}
+
+fn is_idle_session_state(state: &str) -> bool {
+    matches!(
+        state.trim().to_ascii_lowercase().as_str(),
+        "idle" | "sleep" | "sleeping"
+    )
 }

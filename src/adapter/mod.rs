@@ -454,6 +454,8 @@ pub struct ColumnDef {
     pub name: String,
     pub data_type: String,
     pub is_pk: bool,
+    #[serde(default)]
+    pub is_auto_increment: bool,
     pub fk_table: Option<String>,
     pub fk_column: Option<String>,
     pub nullable: bool,
@@ -562,6 +564,8 @@ pub enum StagedChangeKind {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StagedChange {
+    #[serde(default)]
+    pub tab_id: String,
     pub schema: String,
     pub table: String,
     pub row_idx: usize,
@@ -589,6 +593,7 @@ impl StagedChange {
     pub fn extract_row_pks(
         columns: &[ColumnDef],
         row: &[Option<String>],
+        tab_id: &str,
         schema: &str,
         table: &str,
         row_idx: usize,
@@ -606,7 +611,11 @@ impl StagedChange {
         let resolve_val = |idx: usize| -> Option<String> {
             let col_name = &columns[idx].name;
             if let Some(orig) = prior_changes.iter().find_map(|ch| {
-                if ch.schema == schema && ch.table == table && ch.row_idx == row_idx {
+                if ch.tab_id == tab_id
+                    && ch.schema == schema
+                    && ch.table == table
+                    && ch.row_idx == row_idx
+                {
                     if let StagedChangeKind::Update { col, old_val, .. } = &ch.kind {
                         if col == col_name {
                             return Some(old_val.clone());
@@ -668,7 +677,10 @@ pub struct ServerMetrics {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExportFormat {
     Csv,
+    Tsv,
     Json,
+    Ndjson,
+    Markdown,
     SqlInsert,
 }
 
@@ -828,6 +840,174 @@ pub async fn create_adapter_async(
     create_adapter(config)
 }
 
+/// Escape a cell value for GitHub-Flavored Markdown table output without breaking `\|` sequences.
+pub fn escape_markdown_cell(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\\' => {
+                // Escape a backslash when it precedes `|` or another `\` before `|`
+                // so that GFM never interprets `\\|` as an escaped backslash + unescaped pipe.
+                let mut backslashes = 1usize;
+                while chars.peek() == Some(&'\\') {
+                    chars.next();
+                    backslashes += 1;
+                }
+                if chars.peek() == Some(&'|') {
+                    chars.next();
+                    for _ in 0..(backslashes * 2) {
+                        out.push('\\');
+                    }
+                    out.push_str("\\|");
+                } else {
+                    for _ in 0..backslashes {
+                        out.push('\\');
+                    }
+                }
+            }
+            '|' => out.push_str("\\|"),
+            '\r' => {
+                if chars.peek() == Some(&'\n') {
+                    chars.next();
+                }
+                out.push_str("<br>");
+            }
+            '\n' => out.push_str("<br>"),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+/// Skip leading whitespace, `-- ...` line comments, and `/* ... */` (including nested) block comments.
+pub(crate) fn strip_sql_leading_comments(mut s: &str) -> &str {
+    loop {
+        s = s.trim_start();
+        if let Some(rest) = s.strip_prefix("--") {
+            match rest.find('\n') {
+                Some(nl) => s = &rest[nl + 1..],
+                None => return "",
+            }
+            continue;
+        }
+        if let Some(rest) = s.strip_prefix("/*") {
+            let bytes = rest.as_bytes();
+            let mut i = 0usize;
+            let mut depth = 1usize;
+            while i < bytes.len() && depth > 0 {
+                if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+                    depth += 1;
+                    i += 2;
+                } else if i + 1 < bytes.len() && bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                    depth -= 1;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            if depth > 0 {
+                return "";
+            }
+            s = &rest[i..];
+            continue;
+        }
+        return s;
+    }
+}
+
+/// Strip leading comments, trailing semicolons, and any existing `EXPLAIN ...` prefix so
+/// dialect adapters never double-wrap `EXPLAIN EXPLAIN ...` or run plain `EXPLAIN` without JSON.
+pub(crate) fn strip_explain_prefix(sql: &str) -> &str {
+    let mut s = strip_sql_leading_comments(sql)
+        .trim_end()
+        .trim_end_matches(';')
+        .trim();
+    if s.len() < 7 || !s[..7].eq_ignore_ascii_case("EXPLAIN") {
+        return s;
+    }
+    let after_kw = &s[7..];
+    if !after_kw
+        .chars()
+        .next()
+        .is_some_and(|c| c.is_ascii_whitespace() || c == '(')
+    {
+        return s;
+    }
+    s = strip_sql_leading_comments(after_kw);
+    // Optional parenthesized Postgres option list: EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON)
+    if let Some(rest) = s.strip_prefix('(') {
+        let mut depth = 1usize;
+        let mut end = None;
+        for (idx, ch) in rest.char_indices() {
+            match ch {
+                '(' => depth += 1,
+                ')' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        end = Some(idx + 1);
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if let Some(end_idx) = end {
+            return strip_sql_leading_comments(&rest[end_idx..]);
+        }
+        return s;
+    }
+    // SQLite `EXPLAIN QUERY PLAN <stmt>`
+    if s.len() >= 5 && s[..5].eq_ignore_ascii_case("QUERY") {
+        let r = strip_sql_leading_comments(&s[5..]);
+        if r.len() >= 4
+            && r[..4].eq_ignore_ascii_case("PLAN")
+            && r[4..].chars().next().is_some_and(|c| c.is_ascii_whitespace())
+        {
+            return strip_sql_leading_comments(&r[4..]);
+        }
+    }
+    // Strip known legacy EXPLAIN option tokens (MySQL FORMAT=JSON, Postgres ANALYZE/VERBOSE, CH AST/PLAN/PIPELINE)
+    loop {
+        s = strip_sql_leading_comments(s);
+        let tok_end = s
+            .find(|c: char| c.is_ascii_whitespace())
+            .unwrap_or(s.len());
+        let tok = &s[..tok_end];
+        let upper = tok.to_ascii_uppercase();
+        if upper == "FORMAT" {
+            let after_fmt = strip_sql_leading_comments(&s[tok_end..]);
+            let val_end = after_fmt
+                .find(|c: char| c.is_ascii_whitespace())
+                .unwrap_or(after_fmt.len());
+            if val_end > 0 {
+                s = &after_fmt[val_end..];
+                continue;
+            }
+        }
+        if matches!(
+            upper.as_str(),
+            "ANALYZE"
+                | "ANALYSE"
+                | "VERBOSE"
+                | "EXTENDED"
+                | "PARTITIONS"
+                | "AST"
+                | "SYNTAX"
+                | "PLAN"
+                | "PIPELINE"
+                | "ESTIMATE"
+                | "TREE"
+        ) || upper.starts_with("FORMAT=")
+        {
+            s = &s[tok_end..];
+            continue;
+        }
+        break;
+    }
+    strip_sql_leading_comments(s)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -884,5 +1064,65 @@ mod tests {
             mongo.to_dsn(),
             "mongodb+srv://u:p@cluster0.example.net/shop?retryWrites=true"
         );
+    }
+
+    #[test]
+    fn staged_change_extract_row_pks_isolates_edits_across_tabs() {
+        let cols = vec![
+            ColumnDef {
+                name: "id".into(),
+                data_type: "int".into(),
+                is_pk: true,
+                is_auto_increment: false,
+                fk_table: None,
+                fk_column: None,
+                nullable: false,
+                default_expr: None,
+                comment: None,
+                enum_values: Vec::new(),
+            },
+            ColumnDef {
+                name: "name".into(),
+                data_type: "text".into(),
+                is_pk: false,
+                is_auto_increment: false,
+                fk_table: None,
+                fk_column: None,
+                nullable: true,
+                default_expr: None,
+                comment: None,
+                enum_values: Vec::new(),
+            },
+        ];
+        // Tab A edited row 0's PK from 10 -> 11; Tab B (different page/filter) has row 0 with PK 99.
+        let staged = vec![StagedChange {
+            tab_id: "tab-a".into(),
+            schema: "public".into(),
+            table: "users".into(),
+            row_idx: 0,
+            pk_col: "id".into(),
+            pk_val: Some("10".into()),
+            extra_pk: Vec::new(),
+            kind: StagedChangeKind::Update {
+                col: "id".into(),
+                old_val: Some("10".into()),
+                new_val: Some("11".into()),
+            },
+        }];
+
+        let tab_a_row = vec![Some("11".into()), Some("Alice".into())];
+        let tab_b_row = vec![Some("99".into()), Some("Bob".into())];
+
+        let pk_a = StagedChange::extract_row_pks(
+            &cols, &tab_a_row, "tab-a", "public", "users", 0, &staged,
+        )
+        .unwrap();
+        assert_eq!(pk_a.1, Some("10".into()));
+
+        let pk_b = StagedChange::extract_row_pks(
+            &cols, &tab_b_row, "tab-b", "public", "users", 0, &staged,
+        )
+        .unwrap();
+        assert_eq!(pk_b.1, Some("99".into()));
     }
 }

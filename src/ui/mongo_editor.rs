@@ -149,6 +149,215 @@ impl VeloDbApp {
             .detach();
     }
 
+    pub fn duplicate_mongo_doc(
+        &mut self,
+        collection: String,
+        doc_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.data.active_conn.as_ref().is_some_and(|c| c.read_only) {
+            self.show_toast("当前连接为只读模式，无法克隆文档", cx);
+            return;
+        }
+        let Some(adapter) = self.data.adapter.clone() else {
+            return;
+        };
+        let editor = new_code_editor_state(
+            CodeEditorOptions::json(self.data.settings.show_line_numbers),
+            window,
+            cx,
+        );
+        cx.subscribe_in(&editor, window, |_this, ed, ev: &InputEvent, _, cx| {
+            if matches!(ev, InputEvent::Change) {
+                sync_json_editor(&ed, true, cx);
+            }
+        })
+        .detach();
+        self.mongo_doc_state = Some(MongoDocModalState {
+            collection: collection.clone(),
+            doc_id: None, // New document mode!
+            editor: editor.clone(),
+            loading: true,
+            busy: false,
+            error: None,
+        });
+        self.data.active_modal = ActiveModal::MongoDocEditor;
+        cx.notify();
+
+        let payload = json!({
+            "op": "find_one",
+            "collection": collection,
+            "id": doc_id,
+        })
+        .to_string();
+        let session = self.session_generation;
+        let rt = self.rt.clone();
+        let this = cx.weak_entity();
+        self.window_cx
+            .spawn(async move |cx| {
+                let res = rt
+                    .spawn(async move { adapter.execute_sql(&payload, true).await })
+                    .await;
+                let _ = this.update_in(cx, |app, window, cx| {
+                    if app.session_generation != session {
+                        return;
+                    }
+                    let Some(st) = app.mongo_doc_state.as_mut() else {
+                        return;
+                    };
+                    if st.editor != editor {
+                        return;
+                    }
+                    st.loading = false;
+                    match res {
+                        Ok(Ok(qres)) => {
+                            let raw = qres
+                                .rows
+                                .first()
+                                .and_then(|r| r.first())
+                                .and_then(|c| c.as_deref())
+                                .unwrap_or("{}");
+                            let clean = serde_json::from_str::<Value>(raw)
+                                .ok()
+                                .and_then(|mut v| {
+                                    if let Value::Object(ref mut m) = v {
+                                        m.remove("_id");
+                                    }
+                                    serde_json::to_string_pretty(&v).ok()
+                                })
+                                .unwrap_or_else(|| "{}".into());
+                            editor.update(cx, |e, cx| e.set_value(clean, window, cx));
+                            sync_json_editor(&editor, true, cx);
+                            editor.focus_handle(cx).focus(window, cx);
+                        }
+                        Ok(Err(e)) => st.error = Some(format!("读取原文档失败：{e}")),
+                        Err(e) => st.error = Some(format!("读取原文档失败：{e}")),
+                    }
+                    cx.notify();
+                });
+            })
+            .detach();
+    }
+
+    pub fn open_create_mongo_collection_modal(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.data.active_conn.as_ref().is_some_and(|c| c.read_only) {
+            self.show_toast("当前连接为只读模式，无法新建集合", cx);
+            return;
+        }
+        self.create_db_input
+            .update(cx, |s, cx| s.set_value(String::new(), window, cx));
+        self.data.active_modal = ActiveModal::CreateMongoCollection;
+        self.create_db_input.focus_handle(cx).focus(window, cx);
+        cx.notify();
+    }
+
+    pub fn confirm_create_mongo_collection(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let name = self.create_db_input.read(cx).value().trim().to_string();
+        if name.is_empty() {
+            self.show_toast("请输入集合名称", cx);
+            return;
+        }
+        let Some(adapter) = self.data.adapter.clone() else {
+            return;
+        };
+        let payload = json!({ "op": "create_collection", "collection": name }).to_string();
+        let session = self.session_generation;
+        let rt = self.rt.clone();
+        self.data.active_modal = ActiveModal::None;
+        let _ = window;
+        cx.spawn(async move |this, cx| {
+            let res = rt
+                .spawn(async move { adapter.execute_sql(&payload, false).await })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                if app.session_generation != session {
+                    return;
+                }
+                match res {
+                    Ok(Ok(_)) => {
+                        app.show_toast(format!("✓ 已创建集合 {name}"), cx);
+                        let sch = app.data.current_schema.clone();
+                        app.refresh_schema(sch, cx);
+                    }
+                    Ok(Err(e)) => app.show_toast(format!("创建集合失败：{e}"), cx),
+                    Err(e) => app.show_toast(format!("创建集合失败：{e}"), cx),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn drop_mongo_collection(&mut self, collection: String, cx: &mut Context<Self>) {
+        if self.data.active_conn.as_ref().is_some_and(|c| c.read_only) {
+            self.show_toast("当前连接为只读模式，无法删除集合", cx);
+            return;
+        }
+        let Some(adapter) = self.data.adapter.clone() else {
+            return;
+        };
+        let payload = json!({ "op": "drop_collection", "collection": collection }).to_string();
+        let session = self.session_generation;
+        let rt = self.rt.clone();
+        let this = cx.weak_entity();
+        self.window_cx
+            .spawn(async move |cx| {
+                let res = rt
+                    .spawn(async move { adapter.execute_sql(&payload, false).await })
+                    .await;
+                let _ = this.update_in(cx, |app, window, cx| {
+                    if app.session_generation != session {
+                        return;
+                    }
+                    match res {
+                        Ok(Ok(_)) => {
+                            let prev_active = app.data.active_tab_id.clone();
+                            app.data.tabs.retain(|t| {
+                                t.table_state
+                                    .as_ref()
+                                    .map(|ts| ts.table != collection)
+                                    .unwrap_or(true)
+                            });
+                            app.purge_closed_table_tabs("", &collection);
+                            app.sync_after_tab_close();
+                            if !app
+                                .data
+                                .tabs
+                                .iter()
+                                .any(|t| t.id == app.data.active_tab_id)
+                            {
+                                app.data.active_tab_id = app
+                                    .data
+                                    .tabs
+                                    .first()
+                                    .map(|t| t.id.clone())
+                                    .unwrap_or_default();
+                            }
+                            if app.data.active_tab_id != prev_active {
+                                app.sync_inputs_for_active_tab(window, cx);
+                            }
+                            app.show_toast(format!("✓ 已删除集合 {collection}"), cx);
+                            let sch = app.data.current_schema.clone();
+                            app.refresh_schema(sch, cx);
+                        }
+                        Ok(Err(e)) => app.show_toast(format!("删除集合失败：{e}"), cx),
+                        Err(e) => app.show_toast(format!("删除集合失败：{e}"), cx),
+                    }
+                    cx.notify();
+                });
+            })
+            .detach();
+    }
+
     pub fn delete_mongo_doc(
         &mut self,
         collection: String,

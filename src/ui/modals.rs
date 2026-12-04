@@ -71,6 +71,7 @@ impl VeloDbApp {
                 table,
             } => self.modal_confirm_table_action(*action, schema, table, t, cx),
             ActiveModal::ConfirmDangerousSql => self.modal_confirm_dangerous_sql(t, cx),
+            ActiveModal::SqlParameters => self.modal_sql_parameters(t, cx),
             ActiveModal::CreateTable => self.modal_create_table(t, cx),
             ActiveModal::AlterStructure => self.modal_alter_structure(t, cx),
             ActiveModal::RedisKeyEditor => self.modal_redis_key_editor(t, cx),
@@ -78,6 +79,10 @@ impl VeloDbApp {
             ActiveModal::SchemaDiff => self.modal_schema_diff(t, cx),
             ActiveModal::GlobalSearch => self.modal_global_search(t, cx),
             ActiveModal::CreateDatabase => self.modal_create_database(t, cx),
+            ActiveModal::CreateMongoCollection => self.modal_create_mongo_collection(t, cx),
+            ActiveModal::ConfirmDropMongoCollection { collection } => {
+                self.modal_confirm_drop_mongo_collection(collection, t, cx)
+            }
             ActiveModal::DatabaseDump => self.modal_database_dump(t, cx),
         };
 
@@ -191,13 +196,34 @@ impl VeloDbApp {
         Box<dyn Fn(&mut Self, &mut gpui::Window, &mut Context<Self>)>,
     )> {
         let q = self.data.cmd_query.trim().to_string();
+        let q_lower = q.to_lowercase();
         let mut items: Vec<(
             String,
             &'static str,
             Box<dyn Fn(&mut Self, &mut gpui::Window, &mut Context<Self>)>,
         )> = Vec::new();
 
-        // Collect openable objects (tables, views, materialized views), pinning favorites first.
+        // 1. Currently open tabs
+        for tab in &self.data.tabs {
+            if tab.id == self.data.active_tab_id {
+                continue;
+            }
+            let label = format!("切换标签页：{}", tab.title);
+            if !q_lower.is_empty()
+                && !label.to_lowercase().contains(&q_lower)
+                && !matches_search_query("", &tab.title, &q)
+            {
+                continue;
+            }
+            let tid = tab.id.clone();
+            items.push((
+                label,
+                "标签",
+                Box::new(move |app, window, cx| app.activate_tab(tid.clone(), window, cx)),
+            ));
+        }
+
+        // 2. Collect openable objects (tables, views, materialized views), pinning favorites first.
         let mut fav_objects = Vec::new();
         let mut other_objects = Vec::new();
         for objects in self.data.schema_objects.values() {
@@ -243,23 +269,177 @@ impl VeloDbApp {
         items.extend(fav_objects);
         items.extend(other_objects);
 
+        // 3. Databases & Schemas switchers (when connected)
+        if self.data.is_connected && self.data.databases.len() > 1 {
+            for db in &self.data.databases {
+                if db == &self.data.current_db {
+                    continue;
+                }
+                let label = format!("切换数据库：{db}");
+                if q_lower.is_empty()
+                    || label.to_lowercase().contains(&q_lower)
+                    || matches_search_query("", db, &q)
+                {
+                    let db_c = db.clone();
+                    items.push((
+                        label,
+                        "切库",
+                        Box::new(move |app, _, cx| app.switch_database(db_c.clone(), cx)),
+                    ));
+                }
+            }
+        }
+        let has_schema_picker = self.data.is_connected
+            && !self.active_driver().is_mysql_family()
+            && !self.active_driver().uses_json()
+            && self.data.schemas.len() > 1;
+        if has_schema_picker {
+            for sch in &self.data.schemas {
+                if sch == &self.data.current_schema {
+                    continue;
+                }
+                let label = format!("切换 Schema：{sch}");
+                if q_lower.is_empty()
+                    || label.to_lowercase().contains(&q_lower)
+                    || matches_search_query("", sch, &q)
+                {
+                    let sch_c = sch.clone();
+                    items.push((
+                        label,
+                        "Schema",
+                        Box::new(move |app, _, cx| app.refresh_schema(sch_c.clone(), cx)),
+                    ));
+                }
+            }
+        }
+
+        // 4. Saved connections switcher
+        let active_conn_id = self.data.active_conn.as_ref().map(|c| c.id.as_str());
+        for conn in &self.data.connections {
+            if active_conn_id == Some(conn.id.as_str()) {
+                continue;
+            }
+            let host_display = conn.display_host();
+            let label = format!(
+                "切换连接：{} ({} · {})",
+                conn.name,
+                conn.driver.display_name(),
+                host_display,
+            );
+            if q_lower.is_empty()
+                || label.to_lowercase().contains(&q_lower)
+                || matches_search_query(&host_display, &conn.name, &q)
+            {
+                let conn_c = conn.clone();
+                items.push((
+                    label,
+                    "连接",
+                    Box::new(move |app, _, cx| app.connect_with_config(conn_c.clone(), cx)),
+                ));
+            }
+        }
+
         let mut cmd_items: Vec<(
             String,
             &'static str,
             Box<dyn Fn(&mut Self, &mut gpui::Window, &mut Context<Self>)>,
         )> = Vec::new();
-        if self.active_driver().supports_monitor() {
+        if self.data.is_connected {
             cmd_items.push((
-                "打开实时监控".into(),
-                "监控",
-                Box::new(|app, _, cx| app.open_monitor_tab(cx)),
+                "新建 SQL 查询标签页 (⌘T)".into(),
+                "查询",
+                Box::new(|app, window, cx| app.add_sql_tab(window, cx)),
             ));
+            if !self.active_driver().uses_json() {
+                cmd_items.push((
+                    "全局跨表数据搜索 (⌘⇧F)".into(),
+                    "搜索",
+                    Box::new(|app, window, cx| app.open_global_search_modal(window, cx)),
+                ));
+                cmd_items.push((
+                    "表结构差异对比 (Schema Diff)…".into(),
+                    "对比",
+                    Box::new(|app, window, cx| app.open_schema_diff_modal(None, window, cx)),
+                ));
+            }
+            if self.active_driver().supports_monitor() {
+                cmd_items.push((
+                    "打开实时监控".into(),
+                    "监控",
+                    Box::new(|app, _, cx| app.open_monitor_tab(cx)),
+                ));
+            }
+            if !self.active_driver().uses_json() {
+                cmd_items.push((
+                    "打开表关系 ER 图 (Schema Visualizer)".into(),
+                    "关系图",
+                    Box::new(|app, window, cx| {
+                        app.open_er_diagram_tab(window, cx);
+                    }),
+                ));
+                cmd_items.push((
+                    "整库 / 多表 SQL 备份导出 (.sql)…".into(),
+                    "备份",
+                    Box::new(|app, window, cx| {
+                        app.open_db_dump_modal(super::state::DbDumpMode::Export, window, cx);
+                    }),
+                ));
+                cmd_items.push((
+                    "导入执行 .sql 脚本文件…".into(),
+                    "导入",
+                    Box::new(|app, window, cx| {
+                        app.open_db_dump_modal(super::state::DbDumpMode::ImportScript, window, cx);
+                    }),
+                ));
+            }
+            if self.active_driver().supports_ddl()
+                && !self.data.active_conn.as_ref().is_some_and(|c| c.read_only)
+            {
+                cmd_items.push((
+                    "新建数据表…".into(),
+                    "建表",
+                    Box::new(|app, window, cx| app.open_create_table_modal(window, cx)),
+                ));
+                if self.active_driver().can_switch_database() {
+                    cmd_items.push((
+                        "新建数据库…".into(),
+                        "建库",
+                        Box::new(|app, window, cx| app.open_create_database_modal(window, cx)),
+                    ));
+                }
+            }
+            cmd_items.push((
+                "切换侧栏显示 (⌘B)".into(),
+                "布局",
+                Box::new(|app, _, cx| app.toggle_sidebar(cx)),
+            ));
+            cmd_items.push((
+                "切换右侧检视器 (⌘J)".into(),
+                "布局",
+                Box::new(|app, window, cx| app.toggle_inspector(window, cx)),
+            ));
+            if !self.recently_closed_tabs.is_empty() {
+                cmd_items.push((
+                    "重新打开最近关闭的标签页 (⌘⇧T)".into(),
+                    "标签",
+                    Box::new(|app, window, cx| app.reopen_last_closed_tab(window, cx)),
+                ));
+            }
+            if let Some(kind) = self.active_tab().map(|t| t.kind) {
+                if matches!(kind, super::state::TabKind::Table | super::state::TabKind::Sql) {
+                    let target = if kind == super::state::TabKind::Table {
+                        super::state::ExportTarget::Table
+                    } else {
+                        super::state::ExportTarget::SqlResult
+                    };
+                    cmd_items.push((
+                        "导出当前表 / 查询结果…".into(),
+                        "导出",
+                        Box::new(move |app, _, cx| app.open_export_modal(target, cx)),
+                    ));
+                }
+            }
         }
-        cmd_items.push((
-            "新建 SQL 查询标签页".into(),
-            "查询",
-            Box::new(|app, window, cx| app.add_sql_tab(window, cx)),
-        ));
         cmd_items.push((
             "查看本地 MCP 服务配置".into(),
             "MCP",
@@ -285,7 +465,7 @@ impl VeloDbApp {
             }),
         ));
         cmd_items.push((
-            "新建数据库连接…".into(),
+            "新建数据库连接 (⌘⇧N)…".into(),
             "连接",
             Box::new(|app, window, cx| {
                 app.open_new_connection_modal(window, cx);
@@ -313,29 +493,6 @@ impl VeloDbApp {
                 app.show_toast(format!("主题已切换：{}", app.data.settings.theme), cx);
             }),
         ));
-        if self.data.is_connected && !self.active_driver().uses_json() {
-            cmd_items.push((
-                "打开表关系 ER 图 (Schema Visualizer)".into(),
-                "关系图",
-                Box::new(|app, window, cx| {
-                    app.open_er_diagram_tab(window, cx);
-                }),
-            ));
-            cmd_items.push((
-                "整库 / 多表 SQL 备份导出 (.sql)…".into(),
-                "备份",
-                Box::new(|app, window, cx| {
-                    app.open_db_dump_modal(super::state::DbDumpMode::Export, window, cx);
-                }),
-            ));
-            cmd_items.push((
-                "导入执行 .sql 脚本文件…".into(),
-                "导入",
-                Box::new(|app, window, cx| {
-                    app.open_db_dump_modal(super::state::DbDumpMode::ImportScript, window, cx);
-                }),
-            ));
-        }
         if self.data.is_connected {
             cmd_items.push((
                 "断开连接并返回首页".into(),
@@ -344,7 +501,6 @@ impl VeloDbApp {
             ));
         }
 
-        let q_lower = q.to_lowercase();
         items.extend(
             cmd_items
                 .into_iter()
@@ -2731,12 +2887,361 @@ impl VeloDbApp {
         )
     }
 
-    fn modal_snippets(&self, t: &VeloTheme, cx: &mut Context<Self>) -> AnyElement {
+    fn modal_create_mongo_collection(&self, t: &VeloTheme, cx: &mut Context<Self>) -> AnyElement {
+        let body = div()
+            .p(px(16.0))
+            .flex()
+            .flex_col()
+            .gap(px(10.0))
+            .child(
+                div()
+                    .text_size(t.fs_md())
+                    .text_color(t.text_2)
+                    .child(format!("在数据库 {} 中新建集合：", self.data.current_db)),
+            )
+            .child(
+                div()
+                    .rounded(px(7.0))
+                    .bg(t.surface_1)
+                    .border_1()
+                    .border_color(t.border_strong)
+                    .px(px(10.0))
+                    .py(px(2.0))
+                    .child(
+                        Input::new(&self.create_db_input)
+                            .appearance(false)
+                            .px_0()
+                            .py_0()
+                            .h(px(30.0))
+                            .text_size(t.fs_md()),
+                    ),
+            )
+            .into_any_element();
+
+        let footer = div()
+            .flex()
+            .justify_end()
+            .gap(px(8.0))
+            .child(
+                dialog_button("cancel-mongo-coll", "取消", false, t).on_click(cx.listener(
+                    |this, _, _, cx| {
+                        this.data.active_modal = ActiveModal::None;
+                        cx.notify();
+                    },
+                )),
+            )
+            .child(
+                dialog_button("confirm-mongo-coll", "创建集合", true, t).on_click(cx.listener(
+                    |this, _, window, cx| {
+                        this.confirm_create_mongo_collection(window, cx);
+                    },
+                )),
+            )
+            .into_any_element();
+
+        self.modal_shell(
+            "create-mongo-coll-modal",
+            440.0,
+            "新建 MongoDB 集合".into(),
+            body,
+            Some(footer),
+            t,
+            cx,
+        )
+    }
+
+    fn modal_confirm_drop_mongo_collection(
+        &self,
+        collection: &str,
+        t: &VeloTheme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let is_prod = self
+            .data
+            .active_conn
+            .as_ref()
+            .is_some_and(|c| c.env == "prod");
+        let coll_owned = collection.to_string();
+        let body = div()
+            .p(px(16.0))
+            .flex()
+            .flex_col()
+            .gap(px(10.0))
+            .when(is_prod, |d| {
+                d.child(
+                    div()
+                        .px(px(10.0))
+                        .py(px(6.0))
+                        .rounded(px(6.0))
+                        .bg(t.red_soft)
+                        .border_1()
+                        .border_color(with_alpha(t.red, 0.35))
+                        .text_size(t.fs_sm())
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(t.red)
+                        .child("⚠ 当前为生产环境连接，删除集合操作不可恢复！"),
+                )
+            })
+            .child(
+                div()
+                    .text_size(t.fs_md())
+                    .text_color(t.text_1)
+                    .child(format!(
+                        "确定永久删除数据库「{}」中的 MongoDB 集合「{}」及其全部文档和索引吗？",
+                        self.data.current_db, collection
+                    )),
+            )
+            .child(
+                div()
+                    .p(px(10.0))
+                    .rounded(px(6.0))
+                    .bg(t.surface_1)
+                    .border_1()
+                    .border_color(t.border)
+                    .text_size(t.fs_sm())
+                    .text_color(t.red)
+                    .child(format!("db.getCollection(\"{collection}\").drop()")),
+            )
+            .into_any_element();
+
+        let footer = div()
+            .flex()
+            .justify_end()
+            .gap(px(8.0))
+            .child(
+                dialog_button("cancel-drop-mongo-coll", "取消", false, t).on_click(cx.listener(
+                    |this, _, _, cx| {
+                        this.data.active_modal = ActiveModal::None;
+                        cx.notify();
+                    },
+                )),
+            )
+            .child(
+                div()
+                    .id("confirm-drop-mongo-coll")
+                    .px(px(14.0))
+                    .py(px(6.0))
+                    .rounded(px(6.0))
+                    .bg(t.red)
+                    .text_color(gpui::white())
+                    .text_size(t.fs_md())
+                    .font_weight(gpui::FontWeight::MEDIUM)
+                    .cursor_pointer()
+                    .hover(|s| s.opacity(0.9))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.data.active_modal = ActiveModal::None;
+                        this.drop_mongo_collection(coll_owned.clone(), cx);
+                    }))
+                    .child("确认删除集合"),
+            )
+            .into_any_element();
+
+        self.modal_shell(
+            "confirm-drop-mongo-coll-modal",
+            460.0,
+            format!("删除集合 · {collection}"),
+            body,
+            Some(footer),
+            t,
+            cx,
+        )
+    }
+
+    fn modal_sql_parameters(&self, t: &VeloTheme, cx: &mut Context<Self>) -> AnyElement {
+        let Some(state) = self.sql_param_state.as_ref() else {
+            return div().into_any_element();
+        };
+        let driver = self.active_driver();
+        let backslash_escapes = driver.uses_backslash_escapes();
+        let bindings: Vec<(String, String, bool)> = state
+            .fields
+            .iter()
+            .map(|f| (f.token.clone(), f.input.read(cx).value().to_string(), f.as_raw))
+            .collect();
+        let preview_sql = crate::ui::sql_workbench::substitute_sql_parameters(
+            &state.statements,
+            &bindings,
+            driver,
+            backslash_escapes,
+        )
+        .join(";\n");
+
         let body = div()
             .p(px(16.0))
             .flex()
             .flex_col()
             .gap(px(12.0))
+            .child(
+                div()
+                    .text_size(t.fs_sm())
+                    .text_color(t.text_2)
+                    .child("检测到查询参数占位符，请填写绑定值（数值和 NULL 默认自动识别，勾选「原样」可传入原始 SQL 片段如 IN 列表）"),
+            )
+            .child(
+                div()
+                    .max_h(px(220.0))
+                    .overflow_y_scrollbar()
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.0))
+                    .children(state.fields.iter().enumerate().map(|(idx, f)| {
+                        let as_raw = f.as_raw;
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .w(px(110.0))
+                                    .flex_shrink_0()
+                                    .truncate()
+                                    .px(px(7.0))
+                                    .py(px(4.0))
+                                    .rounded(px(5.0))
+                                    .bg(t.accent_soft)
+                                    .text_size(t.fs_sm())
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(t.accent)
+                                    .child(f.token.clone()),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .px(px(8.0))
+                                    .rounded(px(6.0))
+                                    .bg(t.surface_1)
+                                    .border_1()
+                                    .border_color(t.border)
+                                    .child(
+                                        Input::new(&f.input)
+                                            .appearance(false)
+                                            .px_0()
+                                            .py_0()
+                                            .h(t.control_h())
+                                            .text_size(t.fs_md()),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .id(("sql-param-raw", idx))
+                                    .flex_shrink_0()
+                                    .h(t.control_h())
+                                    .px(px(8.0))
+                                    .rounded(px(6.0))
+                                    .bg(if as_raw { t.accent_soft } else { t.surface_2 })
+                                    .border_1()
+                                    .border_color(if as_raw { t.accent } else { t.border })
+                                    .text_size(t.fs_xs())
+                                    .text_color(if as_raw { t.accent } else { t.text_2 })
+                                    .flex()
+                                    .items_center()
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        if let Some(st) = this.sql_param_state.as_mut() {
+                                            if let Some(field) = st.fields.get_mut(idx) {
+                                                field.as_raw = !field.as_raw;
+                                            }
+                                        }
+                                        cx.notify();
+                                    }))
+                                    .child("原样 SQL"),
+                            )
+                    })),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.0))
+                    .child(
+                        div()
+                            .text_size(t.fs_xs())
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(t.text_3)
+                            .child("最终执行预览"),
+                    )
+                    .child(
+                        div()
+                            .max_h(px(120.0))
+                            .overflow_y_scrollbar()
+                            .p(px(10.0))
+                            .rounded(px(6.0))
+                            .bg(t.surface_1)
+                            .border_1()
+                            .border_color(t.border)
+                            .text_size(t.fs_sm())
+                            .text_color(t.text_1)
+                            .child(preview_sql),
+                    ),
+            )
+            .into_any_element();
+
+        let footer = div()
+            .flex()
+            .items_center()
+            .justify_end()
+            .gap(px(8.0))
+            .child(
+                dialog_button("sql-param-cancel", "取消", false, t).on_click(cx.listener(
+                    |this, _, _, cx| {
+                        this.sql_param_state = None;
+                        this.data.active_modal = ActiveModal::None;
+                        cx.notify();
+                    },
+                )),
+            )
+            .child(
+                dialog_button(
+                    "sql-param-run",
+                    if state.is_explain {
+                        "生成执行计划 (⏎)"
+                    } else {
+                        "执行查询 (⏎)"
+                    },
+                    true,
+                    t,
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.confirm_sql_parameters(cx);
+                })),
+            )
+            .into_any_element();
+
+        self.modal_shell(
+            "sql-params-modal",
+            580.0,
+            if state.is_explain {
+                "填写 EXPLAIN 查询参数".into()
+            } else {
+                "填写 SQL 查询参数".into()
+            },
+            body,
+            Some(footer),
+            t,
+            cx,
+        )
+    }
+
+    fn modal_snippets(&self, t: &VeloTheme, cx: &mut Context<Self>) -> AnyElement {
+        let search_q = self.snippet_search_input.read(cx).value().trim().to_ascii_lowercase();
+        let filtered_snippets: Vec<(usize, &SqlSnippet)> = self
+            .data
+            .snippets
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| {
+                search_q.is_empty()
+                    || s.name.to_ascii_lowercase().contains(&search_q)
+                    || s.sql.to_ascii_lowercase().contains(&search_q)
+            })
+            .collect();
+
+        let body = div()
+            .p(px(16.0))
+            .flex()
+            .flex_col()
+            .gap(px(10.0))
             .child(
                 div()
                     .flex()
@@ -2776,7 +3281,7 @@ impl VeloDbApp {
                                 let value = editor.read(cx).value();
                                 let sql = value.trim();
                                 if name.is_empty() || sql.is_empty() {
-                                    this.show_toast("请输入片段名称", cx);
+                                    this.show_toast("请输入片段名称并确保编辑区有 SQL", cx);
                                     return;
                                 }
                                 this.data.snippets.insert(
@@ -2795,80 +3300,200 @@ impl VeloDbApp {
                             .child("保存当前 SQL"),
                     ),
             )
-            .children(self.data.snippets.iter().enumerate().map(|(i, s)| {
-                let sql_c = s.sql.clone();
-                let name_c = s.name.clone();
-                let id_c = s.id.clone();
+            .child(
                 div()
-                    .flex()
-                    .items_center()
-                    .gap(px(8.0))
-                    .p(px(9.0))
+                    .h(px(28.0))
+                    .px(px(8.0))
                     .rounded(px(6.0))
                     .bg(t.surface_1)
                     .border_1()
                     .border_color(t.border)
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(hgi("search", 12.0, t.text_3))
+                    .child(
+                        div().flex_1().min_w_0().child(
+                            Input::new(&self.snippet_search_input)
+                                .appearance(false)
+                                .cleanable(true)
+                                .px_0()
+                                .py_0()
+                                .h(px(22.0))
+                                .text_size(t.fs_sm()),
+                        ),
+                    )
                     .child(
                         div()
-                            .flex_1()
-                            .min_w_0()
+                            .text_size(t.fs_xs())
+                            .text_color(t.text_3)
+                            .child(format!("{} / {}", filtered_snippets.len(), self.data.snippets.len())),
+                    ),
+            )
+            .child(
+                div()
+                    .max_h(px(340.0))
+                    .overflow_y_scrollbar()
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.0))
+                    .when(filtered_snippets.is_empty(), |d| {
+                        d.child(
+                            div()
+                                .py(px(20.0))
+                                .text_center()
+                                .text_size(t.fs_sm())
+                                .text_color(t.text_3)
+                                .child("没有匹配的代码片段"),
+                        )
+                    })
+                    .children(filtered_snippets.into_iter().map(|(i, s)| {
+                        let sql_replace = s.sql.clone();
+                        let sql_insert = s.sql.clone();
+                        let name_replace = s.name.clone();
+                        let name_insert = s.name.clone();
+                        let name_update = s.name.clone();
+                        let id_update = s.id.clone();
+                        let id_del = s.id.clone();
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .p(px(9.0))
+                            .rounded(px(6.0))
+                            .bg(t.surface_1)
+                            .border_1()
+                            .border_color(t.border)
                             .child(
                                 div()
-                                    .text_size(t.fs_md())
-                                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .child(s.name.clone()),
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(
+                                        div()
+                                            .text_size(t.fs_md())
+                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                            .child(s.name.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(t.fs_sm())
+                                            .text_color(t.text_3)
+                                            .truncate()
+                                            .child(super::sql_workbench::sql_preview(&s.sql)),
+                                    ),
                             )
                             .child(
                                 div()
-                                    .text_size(t.fs_sm())
-                                    .text_color(t.text_3)
-                                    .truncate()
-                                    .child(super::sql_workbench::sql_preview(&s.sql)),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .id(("load-snip", i))
-                            .h(px(24.0))
-                            .px(px(8.0))
-                            .rounded(px(5.0))
-                            .bg(t.surface_2)
-                            .text_size(t.fs_sm())
-                            .flex()
-                            .items_center()
-                            .cursor_pointer()
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                let Some(editor) = this.active_sql_editor() else { return };
-                                editor.update(cx, |st, cx| st.set_value(sql_c.to_string(), window, cx));
-                                this.data.active_modal = ActiveModal::None;
-                                this.show_toast(format!("已载入片段：{name_c}"), cx);
-                            }))
-                            .child("载入"),
-                    )
-                    .child(
-                        div()
-                            .id(("del-snip", i))
-                            .w(px(24.0))
-                            .h(px(24.0))
-                            .rounded(px(5.0))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .cursor_pointer()
-                            .hover(|s| s.bg(t.red_soft))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.data.snippets.retain(|x| x.id != id_c);
-                                save_snippets(&this.data.snippets);
-                                cx.notify();
-                            }))
-                            .child(hgi("trash", 13.0, t.red)),
-                    )
-            }))
+                                    .id(("insert-snip", i))
+                                    .h(px(24.0))
+                                    .px(px(8.0))
+                                    .rounded(px(5.0))
+                                    .bg(t.accent_soft)
+                                    .border_1()
+                                    .border_color(with_alpha(t.accent, 0.35))
+                                    .text_size(t.fs_xs())
+                                    .text_color(t.accent)
+                                    .flex()
+                                    .items_center()
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(t.accent).text_color(gpui::white()))
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        let Some(editor) = this.active_sql_editor() else { return };
+                                        editor.update(cx, |st, cx| {
+                                            let cur = st.text().to_string();
+                                            let next = if cur.trim().is_empty() {
+                                                sql_insert.to_string()
+                                            } else {
+                                                format!("{}\n\n{}", cur.trim_end(), sql_insert)
+                                            };
+                                            st.set_value(next, window, cx);
+                                        });
+                                        this.data.active_modal = ActiveModal::None;
+                                        this.show_toast(format!("已追加片段：{name_insert}"), cx);
+                                    }))
+                                    .child("追加"),
+                            )
+                            .child(
+                                div()
+                                    .id(("load-snip", i))
+                                    .h(px(24.0))
+                                    .px(px(8.0))
+                                    .rounded(px(5.0))
+                                    .bg(t.surface_2)
+                                    .text_size(t.fs_xs())
+                                    .text_color(t.text_1)
+                                    .flex()
+                                    .items_center()
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(t.surface_3))
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        let Some(editor) = this.active_sql_editor() else { return };
+                                        editor.update(cx, |st, cx| {
+                                            st.set_value(sql_replace.to_string(), window, cx)
+                                        });
+                                        this.data.active_modal = ActiveModal::None;
+                                        this.show_toast(format!("已替换编辑区：{name_replace}"), cx);
+                                    }))
+                                    .child("替换"),
+                            )
+                            .child(
+                                div()
+                                    .id(("update-snip", i))
+                                    .h(px(24.0))
+                                    .px(px(7.0))
+                                    .rounded(px(5.0))
+                                    .bg(t.surface_2)
+                                    .text_size(t.fs_xs())
+                                    .text_color(t.text_2)
+                                    .flex()
+                                    .items_center()
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(t.surface_3).text_color(t.text_1))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        let Some(editor) = this.active_sql_editor() else { return };
+                                        let cur_sql = editor.read(cx).value().trim().to_string();
+                                        if cur_sql.is_empty() {
+                                            this.show_toast("当前编辑区为空，无法覆盖片段", cx);
+                                            return;
+                                        }
+                                        if let Some(snip) =
+                                            this.data.snippets.iter_mut().find(|x| x.id == id_update)
+                                        {
+                                            snip.sql = cur_sql.into();
+                                            save_snippets(&this.data.snippets);
+                                            this.show_toast(
+                                                format!("已用当前 SQL 更新片段：{name_update}"),
+                                                cx,
+                                            );
+                                        }
+                                    }))
+                                    .child("覆盖"),
+                            )
+                            .child(
+                                div()
+                                    .id(("del-snip", i))
+                                    .w(px(24.0))
+                                    .h(px(24.0))
+                                    .rounded(px(5.0))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(t.red_soft))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.data.snippets.retain(|x| x.id != id_del);
+                                        save_snippets(&this.data.snippets);
+                                        cx.notify();
+                                    }))
+                                    .child(hgi("trash", 13.0, t.red)),
+                            )
+                    })),
+            )
             .into_any_element();
 
         self.modal_shell(
             "snippets-modal",
-            560.0,
+            600.0,
             "管理 SQL 代码片段".into(),
             body,
             None,
@@ -3315,11 +3940,21 @@ impl VeloDbApp {
                 .border_color(t.border)
                 .overflow_hidden()
                 .children([
-                    ("全局命令面板", "⌘ K"),
-                    ("打开偏好设置", "⌘ ,"),
-                    ("运行 SQL 查询", "⌘ ⏎"),
+                    ("全局命令面板（搜表 / 切库 / 切连接 / 命令）", "⌘ K"),
+                    ("全局跨表数据搜索", "⌘ ⇧ F"),
+                    ("在当前数据表结果中查找", "⌘ F"),
                     ("新建 SQL 标签页", "⌘ T"),
-                    ("关闭弹窗", "Esc"),
+                    ("关闭当前标签页 / 重新打开关闭的标签页", "⌘ W / ⌘ ⇧ T"),
+                    ("切换第 1–9 个标签页 / 前后切换标签页", "⌘ 1–9 / ⌘ ⇧ [ ]"),
+                    ("运行 SQL 查询 / 停止运行", "⌘ ⏎ / ⌘ ."),
+                    ("查看执行计划 (EXPLAIN) / 格式化 SQL", "⌘ ⇧ E / ⌘ ⇧ L"),
+                    ("打开 / 保存 SQL 文件", "⌘ O / ⌘ S"),
+                    ("刷新当前数据 / 监控 / ER 图", "⌘ R"),
+                    ("网格内联编辑单元格 / 快速预览检视器", "Enter / Space"),
+                    ("切换侧栏 / 切换右侧检视器", "⌘ B / ⌘ J"),
+                    ("新建独立窗口 / 新建连接", "⌘ N / ⌘ ⇧ N"),
+                    ("打开偏好设置", "⌘ ,"),
+                    ("关闭弹窗或取消编辑", "Esc"),
                 ].into_iter().map(|(name, k)| {
                     div()
                         .px(px(14.0))

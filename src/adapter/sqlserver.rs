@@ -277,6 +277,7 @@ impl DatabaseAdapter for SqlServerAdapter {
                     name,
                     data_type,
                     is_pk,
+                    is_auto_increment: false,
                     fk_table: None,
                     fk_column: None,
                     nullable,

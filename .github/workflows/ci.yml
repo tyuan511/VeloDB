@@ -1,0 +1,143 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+    paths-ignore:
+      - 'docs/**'
+      - 'website/**'
+      - 'prototype/**'
+      - '*.md'
+  pull_request:
+    branches:
+      - main
+    paths-ignore:
+      - 'docs/**'
+      - 'website/**'
+      - 'prototype/**'
+      - '*.md'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  test-linux:
+    name: Test (Linux x86_64)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      RUST_TARGET: x86_64-unknown-linux-gnu
+      RUSTFLAGS: -C linker=clang -C link-arg=-fuse-ld=lld
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install GPUI build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang \
+            lld \
+            libxkbcommon-dev \
+            libxkbcommon-x11-dev \
+            libwayland-dev \
+            wayland-protocols \
+            libfontconfig1-dev \
+            libfreetype6-dev \
+            libssl-dev \
+            pkg-config
+
+      - name: Install Rust
+        run: rustup toolchain install stable --profile minimal --target "$RUST_TARGET" --no-self-update
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          prefix-key: v1-rust
+          shared-key: ci-test-linux
+
+      - name: Run locked tests and bin check
+        run: |
+          cargo +stable test --locked
+          cargo +stable check --bins --locked
+
+  warm-release-cache:
+    name: Warm Release (${{ matrix.label }})
+    if: github.event_name != 'pull_request'
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: macOS arm64
+            os: macos-15
+            target: aarch64-apple-darwin
+            bins_flag: --bin velodb
+          - label: macOS x86_64
+            os: macos-15
+            target: x86_64-apple-darwin
+            bins_flag: --bin velodb
+          - label: Windows x86_64
+            os: windows-2025
+            target: x86_64-pc-windows-msvc
+            bins_flag: --bins
+          - label: Linux x86_64
+            os: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+            bins_flag: --bins
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install GPUI build dependencies (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang \
+            lld \
+            libxkbcommon-dev \
+            libxkbcommon-x11-dev \
+            libwayland-dev \
+            wayland-protocols \
+            libfontconfig1-dev \
+            libfreetype6-dev \
+            libssl-dev \
+            pkg-config
+
+      - name: Install Rust
+        shell: bash
+        run: rustup toolchain install stable --profile minimal --target "${{ matrix.target }}" --no-self-update
+
+      - name: Prepare Metal toolchain (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          if ! xcrun metal --version >/dev/null 2>&1; then
+            xcodebuild -downloadComponent metalToolchain
+          fi
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          prefix-key: v1-rust
+          shared-key: release-${{ matrix.target }}
+
+      - name: Build release binary (Linux with lld)
+        if: runner.os == 'Linux'
+        env:
+          RUSTFLAGS: -C linker=clang -C link-arg=-fuse-ld=lld
+        run: cargo +stable build --locked --release --target "${{ matrix.target }}" ${{ matrix.bins_flag }}
+
+      - name: Build release binary (macOS / Windows)
+        if: runner.os != 'Linux'
+        shell: bash
+        run: cargo +stable build --locked --release --target "${{ matrix.target }}" ${{ matrix.bins_flag }}

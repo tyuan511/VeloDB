@@ -9403,52 +9403,141 @@ name = "velodb"
 version = "0.9.1"
 dependencies = [
  "anyhow",
- "async-trait",
- "base64 0.22.1",
- "calamine",
  "chrono",
- "csv",
- "deadpool-postgres",
  "dirs 5.0.1",
- "futures-util",
  "gpui-base",
  "gpui-component",
  "gpui-fast",
  "gpui-fast-apple",
  "gpui-fast-platform",
  "hex",
- "hmac 0.12.1",
- "keyring",
  "lsp-types",
- "mongodb",
- "mysql_async",
- "native-tls",
- "neo4rs",
- "plist",
- "postgres-native-tls",
- "redis",
  "reqwest",
- "ring",
  "ropey",
- "roxmltree 0.21.2",
  "rusqlite",
- "russh",
- "rust_xlsxwriter",
- "scylla",
  "semver",
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "tempfile",
+ "tokio",
+ "uuid",
+ "velodb-config",
+ "velodb-core",
+ "velodb-drivers",
+ "velodb-mcp",
+ "velodb-sql",
+]
+
+[[package]]
+name = "velodb-config"
+version = "0.9.1"
+dependencies = [
+ "anyhow",
+ "base64 0.22.1",
+ "chrono",
+ "dirs 5.0.1",
+ "hex",
+ "hmac 0.12.1",
+ "keyring",
+ "plist",
+ "reqwest",
+ "ring",
+ "roxmltree 0.21.2",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "tokio",
+ "url",
+ "uuid",
+ "velodb-core",
+ "velodb-drivers",
+]
+
+[[package]]
+name = "velodb-core"
+version = "0.9.1"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "chrono",
+ "dirs 5.0.1",
+ "serde",
+ "serde_json",
  "sqlformat",
  "sys-locale",
  "tempfile",
  "thiserror 2.0.21",
+ "url",
+ "uuid",
+]
+
+[[package]]
+name = "velodb-drivers"
+version = "0.9.1"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "chrono",
+ "deadpool-postgres",
+ "dirs 5.0.1",
+ "futures-util",
+ "hex",
+ "mongodb",
+ "mysql_async",
+ "native-tls",
+ "neo4rs",
+ "postgres-native-tls",
+ "redis",
+ "reqwest",
+ "rusqlite",
+ "russh",
+ "scylla",
+ "serde",
+ "serde_json",
+ "tempfile",
  "tiberius",
  "tokio",
  "tokio-postgres",
  "tokio-util",
  "url",
  "uuid",
+ "velodb-core",
+]
+
+[[package]]
+name = "velodb-mcp"
+version = "0.9.1"
+dependencies = [
+ "anyhow",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "velodb-config",
+ "velodb-core",
+ "velodb-drivers",
+]
+
+[[package]]
+name = "velodb-sql"
+version = "0.9.1"
+dependencies = [
+ "calamine",
+ "chrono",
+ "csv",
+ "lsp-types",
+ "rusqlite",
+ "rust_xlsxwriter",
+ "serde_json",
+ "sqlformat",
+ "tempfile",
+ "tokio",
+ "velodb-core",
+ "velodb-drivers",
 ]
 
 [[package]]

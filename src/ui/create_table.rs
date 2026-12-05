@@ -3,6 +3,7 @@ use crate::i18n::tr;
 use crate::tf;
 use crate::ui::app::VeloDbApp;
 use crate::ui::icons::hgi;
+use crate::ui::kit::{alert_banner, compact_input, labeled_input, small_action_btn, toggle_chip};
 use crate::ui::modals::dialog_button;
 use crate::ui::state::{ActiveModal, CreateTableColRow, CreateTableModalState, TableSubview};
 use crate::ui::syntax_highlighter::highlight_sql_styled_text;
@@ -11,7 +12,7 @@ use gpui::{
     div, prelude::*, px, AnyElement, Context, Focusable, InteractiveElement, ParentElement, Styled,
     Window,
 };
-use gpui_component::input::{Input, InputState};
+use gpui_component::input::InputState;
 use gpui_component::scroll::ScrollableElement;
 use gpui_component::ActiveTheme as _;
 
@@ -417,21 +418,6 @@ impl VeloDbApp {
         let ddl_for_sql = ddl_preview.clone();
         let can_open_sql = !ddl_for_sql.starts_with("-- ");
 
-        let pill = |id: (&'static str, usize), label: &'static str, active: bool| {
-            div()
-                .id(id)
-                .px(px(7.0))
-                .py(px(3.0))
-                .rounded(px(4.0))
-                .text_size(t.fs_xs())
-                .cursor_pointer()
-                .bg(if active { t.accent_soft } else { t.surface_2 })
-                .border_1()
-                .border_color(if active { t.accent } else { t.border })
-                .text_color(if active { t.accent } else { t.text_3 })
-                .child(label)
-        };
-
         let body = div()
             .p(px(16.0))
             .flex()
@@ -473,38 +459,11 @@ impl VeloDbApp {
                                     }),
                             ),
                     )
-                    .child(
-                        div()
-                            .flex_1()
-                            .flex()
-                            .flex_col()
-                            .gap(px(4.0))
-                            .child(
-                                div()
-                                    .text_size(t.fs_xs())
-                                    .text_color(t.text_3)
-                                    .child(tr("表名", "Table Name")),
-                            )
-                            .child(
-                                div()
-                                    .h(t.control_h())
-                                    .px(px(10.0))
-                                    .rounded(px(6.0))
-                                    .bg(t.panel_bg)
-                                    .border_1()
-                                    .border_color(t.border)
-                                    .flex()
-                                    .items_center()
-                                    .child(
-                                        Input::new(&st.table_input)
-                                            .appearance(false)
-                                            .px_0()
-                                            .py_0()
-                                            .h(t.control_h())
-                                            .text_size(t.fs_md()),
-                                    ),
-                            ),
-                    ),
+                    .child(div().flex_1().child(labeled_input(
+                        tr("表名", "Table Name"),
+                        &st.table_input,
+                        t,
+                    ))),
             )
             .child(
                 div()
@@ -522,26 +481,14 @@ impl VeloDbApp {
                             }),
                     )
                     .child(
-                        div()
-                            .id("ct-add-col")
-                            .h(px(26.0))
-                            .px(px(10.0))
-                            .rounded(px(5.0))
-                            .bg(t.surface_2)
-                            .border_1()
-                            .border_color(t.border)
-                            .text_size(t.fs_sm())
-                            .text_color(t.text_1)
+                        small_action_btn("ct-add-col", tr("添加字段", "Add Column"), t)
                             .flex()
                             .items_center()
                             .gap(px(4.0))
-                            .cursor_pointer()
-                            .hover(|s| s.bg(t.surface_3))
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.add_create_table_column(window, cx);
                             }))
-                            .child(hgi("plus", 12.0, t.accent))
-                            .child(tr("添加字段", "Add Column")),
+                            .child(hgi("plus", 12.0, t.accent)),
                     ),
             )
             .child(
@@ -561,60 +508,11 @@ impl VeloDbApp {
                             .flex()
                             .items_center()
                             .gap(px(6.0))
-                            .child(
-                                div()
-                                    .w(px(140.0))
-                                    .px(px(8.0))
-                                    .rounded(px(4.0))
-                                    .bg(t.panel_bg)
-                                    .border_1()
-                                    .border_color(t.border)
-                                    .child(
-                                        Input::new(&col.name_input)
-                                            .appearance(false)
-                                            .px_0()
-                                            .py_0()
-                                            .h(px(26.0))
-                                            .text_size(t.fs_sm()),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .w(px(130.0))
-                                    .px(px(8.0))
-                                    .rounded(px(4.0))
-                                    .bg(t.panel_bg)
-                                    .border_1()
-                                    .border_color(t.border)
-                                    .child(
-                                        Input::new(&col.type_input)
-                                            .appearance(false)
-                                            .px_0()
-                                            .py_0()
-                                            .h(px(26.0))
-                                            .text_size(t.fs_sm()),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w(px(80.0))
-                                    .px(px(8.0))
-                                    .rounded(px(4.0))
-                                    .bg(t.panel_bg)
-                                    .border_1()
-                                    .border_color(t.border)
-                                    .child(
-                                        Input::new(&col.default_input)
-                                            .appearance(false)
-                                            .px_0()
-                                            .py_0()
-                                            .h(px(26.0))
-                                            .text_size(t.fs_sm()),
-                                    ),
-                            )
-                            .child(pill(("ct-pk", idx), "PK", col.is_pk).on_click(cx.listener(
-                                move |this, _, _, cx| {
+                            .child(compact_input(&col.name_input, t).w(px(140.0)))
+                            .child(compact_input(&col.type_input, t).w(px(130.0)))
+                            .child(compact_input(&col.default_input, t).flex_1().min_w(px(80.0)))
+                            .child(toggle_chip(("ct-pk", idx), "PK", col.is_pk, t).on_click(
+                                cx.listener(move |this, _, _, cx| {
                                     if let Some(c) = this
                                         .create_table_state
                                         .as_mut()
@@ -626,11 +524,11 @@ impl VeloDbApp {
                                         }
                                     }
                                     cx.notify();
-                                },
-                            )))
+                                }),
+                            ))
                             .child(
-                                pill(("ct-nn", idx), tr("非空", "NN"), !col.nullable).on_click(
-                                    cx.listener(move |this, _, _, cx| {
+                                toggle_chip(("ct-nn", idx), tr("非空", "NN"), !col.nullable, t)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
                                         if let Some(c) = this
                                             .create_table_state
                                             .as_mut()
@@ -639,12 +537,11 @@ impl VeloDbApp {
                                             c.nullable = !c.nullable;
                                         }
                                         cx.notify();
-                                    }),
-                                ),
+                                    })),
                             )
                             .child(
-                                pill(("ct-ai", idx), tr("自增", "AI"), col.auto_increment).on_click(
-                                    cx.listener(move |this, _, _, cx| {
+                                toggle_chip(("ct-ai", idx), tr("自增", "AI"), col.auto_increment, t)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
                                         if let Some(c) = this
                                             .create_table_state
                                             .as_mut()
@@ -653,8 +550,7 @@ impl VeloDbApp {
                                             c.auto_increment = !c.auto_increment;
                                         }
                                         cx.notify();
-                                    }),
-                                ),
+                                    })),
                             )
                             .child(
                                 div()
@@ -697,16 +593,7 @@ impl VeloDbApp {
                     )),
             )
             .when_some(st.error.as_ref(), |d, err| {
-                d.child(
-                    div()
-                        .px(px(10.0))
-                        .py(px(7.0))
-                        .rounded(px(6.0))
-                        .bg(t.red_soft)
-                        .text_color(t.red)
-                        .text_size(t.fs_sm())
-                        .child(err.clone()),
-                )
+                d.child(alert_banner(true, err.clone(), t))
             })
             .into_any_element();
 

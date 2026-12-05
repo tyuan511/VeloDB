@@ -1,0 +1,154 @@
+use super::*;
+
+#[test]
+fn object_search_preserves_catalog_order_and_refreshes_with_the_schema() {
+    let group = |names: &[&str]| {
+        Arc::new(BTreeMap::from([(
+            "tables".into(),
+            names
+                .iter()
+                .map(|&name| SchemaObject {
+                    name: name.into(),
+                    schema: "public".into(),
+                    object_type: crate::adapter::SchemaObjectType::Table,
+                    meta: String::new(),
+                })
+                .collect(),
+        )]))
+    };
+    let mut cat = SqlLspCatalog::default();
+    let update = |cat: &mut SqlLspCatalog, names: &[&str]| {
+        cat.update_schema_objects(
+            DbDriver::Postgres,
+            "db".into(),
+            "public".into(),
+            vec![],
+            vec![],
+            group(names),
+        );
+    };
+    update(&mut cat, &["FooFoo", "Bar", "Key", "FOO", "İx"]);
+    assert_eq!(cat.matching_objects("").count(), 5);
+    assert!(cat.object_names.get().is_none());
+    let names = cat
+        .matching_objects("oo")
+        .map(|o| o.name.as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(names, ["FooFoo", "FOO"]);
+    assert!(cat.matching_objects("ob").next().is_none());
+    assert_eq!(cat.object_named("foo").unwrap().name, "FOO");
+    assert_eq!(cat.object_named("key").unwrap().name, "Key");
+    assert_eq!(cat.object_named("i\u{307}x").unwrap().name, "İx");
+    update(&mut cat, &["Replacement"]);
+    assert!(cat.object_named("foo").is_none());
+    assert_eq!(
+        cat.matching_objects("place").next().unwrap().name,
+        "Replacement"
+    );
+}
+
+#[test]
+fn completion_and_hover_read_the_identifier_at_a_byte_offset() {
+    let text = Rope::from("查询：`Orders`.ID 后缀");
+    let end = "查询：`Orders`.ID".len();
+    assert_eq!(
+        extract_prefix_and_qualifier(&text, end),
+        (Some("orders".into()), "id".into())
+    );
+    assert_eq!(word_at_offset(&text, end - 1).as_deref(), Some("ID"));
+    assert_eq!(word_at_offset(&text, 1), None);
+}
+
+#[test]
+fn resolves_table_aliases_and_suggests_fk_join_on_conditions() {
+    let mut cat = SqlLspCatalog::default();
+    cat.update_table_columns(
+        "users",
+        vec![crate::adapter::ColumnDef {
+            name: "id".into(),
+            data_type: "int8".into(),
+            is_pk: true,
+            is_auto_increment: false,
+            fk_table: None,
+            fk_column: None,
+            nullable: false,
+            default_expr: None,
+            comment: None,
+            enum_values: Vec::new(),
+        }]
+        .into(),
+    );
+    cat.update_table_columns(
+        "orders",
+        vec![crate::adapter::ColumnDef {
+            name: "user_id".into(),
+            data_type: "int8".into(),
+            is_pk: false,
+            is_auto_increment: false,
+            fk_table: Some("users".into()),
+            fk_column: Some("id".into()),
+            nullable: false,
+            default_expr: None,
+            comment: None,
+            enum_values: Vec::new(),
+        }]
+        .into(),
+    );
+    let sql = "SELECT u. FROM users u JOIN orders o ON ";
+    let CompletionResponse::Array(alias_items) =
+        cat.complete_with_context(Some("u".into()), "", sql, "SELECT u.")
+    else {
+        panic!("expected array");
+    };
+    assert!(alias_items.iter().any(|i| i.label == "id"));
+
+    let CompletionResponse::Array(on_items) =
+        cat.complete_with_context(None, "", sql, sql)
+    else {
+        panic!("expected array");
+    };
+    assert!(on_items
+        .iter()
+        .any(|i| i.label == "o.user_id = u.id"));
+}
+
+#[test]
+fn missing_tables_detects_cold_tables_and_respects_cache() {
+    let mut cat = SqlLspCatalog::default();
+    let groups = Arc::new(BTreeMap::from([(
+        "tables".into(),
+        vec![
+            SchemaObject {
+                name: "users".into(),
+                schema: "public".into(),
+                object_type: SchemaObjectType::Table,
+                meta: String::new(),
+            },
+            SchemaObject {
+                name: "orders".into(),
+                schema: "public".into(),
+                object_type: SchemaObjectType::Table,
+                meta: String::new(),
+            },
+        ],
+    )]));
+    cat.update_schema_objects(
+        DbDriver::Postgres,
+        "app".into(),
+        "public".into(),
+        vec![],
+        vec![],
+        groups,
+    );
+    let missing = cat.missing_tables_for_names(&["users".into(), "orders".into()]);
+    assert_eq!(
+        missing,
+        vec![
+            ("public".to_string(), "users".to_string()),
+            ("public".to_string(), "orders".to_string())
+        ]
+    );
+    cat.update_schema_table_columns("public", "users", Arc::from([]));
+    let missing_after = cat.missing_tables_for_names(&["users".into(), "orders".into()]);
+    assert_eq!(missing_after, vec![("public".to_string(), "orders".to_string())]);
+}

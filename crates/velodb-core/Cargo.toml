@@ -1,0 +1,22 @@
+[package]
+name = "velodb-core"
+version = "0.9.1"
+edition = "2021"
+license = "MIT"
+description = "Core database types, traits, RowStore, SQL dialect helpers, i18n, and crash context for VeloDB"
+
+[dependencies]
+anyhow = "1"
+async-trait = "0.1"
+chrono = { version = "0.4", features = ["serde"] }
+dirs = "5"
+serde = { version = "1", features = ["derive", "rc"] }
+serde_json = "1"
+sqlformat = "0.3"
+sys-locale = "0.3"
+thiserror = "2"
+url = "2"
+uuid = { version = "1", features = ["v4", "serde"] }
+
+[dev-dependencies]
+tempfile = "3"

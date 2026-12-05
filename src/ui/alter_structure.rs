@@ -4,6 +4,7 @@ use crate::tf;
 use crate::ui::app::VeloDbApp;
 use crate::ui::checkbox::checkbox_control;
 use crate::ui::create_table::default_text_type_for_driver;
+use crate::ui::kit::{alert_banner, labeled_input};
 use crate::ui::modals::dialog_button;
 use crate::ui::state::{ActiveModal, AlterStructureModalState, AlterStructureMode};
 use crate::ui::syntax_highlighter::highlight_sql_styled_text;
@@ -11,7 +12,7 @@ use crate::ui::theme::VeloTheme;
 use gpui::{
     div, prelude::*, px, AnyElement, Context, Focusable, ParentElement, Styled, Window,
 };
-use gpui_component::input::{Input, InputState};
+use gpui_component::input::InputState;
 use gpui_component::scroll::ScrollableElement;
 use gpui_component::ActiveTheme as _;
 
@@ -578,33 +579,6 @@ impl VeloDbApp {
         };
         let can_exec = stmts_res.is_ok();
 
-        let field = |label: &'static str, input: &gpui::Entity<InputState>| {
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(4.0))
-                .child(div().text_size(t.fs_xs()).text_color(t.text_3).child(label))
-                .child(
-                    div()
-                        .h(t.control_h())
-                        .px(px(10.0))
-                        .rounded(px(6.0))
-                        .bg(t.panel_bg)
-                        .border_1()
-                        .border_color(t.border)
-                        .flex()
-                        .items_center()
-                        .child(
-                            Input::new(input)
-                                .appearance(false)
-                                .px_0()
-                                .py_0()
-                                .h(t.control_h())
-                                .text_size(t.fs_md()),
-                        ),
-                )
-        };
-
         let mut form = div().flex().flex_col().gap(px(10.0));
         match &st.mode {
             AlterStructureMode::AddColumn | AlterStructureMode::ModifyColumn { .. } => {
@@ -614,12 +588,13 @@ impl VeloDbApp {
                             .grid()
                             .grid_cols(2)
                             .gap(px(10.0))
-                            .child(field(tr("字段名", "Column Name"), &st.col_name_input))
-                            .child(field(tr("数据类型", "Data Type"), &st.col_type_input)),
+                            .child(labeled_input(tr("字段名", "Column Name"), &st.col_name_input, t))
+                            .child(labeled_input(tr("数据类型", "Data Type"), &st.col_type_input, t)),
                     )
-                    .child(field(
+                    .child(labeled_input(
                         tr("默认值表达式（可选）", "Default Expression (Optional)"),
                         &st.col_default_input,
+                        t,
                     ))
                     .child(
                         div().flex().items_center().child(checkbox_control(
@@ -650,10 +625,11 @@ impl VeloDbApp {
                             .grid()
                             .grid_cols(2)
                             .gap(px(10.0))
-                            .child(field(tr("索引名称", "Index Name"), &st.idx_name_input))
-                            .child(field(
+                            .child(labeled_input(tr("索引名称", "Index Name"), &st.idx_name_input, t))
+                            .child(labeled_input(
                                 tr("索引字段（逗号分隔）", "Columns (comma-separated)"),
                                 &st.idx_cols_input,
+                                t,
                             )),
                     )
                     .child(
@@ -672,32 +648,21 @@ impl VeloDbApp {
                     );
             }
             AlterStructureMode::DropColumn { column_name } => {
-                form = form.child(
-                    div()
-                        .p(px(10.0))
-                        .rounded(px(6.0))
-                        .bg(t.red_soft)
-                        .text_size(t.fs_sm())
-                        .text_color(t.red)
-                        .child(tf!(
-                            "确认要从表 {tbl} 删除字段「{column_name}」吗？该字段数据将一并删除。",
-                            "Drop column \"{column_name}\" from table {tbl}? All data in this column will be lost."
-                        )),
-                );
+                form = form.child(alert_banner(
+                    true,
+                    tf!(
+                        "确认要从表 {tbl} 删除字段「{column_name}」吗？该字段数据将一并删除。",
+                        "Drop column \"{column_name}\" from table {tbl}? All data in this column will be lost."
+                    ),
+                    t,
+                ));
             }
             AlterStructureMode::DropIndex { index_name } => {
-                form = form.child(
-                    div()
-                        .p(px(10.0))
-                        .rounded(px(6.0))
-                        .bg(t.amber_soft)
-                        .text_size(t.fs_sm())
-                        .text_color(t.amber)
-                        .child(tf!(
-                            "确认要删除索引「{index_name}」吗？",
-                            "Drop index \"{index_name}\"?"
-                        )),
-                );
+                form = form.child(alert_banner(
+                    false,
+                    tf!("确认要删除索引「{index_name}」吗？", "Drop index \"{index_name}\"?"),
+                    t,
+                ));
             }
         }
 
@@ -725,16 +690,7 @@ impl VeloDbApp {
                     )),
             )
             .when_some(st.error.as_ref(), |d, err| {
-                d.child(
-                    div()
-                        .px(px(10.0))
-                        .py(px(7.0))
-                        .rounded(px(6.0))
-                        .bg(t.red_soft)
-                        .text_color(t.red)
-                        .text_size(t.fs_sm())
-                        .child(err.clone()),
-                )
+                d.child(alert_banner(true, err.clone(), t))
             })
             .into_any_element();
 

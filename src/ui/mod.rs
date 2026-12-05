@@ -11,6 +11,7 @@ pub(crate) mod export_import;
 mod global_search;
 pub mod icons;
 pub mod inspector;
+pub(crate) mod kit;
 pub mod launcher;
 mod mcp_settings;
 pub mod menus;

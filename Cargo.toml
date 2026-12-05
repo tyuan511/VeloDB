@@ -1,3 +1,13 @@
+[workspace]
+members = [
+    ".",
+    "crates/velodb-core",
+    "crates/velodb-drivers",
+    "crates/velodb-config",
+    "crates/velodb-mcp",
+    "crates/velodb-sql",
+]
+
 [package]
 name = "velodb"
 version = "0.9.1"
@@ -29,6 +39,11 @@ harness = false
 runtime-shaders = ["gpui_platform/runtime_shaders"]
 
 [dependencies]
+velodb-core = { path = "crates/velodb-core" }
+velodb-drivers = { path = "crates/velodb-drivers" }
+velodb-config = { path = "crates/velodb-config" }
+velodb-mcp = { path = "crates/velodb-mcp" }
+velodb-sql = { path = "crates/velodb-sql" }
 gpui = { package = "gpui-fast", version = "0.1.19" }
 gpui_platform = { package = "gpui-fast-platform", version = "0.1.19", features = ["font-kit"] }
 gpui-base = { version = "0.11.0", features = ["gpui-fast"] }
@@ -37,44 +52,17 @@ ropey = { version = "=2.0.0-beta.1", default-features = false }
 anyhow = "1"
 lsp-types = "0.97"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "io-std", "time", "sync", "process", "fs"] }
-tokio-util = { version = "0.7", features = ["compat"] }
-tokio-postgres = { version = "0.7", features = ["with-serde_json-1", "with-uuid-1", "with-chrono-0_4"] }
-deadpool-postgres = "0.14"
-futures-util = { version = "0.3", default-features = false, features = ["std"] }
-mysql_async = { version = "0.37", default-features = false, features = ["minimal", "native-tls-tls"] }
 rusqlite = { version = "0.41.1", features = ["bundled", "column_decltype", "hooks"] }
-redis = { version = "1", default-features = false, features = ["tokio-native-tls-comp"] }
-tiberius = { version = "0.13", default-features = false, features = ["tds73", "tds80", "native-tls", "chrono", "rust_decimal"] }
-mongodb = { version = "3", default-features = false, features = ["compat-3-0-0", "rustls-tls", "dns-resolver"] }
-neo4rs = "0.8"
-scylla = { version = "1", default-features = false, features = ["chrono-04"] }
-native-tls = "0.2"
-postgres-native-tls = "0.5"
-async-trait = "0.1"
 serde = { version = "1", features = ["derive", "rc"] }
 serde_json = "1"
-thiserror = "2"
-url = "2"
-roxmltree = "0.21"
-plist = { version = "1.10", default-features = false }
 dirs = "5"
-sys-locale = "0.3"
 chrono = { version = "0.4", features = ["serde"] }
 uuid = { version = "1", features = ["v4", "serde"] }
-sqlformat = "0.3"
 reqwest = { version = "0.12", default-features = false, features = ["native-tls", "charset", "http2"] }
-hmac = "0.12"
 sha2 = "0.10"
 semver = "1"
 tempfile = "3"
 hex = "0.4"
-base64 = "0.22"
-keyring = "4"
-ring = "0.17"
-russh = { version = "0.65", default-features = false, features = ["ring", "flate2", "rsa"] }
-csv = "1"
-calamine = "0.39"
-rust_xlsxwriter = "0.105"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 gpui_apple = { package = "gpui-fast-apple", version = "0.1.19", features = ["font-kit"] }

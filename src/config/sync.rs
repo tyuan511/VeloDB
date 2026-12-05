@@ -237,10 +237,12 @@ pub fn current_device_name() -> String {
 
 pub fn load_sync_config() -> SyncConfig {
     let path = config_dir().join("sync.json");
-    let mut cfg: SyncConfig = fs::read_to_string(path)
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default();
+    let Ok(raw) = fs::read_to_string(path) else {
+        // No sync configuration to hydrate. Don't launch the Keychain helper
+        // or probe legacy credentials for profiles that never configured sync.
+        return SyncConfig::default();
+    };
+    let mut cfg = serde_json::from_str(&raw).unwrap_or_default();
     if crate::config::secrets::hydrate_sync_config_from_keyring(&mut cfg) {
         save_sync_config(&cfg);
     }

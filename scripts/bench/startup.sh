@@ -26,6 +26,8 @@ import json, os, subprocess, sys, time
 
 bin_path, cfg_dir, runs_str, out_json = sys.argv[1:5]
 runs = int(runs_str)
+if runs < 1:
+    raise ValueError("BENCH_STARTUP_RUNS must be positive")
 env = os.environ.copy()
 env["VELODB_BENCH_MODE"] = "startup"
 env["VELODB_CONFIG_DIR"] = cfg_dir
@@ -58,8 +60,8 @@ for i in range(runs + 1):
         samples.append(payload)
         print(f"  [run {i}/{runs}] runtime={payload['runtime_init_ms']:.1f} ms | window={payload['window_create_ms']:.1f} ms | first_frame={payload['first_frame_ms']:.1f} ms | wall={wall_ms:.1f} ms")
 
-def summarize(key):
-    vals = sorted(s[key] for s in samples)
+def summarize(values):
+    vals = sorted(values)
     n = len(vals)
     return {
         "min": vals[0],
@@ -73,11 +75,18 @@ report = {
     "skipped": False,
     "runs": runs,
     "warmup_first_frame_ms": warmup["first_frame_ms"],
-    "runtime_init_ms": summarize("runtime_init_ms"),
-    "window_create_ms": summarize("window_create_ms"),
-    "first_frame_ms": summarize("first_frame_ms"),
-    "process_wall_ms": summarize("process_wall_ms"),
+    **{key: summarize(s[key] for s in samples) for key in (
+        "runtime_init_ms", "window_create_ms", "first_frame_ms", "process_wall_ms",
+    )},
 }
+stages = samples[0].get("startup_stages_ms", {})
+if stages:
+    report["startup_stages_ms"] = {
+        key: summarize(s["startup_stages_ms"][key] for s in samples)
+        for key in sorted(stages, key=stages.get)
+    }
+    for key, stats in report["startup_stages_ms"].items():
+        print(f"  [stage] {key}: {stats['median']:.1f} ms from main")
 with open(out_json, "w") as f:
     json.dump(report, f, indent=2)
 print(f"Startup median first_frame={report['first_frame_ms']['median']:.1f} ms, wall={report['process_wall_ms']['median']:.1f} ms")

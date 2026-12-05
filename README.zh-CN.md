@@ -210,7 +210,7 @@ args = ["--mcp-stdio", "--read-only"]
 
 ## 从源码运行
 
-准备 Rust stable 即可。macOS 还需要 Xcode 和 Metal 工具链；Windows 需要 MSVC 工具链（Visual Studio Build Tools）；Linux 需要以下系统库：
+准备 Rust stable。macOS 还需要 Xcode 和 Metal 工具链；若 `xcrun metal --version` 失败，可运行 `xcodebuild -downloadComponent metalToolchain`。编译器不可用时，构建可加 `--features runtime-shaders`，但会将 shader 编译移回启动阶段。Windows 需要 MSVC 工具链（Visual Studio Build Tools）；Linux 需要以下系统库：
 
 ```sh
 sudo apt install libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev \

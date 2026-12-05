@@ -172,7 +172,7 @@ struct TableRowLayout {
     font_size: Pixels,
     updated_columns: HashMap<usize, HashSet<String>>,
     inserted_columns: HashMap<usize, HashSet<String>>,
-    search_needle: Option<String>,
+    search_needle: Option<GridSearchNeedle>,
     active_search_cell: Option<(usize, usize)>,
 }
 
@@ -3009,8 +3009,8 @@ impl VeloDbApp {
             .filter(|(_, col)| !ts.hidden_cols.contains(&col.name))
             .map(|(i, _)| i)
             .collect();
-        let search_needle = if ts.grid_search_open && !ts.grid_search_query.trim().is_empty() {
-            Some(ts.grid_search_query.trim().to_ascii_lowercase())
+        let search_needle = if ts.grid_search_open {
+            GridSearchNeedle::new(&ts.grid_search_query)
         } else {
             None
         };
@@ -3848,8 +3848,8 @@ impl VeloDbApp {
                 is_added && inserted_columns.is_some_and(|cols| cols.contains(&col.name));
             let is_search_hit = layout
                 .search_needle
-                .as_deref()
-                .is_some_and(|needle| cell_matches_needle(val, needle));
+                .as_ref()
+                .is_some_and(|needle| needle.matches(val));
             let is_active_search_hit = layout.active_search_cell == Some((ri, col_idx));
 
             let cell_content: AnyElement = if is_editing {
@@ -5660,22 +5660,38 @@ pub(crate) fn compute_auto_fit_col_width(
     ((max_chars as f32) * 7.6 + 34.0).clamp(90.0, 460.0)
 }
 
-pub(crate) fn cell_matches_needle(cell: Option<&str>, needle_lower: &str) -> bool {
-    if needle_lower.is_empty() {
-        return false;
-    }
-    match cell {
-        Some(val) => {
-            if needle_lower.is_ascii() {
-                let nb = needle_lower.as_bytes();
-                val.as_bytes()
-                    .windows(nb.len())
-                    .any(|w| w.eq_ignore_ascii_case(nb))
-            } else {
-                val.to_lowercase().contains(needle_lower)
-            }
+pub(super) struct GridSearchNeedle {
+    lower: String,
+    ascii: bool,
+}
+
+impl GridSearchNeedle {
+    pub(super) fn new(query: &str) -> Option<Self> {
+        let query = query.trim();
+        if query.is_empty() {
+            return None;
         }
-        None => needle_lower == "null",
+        let lower = query.to_lowercase();
+        // Classify the folded needle: e.g. the Kelvin sign folds to ASCII 'k'.
+        let ascii = lower.is_ascii();
+        Some(Self { lower, ascii })
+    }
+
+    pub(super) fn matches(&self, cell: Option<&str>) -> bool {
+        let Some(value) = cell else {
+            return self.lower == "null";
+        };
+        if self.ascii {
+            let bytes = self.lower.as_bytes();
+            let first = bytes[0];
+            let tail = &bytes[1..];
+            value.as_bytes().windows(bytes.len()).any(|window| {
+                window[0].to_ascii_lowercase() == first && window[1..].eq_ignore_ascii_case(tail)
+            })
+        } else {
+            // Lowercasing ASCII cannot produce a Unicode match. Avoid allocating for these cells.
+            !value.is_ascii() && value.to_lowercase().contains(&self.lower)
+        }
     }
 }
 
@@ -5684,15 +5700,13 @@ pub(crate) fn collect_grid_search_matches(
     visible_cols: &[usize],
     query: &str,
 ) -> Vec<(usize, usize)> {
-    let needle = query.trim().to_lowercase();
-    if needle.is_empty() {
+    let Some(needle) = GridSearchNeedle::new(query) else {
         return Vec::new();
-    }
+    };
     let mut hits = Vec::new();
     for (ri, row) in rows.iter().enumerate() {
         for &ci in visible_cols {
-            let cell = row.cell(ci);
-            if cell_matches_needle(cell, &needle) {
+            if needle.matches(row.cell(ci)) {
                 hits.push((ri, ci));
             }
         }
@@ -6479,6 +6493,46 @@ mod tests {
             collect_grid_search_matches(&rows, &[0, 1], "NULL"),
             vec![(1, 1)]
         );
+    }
+
+    #[test]
+    fn grid_search_preserves_ascii_unicode_and_null_matching() {
+        let cells = [
+            None,
+            Some(""),
+            Some("a"),
+            Some("ship"),
+            Some("SHIPped"),
+            Some("xShIPPeD"),
+            Some("xNULL"),
+            Some("你好 SHIPPED"),
+            Some("İstanbul"),
+            Some("ÉCOLE"),
+            Some("ΟΣ"),
+            Some("KELVIN"),
+            Some("Kelvin"),
+        ];
+        for query in [
+            "", "  ", "a", "shipped", "NULL", "你好", "i\u{307}", "école", "ΟΣ", "οσ", "K",
+        ] {
+            let lower = query.trim().to_lowercase();
+            let needle = GridSearchNeedle::new(query);
+            for cell in cells {
+                let expected = !lower.is_empty()
+                    && match cell {
+                        None => lower == "null",
+                        Some(value) if lower.is_ascii() => {
+                            value.to_ascii_lowercase().contains(&lower)
+                        }
+                        Some(value) => value.to_lowercase().contains(&lower),
+                    };
+                assert_eq!(
+                    needle.as_ref().is_some_and(|needle| needle.matches(cell)),
+                    expected,
+                    "query={query:?}, cell={cell:?}",
+                );
+            }
+        }
     }
 
     #[test]

@@ -26,12 +26,25 @@
 ./scripts/bench/run.sh --skip-gui
 
 # 仅运行 Rust 核心基准或筛选单项
-cargo bench --bench velodb_bench -- --filter sqlite
+cargo bench --locked --bench velodb_bench -- --filter sqlite
+
+# 在相同的 SQLite 数据上分开测量扫描行和读取字段（不构建 RowStore）
+cargo bench --locked --bench velodb_bench -- --filter sqlite_scan
+
+# 单测启动：丢弃 1 次预热，记录首帧与分段里程碑
+BENCH_STARTUP_RUNS=15 ./scripts/bench/startup.sh
+
+# 用指定的桌面二进制跑 5 万行加载和滚动，便于交替复测两个版本
+BENCH_VELODB_BIN="$PWD/target/release/velodb" ./scripts/bench/grid.sh target/bench/grid.json
 
 # 保存与对比基线（识别性能 / 内存退化）
 ./scripts/bench/run.sh --save-baseline docs/benchmarks/baseline.json
 ./scripts/bench/run.sh --compare docs/benchmarks/baseline.json
 ```
+
+启动报告的 `first_frame_ms` 沿用历史基线口径：从 Rust `main` 到 GPUI 初始化真实工作台后交付的首帧回调。它不是 GPU 上屏时间；`process_wall_ms` 还包含启动进程和测量后退出的开销。`startup_stages_ms` 是相对 `main` 的累计耗时，可用于定位窗口、字体和工作台初始化开销。
+
+SQLite 的 `sqlite_scan_step_only_*` 测量推进游标，`sqlite_scan_value_refs_*` 额外读取每个字段的借用值；与 `sqlite_page_bulk_*` 对照可区分扫描和结果构建。后者还包含适配器调度、分页及总行数判定，因此耗时之差不是纯 `RowStore` 构建时间。GUI 基准的 `table_load_ms` 测到 UI 状态收到数据，包含轮询等待，但不是首屏呈现时间。
 
 ## 隔离性说明
 

@@ -80,7 +80,10 @@ fn open(path: &Path, read_only: bool) -> AdapterResult<Connection> {
     } else {
         OpenFlags::SQLITE_OPEN_READ_WRITE
     };
-    let mut db = Connection::open_with_flags(path, flags)
+    // Rusqlite connections are Send, not Sync. `run` locks the shared handle
+    // for the entire operation; read-only overrides own a separate handle.
+    // Use rusqlite's default threading mode to avoid locking again per column.
+    let mut db = Connection::open_with_flags(path, flags | OpenFlags::SQLITE_OPEN_NO_MUTEX)
         .map_err(|e| AdapterError::Connection(e.to_string()))?;
     db.pragma_update(None, "foreign_keys", true)?;
     if read_only {
@@ -757,6 +760,51 @@ mod tests {
         assert!(!other.exists());
         assert!(ConnectionConfig::from_uri("sqlite://remote/path.db").is_err());
         assert!(ConnectionConfig::from_uri("sqlite:relative.db").is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn concurrent_operations_share_only_the_workspace_handle() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("concurrent.db");
+        Connection::open(&path)?;
+        let cfg = ConnectionConfig::from_uri(&format!("sqlite://{}", path.display()))?;
+        let adapter = SqliteAdapter::new(cfg)?;
+        adapter
+            .execute_sql("CREATE TEMP TABLE counter(value INT)", false)
+            .await?;
+        adapter.execute_sql("BEGIN", false).await?;
+
+        futures_util::future::try_join_all((1..=16).map(|value| {
+            let adapter = &adapter;
+            async move {
+                adapter
+                    .execute_sql(&format!("INSERT INTO temp.counter VALUES ({value})"), false)
+                    .await
+            }
+        }))
+        .await?;
+        assert_eq!(
+            adapter
+                .execute_sql("SELECT sum(value) FROM temp.counter", false)
+                .await?
+                .rows
+                .cell(0, 0),
+            Some("136"),
+        );
+        assert!(adapter
+            .execute_sql("SELECT * FROM temp.counter", true)
+            .await
+            .is_err());
+        adapter.execute_sql("ROLLBACK", false).await?;
+        assert_eq!(
+            adapter
+                .execute_sql("SELECT count(*) FROM temp.counter", false)
+                .await?
+                .rows
+                .cell(0, 0),
+            Some("0"),
+        );
         Ok(())
     }
 

@@ -20,7 +20,7 @@ use gpui::{px, HighlightStyle};
 use gpui_base::input::HighlightStyleResolver;
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -42,6 +42,19 @@ pub struct BenchConfig {
 static PROCESS_START: OnceLock<Instant> = OnceLock::new();
 static RUNTIME_INIT_MS: OnceLock<f64> = OnceLock::new();
 static BENCH_CONFIG: OnceLock<Option<BenchConfig>> = OnceLock::new();
+static STARTUP_STAGES: Mutex<Vec<(&'static str, f64)>> = Mutex::new(Vec::new());
+
+/// Record a process-relative milestone only for the startup benchmark.
+pub fn record_startup_stage(name: &'static str) {
+    if bench_config().is_some_and(|cfg| cfg.mode == BenchMode::Startup) {
+        let elapsed = elapsed_since_start_ms();
+        STARTUP_STAGES.lock().unwrap().push((name, elapsed));
+    }
+}
+
+pub(crate) fn startup_stages() -> BTreeMap<&'static str, f64> {
+    STARTUP_STAGES.lock().unwrap().iter().copied().collect()
+}
 
 #[inline]
 pub fn record_process_start() {

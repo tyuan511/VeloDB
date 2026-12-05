@@ -37,7 +37,7 @@ while [[ $# -gt 0 ]]; do
 Usage: ./scripts/bench/run.sh [options]
   --quick                  Run scaled-down iterations for a fast smoke check
   --skip-gui               Skip GUI window benchmarks (startup/idle/grid scroll)
-  --release-lto            Build with full [profile.release] (fat LTO, stripped)
+  --release-lto            Build GUI binaries with [profile.release] (thin LTO, stripped)
   --compare <file.json>    Compare results against a saved baseline report.json
   --save-baseline <path>   Copy generated report.json to <path>
 EOF

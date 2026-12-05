@@ -45,7 +45,7 @@ actions!(
     ]
 );
 
-pub fn init(
+pub fn register_actions(
     cx: &mut App,
     show_main_window: impl Fn(&mut App) + 'static,
     new_window: impl Fn(&mut App) + 'static,
@@ -83,8 +83,6 @@ pub fn init(
         KeyBinding::new("cmd-shift-t", ReopenClosedTab, None),
         KeyBinding::new("cmd-shift-w", CloseWindow, None),
     ]);
-
-    refresh_menus(cx);
 }
 
 pub fn refresh_menus(cx: &mut App) {

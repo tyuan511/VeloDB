@@ -102,7 +102,7 @@ def main():
     lines.append("| --- | --- | --- | --- |")
     if startup and not startup.get("skipped"):
         lines.append(
-            f"| Startup | Cold/Warm First Frame (median) | **{startup['first_frame_ms']['median']:.1f} ms** | "
+            f"| Startup | First GPUI Frame (warm median) | **{startup['first_frame_ms']['median']:.1f} ms** | "
             f"p95 {startup['first_frame_ms']['p95']:.1f} ms · wall {startup['process_wall_ms']['median']:.1f} ms ({startup['runs']} runs) |"
         )
     elif startup:
@@ -157,6 +157,10 @@ def main():
         ]:
             s = startup[key]
             lines.append(f"| {title} | {s['min']:.2f} | **{s['median']:.2f}** | {s['mean']:.2f} | {s['p95']:.2f} | {s['max']:.2f} |")
+        if stages := startup.get("startup_stages_ms"):
+            lines += ["", "| Milestone | Median since main (ms) |", "| --- | ---: |"]
+            for name, stats in stages.items():
+                lines.append(f"| `{name}` | {stats['median']:.2f} |")
     else:
         lines.append(f"_Skipped: {(startup or {}).get('reason', 'not run')}_")
     lines.append("")

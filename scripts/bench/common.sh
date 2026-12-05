@@ -6,6 +6,14 @@ BENCH_OUT_DIR="${BENCH_OUT_DIR:-$BENCH_ROOT_DIR/target/bench}"
 mkdir -p "$BENCH_OUT_DIR"
 
 resolve_release_bin() {
+  if [[ -n "${BENCH_VELODB_BIN:-}" ]]; then
+    if [[ ! -f "$BENCH_VELODB_BIN" || ! -x "$BENCH_VELODB_BIN" ]]; then
+      echo "BENCH_VELODB_BIN is not an executable file: $BENCH_VELODB_BIN" >&2
+      return 1
+    fi
+    printf '%s\n' "$BENCH_VELODB_BIN"
+    return
+  fi
   local bin_path="$BENCH_ROOT_DIR/target/release/velodb"
   if [[ ! -x "$bin_path" ]]; then
     echo "Building release binary (velodb)..." >&2

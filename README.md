@@ -259,7 +259,7 @@ The standalone `velodb-mcp` binary supports the same workflow (remove any legacy
 
 Requires **Rust stable**. Platform prerequisites:
 
-- **macOS**: Xcode + Metal toolchain
+- **macOS**: Xcode + Metal toolchain (`xcodebuild -downloadComponent metalToolchain` if `xcrun metal --version` fails). Use `--features runtime-shaders` as a fallback when the Metal compiler is unavailable; it shifts shader compilation back to launch.
 - **Windows**: MSVC toolchain (Visual Studio Build Tools)
 - **Linux** (Debian/Ubuntu):
 

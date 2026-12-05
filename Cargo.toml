@@ -24,9 +24,13 @@ path = "src/bin/velodb_mcp.rs"
 name = "velodb_bench"
 harness = false
 
+[features]
+# Opt-in fallback for macOS builders without Xcode's Metal compiler.
+runtime-shaders = ["gpui_platform/runtime_shaders"]
+
 [dependencies]
 gpui = { package = "gpui-fast", version = "0.1.19" }
-gpui_platform = { package = "gpui-fast-platform", version = "0.1.19", features = ["font-kit", "runtime_shaders"] }
+gpui_platform = { package = "gpui-fast-platform", version = "0.1.19", features = ["font-kit"] }
 gpui-base = { version = "0.11.0", features = ["gpui-fast"] }
 gpui-component = { version = "0.11.0", features = ["gpui-fast"] }
 ropey = { version = "=2.0.0-beta.1", default-features = false }
@@ -72,7 +76,12 @@ csv = "1"
 calamine = "0.39"
 rust_xlsxwriter = "0.105"
 
+[target.'cfg(target_os = "macos")'.dependencies]
+gpui_apple = { package = "gpui-fast-apple", version = "0.1.19", features = ["font-kit"] }
+
 [patch.crates-io]
+# Use Core Text's family-name API instead of enumerating every font descriptor on launch.
+gpui-fast-apple = { path = "vendor/gpui-fast-apple" }
 # Backport AccessKit #835 to GPUI's 0.26 adapter so AppKit can remove its
 # Touch Bar observers when a window closes.
 accesskit_macos = { git = "https://github.com/sheprd-labs/accesskit", rev = "d7919c53f9a9667486ba61e946c44be57c3dabe7" }

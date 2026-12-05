@@ -5,7 +5,8 @@ use crate::tf;
 use crate::ui::app::VeloDbApp;
 use crate::ui::data_grid::{
     compact_type_badge_label, default_column_width_for, grid_rows, grid_viewport,
-    header_badge_layout, render_typed_cell_content, GridColumns, VisibleColumns, ROW_NUMBER_WIDTH,
+    header_badge_layout, render_typed_cell_content, GridColumns, GridSearchNeedle, VisibleColumns,
+    ROW_NUMBER_WIDTH,
 };
 use crate::ui::icons::hgi;
 use crate::ui::sidebar::{build_sidebar_tooltip, SIDEBAR_TOOLTIP_DELAY};
@@ -19,6 +20,7 @@ use gpui::{
 };
 use gpui_component::input::Editor;
 use gpui_component::scroll::ScrollableElement;
+use std::borrow::Cow;
 use std::rc::Rc;
 
 pub(super) fn format_markdown_table(
@@ -984,11 +986,10 @@ pub(crate) fn substitute_sql_parameters(
         .collect()
 }
 
-#[derive(Clone, Copy)]
 enum SqlSortKey<'a> {
     Int(i128, &'a str),
     Float(f64, &'a str),
-    Text(&'a str),
+    Text { raw: &'a str, lower: Cow<'a, str> },
 }
 
 impl<'a> SqlSortKey<'a> {
@@ -1002,19 +1003,28 @@ impl<'a> SqlSortKey<'a> {
                 return Self::Float(f, raw);
             }
         }
-        Self::Text(raw)
+        let lower = if raw.bytes().all(|b| b.is_ascii() && !b.is_ascii_uppercase()) {
+            Cow::Borrowed(raw)
+        } else if raw.is_ascii() {
+            Cow::Owned(raw.to_ascii_lowercase())
+        } else {
+            // Preserve the previous per-character ordering (unlike str::to_lowercase,
+            // this does not apply the contextual final-sigma rule).
+            Cow::Owned(raw.chars().flat_map(char::to_lowercase).collect())
+        };
+        Self::Text { raw, lower }
     }
 
     fn cmp_total(&self, other: &Self) -> std::cmp::Ordering {
         use std::cmp::Ordering;
-        match (*self, *other) {
-            (Self::Int(a, ra), Self::Int(b, rb)) => a.cmp(&b).then_with(|| ra.cmp(rb)),
-            (Self::Float(a, ra), Self::Float(b, rb)) => a.total_cmp(&b).then_with(|| ra.cmp(rb)),
+        match (self, other) {
+            (Self::Int(a, ra), Self::Int(b, rb)) => a.cmp(b).then_with(|| ra.cmp(rb)),
+            (Self::Float(a, ra), Self::Float(b, rb)) => a.total_cmp(b).then_with(|| ra.cmp(rb)),
             (Self::Int(a, ra), Self::Float(b, rb)) => {
-                // Compare exact integer against finite float without violating transitivity.
-                let ord = if b.is_nan() || b >= 170141183460469231731687303715884105728.0 {
+                // Compare exact integer against finite float without rounding the integer.
+                let ord = if *b >= 170141183460469231731687303715884105728.0 {
                     Ordering::Less
-                } else if b < -170141183460469231731687303715884105728.0 {
+                } else if *b < -170141183460469231731687303715884105728.0 {
                     Ordering::Greater
                 } else {
                     let b_trunc = b.trunc() as i128;
@@ -1035,23 +1045,10 @@ impl<'a> SqlSortKey<'a> {
                 ord.then_with(|| ra.cmp(rb))
             }
             (Self::Float(_, _), Self::Int(_, _)) => other.cmp_total(self).reverse(),
-            (Self::Int(_, _) | Self::Float(_, _), Self::Text(_)) => Ordering::Less,
-            (Self::Text(_), Self::Int(_, _) | Self::Float(_, _)) => Ordering::Greater,
-            (Self::Text(ra), Self::Text(rb)) => {
-                // Allocation-free ASCII case-insensitive comparison with exact tie-breaker.
-                let mut ca = ra.chars().flat_map(char::to_lowercase);
-                let mut cb = rb.chars().flat_map(char::to_lowercase);
-                loop {
-                    match (ca.next(), cb.next()) {
-                        (Some(xa), Some(xb)) => match xa.cmp(&xb) {
-                            Ordering::Equal => continue,
-                            non_eq => return non_eq,
-                        },
-                        (None, None) => return ra.cmp(rb),
-                        (None, Some(_)) => return Ordering::Less,
-                        (Some(_), None) => return Ordering::Greater,
-                    }
-                }
+            (Self::Int(_, _) | Self::Float(_, _), Self::Text { .. }) => Ordering::Less,
+            (Self::Text { .. }, Self::Int(_, _) | Self::Float(_, _)) => Ordering::Greater,
+            (Self::Text { raw: ra, lower: la }, Self::Text { raw: rb, lower: lb }) => {
+                la.cmp(lb).then_with(|| ra.cmp(rb))
             }
         }
     }
@@ -1063,35 +1060,32 @@ pub(crate) fn compute_sql_result_row_order(
     sort_asc: bool,
     search_query: &str,
 ) -> Vec<usize> {
-    let needle = search_query.trim().to_lowercase();
-    let mut indices: Vec<usize> = if needle.is_empty() {
-        (0..rows.len()).collect()
-    } else {
+    let mut indices: Vec<usize> = if let Some(needle) = GridSearchNeedle::new(search_query) {
         rows.iter()
             .enumerate()
-            .filter_map(|(ri, row)| {
-                let matched = row.iter().any(|cell| {
-                    super::data_grid::cell_matches_needle(cell, &needle)
-                });
-                matched.then_some(ri)
-            })
+            .filter_map(|(ri, row)| row.iter().any(|cell| needle.matches(cell)).then_some(ri))
             .collect()
+    } else {
+        (0..rows.len()).collect()
     };
     if let Some(ci) = sort_col {
-        // Pre-parse sort keys once per row (O(N)) and use a strict total order comparator
-        // so Rust's driftsort can never panic on mixed numeric/text columns.
+        // Precompute numeric and lowercase text keys once, not once per comparison.
         let keys: Vec<Option<SqlSortKey<'_>>> = rows
             .iter()
             .map(|r| r.cell(ci).map(SqlSortKey::parse))
             .collect();
-        indices.sort_by(|&a, &b| match (keys[a], keys[b]) {
-            (None, None) => a.cmp(&b),
+        // The stable sort preserves the original row order for equal keys in both directions.
+        indices.sort_by(|&a, &b| match (&keys[a], &keys[b]) {
+            (None, None) => std::cmp::Ordering::Equal,
             (None, Some(_)) => std::cmp::Ordering::Greater,
             (Some(_), None) => std::cmp::Ordering::Less,
             (Some(ka), Some(kb)) => {
-                let ord = ka.cmp_total(&kb);
-                let ordered = if sort_asc { ord } else { ord.reverse() };
-                ordered.then_with(|| a.cmp(&b))
+                let ord = ka.cmp_total(kb);
+                if sort_asc {
+                    ord
+                } else {
+                    ord.reverse()
+                }
             }
         });
     }
@@ -2882,6 +2876,39 @@ SELECT 42
         let pos_993 = vals.iter().position(|v| *v == Some("9007199254740993")).unwrap();
         assert!(pos_992 < pos_993);
         assert_eq!(vals.last().copied().flatten(), None);
+    }
+
+    #[test]
+    fn text_sort_preserves_case_ties_unicode_and_original_row_order() {
+        let rows = crate::adapter::RowStore::from_vecs(
+            [
+                Some("beta"),
+                Some("Beta"),
+                Some("beta"),
+                None,
+                Some("ΟΣ"),
+                Some("Ος"),
+                Some("ος"),
+                Some("οσ"),
+                Some("İ"),
+                Some("i\u{307}"),
+            ]
+            .into_iter()
+            .map(|value| vec![value.map(str::to_owned)])
+            .collect(),
+        );
+        assert_eq!(
+            super::compute_sql_result_row_order(&rows, Some(0), true, ""),
+            vec![1, 0, 2, 9, 8, 5, 6, 4, 7, 3],
+        );
+        assert_eq!(
+            super::compute_sql_result_row_order(&rows, Some(0), false, ""),
+            vec![7, 4, 6, 5, 8, 9, 0, 2, 1, 3],
+        );
+        assert_eq!(
+            super::compute_sql_result_row_order(&rows, Some(0), false, "BETA"),
+            vec![0, 2, 1],
+        );
     }
 
     #[test]

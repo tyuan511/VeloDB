@@ -221,7 +221,7 @@ pub fn open_workspace_window(
     cx: &mut App,
     rt: TokioHandle,
     initial_conn: Option<ConnectionConfig>,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<gpui::WindowHandle<gpui_component::Root>> {
     let existing = cx.windows().len();
     let offset = px((existing % 6) as f32 * 28.0);
     let mut bounds = gpui::Bounds::centered(None, gpui::size(px(1440.0), px(900.0)), cx);
@@ -246,9 +246,12 @@ pub fn open_workspace_window(
         ..Default::default()
     };
 
-    cx.open_window(options, move |window, cx| {
+    crate::bench::record_startup_stage("window_open_begin");
+    let handle = cx.open_window(options, move |window, cx| {
+        crate::bench::record_startup_stage("native_window_ready");
         let app_view = cx.new(|cx| {
             let mut app = VeloDbApp::new(rt, window, cx);
+            crate::bench::record_startup_stage("workspace_view_ready");
             if let Some(cfg) = initial_conn {
                 app.connect_with_config(cfg, cx);
             }
@@ -260,8 +263,10 @@ pub fn open_workspace_window(
         cx.new(|cx| gpui_component::Root::new(app_view, window, cx))
     })?;
 
+    crate::bench::record_startup_stage("workspace_drawn");
     cx.activate(true);
-    Ok(())
+    crate::bench::record_startup_stage("workspace_activated");
+    Ok(handle)
 }
 
 fn install_bench_driver(
@@ -281,6 +286,7 @@ fn install_bench_driver(
                     "runtime_init_ms": runtime_init_ms,
                     "window_create_ms": window_create_ms,
                     "first_frame_ms": first_frame_ms,
+                    "startup_stages_ms": crate::bench::startup_stages(),
                 }));
                 cx.quit();
             });
@@ -749,9 +755,9 @@ impl VeloDbApp {
         let connection_groups = load_connection_groups(&connections);
         let launcher_view = LauncherViewMode::from_setting(&settings.launcher_view_mode);
         let snippets = load_snippets();
-        let execution_logs = load_execution_logs();
         let favorites = load_favorites();
         let sync_config = load_sync_config();
+        crate::bench::record_startup_stage("workspace_config_ready");
 
         let quick_uri_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder(tr(
@@ -1126,9 +1132,11 @@ impl VeloDbApp {
         })
         .detach();
 
+        crate::bench::record_startup_stage("workspace_inputs_ready");
         let blink = gpui_base::input::CursorBlink::default()
             .with_idle_timeout(std::time::Duration::from_secs(10));
         apply_settings_to_component_theme(&settings, window, cx, Some(blink));
+        crate::bench::record_startup_stage("workspace_theme_ready");
 
         let data = AppData {
             is_connected: false,
@@ -1182,7 +1190,9 @@ impl VeloDbApp {
             sync_config,
             sync_busy: false,
             snippets,
-            execution_logs,
+            // The log dialog already reloads from disk when opened. Don't read or
+            // migrate potentially large history files on the launch path.
+            execution_logs: Vec::new(),
             exec_log_conn_filter: ExecutionLogConnFilter::All,
             exec_log_source_filter: ExecutionLogSourceFilter::All,
             exec_log_only_errors: false,

@@ -5,6 +5,8 @@ import { AnimatePresence, motion, useReducedMotion } from "motion/react";
 import { Check, Play, ShieldAlert, ShieldCheck, TriangleAlert, X } from "lucide-react";
 import { highlight } from "@/components/live/tokenizer";
 import { EASE } from "@/components/motion/primitives";
+import { useLocale } from "@/i18n/LocaleContext";
+import { getMessages, type SiteMessages } from "@/i18n/messages";
 
 type VerdictKind = "blocked" | "confirm" | "staged" | "readonly";
 
@@ -17,44 +19,37 @@ interface LogEntry {
   tx?: string[];
 }
 
-const PRESETS = [
-  { label: "无 WHERE UPDATE", sql: "UPDATE users SET role = 'admin';" },
-  { label: "DROP TABLE", sql: "DROP TABLE audit_logs;" },
-  { label: "带条件 DELETE", sql: "DELETE FROM orders WHERE id = 7;" },
-  { label: "Redis FLUSHALL", sql: "FLUSHALL" },
-];
-
-function judge(sql: string): Omit<LogEntry, "id" | "sql"> | null {
+function judge(sql: string, verdicts: SiteMessages["safeModeDemo"]["verdicts"]): Omit<LogEntry, "id" | "sql"> | null {
   const s = sql.trim().replace(/;+\s*$/, "");
   if (!s) return null;
   if (/^(select|with|explain|show|describe|desc)\b/i.test(s)) {
-    return { kind: "readonly", title: "只读查询 · 直接执行", detail: "通过安全模式 · 1 行 · 3.1 ms" };
+    return { kind: "readonly", title: verdicts.readonlyTitle, detail: verdicts.readonlyDetail };
   }
   if (/\b(flushdb|flushall|swapdb)\b/i.test(s)) {
     return {
       kind: "blocked",
-      title: "已拦截 · 危险命令",
-      detail: "Redis FLUSHALL 会清空整个键空间，安全模式下禁止执行。",
+      title: verdicts.blockedFlushTitle,
+      detail: verdicts.blockedFlushDetail,
     };
   }
   if (/\b(drop|truncate)\b/i.test(s)) {
     return {
       kind: "confirm",
-      title: "高危语句 · 需要二次确认",
-      detail: "DROP / TRUNCATE 不可回滚，需要二次确认目标表后执行。",
+      title: verdicts.confirmDropTitle,
+      detail: verdicts.confirmDropDetail,
     };
   }
   if (/\b(update|delete)\b/i.test(s) && !/\bwhere\b/i.test(s)) {
     return {
       kind: "blocked",
-      title: "已拦截 · 缺少 WHERE",
-      detail: "UPDATE / DELETE 必须带 WHERE 条件，避免全表误改。",
+      title: verdicts.blockedWhereTitle,
+      detail: verdicts.blockedWhereDetail,
     };
   }
   return {
     kind: "staged",
-    title: "已进入暂存区",
-    detail: "提交前可预览完整事务 SQL，随时丢弃。",
+    title: verdicts.stagedTitle,
+    detail: verdicts.stagedDetail,
     tx: ["BEGIN;", `${s};`, "COMMIT;"],
   };
 }
@@ -69,7 +64,9 @@ const KIND_STYLE: Record<LogEntry["kind"], { icon: typeof Check; tone: string; b
 };
 
 export function SafeModeDemo() {
-  const [input, setInput] = useState(PRESETS[0].sql);
+  const { locale } = useLocale();
+  const sm = getMessages(locale).safeModeDemo;
+  const [input, setInput] = useState(sm.presets[0].sql);
   const [logs, setLogs] = useState<LogEntry[]>([]);
   const [pending, setPending] = useState<LogEntry | null>(null);
   const [tx, setTx] = useState<string[] | null>(null);
@@ -84,7 +81,7 @@ export function SafeModeDemo() {
   }
 
   function run(sql = input) {
-    const verdict = judge(sql);
+    const verdict = judge(sql, sm.verdicts);
     if (!verdict) return;
     if (verdict.kind === "confirm") {
       setPending({ id: 0, sql: sql.trim(), ...verdict });
@@ -107,12 +104,12 @@ export function SafeModeDemo() {
   }
 
   function commit() {
-    push({ kind: "commit", sql: tx?.[1] ?? "", title: "事务已提交", detail: "1 条语句 · 12.6 ms · 已同步刷新标签页" });
+    push({ kind: "commit", sql: tx?.[1] ?? "", title: sm.verdicts.commitTitle, detail: sm.verdicts.commitDetail });
     setTx(null);
   }
 
   function discard() {
-    push({ kind: "cancel", sql: "", title: "已丢弃暂存变更", detail: "网格恢复原始值，未执行任何 SQL。" });
+    push({ kind: "cancel", sql: "", title: sm.verdicts.discardTitle, detail: sm.verdicts.discardDetail });
     setTx(null);
   }
 
@@ -128,7 +125,7 @@ export function SafeModeDemo() {
           onChange={(e) => setInput(e.target.value)}
           onKeyDown={onKey}
           spellCheck={false}
-          aria-label="输入要运行的 SQL"
+          aria-label={sm.inputAria}
           className="min-w-0 flex-1 bg-transparent text-zinc-800 outline-none placeholder:text-zinc-400 dark:text-zinc-100"
         />
         <button
@@ -136,12 +133,12 @@ export function SafeModeDemo() {
           className="inline-flex shrink-0 items-center gap-1 rounded-md bg-[#10785a] px-2.5 py-1 font-sans text-[11px] font-medium text-white transition hover:bg-[#0d634a] dark:bg-emerald-500 dark:text-zinc-950 dark:hover:bg-emerald-400"
         >
           <Play className="h-3 w-3 fill-current" />
-          运行
+          {sm.run}
         </button>
       </form>
 
       <div className="flex flex-wrap gap-1.5">
-        {PRESETS.map((preset) => (
+        {sm.presets.map((preset) => (
           <button
             key={preset.label}
             type="button"
@@ -161,7 +158,7 @@ export function SafeModeDemo() {
         <AnimatePresence initial={false}>
           {logs.length === 0 ? (
             <motion.p key="empty" exit={{ opacity: 0 }} className="px-2 py-16 text-center text-xs text-zinc-400 dark:text-zinc-500">
-              点击上方预设或输入语句，测试安全模式拦截与暂存提交
+              {sm.emptyPrompt}
             </motion.p>
           ) : null}
         </AnimatePresence>
@@ -222,13 +219,13 @@ export function SafeModeDemo() {
               className="absolute inset-x-3 bottom-3 overflow-hidden rounded-lg border border-emerald-600/30 bg-white shadow-lg dark:border-emerald-400/35 dark:bg-[#0e131d]"
             >
               <div className="flex items-center justify-between border-b border-zinc-900/[0.07] px-3 py-1.5 dark:border-white/[0.07]">
-                <span className="text-[11px] font-semibold text-[#10785a] dark:text-emerald-300">预览事务 SQL · 暂存区 (1)</span>
+                <span className="text-[11px] font-semibold text-[#10785a] dark:text-emerald-300">{sm.txPreviewTitle}</span>
                 <div className="flex gap-1.5">
                   <button type="button" onClick={discard} className="rounded px-2 py-0.5 text-[11px] font-medium text-zinc-500 transition hover:bg-zinc-100 hover:text-zinc-900 dark:hover:bg-white/10 dark:hover:text-white">
-                    丢弃
+                    {sm.discard}
                   </button>
                   <button type="button" onClick={commit} className="rounded bg-[#10785a] px-2 py-0.5 text-[11px] font-medium text-white transition hover:bg-[#0d634a] dark:bg-emerald-500 dark:text-zinc-950">
-                    提交
+                    {sm.commit}
                   </button>
                 </div>
               </div>
@@ -252,7 +249,7 @@ export function SafeModeDemo() {
               className="absolute inset-0 flex items-center justify-center bg-zinc-950/20 p-4 backdrop-blur-[2px] dark:bg-black/50"
               role="alertdialog"
               aria-modal="true"
-              aria-label="高危语句确认"
+              aria-label={sm.confirmAria}
             >
               <motion.div
                 initial={{ scale: 0.95, y: 6 }}
@@ -273,23 +270,23 @@ export function SafeModeDemo() {
                   <button
                     type="button"
                     onClick={() => {
-                      push({ kind: "cancel", sql: pending.sql, title: "已取消", detail: "高危语句未执行。" });
+                      push({ kind: "cancel", sql: pending.sql, title: sm.verdicts.cancelTitle, detail: sm.verdicts.cancelDetail });
                       setPending(null);
                     }}
                     className="rounded-lg border border-zinc-900/10 bg-white px-2.5 py-1 text-xs font-medium text-zinc-700 transition hover:bg-zinc-50 dark:border-white/12 dark:bg-white/[0.05] dark:text-zinc-200"
                   >
-                    取消
+                    {sm.cancel}
                   </button>
                   <button
                     type="button"
                     autoFocus
                     onClick={() => {
-                      push({ kind: "confirm", sql: pending.sql, title: "已确认并执行", detail: "审计日志已记录本次高危操作。" }, true);
+                      push({ kind: "confirm", sql: pending.sql, title: sm.verdicts.confirmedTitle, detail: sm.verdicts.confirmedDetail }, true);
                       setPending(null);
                     }}
                     className="rounded-lg bg-amber-500 px-2.5 py-1 text-xs font-medium text-white transition hover:bg-amber-600"
                   >
-                    继续执行
+                    {sm.continueRun}
                   </button>
                 </div>
               </motion.div>

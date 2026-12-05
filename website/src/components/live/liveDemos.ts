@@ -1,3 +1,4 @@
+import type { Locale } from "@/i18n/LocaleContext";
 import type { Lang } from "./tokenizer";
 
 export interface LiveColumn {
@@ -49,7 +50,7 @@ const PG_ROWS: string[][] = [
   ["compute", "33300", "99600", "23313084"],
 ];
 
-export const LIVE_DEMOS: LiveDemo[] = [
+export const LIVE_DEMOS_ZH: LiveDemo[] = [
   {
     id: "postgres",
     engine: "PostgreSQL",
@@ -225,3 +226,186 @@ export const LIVE_DEMOS: LiveDemo[] = [
     summary: "原生 Cypher 直通，多列结果按真实类型渲染 · 38.2 ms",
   },
 ];
+
+export const LIVE_DEMOS_EN: LiveDemo[] = [
+  {
+    id: "postgres",
+    engine: "PostgreSQL",
+    langLabel: "SQL",
+    icon: "/images/databases/postgresql.svg",
+    dotClass: "bg-sky-500",
+    connection: "Local Dev PostgreSQL",
+    server: "PostgreSQL 16.16",
+    dbLabel: "db: velodb_demo",
+    schemaLabel: "schema: public",
+    schemaKind: "db",
+    tree: [
+      { group: "Tables", count: 5, items: ["audit_logs", "order_items", "orders", "products", "users"], active: "orders" },
+      { group: "Types & Sequences", count: 6, items: ["audit_logs_id_seq", "order_items_id_seq", "orders_id_seq", "products_id_seq"], active: "" },
+    ],
+    tabs: ["orders", "Query 1"],
+    activeTab: 1,
+    lang: "sql",
+    code: [
+      "SELECT",
+      "  p.category AS \"category\",",
+      "  COUNT(*) AS \"order_lines\",",
+      "  SUM(oi.quantity) AS \"units_sold\",",
+      "  (SUM(oi.quantity * oi.unit_price_cents) / 100)::bigint AS \"revenue_usd\"",
+      "FROM public.order_items oi",
+      "JOIN public.products p ON p.id = oi.product_id",
+      "GROUP BY p.category",
+      "ORDER BY SUM(oi.quantity * oi.unit_price_cents) DESC;",
+    ].join("\n"),
+    resultTabs: ["Results", "Explain Plan", "Messages", "History"],
+    columns: [
+      { name: "category", type: "text" },
+      { name: "order_lines", type: "int8", align: "right" },
+      { name: "units_sold", type: "int8", align: "right" },
+      { name: "revenue_usd", type: "int8", align: "right" },
+    ],
+    rows: PG_ROWS,
+    ms: 44.8,
+    rowDelay: 70,
+    stats: "category: non-null 6/6 · distinct 6",
+    statusLeft: "PostgreSQL 16.16 | Direct | db: velodb_demo · schema: public | Ln 1, Col 1",
+    summary: "Lazy LSP suggested JOIN FK, 6 rows aggregated · 44.8 ms",
+  },
+  {
+    id: "mongodb",
+    engine: "MongoDB",
+    langLabel: "Pipeline",
+    icon: "/images/databases/mongodb.png",
+    dotClass: "bg-emerald-500",
+    connection: "Local Dev MongoDB",
+    server: "MongoDB 7.0.48",
+    dbLabel: "db: velodb_demo",
+    schemaLabel: null,
+    schemaKind: "collection",
+    tree: [
+      { group: "Collections", count: 4, items: ["orders", "products", "telemetry_events", "users"], active: "orders" },
+    ],
+    tabs: ["orders", "Query 1"],
+    activeTab: 1,
+    lang: "mongo",
+    code: [
+      "db.orders.aggregate([",
+      "  { $match: { status: \"refunded\" } },",
+      "  { $group: {",
+      "    _id: \"$items.productId\",",
+      "    refunds: { $sum: 1 },",
+      "    amount: { $sum: \"$amountCents\" }",
+      "  } },",
+      "  { $sort: { amount: -1 } },",
+      "  { $limit: 5 }",
+      "])",
+    ].join("\n"),
+    resultTabs: ["Results", "Messages", "History"],
+    columns: [
+      { name: "_id", type: "objectId", align: "right" },
+      { name: "refunds", type: "int32", align: "right" },
+      { name: "amount", type: "int64", align: "right" },
+    ],
+    rows: [
+      ["32", "37", "141900"],
+      ["50", "21", "39900"],
+      ["81", "12", "22800"],
+      ["63", "9", "12420"],
+      ["94", "6", "8514"],
+    ],
+    ms: 12.4,
+    rowDelay: 60,
+    stats: "refunds: non-null 5/5 · distinct 5",
+    statusLeft: "MongoDB 7.0.48 | Direct | velodb_demo.orders | Ln 1, Col 1",
+    summary: "Native aggregate pipeline with Extended JSON v2 decoded · 12.4 ms",
+  },
+  {
+    id: "redis",
+    engine: "Redis",
+    langLabel: "CLI",
+    icon: "/images/databases/redis.png",
+    dotClass: "bg-rose-500",
+    connection: "Local Dev Redis",
+    server: "Redis 8.12.0",
+    dbLabel: "db: 0",
+    schemaLabel: null,
+    schemaKind: "collection",
+    tree: [
+      { group: "product", count: 55, items: ["HASH 1001", "HASH 1002", "HASH 1003"], active: "HASH 1001" },
+      { group: "session", count: 301, items: ["STRING 9f2a", "STRING 31c0"], active: "" },
+      { group: "user", count: 144, items: ["profile", "cart"], active: "" },
+    ],
+    tabs: ["product:1001", "CLI 1"],
+    activeTab: 1,
+    lang: "redis",
+    code: ["-- Product cache: fields & remaining TTL", "HGETALL product:1001", "TTL product:1001"].join("\n"),
+    resultTabs: ["Reply", "Messages", "History"],
+    columns: [
+      { name: "Field", type: "hash" },
+      { name: "Value", type: "" },
+    ],
+    rows: [
+      ["name", "\"Wireless Silent Mouse M3\""],
+      ["price_cents", "19900"],
+      ["stock", "842"],
+      ["rating", "4.7"],
+      ["updated_at", "\"2026-12-04T02:11:09Z\""],
+      ["(ttl)", "7023"],
+    ],
+    ms: 0.3,
+    rowDelay: 55,
+    stats: "hash: 5 fields · ttl 7023s",
+    statusLeft: "Redis 8.12.0 | Direct | db: 0 | 500 / 500 keys",
+    summary: "Plain-text CLI multi-line run with full quotes & escapes · 0.3 ms",
+  },
+  {
+    id: "neo4j",
+    engine: "Neo4j",
+    langLabel: "Cypher",
+    icon: "/images/databases/neo4j.png",
+    dotClass: "bg-violet-500",
+    connection: "Local Dev Neo4j",
+    server: "Neo4j 5.26",
+    dbLabel: "db: neo4j",
+    schemaLabel: null,
+    schemaKind: "label",
+    tree: [
+      { group: "Node Labels", count: 5, items: ["User", "Order", "LineItem", "Product", "AuditEvent"], active: "Order" },
+    ],
+    tabs: ["Order", "Query 1"],
+    activeTab: 1,
+    lang: "cypher",
+    code: [
+      "MATCH (u:User)-[:PLACED]->(o:Order)-[:CONTAINS]->(i:LineItem)-[:OF]->(p:Product)",
+      "WHERE o.status = 'paid'",
+      "RETURN p.category AS category,",
+      "       count(i) AS items,",
+      "       sum(i.quantity * i.unitPriceCents) / 100 AS revenue",
+      "ORDER BY revenue DESC",
+    ].join("\n"),
+    resultTabs: ["Results", "Messages", "History"],
+    columns: [
+      { name: "category", type: "String" },
+      { name: "items", type: "Integer", align: "right" },
+      { name: "revenue", type: "Integer", align: "right" },
+    ],
+    rows: [
+      ["license", "100400", "234828"],
+      ["storage", "100000", "234330"],
+      ["addon", "100200", "233804"],
+      ["support", "100000", "233545"],
+      ["networking", "99800", "233324"],
+    ],
+    ms: 38.2,
+    rowDelay: 70,
+    stats: "category: non-null 5/5 · distinct 5",
+    statusLeft: "Neo4j 5.26 | Direct | neo4j | Ln 1, Col 1",
+    summary: "Native Cypher pass-through with typed multi-column output · 38.2 ms",
+  },
+];
+
+export function getLiveDemos(locale: Locale): LiveDemo[] {
+  return locale === "en" ? LIVE_DEMOS_EN : LIVE_DEMOS_ZH;
+}
+
+export const LIVE_DEMOS: LiveDemo[] = LIVE_DEMOS_ZH;

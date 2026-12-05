@@ -5,21 +5,17 @@ import Image from "next/image";
 import { ArrowUpRight, Download } from "lucide-react";
 import { motion, useMotionValueEvent, useScroll, useSpring } from "motion/react";
 import { GITHUB_REPO_URL } from "@/data/velodb";
+import { LanguageToggle } from "@/components/LanguageToggle";
 import { ThemeToggle } from "@/components/ThemeToggle";
 import { useActiveSection } from "@/components/useActiveSection";
-
-const NAV_LINKS = [
-  { href: "#showcase", id: "showcase", label: "产品实景" },
-  { href: "#drivers", id: "drivers", label: "15 种驱动" },
-  { href: "#features", id: "features", label: "核心能力" },
-  { href: "#performance", id: "performance", label: "体积与性能" },
-  { href: "#mcp", id: "mcp", label: "MCP" },
-  { href: "#download", id: "download", label: "下载" },
-];
+import { useLocale } from "@/i18n/LocaleContext";
+import { getMessages } from "@/i18n/messages";
 
 const SECTION_IDS = ["showcase", "drivers", "features", "performance", "mcp", "download"];
 
 export function Navbar({ tag }: { tag: string }) {
+  const { locale } = useLocale();
+  const msg = getMessages(locale);
   const [hidden, setHidden] = useState(false);
   const [scrolled, setScrolled] = useState(false);
   const active = useActiveSection(SECTION_IDS);
@@ -44,11 +40,11 @@ export function Navbar({ tag }: { tag: string }) {
       }`}
     >
       <div className="mx-auto flex h-15 max-w-6xl items-center justify-between px-4 sm:px-6 lg:px-8">
-        <a href="#top" className="group flex items-center gap-2.5" aria-label="VeloDB 首页">
+        <a href="#top" className="group flex items-center gap-2.5" aria-label={msg.nav.homeAria}>
           <motion.span whileHover={{ rotate: -5, scale: 1.05 }} transition={{ type: "spring", stiffness: 400, damping: 18 }}>
             <Image
               src="/images/app-icon.png"
-              alt="VeloDB 图标"
+              alt={msg.nav.logoAlt}
               width={28}
               height={28}
               className="h-7 w-7 rounded-[8px] shadow-xs"
@@ -60,8 +56,8 @@ export function Navbar({ tag }: { tag: string }) {
           </span>
         </a>
 
-        <nav className="hidden items-center gap-0.5 text-[13px] font-medium md:flex" aria-label="页面导航">
-          {NAV_LINKS.map((link) => {
+        <nav className="hidden items-center gap-0.5 text-[13px] font-medium md:flex" aria-label={msg.nav.navAria}>
+          {msg.nav.links.map((link) => {
             const isActive = active === link.id;
             return (
               <a
@@ -87,6 +83,7 @@ export function Navbar({ tag }: { tag: string }) {
         </nav>
 
         <div className="flex items-center gap-2">
+          <LanguageToggle />
           <ThemeToggle />
           <a
             href={GITHUB_REPO_URL}
@@ -102,7 +99,7 @@ export function Navbar({ tag }: { tag: string }) {
             className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-lg bg-[#10785a] px-3 text-xs font-medium text-white shadow-xs transition hover:bg-[#0d634a] dark:bg-emerald-500 dark:text-zinc-950 dark:hover:bg-emerald-400"
           >
             <Download className="h-3.5 w-3.5" />
-            <span>下载</span>
+            <span>{msg.nav.download}</span>
           </a>
         </div>
       </div>

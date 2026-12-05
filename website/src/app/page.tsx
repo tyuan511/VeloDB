@@ -12,29 +12,32 @@ import { DownloadRouteProvider } from "@/components/DownloadRouteContext";
 import { BandwidthProvider } from "@/components/BandwidthContext";
 import { CommandPalette } from "@/components/CommandPalette";
 import { MotionProvider } from "@/components/motion/MotionProvider";
+import { LocaleProvider } from "@/i18n/LocaleContext";
 import { getLatestRelease } from "@/data/releases";
 import { FALLBACK_RELEASE, type LatestReleaseData } from "@/data/velodb";
 
 function LandingShell({ release }: { release: LatestReleaseData }) {
   return (
-    <div className="flex min-h-screen flex-col">
-      <Navbar tag={release.tag} />
-      <BandwidthProvider>
-        <DownloadRouteProvider>
-          <main className="flex-1">
-            <HeroSection release={release} />
-            <ShowcaseSection />
-            <DriversSection />
-            <FeaturesSection />
-            <PerformanceSection release={release} />
-            <McpSection />
-            <DownloadSection release={release} />
-          </main>
-          <CommandPalette release={release} />
-        </DownloadRouteProvider>
-      </BandwidthProvider>
-      <Footer tag={release.tag} />
-    </div>
+    <LocaleProvider>
+      <div className="flex min-h-screen flex-col">
+        <Navbar tag={release.tag} />
+        <BandwidthProvider>
+          <DownloadRouteProvider>
+            <main className="flex-1">
+              <HeroSection release={release} />
+              <ShowcaseSection />
+              <DriversSection />
+              <FeaturesSection />
+              <PerformanceSection release={release} />
+              <McpSection />
+              <DownloadSection release={release} />
+            </main>
+            <CommandPalette release={release} />
+          </DownloadRouteProvider>
+        </BandwidthProvider>
+        <Footer tag={release.tag} />
+      </div>
+    </LocaleProvider>
   );
 }
 

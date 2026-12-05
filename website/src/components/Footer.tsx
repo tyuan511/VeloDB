@@ -3,8 +3,13 @@
 import Image from "next/image";
 import { Command } from "lucide-react";
 import { GITHUB_RELEASES_LATEST_URL, GITHUB_REPO_URL } from "@/data/velodb";
+import { useLocale } from "@/i18n/LocaleContext";
+import { getMessages } from "@/i18n/messages";
 
 export function Footer({ tag }: { tag: string }) {
+  const { locale } = useLocale();
+  const msg = getMessages(locale);
+
   return (
     <footer className="bg-white py-10 dark:bg-[#090c13]">
       <div className="mx-auto flex max-w-6xl flex-col items-start justify-between gap-6 px-4 sm:flex-row sm:items-center sm:px-6 lg:px-8">
@@ -21,23 +26,23 @@ export function Footer({ tag }: { tag: string }) {
               VeloDB {tag}
             </div>
             <div className="text-xs text-zinc-500 dark:text-zinc-400">
-              Rust + GPUI 原生跨平台数据库工作台 · macOS / Windows / Linux
+              {msg.footer.tagline}
             </div>
           </div>
         </div>
 
         <div className="flex flex-wrap items-center gap-5 text-xs font-medium text-zinc-500 dark:text-zinc-400">
           <a href="#drivers" className="transition hover:text-zinc-950 dark:hover:text-white">
-            15 种驱动
+            {msg.footer.drivers}
           </a>
           <a href="#features" className="transition hover:text-zinc-950 dark:hover:text-white">
-            核心能力
+            {msg.footer.features}
           </a>
           <a href="#mcp" className="transition hover:text-zinc-950 dark:hover:text-white">
-            MCP 2.0
+            {msg.footer.mcp}
           </a>
           <a href="#download" className="transition hover:text-zinc-950 dark:hover:text-white">
-            下载
+            {msg.footer.download}
           </a>
           <a
             href={GITHUB_RELEASES_LATEST_URL}
@@ -45,7 +50,7 @@ export function Footer({ tag }: { tag: string }) {
             rel="noopener noreferrer"
             className="transition hover:text-zinc-950 dark:hover:text-white"
           >
-            Releases
+            {msg.footer.releases}
           </a>
           <a
             href={GITHUB_REPO_URL}
@@ -53,7 +58,7 @@ export function Footer({ tag }: { tag: string }) {
             rel="noopener noreferrer"
             className="transition hover:text-zinc-950 dark:hover:text-white"
           >
-            GitHub
+            {msg.footer.github}
           </a>
           <button
             type="button"

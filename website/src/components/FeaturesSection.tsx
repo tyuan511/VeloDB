@@ -1,6 +1,6 @@
 "use client";
 
-import type { ReactNode } from "react";
+import { useMemo, type ReactNode } from "react";
 import Image from "next/image";
 import { motion } from "motion/react";
 import {
@@ -10,12 +10,14 @@ import {
   Table2,
   type LucideIcon,
 } from "lucide-react";
-import { IMPORT_APPS } from "@/data/velodb";
+import { getImportApps } from "@/data/velodb";
 import { SectionHeading, Stagger, fadeUp, spotlightHover } from "@/components/motion/primitives";
 import { SafeModeDemo } from "@/components/features/SafeModeDemo";
 import { ErMiniDemo } from "@/components/features/ErMiniDemo";
 import { GridStagingDemo } from "@/components/features/GridStagingDemo";
 import { SchemaDiffDemo } from "@/components/features/SchemaDiffDemo";
+import { useLocale } from "@/i18n/LocaleContext";
+import { getMessages } from "@/i18n/messages";
 
 interface FeatureCard {
   id: string;
@@ -25,42 +27,45 @@ interface FeatureCard {
   demo: ReactNode;
 }
 
-const CARDS: FeatureCard[] = [
-  {
-    id: "feat-safe-mode",
-    icon: ShieldAlert,
-    title: "暂存区事务与高危 SQL 保护",
-    description:
-      "修改先进入暂存区，预览完整事务再提交；自动拦截无 WHERE 写操作、DROP 与 Redis FLUSHALL。",
-    demo: <SafeModeDemo />,
-  },
-  {
-    id: "feat-er",
-    icon: Network,
-    title: "交互式 ER 关系图",
-    description:
-      "并发加载外键关系并按层级排版，支持推断同名逻辑外键、节点拖拽持久化与 Mermaid / SVG 导出。",
-    demo: <ErMiniDemo />,
-  },
-  {
-    id: "feat-grid",
-    icon: Table2,
-    title: "数据网格行内编辑",
-    description:
-      "双击或 Enter 编辑、空格切布尔值、方向键导航，批量变更统一暂存并生成事务 SQL 提交。",
-    demo: <GridStagingDemo />,
-  },
-  {
-    id: "feat-diff",
-    icon: GitCompareArrows,
-    title: "跨库 / 整库 Schema Diff",
-    description:
-      "比对列类型与索引差异，支持单表与整库多表勾选，一键生成带事务包装的方言迁移脚本。",
-    demo: <SchemaDiffDemo />,
-  },
-];
-
 export function FeaturesSection() {
+  const { locale } = useLocale();
+  const msg = getMessages(locale);
+  const importApps = useMemo(() => getImportApps(locale), [locale]);
+
+  const cards: FeatureCard[] = useMemo(
+    () => [
+      {
+        id: "feat-safe-mode",
+        icon: ShieldAlert,
+        title: msg.features.cards.safeMode.title,
+        description: msg.features.cards.safeMode.description,
+        demo: <SafeModeDemo />,
+      },
+      {
+        id: "feat-er",
+        icon: Network,
+        title: msg.features.cards.er.title,
+        description: msg.features.cards.er.description,
+        demo: <ErMiniDemo />,
+      },
+      {
+        id: "feat-grid",
+        icon: Table2,
+        title: msg.features.cards.grid.title,
+        description: msg.features.cards.grid.description,
+        demo: <GridStagingDemo />,
+      },
+      {
+        id: "feat-diff",
+        icon: GitCompareArrows,
+        title: msg.features.cards.diff.title,
+        description: msg.features.cards.diff.description,
+        demo: <SchemaDiffDemo />,
+      },
+    ],
+    [msg.features.cards],
+  );
+
   return (
     <section
       id="features"
@@ -69,22 +74,23 @@ export function FeaturesSection() {
       <div className="mx-auto max-w-6xl px-4 sm:px-6 lg:px-8">
         <div className="flex flex-col justify-between gap-6 md:flex-row md:items-end">
           <SectionHeading
-            kicker="Core Capabilities"
+            kicker={msg.features.kicker}
             title={
               <>
-                把顺手与安全感，<span className="text-zinc-400 dark:text-zinc-500">做到细节里</span>
+                {msg.features.titleMain}
+                <span className="text-zinc-400 dark:text-zinc-500">{msg.features.titleMuted}</span>
               </>
             }
-            desc="围绕日常查数、改库与结构迁移打磨的核心工作流。下方每张卡片都可以直接上手操作。"
+            desc={msg.features.desc}
           />
           <p className="font-mono text-xs text-zinc-400 dark:text-zinc-500">
-            同时内置 SSH 隧道、AES-256 加密保险库与多窗口并行
+            {msg.features.subNote}
           </p>
         </div>
 
         {/* Balanced 2×2 spacious interactive grid */}
         <Stagger stagger={0.08} amount={0.08} className="mt-10 grid gap-5 lg:grid-cols-2">
-          {CARDS.map((card) => {
+          {cards.map((card) => {
             const Icon = card.icon;
             return (
               <motion.article
@@ -116,11 +122,11 @@ export function FeaturesSection() {
         {/* Compact single-row import compatibility strip */}
         <div className="mt-8 flex flex-col items-start justify-between gap-3 rounded-2xl border border-zinc-900/[0.07] bg-zinc-50/70 px-5 py-4 dark:border-white/[0.07] dark:bg-white/[0.02] xl:flex-row xl:items-center">
           <div className="shrink-0">
-            <span className="text-xs font-semibold text-zinc-900 dark:text-zinc-100">一键导入已有连接</span>
-            <span className="ml-2 text-xs text-zinc-500 dark:text-zinc-400">支持 8 款主流工具</span>
+            <span className="text-xs font-semibold text-zinc-900 dark:text-zinc-100">{msg.features.importTitle}</span>
+            <span className="ml-2 text-xs text-zinc-500 dark:text-zinc-400">{msg.features.importCount}</span>
           </div>
           <div className="flex flex-wrap items-center gap-1.5">
-            {IMPORT_APPS.map((app) => (
+            {importApps.map((app) => (
               <div
                 key={app.name}
                 title={`${app.name} · ${app.sourceNote}`}

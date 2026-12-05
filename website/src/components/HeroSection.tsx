@@ -3,11 +3,13 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { AnimatePresence, motion, useInView, useReducedMotion } from "motion/react";
 import { ArrowRight, Download } from "lucide-react";
-import { getHeadlineSizeMiB, type LatestReleaseData } from "@/data/velodb";
+import { PLATFORM_COPY, getHeadlineSizeMiB, type LatestReleaseData } from "@/data/velodb";
 import { useDetectedPlatform } from "@/components/useDetectedPlatform";
 import { useDownloadRoute } from "@/components/DownloadRouteContext";
 import { useCountUp, EASE } from "@/components/motion/primitives";
 import { LiveWorkbench } from "@/components/live/LiveWorkbench";
+import { useLocale } from "@/i18n/LocaleContext";
+import { getMessages } from "@/i18n/messages";
 
 function StatItem({
   value,
@@ -48,6 +50,8 @@ function StatItem({
 }
 
 export function HeroSection({ release }: { release: LatestReleaseData }) {
+  const { locale } = useLocale();
+  const msg = getMessages(locale);
   const detectedPlatform = useDetectedPlatform();
   const { resolveUrl } = useDownloadRoute();
   const reduce = useReducedMotion();
@@ -57,11 +61,11 @@ export function HeroSection({ release }: { release: LatestReleaseData }) {
 
   const phrases = useMemo(
     () => [
-      { id: "drivers", text: "直通 15 种数据库。" },
-      { id: "size", text: `安装包只有 ≈${sizeRounded} MB。` },
-      { id: "speed", text: "常驻内存仅 21 MB。" },
+      { id: "drivers", text: msg.hero.phraseDrivers },
+      { id: "size", text: `${msg.hero.phraseSizePrefix}${sizeRounded}${msg.hero.phraseSizeSuffix}` },
+      { id: "speed", text: msg.hero.phraseSpeed },
     ],
-    [sizeRounded],
+    [sizeRounded, msg.hero.phraseDrivers, msg.hero.phraseSizePrefix, msg.hero.phraseSizeSuffix, msg.hero.phraseSpeed],
   );
   const [phraseIndex, setPhraseIndex] = useState(0);
 
@@ -75,6 +79,7 @@ export function HeroSection({ release }: { release: LatestReleaseData }) {
 
   const preferredPkg =
     release.assets.find((p) => p.id === detectedPlatform) ?? release.assets[0];
+  const preferredButtonLabel = PLATFORM_COPY[locale][preferredPkg.id].buttonLabel;
   const primaryHref = resolveUrl(preferredPkg.url);
 
   return (
@@ -103,7 +108,7 @@ export function HeroSection({ release }: { release: LatestReleaseData }) {
               className="group inline-flex items-center gap-2 rounded-full border border-zinc-900/[0.09] bg-white/90 px-3.5 py-1 text-xs font-medium text-zinc-600 shadow-2xs backdrop-blur transition hover:border-zinc-900/20 hover:text-zinc-950 dark:border-white/[0.1] dark:bg-white/[0.04] dark:text-zinc-300 dark:hover:border-white/20 dark:hover:text-white"
             >
               <span className="h-1.5 w-1.5 rounded-full bg-emerald-500" />
-              <span>{release.tag} · MCP 2.0 · Neo4j Cypher & Cassandra CQL 原生直通</span>
+              <span>{release.tag} · {msg.hero.badgeSuffix}</span>
               <ArrowRight className="h-3 w-3 text-zinc-400 transition-transform group-hover:translate-x-0.5" />
             </a>
           </motion.div>
@@ -115,7 +120,7 @@ export function HeroSection({ release }: { release: LatestReleaseData }) {
               animate={{ opacity: 1, y: 0 }}
               transition={{ duration: 0.75, ease: EASE, delay: 0.06 }}
             >
-              纯 Rust 原生数据库工作台，
+              {msg.hero.titlePrefix}
             </motion.span>
             <span className="relative mt-1 block h-[1.18em] overflow-hidden">
               <AnimatePresence mode="popLayout" initial={false}>
@@ -139,7 +144,7 @@ export function HeroSection({ release }: { release: LatestReleaseData }) {
             animate={{ opacity: 1, y: 0 }}
             transition={{ duration: 0.75, ease: EASE, delay: 0.16 }}
           >
-            基于 Rust 与 GPUI 构建，告别 Electron 与 JVM。暂存事务、交互式 ER 图、整库 Schema Diff 与原生 MCP 2.0 全部静态编译进一个二进制。
+            {msg.hero.subtitle}
           </motion.p>
 
           <motion.div
@@ -154,7 +159,7 @@ export function HeroSection({ release }: { release: LatestReleaseData }) {
               className="inline-flex w-full shrink-0 items-center justify-center gap-2 whitespace-nowrap rounded-xl bg-[#10785a] px-5 py-2.5 text-sm font-medium text-white shadow-sm transition hover:bg-[#0d634a] dark:bg-emerald-500 dark:text-zinc-950 dark:hover:bg-emerald-400 sm:w-auto"
             >
               <Download className="h-4 w-4 shrink-0" />
-              <span>{preferredPkg.buttonLabel}</span>
+              <span>{preferredButtonLabel}</span>
               {preferredPkg.sizeLabel ? (
                 <span className="rounded-md bg-white/15 px-1.5 py-0.5 font-mono text-[11px] dark:bg-zinc-950/15">
                   {preferredPkg.sizeLabel}
@@ -166,7 +171,7 @@ export function HeroSection({ release }: { release: LatestReleaseData }) {
               href="#download"
               className="inline-flex w-full shrink-0 items-center justify-center gap-2 whitespace-nowrap rounded-xl border border-zinc-900/12 bg-white px-5 py-2.5 text-sm font-medium text-zinc-700 transition hover:border-zinc-900/25 hover:text-zinc-950 dark:border-white/12 dark:bg-white/[0.04] dark:text-zinc-200 dark:hover:border-white/25 dark:hover:bg-white/[0.07] dark:hover:text-white sm:w-auto"
             >
-              全部平台安装包
+              {msg.hero.allPlatforms}
             </a>
           </motion.div>
         </div>
@@ -183,10 +188,10 @@ export function HeroSection({ release }: { release: LatestReleaseData }) {
           transition={{ duration: 0.75, ease: EASE, delay: 0.35 }}
           className="surface-card mt-8 grid divide-y divide-zinc-900/[0.07] overflow-hidden rounded-2xl dark:divide-white/[0.07] sm:grid-cols-2 sm:divide-y-0 lg:grid-cols-4 lg:divide-x"
         >
-          <StatItem value={15} unit="种" label="内置纯 Rust 数据库驱动" href="#drivers" />
-          <StatItem value={sizeMiB} decimals={1} prefix="≈" unit="MB" label="macOS 安装包 · 远小于竞品" href="#performance" />
-          <StatItem value={21} unit="MB" label="常驻内存 · 告别 Electron / JVM" href="#performance" />
-          <StatItem value={0.0} decimals={1} unit="%" label="后台空闲 CPU 占用" href="#performance" />
+          <StatItem value={15} unit={msg.hero.stats.driversUnit} label={msg.hero.stats.driversLabel} href="#drivers" />
+          <StatItem value={sizeMiB} decimals={1} prefix={msg.hero.stats.sizePrefix} unit="MB" label={msg.hero.stats.sizeLabel} href="#performance" />
+          <StatItem value={21} unit="MB" label={msg.hero.stats.memLabel} href="#performance" />
+          <StatItem value={0.0} decimals={1} unit="%" label={msg.hero.stats.cpuLabel} href="#performance" />
         </motion.div>
       </div>
     </section>

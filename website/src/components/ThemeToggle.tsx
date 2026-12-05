@@ -2,6 +2,8 @@
 
 import { useSyncExternalStore } from "react";
 import { Moon, Sun } from "lucide-react";
+import { useLocale } from "@/i18n/LocaleContext";
+import { getMessages } from "@/i18n/messages";
 
 type Theme = "light" | "dark";
 
@@ -29,6 +31,8 @@ function getServerSnapshot(): Theme {
 }
 
 export function ThemeToggle() {
+  const { locale } = useLocale();
+  const msg = getMessages(locale);
   const theme = useSyncExternalStore(subscribe, getSnapshot, getServerSnapshot);
   const isDark = theme === "dark";
 
@@ -47,8 +51,8 @@ export function ThemeToggle() {
     <button
       type="button"
       onClick={toggleTheme}
-      aria-label={isDark ? "切换为浅色模式" : "切换为深色模式"}
-      title={isDark ? "切换为浅色模式" : "切换为深色模式"}
+      aria-label={isDark ? msg.theme.toLight : msg.theme.toDark}
+      title={isDark ? msg.theme.toLight : msg.theme.toDark}
       className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-zinc-900/10 bg-white text-zinc-600 transition hover:border-zinc-900/20 hover:text-zinc-950 dark:border-white/10 dark:bg-white/[0.04] dark:text-zinc-300 dark:hover:border-white/20 dark:hover:text-white"
     >
       {isDark ? (

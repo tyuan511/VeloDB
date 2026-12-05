@@ -3,8 +3,10 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import Image from "next/image";
 import { AnimatePresence, motion, useInView, useReducedMotion } from "motion/react";
-import { SHOWCASE_TABS, type ShowcaseHotspot } from "@/data/velodb";
+import { getShowcaseTabs, type ShowcaseHotspot } from "@/data/velodb";
 import { EASE, SectionHeading } from "@/components/motion/primitives";
+import { useLocale } from "@/i18n/LocaleContext";
+import { getMessages } from "@/i18n/messages";
 
 function Hotspot({ spot, index }: { spot: ShowcaseHotspot; index: number }) {
   const below = spot.y < 18;
@@ -36,23 +38,17 @@ function Hotspot({ spot, index }: { spot: ShowcaseHotspot; index: number }) {
   );
 }
 
-const SHORT_LABELS: Record<string, string> = {
-  browser: "数据浏览",
-  workbench: "SQL 工作台",
-  explain: "执行计划",
-  monitor: "实时监控",
-  mongodb: "MongoDB",
-  redis: "Redis",
-};
-
 export function ShowcaseSection() {
+  const { locale } = useLocale();
+  const msg = getMessages(locale);
+  const tabs = useMemo(() => getShowcaseTabs(locale), [locale]);
   const [active, setActive] = useState(0);
   const [visited, setVisited] = useState<Set<number>>(() => new Set([0]));
   const [hovering, setHovering] = useState(false);
   const rootRef = useRef<HTMLDivElement>(null);
   const inView = useInView(rootRef, { amount: 0.35 });
   const reduce = useReducedMotion();
-  const tab = SHOWCASE_TABS[active] ?? SHOWCASE_TABS[0];
+  const tab = tabs[active] ?? tabs[0];
 
   const goTo = useCallback((index: number) => {
     setActive(index);
@@ -69,13 +65,13 @@ export function ShowcaseSection() {
     const id = window.setInterval(() => {
       if (document.hidden) return;
       setActive((i) => {
-        const next = (i + 1) % SHOWCASE_TABS.length;
+        const next = (i + 1) % tabs.length;
         setVisited((prev) => (prev.has(next) ? prev : new Set(prev).add(next)));
         return next;
       });
     }, 6500);
     return () => clearInterval(id);
-  }, [reduce, hovering, inView]);
+  }, [reduce, hovering, inView, tabs.length]);
 
   const progressKey = useMemo(() => `${active}-${hovering ? "pause" : "run"}`, [active, hovering]);
 
@@ -88,24 +84,25 @@ export function ShowcaseSection() {
       <div className="mx-auto max-w-6xl px-4 sm:px-6 lg:px-8">
         <div className="flex flex-col justify-between gap-6 lg:flex-row lg:items-end">
           <SectionHeading
-            kicker="Product Tour"
+            kicker={msg.showcase.kicker}
             title={
               <>
-                真实原生界面，<span className="text-zinc-400 dark:text-zinc-500">所见即所得</span>
+                {msg.showcase.titleMain}
+                <span className="text-zinc-400 dark:text-zinc-500">{msg.showcase.titleMuted}</span>
               </>
             }
-            desc="全部为 macOS 实际运行截图。悬停画面上的标记点可查看对应能力。"
+            desc={msg.showcase.desc}
           />
 
           {/* Compact single-line pill switcher */}
           <div
             className="no-scrollbar flex shrink-0 items-center gap-1 overflow-x-auto rounded-xl border border-zinc-900/[0.08] bg-zinc-50 p-1 dark:border-white/[0.08] dark:bg-white/[0.03]"
             role="tablist"
-            aria-label="产品截图"
+            aria-label={msg.showcase.tablistLabel}
             onMouseEnter={() => setHovering(true)}
             onMouseLeave={() => setHovering(false)}
           >
-            {SHOWCASE_TABS.map((item, i) => {
+            {tabs.map((item, i) => {
               const isActive = i === active;
               return (
                 <button
@@ -127,7 +124,7 @@ export function ShowcaseSection() {
                       transition={{ type: "spring", stiffness: 420, damping: 34 }}
                     />
                   ) : null}
-                  <span className="relative">{SHORT_LABELS[item.id] ?? item.label}</span>
+                  <span className="relative">{msg.showcase.shortLabels[item.id] ?? item.label}</span>
                 </button>
               );
             })}
@@ -142,7 +139,7 @@ export function ShowcaseSection() {
         >
           <div className="shadow-mac-window relative aspect-[16/9] overflow-hidden rounded-2xl border border-zinc-900/10 bg-zinc-100 dark:border-white/12 dark:bg-[#07090e]">
             <AnimatePresence initial={false}>
-              {SHOWCASE_TABS.map((item, i) => {
+              {tabs.map((item, i) => {
                 const isActive = i === active;
                 if (!visited.has(i)) return null;
                 return (
@@ -196,7 +193,7 @@ export function ShowcaseSection() {
               </motion.p>
             </AnimatePresence>
             <span className="shrink-0 font-mono text-[11px] text-zinc-400 dark:text-zinc-500">
-              {String(active + 1).padStart(2, "0")} / {String(SHOWCASE_TABS.length).padStart(2, "0")}
+              {String(active + 1).padStart(2, "0")} / {String(tabs.length).padStart(2, "0")}
             </span>
           </div>
         </div>

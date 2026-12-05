@@ -5,6 +5,8 @@ import { AnimatePresence, motion } from "motion/react";
 import { Undo2 } from "lucide-react";
 import { highlight } from "@/components/live/tokenizer";
 import { EASE } from "@/components/motion/primitives";
+import { useLocale } from "@/i18n/LocaleContext";
+import { getMessages } from "@/i18n/messages";
 
 type Cell = string | boolean | number;
 
@@ -47,6 +49,8 @@ function sameCell(a: Cell, b: Cell) {
 }
 
 export function GridStagingDemo() {
+  const { locale } = useLocale();
+  const gd = getMessages(locale).gridDemo;
   const [rows, setRows] = useState<Cell[][]>(INITIAL_ROWS.map((r) => [...r]));
   const [selected, setSelected] = useState<{ r: number; c: number }>({ r: 0, c: 4 });
   const [editing, setEditing] = useState<{ r: number; c: number } | null>(null);
@@ -56,12 +60,22 @@ export function GridStagingDemo() {
   const toastTimer = useRef<number | null>(null);
   const idRef = useRef(1);
 
+  const displayValue = useCallback(
+    (r: number, c: number, cell: Cell): Cell => {
+      if (c === 4 && !staged[`${r}:4`]) {
+        return gd.rowNotes[r] ?? cell;
+      }
+      return cell;
+    },
+    [gd.rowNotes, staged],
+  );
+
   const stagedCount = Object.keys(staged).length;
 
   const stage = useCallback(
     (r: number, c: number, after: Cell) => {
       const key = `${r}:${c}`;
-      const original = staged[key]?.before ?? rows[r][c];
+      const original = staged[key]?.before ?? (c === 4 ? (gd.rowNotes[r] ?? rows[r][c]) : rows[r][c]);
       if (sameCell(original, after)) {
         setStaged((s) => Object.fromEntries(Object.entries(s).filter(([k]) => k !== key)));
       } else {
@@ -69,7 +83,7 @@ export function GridStagingDemo() {
       }
       setRows((prev) => prev.map((row, i) => (i === r ? row.map((cell, j) => (j === c ? after : cell)) : row)));
     },
-    [rows, staged],
+    [rows, staged, gd.rowNotes],
   );
 
   const commit = useCallback(() => {
@@ -91,11 +105,11 @@ export function GridStagingDemo() {
     });
     byRow.forEach((sets, r) => lines.push(`UPDATE public.orders SET ${sets.join(", ")} WHERE id = ${INITIAL_ROWS[r][0]};`));
     const id = idRef.current++;
-    setToast({ id, title: `事务已提交 · ${byRow.size} 行受影响`, lines: ["BEGIN;", ...lines, "COMMIT;"] });
+    setToast({ id, title: gd.toastTitle(byRow.size), lines: ["BEGIN;", ...lines, "COMMIT;"] });
     setStaged({});
     if (toastTimer.current) clearTimeout(toastTimer.current);
     toastTimer.current = window.setTimeout(() => setToast((t) => (t && t.id === id ? null : t)), 4200);
-  }, [staged]);
+  }, [staged, gd]);
 
   const discard = useCallback(() => {
     setRows((prev) => prev.map((row, r) => row.map((cell, c) => staged[`${r}:${c}`]?.before ?? cell)));
@@ -110,23 +124,24 @@ export function GridStagingDemo() {
         return;
       }
       setEditing({ r, c });
-      setDraft(String(rows[r][c]));
+      setDraft(String(displayValue(r, c, rows[r][c])));
     },
-    [rows, stage],
+    [rows, stage, displayValue],
   );
 
   const finishEdit = useCallback(() => {
     if (!editing) return;
     const col = COLUMNS[editing.c];
+    const current = displayValue(editing.r, editing.c, rows[editing.r][editing.c]);
     let value: Cell = draft;
     if (col.kind === "number") {
       const n = Number(draft);
-      value = draft.trim() === "" || Number.isNaN(n) ? rows[editing.r][editing.c] : n;
+      value = draft.trim() === "" || Number.isNaN(n) ? current : n;
     }
     if (draft.trim().toLowerCase() === "null") value = "NULL";
-    if (!sameCell(value, rows[editing.r][editing.c])) stage(editing.r, editing.c, value);
+    if (!sameCell(value, current)) stage(editing.r, editing.c, value);
     setEditing(null);
-  }, [editing, draft, rows, stage]);
+  }, [editing, draft, rows, stage, displayValue]);
 
   const onKeyDown = (e: KeyboardEvent<HTMLTableElement>) => {
     if (editing) {
@@ -174,7 +189,7 @@ export function GridStagingDemo() {
   return (
     <div className="relative flex h-full flex-col gap-2.5">
       <div className="flex items-center justify-between gap-2">
-        <span className="truncate font-mono text-[11px] text-zinc-500 dark:text-zinc-400">public.orders · 5 行 · 2.8 ms</span>
+        <span className="truncate font-mono text-[11px] text-zinc-500 dark:text-zinc-400">{gd.headerSummary}</span>
         <div className="flex shrink-0 items-center gap-1.5">
           <AnimatePresence>
             {stagedCount > 0 ? (
@@ -185,7 +200,7 @@ export function GridStagingDemo() {
                 exit={{ scale: 0.85, opacity: 0 }}
                 className="rounded-full bg-amber-500/12 px-2 py-0.5 text-[11px] font-medium text-amber-700 dark:text-amber-300"
               >
-                暂存 {stagedCount} 项
+                {gd.stagedBadge(stagedCount)}
               </motion.span>
             ) : null}
           </AnimatePresence>
@@ -196,7 +211,7 @@ export function GridStagingDemo() {
             className="inline-flex items-center gap-1 whitespace-nowrap rounded-md border border-zinc-900/10 bg-white px-2 py-1 text-[11px] font-medium text-zinc-600 transition hover:bg-zinc-50 disabled:cursor-not-allowed disabled:opacity-40 dark:border-white/10 dark:bg-white/[0.04] dark:text-zinc-300"
           >
             <Undo2 className="h-3 w-3" />
-            丢弃
+            {gd.discard}
           </button>
           <button
             type="button"
@@ -204,14 +219,14 @@ export function GridStagingDemo() {
             disabled={stagedCount === 0}
             className="whitespace-nowrap rounded-md bg-[#10785a] px-2.5 py-1 text-[11px] font-medium text-white transition hover:bg-[#0d634a] disabled:cursor-not-allowed disabled:opacity-40 dark:bg-emerald-500 dark:text-zinc-950"
           >
-            提交 ({stagedCount})
+            {gd.commit(stagedCount)}
           </button>
         </div>
       </div>
 
       {/* Full-width table inside a 2-column card — zero horizontal scroll on desktop */}
       <div className="overflow-x-auto rounded-xl border border-zinc-900/[0.08] bg-white dark:border-white/[0.08] dark:bg-[#07090e]">
-        <table className="w-full border-collapse font-mono text-[11.5px]" role="grid" aria-label="可编辑数据网格" onKeyDown={onKeyDown} tabIndex={0}>
+        <table className="w-full border-collapse font-mono text-[11.5px]" role="grid" aria-label={gd.tableAria} onKeyDown={onKeyDown} tabIndex={0}>
           <thead>
             <tr className="bg-zinc-50/90 text-left dark:bg-white/[0.03]">
               <th className="w-8 border-b border-r border-zinc-900/[0.06] px-2 py-2 text-center font-normal text-zinc-400 dark:border-white/[0.06] dark:text-zinc-500">#</th>
@@ -234,6 +249,7 @@ export function GridStagingDemo() {
                 <td className="border-b border-r border-zinc-900/[0.05] px-2 py-2 text-center text-zinc-400 dark:border-white/[0.05] dark:text-zinc-500">{r + 1}</td>
                 {row.map((cell, c) => {
                   const col = COLUMNS[c];
+                  const shownCell = displayValue(r, c, cell);
                   const key = `${r}:${c}`;
                   const isStaged = Boolean(staged[key]);
                   const isSelected = selected.r === r && selected.c === c;
@@ -261,27 +277,27 @@ export function GridStagingDemo() {
                             }
                           }}
                           className="w-full min-w-[70px] bg-transparent px-0 text-inherit outline-none"
-                          aria-label="编辑单元格"
+                          aria-label={gd.editInputAria}
                         />
                       ) : col.kind === "bool" ? (
                         <button
                           type="button"
-                          onClick={() => stage(r, c, !cell)}
-                          aria-pressed={Boolean(cell)}
+                          onClick={() => stage(r, c, !shownCell)}
+                          aria-pressed={Boolean(shownCell)}
                           className={`inline-flex h-4 items-center rounded-full px-1.5 font-sans text-[10px] font-medium transition ${
-                            cell
+                            shownCell
                               ? "bg-[#10785a] text-white dark:bg-emerald-500 dark:text-zinc-950"
                               : "bg-zinc-200 text-zinc-600 dark:bg-white/12 dark:text-zinc-300"
                           }`}
                         >
-                          {cell ? "true" : "false"}
+                          {shownCell ? "true" : "false"}
                         </button>
                       ) : col.key === "status" ? (
-                        <span className={`inline-flex rounded px-1.5 py-px font-sans text-[10.5px] font-medium ${STATUS_TONE[String(cell)] ?? "bg-zinc-100 text-zinc-600"}`}>
-                          {String(cell)}
+                        <span className={`inline-flex rounded px-1.5 py-px font-sans text-[10.5px] font-medium ${STATUS_TONE[String(shownCell)] ?? "bg-zinc-100 text-zinc-600"}`}>
+                          {String(shownCell)}
                         </span>
                       ) : (
-                        String(cell)
+                        String(shownCell)
                       )}
                     </td>
                   );
@@ -293,8 +309,8 @@ export function GridStagingDemo() {
       </div>
 
       <div className="flex items-center justify-between text-[11px] text-zinc-400 dark:text-zinc-500">
-        <span>双击 / Enter 行内编辑 · Space 切换布尔值</span>
-        <span className="hidden font-mono sm:inline">⌘V 粘贴 TSV</span>
+        <span>{gd.hintLeft}</span>
+        <span className="hidden font-mono sm:inline">{gd.hintRight}</span>
       </div>
 
       <AnimatePresence>
@@ -310,7 +326,7 @@ export function GridStagingDemo() {
           >
             <div className="flex items-center justify-between border-b border-zinc-900/[0.07] px-3 py-1.5 text-[11px] dark:border-white/[0.07]">
               <span className="font-semibold text-[#10785a] dark:text-emerald-300">{toast.title}</span>
-              <button type="button" onClick={() => setToast(null)} className="text-zinc-400 transition hover:text-zinc-700 dark:hover:text-white">关闭</button>
+              <button type="button" onClick={() => setToast(null)} className="text-zinc-400 transition hover:text-zinc-700 dark:hover:text-white">{gd.close}</button>
             </div>
             <pre className="px-3 py-2 font-mono text-[10.5px] leading-5">
               {toast.lines.map((line, i) => (

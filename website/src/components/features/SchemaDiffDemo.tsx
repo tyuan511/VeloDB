@@ -5,6 +5,8 @@ import { AnimatePresence, motion, useInView } from "motion/react";
 import { Check, Copy, FileDiff, GitCompareArrows } from "lucide-react";
 import { highlight } from "@/components/live/tokenizer";
 import { EASE, useCountUp } from "@/components/motion/primitives";
+import { useLocale } from "@/i18n/LocaleContext";
+import { getMessages } from "@/i18n/messages";
 
 type Status = "same" | "added" | "changed" | "missing";
 
@@ -35,15 +37,14 @@ const TABLE_SUMMARY = [
 
 const TOTALS: Record<Status, number> = { added: 3, changed: 5, missing: 1, same: 42 };
 
-const STATUS_META: Record<Status, { label: string; sign: string; tone: string; dot: string }> = {
-  added: { label: "新增", sign: "+", tone: "text-[#10785a] dark:text-emerald-300", dot: "bg-emerald-500" },
-  changed: { label: "变更", sign: "~", tone: "text-amber-700 dark:text-amber-300", dot: "bg-amber-500" },
-  missing: { label: "缺失", sign: "−", tone: "text-rose-700 dark:text-rose-300", dot: "bg-rose-500" },
-  same: { label: "一致", sign: "=", tone: "text-zinc-500 dark:text-zinc-400", dot: "bg-zinc-300 dark:bg-zinc-600" },
+const STATUS_META: Record<Status, { sign: string; tone: string; dot: string }> = {
+  added: { sign: "+", tone: "text-[#10785a] dark:text-emerald-300", dot: "bg-emerald-500" },
+  changed: { sign: "~", tone: "text-amber-700 dark:text-amber-300", dot: "bg-amber-500" },
+  missing: { sign: "−", tone: "text-rose-700 dark:text-rose-300", dot: "bg-rose-500" },
+  same: { sign: "=", tone: "text-zinc-500 dark:text-zinc-400", dot: "bg-zinc-300 dark:bg-zinc-600" },
 };
 
-const MIGRATION_SQL = [
-  "-- PostgreSQL · 目标 prod · 4 张表受影响",
+const MIGRATION_BODY = [
   "BEGIN;",
   "ALTER TABLE public.orders ALTER COLUMN amount_cents TYPE bigint;",
   "ALTER TABLE public.orders ADD COLUMN note text;",
@@ -58,6 +59,9 @@ function Counter({ value, start }: { value: number; start: boolean }) {
 }
 
 export function SchemaDiffDemo() {
+  const { locale } = useLocale();
+  const sd = getMessages(locale).schemaDiffDemo;
+  const migrationSql = [sd.migrationComment, ...MIGRATION_BODY];
   const [mode, setMode] = useState<"single" | "all">("single");
   const [showSql, setShowSql] = useState(false);
   const [copied, setCopied] = useState(false);
@@ -66,7 +70,7 @@ export function SchemaDiffDemo() {
 
   async function copy() {
     try {
-      await navigator.clipboard.writeText(MIGRATION_SQL.join("\n"));
+      await navigator.clipboard.writeText(migrationSql.join("\n"));
       setCopied(true);
       setTimeout(() => setCopied(false), 1600);
     } catch {
@@ -100,7 +104,7 @@ export function SchemaDiffDemo() {
                   transition={{ type: "spring", stiffness: 420, damping: 34 }}
                 />
               ) : null}
-              <span className="relative">{m === "single" ? "单表 orders" : "整库对比"}</span>
+              <span className="relative">{m === "single" ? sd.singleMode : sd.allMode}</span>
             </button>
           ))}
         </div>
@@ -110,7 +114,7 @@ export function SchemaDiffDemo() {
           className="inline-flex items-center gap-1 rounded-md border border-zinc-900/12 bg-zinc-950 px-2.5 py-1 text-[11px] font-medium text-white transition hover:bg-zinc-800 dark:border-white/15 dark:bg-white dark:text-zinc-950 dark:hover:bg-zinc-200"
         >
           <FileDiff className="h-3 w-3" />
-          {showSql ? "返回对比" : "生成迁移 SQL"}
+          {showSql ? sd.backToDiff : sd.generateSql}
         </button>
       </div>
 
@@ -129,7 +133,7 @@ export function SchemaDiffDemo() {
               <div className="flex items-center justify-between border-b border-zinc-900/[0.07] bg-zinc-50/80 px-3 py-2 dark:border-white/[0.07] dark:bg-white/[0.025]">
                 <span className="inline-flex items-center gap-1.5 text-[11px] font-medium text-zinc-600 dark:text-zinc-300">
                   <GitCompareArrows className="h-3 w-3 text-[#10785a] dark:text-emerald-400" />
-                  事务包装迁移脚本
+                  {sd.txHeader}
                 </span>
                 <button
                   type="button"
@@ -137,11 +141,11 @@ export function SchemaDiffDemo() {
                   className="inline-flex items-center gap-1 rounded border border-zinc-900/10 px-2 py-0.5 text-[11px] text-zinc-600 transition hover:bg-zinc-100 dark:border-white/12 dark:text-zinc-300 dark:hover:bg-white/10"
                 >
                   {copied ? <Check className="h-3 w-3 text-emerald-500" /> : <Copy className="h-3 w-3" />}
-                  {copied ? "已复制" : "复制"}
+                  {copied ? sd.copied : sd.copy}
                 </button>
               </div>
               <pre className="overflow-x-auto px-3 py-2.5 font-mono text-[11px] leading-[22px]">
-                {MIGRATION_SQL.map((line, i) => (
+                {migrationSql.map((line, i) => (
                   <div key={i}>{highlight(line, "sql")}</div>
                 ))}
               </pre>
@@ -154,18 +158,18 @@ export function SchemaDiffDemo() {
               exit={{ opacity: 0 }}
               transition={{ duration: 0.18 }}
             >
-              <div className="grid grid-cols-[120px_1fr_1fr_54px] gap-x-2 border-b border-zinc-900/[0.06] bg-zinc-50/80 px-3 py-2 text-[10px] font-semibold uppercase tracking-wider text-zinc-400 dark:border-white/[0.06] dark:bg-white/[0.025] dark:text-zinc-500">
-                <span>列 / 索引</span>
-                <span>基准 dev</span>
-                <span>目标 prod</span>
-                <span className="text-right">状态</span>
+              <div className="grid grid-cols-[120px_1fr_1fr_64px] gap-x-2 border-b border-zinc-900/[0.06] bg-zinc-50/80 px-3 py-2 text-[10px] font-semibold uppercase tracking-wider text-zinc-400 dark:border-white/[0.06] dark:bg-white/[0.025] dark:text-zinc-500">
+                <span>{sd.colIndex}</span>
+                <span>{sd.baseDev}</span>
+                <span>{sd.targetProd}</span>
+                <span className="text-right">{sd.status}</span>
               </div>
               {SINGLE_ROWS.map((row) => {
                 const meta = STATUS_META[row.status];
                 return (
                   <div
                     key={row.name}
-                    className={`grid grid-cols-[120px_1fr_1fr_54px] items-center gap-x-2 border-b border-zinc-900/[0.05] px-3 py-2 font-mono text-[11.5px] last:border-b-0 dark:border-white/[0.05] ${
+                    className={`grid grid-cols-[120px_1fr_1fr_64px] items-center gap-x-2 border-b border-zinc-900/[0.05] px-3 py-2 font-mono text-[11.5px] last:border-b-0 dark:border-white/[0.05] ${
                       row.status === "same" ? "" : "bg-zinc-50/60 dark:bg-white/[0.02]"
                     }`}
                   >
@@ -190,7 +194,7 @@ export function SchemaDiffDemo() {
                     </span>
                     <span className={`flex items-center justify-end gap-1 font-sans text-[10.5px] font-medium ${meta.tone}`}>
                       <span className={`h-1.5 w-1.5 rounded-full ${meta.dot}`} />
-                      {meta.label}
+                      {sd.statuses[row.status]}
                     </span>
                   </div>
                 );
@@ -216,7 +220,7 @@ export function SchemaDiffDemo() {
                       <div className={`font-mono text-base font-semibold tabular-nums ${meta.tone}`}>
                         <Counter value={TOTALS[status]} start={inView} />
                       </div>
-                      <div className="text-[10px] text-zinc-500 dark:text-zinc-400">{meta.label}</div>
+                      <div className="text-[10px] text-zinc-500 dark:text-zinc-400">{sd.statuses[status]}</div>
                     </div>
                   );
                 })}
@@ -231,12 +235,12 @@ export function SchemaDiffDemo() {
                           type="checkbox"
                           defaultChecked={table.status !== "same"}
                           className="accent-emerald-600"
-                          aria-label={`选择 ${table.name}`}
+                          aria-label={sd.selectTableAria(table.name)}
                         />
                         {table.name}
                       </span>
                       <span className={`font-sans text-[10.5px] font-medium ${meta.tone}`}>
-                        {meta.sign} {meta.label}
+                        {meta.sign} {sd.statuses[table.status]}
                       </span>
                     </li>
                   );

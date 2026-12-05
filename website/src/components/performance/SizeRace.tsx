@@ -4,13 +4,15 @@ import { useMemo, useRef, useState } from "react";
 import { motion, useInView } from "motion/react";
 import { RefreshCw } from "lucide-react";
 import {
-  SIZE_COMPARISONS,
+  getSizeComparisons,
   estimateDownloadSeconds,
   formatDuration,
   getHeadlineSizeMiB,
   type LatestReleaseData,
 } from "@/data/velodb";
 import { useBandwidth } from "@/components/BandwidthContext";
+import { useLocale } from "@/i18n/LocaleContext";
+import { getMessages } from "@/i18n/messages";
 
 const MAX_MB = 600;
 const PRESET_MBPS = [50, 100, 500];
@@ -20,6 +22,8 @@ function scaleDuration(seconds: number) {
 }
 
 export function SizeRace({ release }: { release: LatestReleaseData }) {
+  const { locale } = useLocale();
+  const msg = getMessages(locale);
   const { mbps, setMbps } = useBandwidth();
   const sizeMiB = getHeadlineSizeMiB(release);
   const sizeMb = sizeMiB * 1.048576;
@@ -29,18 +33,19 @@ export function SizeRace({ release }: { release: LatestReleaseData }) {
 
   const rows = useMemo(() => {
     const velodbSeconds = estimateDownloadSeconds(sizeMiB, mbps);
+    const comparisons = getSizeComparisons(locale);
     return [
       {
         key: "velodb",
-        label: "VeloDB",
-        note: "纯 Rust 单二进制 · 含 15 种驱动与 MCP",
+        label: msg.sizeRace.velodbLabel,
+        note: msg.sizeRace.velodbNote,
         mb: sizeMb,
         text: `${sizeMiB.toFixed(1)} MiB`,
         timeText: formatDuration(velodbSeconds),
         seconds: velodbSeconds,
         velodb: true,
       },
-      ...SIZE_COMPARISONS.slice(1).map((c) => {
+      ...comparisons.slice(1).map((c) => {
         const [lo, hi] = c.rangeMb ?? [1, 1];
         const s1 = estimateDownloadSeconds(lo / 1.048576, mbps);
         const s2 = estimateDownloadSeconds(hi / 1.048576, mbps);
@@ -56,15 +61,15 @@ export function SizeRace({ release }: { release: LatestReleaseData }) {
         };
       }),
     ];
-  }, [sizeMiB, sizeMb, mbps]);
+  }, [sizeMiB, sizeMb, mbps, locale, msg.sizeRace.velodbLabel, msg.sizeRace.velodbNote]);
 
   return (
     <div ref={ref} className="rounded-2xl border border-white/[0.08] bg-white/[0.025] p-6 sm:p-7">
       <div className="flex flex-wrap items-center justify-between gap-4">
         <div>
-          <h3 className="text-lg font-semibold tracking-tight text-white">安装包体量对比</h3>
+          <h3 className="text-lg font-semibold tracking-tight text-white">{msg.sizeRace.title}</h3>
           <p className="mt-1 text-xs text-zinc-400">
-            无 Electron、无 JVM 运行时，相比常规客户端小一个数量级
+            {msg.sizeRace.subtitle}
           </p>
         </div>
 
@@ -92,7 +97,7 @@ export function SizeRace({ release }: { release: LatestReleaseData }) {
             className="inline-flex h-7 items-center gap-1.5 rounded-lg border border-white/[0.09] bg-white/[0.04] px-2.5 text-[11px] font-medium text-zinc-300 transition hover:bg-white/[0.09] hover:text-white"
           >
             <RefreshCw className="h-3 w-3" />
-            重播
+            {msg.sizeRace.replay}
           </button>
         </div>
       </div>

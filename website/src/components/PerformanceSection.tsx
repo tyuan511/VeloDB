@@ -6,6 +6,8 @@ import { Cpu, HardDrive, MemoryStick } from "lucide-react";
 import { PERF_STATS, getHeadlineSizeMiB, type LatestReleaseData } from "@/data/velodb";
 import { SectionHeading, Stagger, fadeUp, useCountUp } from "@/components/motion/primitives";
 import { SizeRace } from "@/components/performance/SizeRace";
+import { useLocale } from "@/i18n/LocaleContext";
+import { getMessages } from "@/i18n/messages";
 
 function MetricTile({
   icon,
@@ -52,6 +54,9 @@ function MetricTile({
 }
 
 export function PerformanceSection({ release }: { release: LatestReleaseData }) {
+  const { locale } = useLocale();
+  const msg = getMessages(locale);
+  const perf = msg.performance;
   const sizeMiB = getHeadlineSizeMiB(release);
 
   return (
@@ -70,16 +75,17 @@ export function PerformanceSection({ release }: { release: LatestReleaseData }) 
           <div className="relative flex flex-col justify-between gap-4 md:flex-row md:items-end">
             <SectionHeading
               dark
-              kicker="Small & Fast"
+              kicker={perf.kicker}
               title={
                 <>
-                  小到可以忽略，<span className="text-zinc-400">快到感觉不到</span>
+                  {perf.titleMain}
+                  <span className="text-zinc-400">{perf.titleMuted}</span>
                 </>
               }
-              desc="纯 Rust 静态编译 + GPUI GPU 渲染，正面对比主流 Electron 与 JVM 数据库客户端的体量与资源占用。"
+              desc={perf.desc}
             />
             <div className="flex flex-wrap gap-1.5 font-mono text-[11px] text-zinc-400">
-              {["Rust + GPUI", "零 Electron / JVM", "RowStore Arena"].map((tag) => (
+              {perf.tags.map((tag) => (
                 <span
                   key={tag}
                   className="rounded-md border border-white/[0.09] bg-white/[0.03] px-2.5 py-1"
@@ -98,29 +104,29 @@ export function PerformanceSection({ release }: { release: LatestReleaseData }) 
             <motion.div variants={fadeUp} className="grid gap-4 md:grid-cols-3">
               <MetricTile
                 icon={<MemoryStick className="h-4 w-4 text-emerald-400" />}
-                label="常驻内存"
+                label={perf.tiles.memory.label}
                 value={PERF_STATS.memoryAfterMb}
-                unit="MB"
-                badge="竞品约 300–800 MB"
-                detail="主流 Electron / JVM 数据库客户端常驻动辄数百 MB，VeloDB 仅占其零头，多窗口并行依然轻盈。"
+                unit={perf.tiles.memory.unit}
+                badge={perf.tiles.memory.badge}
+                detail={perf.tiles.memory.detail}
               />
               <MetricTile
                 icon={<HardDrive className="h-4 w-4 text-emerald-400" />}
-                label="安装包体积"
+                label={perf.tiles.size.label}
                 value={sizeMiB}
                 decimals={1}
-                unit="MiB"
-                badge="竞品约 120–600 MB"
-                detail="无需捆绑 Chromium 或 JRE，单二进制内置 15 种数据库驱动与 MCP Server，体积小一个数量级。"
+                unit={perf.tiles.size.unit}
+                badge={perf.tiles.size.badge}
+                detail={perf.tiles.size.detail}
               />
               <MetricTile
                 icon={<Cpu className="h-4 w-4 text-emerald-400" />}
-                label="空闲 CPU / 堆分配"
+                label={perf.tiles.cpu.label}
                 value={0.0}
                 decimals={1}
-                unit="%"
-                badge="3 次堆分配"
-                detail="后台挂起 0.0% CPU 耗电；万行结果集经扁平 UTF-8 Arena 仅需 3 次堆分配，大表滚动零卡顿。"
+                unit={perf.tiles.cpu.unit}
+                badge={perf.tiles.cpu.badge}
+                detail={perf.tiles.cpu.detail}
               />
             </motion.div>
           </Stagger>

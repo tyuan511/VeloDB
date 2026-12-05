@@ -6,6 +6,7 @@ import { AnimatePresence, motion } from "motion/react";
 import { Download, ExternalLink, Copy, Check } from "lucide-react";
 import {
   GITHUB_RELEASES_URL,
+  PLATFORM_COPY,
   type LatestReleaseData,
   type PlatformId,
   type ReleaseAsset,
@@ -13,6 +14,8 @@ import {
 import { useDetectedPlatform } from "@/components/useDetectedPlatform";
 import { useDownloadRoute } from "@/components/DownloadRouteContext";
 import { Reveal, Stagger, fadeUp } from "@/components/motion/primitives";
+import { useLocale } from "@/i18n/LocaleContext";
+import { getMessages } from "@/i18n/messages";
 
 type MacArch = "macos-arm64" | "macos-x86_64";
 
@@ -31,6 +34,9 @@ function formatPublishDate(publishedAt: string | null): string | null {
 }
 
 export function DownloadSection({ release }: { release: LatestReleaseData }) {
+  const { locale } = useLocale();
+  const msg = getMessages(locale);
+  const platformCopy = PLATFORM_COPY[locale];
   const detectedPlatform = useDetectedPlatform();
   const { resolveUrl } = useDownloadRoute();
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
@@ -107,13 +113,13 @@ export function DownloadSection({ release }: { release: LatestReleaseData }) {
             <div className="max-w-xl">
               <span className="inline-flex items-center gap-2 font-mono text-[11px] font-medium uppercase tracking-[0.14em] text-[#10785a] dark:text-emerald-400">
                 <span className="inline-block h-1.5 w-1.5 rounded-full bg-[#10785a] dark:bg-emerald-400" />
-                Download · {release.tag}
+                {msg.download.kickerPrefix} · {release.tag}
               </span>
               <h2 className="mt-3 text-3xl font-semibold tracking-[-0.03em] text-zinc-950 dark:text-white sm:text-[38px]">
-                全平台原生运行
+                {msg.download.title}
               </h2>
               <p className="mt-3 text-[15px] text-zinc-600 dark:text-zinc-400">
-                自动同步自{" "}
+                {msg.download.descPrefix}
                 <a
                   href={release.releaseUrl}
                   target="_blank"
@@ -122,7 +128,8 @@ export function DownloadSection({ release }: { release: LatestReleaseData }) {
                 >
                   GitHub Releases ({release.tag})
                 </a>
-                {publishDate ? ` · ${publishDate}` : ""}，支持直接下载或核验 SHA-256。
+                {publishDate ? ` · ${publishDate}` : ""}
+                {msg.download.descSuffix}
               </p>
             </div>
 
@@ -132,7 +139,7 @@ export function DownloadSection({ release }: { release: LatestReleaseData }) {
               rel="noopener noreferrer"
               className="inline-flex shrink-0 items-center gap-1.5 self-start rounded-xl border border-zinc-900/12 bg-white px-4 py-2 text-xs font-medium text-zinc-700 transition hover:border-zinc-900/25 hover:text-zinc-950 dark:border-white/12 dark:bg-white/[0.04] dark:text-zinc-300 dark:hover:border-white/25 dark:hover:text-white md:self-auto"
             >
-              <span>全部历史版本</span>
+              <span>{msg.download.allReleases}</span>
               <ExternalLink className="h-3.5 w-3.5 text-zinc-400" />
             </a>
           </div>
@@ -141,6 +148,7 @@ export function DownloadSection({ release }: { release: LatestReleaseData }) {
         <Stagger stagger={0.08} amount={0.05} className="mt-10 grid gap-5 md:grid-cols-3">
           {cards.map(({ key, pkg, isMac, isRecommended, showRecommendedBadge }) => {
             const icon = PLATFORM_ICONS[pkg.id];
+            const localized = platformCopy[pkg.id];
             const isShaCopied = copiedKey === pkg.id;
 
             return (
@@ -169,7 +177,7 @@ export function DownloadSection({ release }: { release: LatestReleaseData }) {
                     <div className="flex items-center gap-1.5">
                       {showRecommendedBadge ? (
                         <span className="rounded-full bg-emerald-500/12 px-2 py-0.5 text-[10.5px] font-medium text-[#10785a] dark:text-emerald-300">
-                          当前设备推荐
+                          {msg.download.recommended}
                         </span>
                       ) : null}
                       <span className="rounded-md bg-zinc-100 px-2 py-0.5 font-mono text-[10.5px] text-zinc-600 dark:bg-white/[0.06] dark:text-zinc-400">
@@ -180,19 +188,19 @@ export function DownloadSection({ release }: { release: LatestReleaseData }) {
 
                   <div className="mt-4 flex items-center justify-between gap-3">
                     <h3 className="text-lg font-semibold tracking-tight text-zinc-950 dark:text-white">
-                      {pkg.osLabel}
+                      {localized.osLabel}
                     </h3>
 
                     {isMac ? (
                       <div
                         className="inline-flex rounded-lg border border-zinc-900/[0.08] bg-zinc-100/80 p-0.5 dark:border-white/[0.08] dark:bg-white/[0.04]"
                         role="tablist"
-                        aria-label="选择 macOS 芯片架构"
+                        aria-label={msg.download.macArchAria}
                       >
                         {(
                           [
-                            { id: "macos-arm64", label: "Apple Silicon" },
-                            { id: "macos-x86_64", label: "Intel" },
+                            { id: "macos-arm64", label: msg.download.macSilicon },
+                            { id: "macos-x86_64", label: msg.download.macIntel },
                           ] as const
                         ).map((opt) => {
                           const active = activeMacArch === opt.id;
@@ -233,13 +241,13 @@ export function DownloadSection({ release }: { release: LatestReleaseData }) {
                       transition={{ duration: 0.16 }}
                       className="mt-1 text-xs font-medium text-zinc-500 dark:text-zinc-400"
                     >
-                      {pkg.archLabel}
+                      {localized.archLabel}
                       {pkg.sizeLabel ? ` · ${pkg.sizeLabel}` : ""}
                     </motion.p>
                   </AnimatePresence>
 
                   <p className="mt-3 text-xs leading-relaxed text-zinc-500 dark:text-zinc-400">
-                    {pkg.installNote}
+                    {localized.installNote}
                   </p>
                 </div>
 
@@ -255,8 +263,8 @@ export function DownloadSection({ release }: { release: LatestReleaseData }) {
                     <Download className="h-3.5 w-3.5" />
                     <span>
                       {isMac
-                        ? `下载 ${activeMacArch === "macos-arm64" ? "Apple Silicon" : "Intel"} 安装包`
-                        : "下载安装包"}
+                        ? `${msg.download.downloadMacPrefix}${activeMacArch === "macos-arm64" ? msg.download.macSilicon : msg.download.macIntel}${msg.download.downloadMacSuffix}`
+                        : msg.download.downloadInstaller}
                     </span>
                   </a>
 
@@ -271,17 +279,17 @@ export function DownloadSection({ release }: { release: LatestReleaseData }) {
                       <button
                         type="button"
                         onClick={() => copyText(pkg.id, pkg.sha256!)}
-                        aria-label={`复制 ${pkg.filename} 的 SHA-256`}
+                        aria-label={msg.download.copyShaAria(pkg.filename)}
                         className="inline-flex shrink-0 items-center gap-1 rounded px-1.5 py-0.5 text-[10.5px] font-medium text-zinc-600 transition hover:bg-zinc-200/70 hover:text-zinc-950 dark:text-zinc-400 dark:hover:bg-white/10 dark:hover:text-white"
                       >
                         {isShaCopied ? <Check className="h-2.5 w-2.5 text-emerald-500" /> : <Copy className="h-2.5 w-2.5" />}
-                        <span>{isShaCopied ? "已复制" : "复制"}</span>
+                        <span>{isShaCopied ? msg.download.copied : msg.download.copy}</span>
                       </button>
                     </div>
                   ) : null}
 
                   <div className="text-[11px] text-zinc-400 dark:text-zinc-500">
-                    {pkg.updateNote}
+                    {localized.updateNote}
                   </div>
                 </div>
               </motion.div>

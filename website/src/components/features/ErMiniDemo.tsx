@@ -4,6 +4,8 @@ import { useCallback, useMemo, useRef, useState, type PointerEvent as ReactPoint
 import { AnimatePresence, motion } from "motion/react";
 import { Copy, Check, ZoomIn, ZoomOut, Route } from "lucide-react";
 import { EASE } from "@/components/motion/primitives";
+import { useLocale } from "@/i18n/LocaleContext";
+import { getMessages } from "@/i18n/messages";
 
 interface Row {
   name: string;
@@ -83,6 +85,8 @@ const MERMAID = `erDiagram
   audit_logs }o..|| users : "user_id (inferred)"`;
 
 export function ErMiniDemo() {
+  const { locale } = useLocale();
+  const er = getMessages(locale).erDemo;
   const [nodes, setNodes] = useState<Node[]>(INITIAL_NODES);
   const [hover, setHover] = useState<string | null>(null);
   const [dragging, setDragging] = useState<string | null>(null);
@@ -147,11 +151,11 @@ export function ErMiniDemo() {
   return (
     <div className="flex h-full flex-col gap-2">
       <div className="flex items-center gap-1.5">
-        <button type="button" onClick={() => setZoom((z) => clamp(z - 0.15, 0.7, 1.5))} aria-label="缩小" className="flex h-7 w-7 items-center justify-center rounded-md border border-zinc-900/10 bg-white text-zinc-600 transition hover:bg-zinc-50 dark:border-white/10 dark:bg-white/[0.04] dark:text-zinc-300 dark:hover:bg-white/10">
+        <button type="button" onClick={() => setZoom((z) => clamp(z - 0.15, 0.7, 1.5))} aria-label={er.zoomOutAria} className="flex h-7 w-7 items-center justify-center rounded-md border border-zinc-900/10 bg-white text-zinc-600 transition hover:bg-zinc-50 dark:border-white/10 dark:bg-white/[0.04] dark:text-zinc-300 dark:hover:bg-white/10">
           <ZoomOut className="h-3.5 w-3.5" />
         </button>
         <span className="w-10 text-center font-mono text-[11px] text-zinc-500 dark:text-zinc-400">{Math.round(zoom * 100)}%</span>
-        <button type="button" onClick={() => setZoom((z) => clamp(z + 0.15, 0.7, 1.5))} aria-label="放大" className="flex h-7 w-7 items-center justify-center rounded-md border border-zinc-900/10 bg-white text-zinc-600 transition hover:bg-zinc-50 dark:border-white/10 dark:bg-white/[0.04] dark:text-zinc-300 dark:hover:bg-white/10">
+        <button type="button" onClick={() => setZoom((z) => clamp(z + 0.15, 0.7, 1.5))} aria-label={er.zoomInAria} className="flex h-7 w-7 items-center justify-center rounded-md border border-zinc-900/10 bg-white text-zinc-600 transition hover:bg-zinc-50 dark:border-white/10 dark:bg-white/[0.04] dark:text-zinc-300 dark:hover:bg-white/10">
           <ZoomIn className="h-3.5 w-3.5" />
         </button>
         <button
@@ -165,11 +169,11 @@ export function ErMiniDemo() {
           }`}
         >
           <Route className="h-3 w-3" />
-          逻辑外键
+          {er.logicalFk}
         </button>
         <button type="button" onClick={copyMermaid} className="ml-auto inline-flex items-center gap-1 rounded-md border border-zinc-900/10 bg-white px-2 py-1 text-[11px] font-medium text-zinc-600 transition hover:bg-zinc-50 dark:border-white/10 dark:bg-white/[0.04] dark:text-zinc-300 dark:hover:bg-white/10">
           {copied ? <Check className="h-3 w-3 text-emerald-500" /> : <Copy className="h-3 w-3" />}
-          {copied ? "已复制" : "Mermaid"}
+          {copied ? er.copied : "Mermaid"}
         </button>
       </div>
 
@@ -181,7 +185,7 @@ export function ErMiniDemo() {
           className="relative h-full w-full touch-none select-none"
           style={{ cursor: dragging ? "grabbing" : "default" }}
           role="img"
-          aria-label="可拖拽的 ER 关系图演示"
+          aria-label={er.svgAria}
         >
           <defs>
             <marker id="er-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
@@ -271,12 +275,12 @@ export function ErMiniDemo() {
         <AnimatePresence>
           {dragging ? (
             <motion.span key={dragging} initial={{ opacity: 0, y: 4 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0 }} className="pointer-events-none absolute left-2 top-2 rounded-md bg-emerald-600 px-1.5 py-0.5 font-mono text-[10px] text-white shadow">
-              移动 {dragging} · 坐标按连接持久化
+              {er.movingPrefix} {dragging} {er.movingSuffix}
             </motion.span>
           ) : null}
         </AnimatePresence>
         <span className="pointer-events-none absolute bottom-2 right-2 rounded-md bg-white/85 px-2 py-0.5 text-[10px] text-zinc-500 backdrop-blur dark:bg-[#0e131d]/85 dark:text-zinc-400">
-          拖拽节点 · 悬停高亮关联表
+          {er.hint}
         </span>
       </div>
     </div>

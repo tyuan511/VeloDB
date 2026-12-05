@@ -3,34 +3,21 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { AnimatePresence, motion, useInView, useReducedMotion } from "motion/react";
 import { Bot, Check, Copy, Cpu, Lock, Play, Sparkles, User } from "lucide-react";
-import { MCP_CLIENTS, MCP_TOOLS, buildMcpConfig, type McpClient, type McpOs } from "@/data/velodb";
+import {
+  buildMcpConfig,
+  getMcpClients,
+  getMcpTools,
+  type McpClient,
+  type McpOs,
+} from "@/data/velodb";
 import { highlight } from "@/components/live/tokenizer";
 import { EASE, SectionHeading, Stagger, fadeUp } from "@/components/motion/primitives";
+import { useLocale } from "@/i18n/LocaleContext";
+import { getMessages } from "@/i18n/messages";
 
 type Step =
   | { kind: "user" | "agent"; text: string }
   | { kind: "tool"; name: string; args: string; result: string; isNew?: boolean };
-
-const STEPS: Step[] = [
-  { kind: "user", text: "查一下上周退款最多的 5 个商品，注意不要暴露用户隐私。" },
-  {
-    kind: "tool",
-    name: "connect_database",
-    args: '{ "connection_id": "prod-ro", "database": "shop" }',
-    result: "→ 已锁定只读会话 shop",
-  },
-  {
-    kind: "tool",
-    name: "sample_table_rows",
-    args: '{ "table": "orders", "where": "status = \'refunded\'", "limit": 200 }',
-    result: "→ 200 行 · 自动脱敏 email / phone 字段",
-    isNew: true,
-  },
-  {
-    kind: "agent",
-    text: "上周退款最多的是 #32 无线静音鼠标（37 单，¥1,419），其次是 #50 人体工学椅（21 单）。明细已脱敏。",
-  },
-];
 
 const OS_LABELS: Record<McpOs, string> = { macos: "macOS", windows: "Windows", linux: "Linux" };
 
@@ -41,10 +28,36 @@ function langFor(format: McpClient["format"]) {
 }
 
 function Transcript() {
+  const { locale } = useLocale();
+  const msg = getMessages(locale);
+  const steps: Step[] = useMemo(
+    () => [
+      { kind: "user", text: msg.mcp.steps.userPrompt },
+      {
+        kind: "tool",
+        name: "connect_database",
+        args: '{ "connection_id": "prod-ro", "database": "shop" }',
+        result: msg.mcp.steps.step1Result,
+      },
+      {
+        kind: "tool",
+        name: "sample_table_rows",
+        args: '{ "table": "orders", "where": "status = \'refunded\'", "limit": 200 }',
+        result: msg.mcp.steps.step2Result,
+        isNew: true,
+      },
+      {
+        kind: "agent",
+        text: msg.mcp.steps.agentReply,
+      },
+    ],
+    [msg.mcp.steps],
+  );
+
   const ref = useRef<HTMLDivElement>(null);
   const inView = useInView(ref, { once: true, amount: 0.3 });
   const reduce = useReducedMotion();
-  const [shown, setShown] = useState(reduce ? STEPS.length : 0);
+  const [shown, setShown] = useState(reduce ? steps.length : 0);
   const [runId, setRunId] = useState(0);
 
   useEffect(() => {
@@ -54,7 +67,7 @@ function Transcript() {
     const next = () => {
       i += 1;
       setShown(i);
-      if (i < STEPS.length) timers.push(window.setTimeout(next, i === 1 ? 800 : 950));
+      if (i < steps.length) timers.push(window.setTimeout(next, i === 1 ? 800 : 950));
     };
     timers.push(
       window.setTimeout(() => {
@@ -64,16 +77,16 @@ function Transcript() {
       }, 0),
     );
     return () => timers.forEach(clearTimeout);
-  }, [inView, reduce, runId]);
+  }, [inView, reduce, runId, steps.length]);
 
-  const progress = shown / STEPS.length;
+  const progress = shown / steps.length;
 
   return (
     <div ref={ref} className="flex h-full flex-col overflow-hidden rounded-2xl border border-zinc-900/12 bg-[#0b0f17] text-zinc-100 shadow-card dark:border-white/[0.09]">
       <div className="flex items-center justify-between border-b border-white/[0.08] bg-white/[0.02] px-4 py-2.5">
         <div className="flex items-center gap-2 text-xs font-medium text-zinc-300">
           <Bot className="h-3.5 w-3.5 text-emerald-400" />
-          Agent 会话回放 · 只读模式
+          {msg.mcp.transcriptHeader}
         </div>
         <button
           type="button"
@@ -81,7 +94,7 @@ function Transcript() {
           className="inline-flex items-center gap-1 rounded-md border border-white/10 bg-white/[0.04] px-2 py-1 text-[11px] font-medium text-zinc-300 transition hover:bg-white/10 hover:text-white"
         >
           <Play className="h-3 w-3" />
-          重播
+          {msg.mcp.replay}
         </button>
       </div>
 
@@ -96,7 +109,7 @@ function Transcript() {
           />
         </div>
         <ol className="space-y-3">
-          {STEPS.slice(0, shown).map((step, i) => (
+          {steps.slice(0, shown).map((step, i) => (
             <motion.li
               key={`${runId}-${i}`}
               initial={{ opacity: 0, y: 8 }}
@@ -137,7 +150,7 @@ function Transcript() {
               )}
             </motion.li>
           ))}
-          {shown < STEPS.length ? (
+          {shown < steps.length ? (
             <li className="pl-10">
               <span className="inline-flex items-center gap-1.5 text-[11px] text-zinc-500">
                 <motion.span
@@ -145,7 +158,7 @@ function Transcript() {
                   animate={{ scale: [1, 1.4, 1], opacity: [1, 0.4, 1] }}
                   transition={{ duration: 1, repeat: Infinity }}
                 />
-                Agent 调用中…
+                {msg.mcp.calling}
               </span>
             </li>
           ) : null}
@@ -156,10 +169,13 @@ function Transcript() {
 }
 
 function ConfigCard() {
-  const [clientId, setClientId] = useState(MCP_CLIENTS[0].id);
+  const { locale } = useLocale();
+  const msg = getMessages(locale);
+  const clients = useMemo(() => getMcpClients(locale), [locale]);
+  const [clientId, setClientId] = useState(clients[0].id);
   const [os, setOs] = useState<McpOs>("macos");
   const [copied, setCopied] = useState(false);
-  const client = MCP_CLIENTS.find((c) => c.id === clientId) ?? MCP_CLIENTS[0];
+  const client = clients.find((c) => c.id === clientId) ?? clients[0];
   const code = useMemo(() => buildMcpConfig(client, os), [client, os]);
   const lang = langFor(client.format);
 
@@ -176,8 +192,8 @@ function ConfigCard() {
   return (
     <div className="flex h-full flex-col overflow-hidden rounded-2xl border border-zinc-900/12 bg-[#0b0f17] text-zinc-100 shadow-card dark:border-white/[0.09]">
       <div className="flex flex-wrap items-center justify-between gap-2 border-b border-white/[0.08] bg-white/[0.02] px-3 py-2.5">
-        <div className="no-scrollbar flex gap-1 overflow-x-auto" role="tablist" aria-label="MCP 客户端">
-          {MCP_CLIENTS.map((c) => {
+        <div className="no-scrollbar flex gap-1 overflow-x-auto" role="tablist" aria-label={msg.mcp.clientTablistAria}>
+          {clients.map((c) => {
             const active = c.id === clientId;
             return (
               <button
@@ -231,7 +247,7 @@ function ConfigCard() {
             className="inline-flex items-center gap-1 rounded-md border border-white/10 bg-white/[0.05] px-2.5 py-1 text-[11px] font-medium text-zinc-200 transition hover:bg-white/10"
           >
             {copied ? <Check className="h-3 w-3 text-emerald-400" /> : <Copy className="h-3 w-3 text-zinc-400" />}
-            {copied ? "已复制" : "复制"}
+            {copied ? msg.mcp.copied : msg.mcp.copy}
           </button>
         </div>
       </div>
@@ -255,8 +271,11 @@ function ConfigCard() {
       <div className="flex items-center gap-2 border-t border-white/[0.08] bg-white/[0.02] px-4 py-2.5 text-[11.5px] text-zinc-400">
         <Lock className="h-3.5 w-3.5 shrink-0 text-emerald-400" />
         <span>
-          支持全局 <code className="font-mono text-emerald-300">--read-only</code> 与连接级{" "}
-          <code className="font-mono text-emerald-300">mcp_allowed</code> 授权，退出桌面应用后依然可用。
+          {msg.mcp.footerNotePrefix}
+          <code className="font-mono text-emerald-300">--read-only</code>
+          {msg.mcp.footerNoteMiddle}
+          <code className="font-mono text-emerald-300">mcp_allowed</code>
+          {msg.mcp.footerNoteSuffix}
         </span>
       </div>
     </div>
@@ -264,6 +283,10 @@ function ConfigCard() {
 }
 
 export function McpSection() {
+  const { locale } = useLocale();
+  const msg = getMessages(locale);
+  const tools = useMemo(() => getMcpTools(locale), [locale]);
+
   return (
     <section
       id="mcp"
@@ -271,13 +294,14 @@ export function McpSection() {
     >
       <div className="mx-auto max-w-6xl px-4 sm:px-6 lg:px-8">
         <SectionHeading
-          kicker="Agent-Ready · MCP 2.0"
+          kicker={msg.mcp.kicker}
           title={
             <>
-              不塞臃肿 AI 面板，<span className="text-zinc-400 dark:text-zinc-500">原生内置 MCP 2.0</span>
+              {msg.mcp.titleMain}
+              <span className="text-zinc-400 dark:text-zinc-500">{msg.mcp.titleMuted}</span>
             </>
           }
-          desc="通过原生 stdio 按需拉起，让 Claude、Cursor、Codex 等外部 Agent 在只读与脱敏约束下直接查库与排障。"
+          desc={msg.mcp.desc}
         />
 
         <Stagger stagger={0.08} amount={0.05} className="mt-10 grid items-stretch gap-6 lg:grid-cols-12">
@@ -295,11 +319,11 @@ export function McpSection() {
             className="flex flex-col items-start justify-between gap-3 rounded-2xl border border-zinc-900/[0.08] bg-zinc-50/70 px-5 py-4 dark:border-white/[0.08] dark:bg-white/[0.02] lg:col-span-12 xl:flex-row xl:items-center"
           >
             <div className="shrink-0">
-              <span className="text-xs font-semibold text-zinc-900 dark:text-zinc-100">内置 8 个工具</span>
-              <span className="ml-2 text-xs text-zinc-500 dark:text-zinc-400">只读约束与脱敏诊断</span>
+              <span className="text-xs font-semibold text-zinc-900 dark:text-zinc-100">{msg.mcp.toolsTitle}</span>
+              <span className="ml-2 text-xs text-zinc-500 dark:text-zinc-400">{msg.mcp.toolsSubtitle}</span>
             </div>
             <div className="flex flex-wrap gap-1.5">
-              {MCP_TOOLS.map((tool) => (
+              {tools.map((tool) => (
                 <span
                   key={tool.name}
                   title={tool.desc}

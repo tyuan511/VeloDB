@@ -5,13 +5,15 @@ import Image from "next/image";
 import { AnimatePresence, motion, useInView, useReducedMotion } from "motion/react";
 import { Check, ChevronLeft, ChevronRight } from "lucide-react";
 import {
-  DATABASE_CATEGORIES,
-  DATABASE_DRIVERS,
-  type DatabaseCategory,
+  DATABASE_CATEGORY_KEYS,
+  getDatabaseDrivers,
+  type DatabaseCategoryKey,
   type DatabaseDriver,
 } from "@/data/velodb";
 import { SELECT_DRIVER_EVENT } from "@/components/CommandPalette";
 import { EASE, SectionHeading } from "@/components/motion/primitives";
+import { useLocale } from "@/i18n/LocaleContext";
+import { getMessages } from "@/i18n/messages";
 
 const SIZE = 540;
 const C = SIZE / 2;
@@ -24,13 +26,16 @@ function polar(angleDeg: number, r: number) {
   return { x: C + r * Math.cos(a), y: C + r * Math.sin(a) };
 }
 
-function matchesCategory(driver: DatabaseDriver, category: DatabaseCategory) {
-  return category === "全部" || driver.category === category;
+function matchesCategory(driver: DatabaseDriver, category: DatabaseCategoryKey) {
+  return category === "all" || driver.categoryKey === category;
 }
 
 export function DriversSection() {
-  const [category, setCategory] = useState<DatabaseCategory>("全部");
-  const [selected, setSelected] = useState<string>(DATABASE_DRIVERS[0].name);
+  const { locale } = useLocale();
+  const msg = getMessages(locale);
+  const drivers = useMemo(() => getDatabaseDrivers(locale), [locale]);
+  const [category, setCategory] = useState<DatabaseCategoryKey>("all");
+  const [selected, setSelected] = useState<string>("PostgreSQL");
   const [hovered, setHovered] = useState<string | null>(null);
   const rootRef = useRef<HTMLDivElement>(null);
   const hubRef = useRef<SVGSVGElement>(null);
@@ -38,22 +43,22 @@ export function DriversSection() {
   const reduce = useReducedMotion();
 
   const filtered = useMemo(
-    () => DATABASE_DRIVERS.filter((d) => matchesCategory(d, category)),
-    [category],
+    () => drivers.filter((d) => matchesCategory(d, category)),
+    [drivers, category],
   );
 
-  const activeName = hovered ?? selected;
-  const active = DATABASE_DRIVERS.find((d) => d.name === activeName) ?? DATABASE_DRIVERS[0];
-  const activeIndex = DATABASE_DRIVERS.findIndex((d) => d.name === active.name);
+  const activeKey = hovered ?? selected;
+  const active = drivers.find((d) => d.short === activeKey || d.name === activeKey) ?? drivers[0];
+  const activeIndex = drivers.findIndex((d) => d.short === active.short);
 
-  const select = useCallback((name: string) => setSelected(name), []);
+  const select = useCallback((short: string) => setSelected(short), []);
 
-  const changeCategory = (next: DatabaseCategory) => {
+  const changeCategory = (next: DatabaseCategoryKey) => {
     setCategory(next);
-    const stillVisible = DATABASE_DRIVERS.some((d) => d.name === selected && matchesCategory(d, next));
+    const stillVisible = drivers.some((d) => d.short === selected && matchesCategory(d, next));
     if (!stillVisible) {
-      const first = DATABASE_DRIVERS.find((d) => matchesCategory(d, next));
-      if (first) setSelected(first.name);
+      const first = drivers.find((d) => matchesCategory(d, next));
+      if (first) setSelected(first.short);
     }
   };
 
@@ -61,36 +66,36 @@ export function DriversSection() {
     function onSelect(e: Event) {
       const detail = (e as CustomEvent<{ name?: string }>).detail;
       if (!detail?.name) return;
-      const driver = DATABASE_DRIVERS.find((d) => d.name === detail.name);
+      const driver = drivers.find((d) => d.short === detail.name || d.name === detail.name);
       if (!driver) return;
-      setCategory("全部");
-      setSelected(driver.name);
+      setCategory("all");
+      setSelected(driver.short);
     }
     window.addEventListener(SELECT_DRIVER_EVENT, onSelect);
     return () => window.removeEventListener(SELECT_DRIVER_EVENT, onSelect);
-  }, []);
+  }, [drivers]);
 
   useEffect(() => {
     if (!hubInView || hovered) return;
     const id = window.setInterval(() => {
       if (document.hidden) return;
       setSelected((prev) => {
-        const idx = filtered.findIndex((d) => d.name === prev);
+        const idx = filtered.findIndex((d) => d.short === prev);
         const next = filtered[(idx + 1) % filtered.length];
-        return next ? next.name : prev;
+        return next ? next.short : prev;
       });
     }, 3000);
     return () => clearInterval(id);
   }, [hubInView, hovered, filtered]);
 
   const step = (dir: 1 | -1) => {
-    const idx = filtered.findIndex((d) => d.name === active.name);
+    const idx = filtered.findIndex((d) => d.short === active.short);
     const next = filtered[(idx + dir + filtered.length) % filtered.length];
-    if (next) setSelected(next.name);
+    if (next) setSelected(next.short);
   };
 
-  const n = DATABASE_DRIVERS.length;
-  const capabilities = active.capabilities.split("、");
+  const n = drivers.length;
+  const capabilities = active.capabilities;
 
   return (
     <section
@@ -101,18 +106,19 @@ export function DriversSection() {
       <div className="mx-auto max-w-6xl px-4 sm:px-6 lg:px-8">
         <div className="flex flex-col justify-between gap-6 lg:flex-row lg:items-end">
           <SectionHeading
-            kicker="Built-in Rust Drivers"
+            kicker={msg.drivers.kicker}
             title={
               <>
-                15 种纯 Rust 原生驱动，<span className="text-zinc-400 dark:text-zinc-500">开箱即连</span>
+                {msg.drivers.titleMain}
+                <span className="text-zinc-400 dark:text-zinc-500">{msg.drivers.titleMuted}</span>
               </>
             }
-            desc="全部静态编译进单个二进制：无 JVM、无外部 CLI、无需额外下载插件。"
+            desc={msg.drivers.desc}
           />
           <div className="flex flex-wrap gap-1 rounded-xl border border-zinc-900/[0.08] bg-white p-1 dark:border-white/[0.08] dark:bg-white/[0.03] lg:shrink-0">
-            {(["全部", ...DATABASE_CATEGORIES] as DatabaseCategory[]).map((c) => {
+            {(["all", ...DATABASE_CATEGORY_KEYS] as DatabaseCategoryKey[]).map((c) => {
               const isActive = c === category;
-              const count = c === "全部" ? DATABASE_DRIVERS.length : DATABASE_DRIVERS.filter((d) => d.category === c).length;
+              const count = c === "all" ? drivers.length : drivers.filter((d) => d.categoryKey === c).length;
               return (
                 <button
                   key={c}
@@ -133,7 +139,7 @@ export function DriversSection() {
                     />
                   ) : null}
                   <span className="relative">
-                    {c}
+                    {msg.drivers.categoryLabels[c]}
                     <span className={`ml-1 font-mono text-[10px] ${isActive ? "opacity-75" : "text-zinc-400 dark:text-zinc-500"}`}>
                       {count}
                     </span>
@@ -152,7 +158,7 @@ export function DriversSection() {
               viewBox={`0 0 ${SIZE} ${SIZE}`}
               className="mx-auto w-full max-w-[540px]"
               role="group"
-              aria-label="数据库引擎星环"
+              aria-label={msg.drivers.hubAria}
               onMouseLeave={() => setHovered(null)}
             >
               <defs>
@@ -175,14 +181,14 @@ export function DriversSection() {
               <circle cx={C} cy={C} r={CORE_R + 26} className="fill-emerald-500/12 dark:fill-emerald-400/12" filter="url(#hub-glow)" />
 
               {/* Spokes */}
-              {DATABASE_DRIVERS.map((driver, i) => {
+              {drivers.map((driver, i) => {
                 const angle = -90 + (i * 360) / n;
                 const s = polar(angle, CORE_R + 12);
                 const e = polar(angle, RADIUS - NODE_R - 6);
-                const isActive = driver.name === active.name;
+                const isActive = driver.short === active.short;
                 const dim = !matchesCategory(driver, category);
                 return (
-                  <g key={driver.name}>
+                  <g key={driver.short}>
                     <motion.line
                       x1={s.x}
                       y1={s.y}
@@ -226,7 +232,7 @@ export function DriversSection() {
                 <image href="/images/app-icon.png" x={C - 20} y={C - 38} width={40} height={40} />
                 <AnimatePresence mode="popLayout" initial={false}>
                   <motion.text
-                    key={active.name + "-name"}
+                    key={active.short + "-name"}
                     x={C}
                     y={C + 22}
                     textAnchor="middle"
@@ -247,31 +253,31 @@ export function DriversSection() {
               </g>
 
               {/* Nodes */}
-              {DATABASE_DRIVERS.map((driver, i) => {
+              {drivers.map((driver, i) => {
                 const angle = -90 + (i * 360) / n;
                 const p = polar(angle, RADIUS);
-                const isActive = driver.name === active.name;
+                const isActive = driver.short === active.short;
                 const dim = !matchesCategory(driver, category);
                 return (
-                  <g key={driver.name} transform={`translate(${p.x} ${p.y})`}>
+                  <g key={driver.short} transform={`translate(${p.x} ${p.y})`}>
                     <motion.g
                       role="button"
                       tabIndex={0}
-                      aria-label={`${driver.name}，${driver.badge}`}
-                      aria-pressed={driver.name === selected}
+                      aria-label={`${driver.name}, ${driver.badge}`}
+                      aria-pressed={driver.short === selected}
                       className="cursor-pointer outline-none"
                       initial={{ scale: 0.7, opacity: 0 }}
                       animate={{ scale: 1, opacity: dim ? 0.2 : 1 }}
                       transition={{ type: "spring", stiffness: 260, damping: 20, delay: reduce ? 0 : i * 0.03, opacity: { duration: 0.3, delay: 0 } }}
                       whileHover={{ scale: 1.09 }}
-                      onHoverStart={() => setHovered(driver.name)}
-                      onFocus={() => setHovered(driver.name)}
+                      onHoverStart={() => setHovered(driver.short)}
+                      onFocus={() => setHovered(driver.short)}
                       onBlur={() => setHovered(null)}
-                      onClick={() => select(driver.name)}
+                      onClick={() => select(driver.short)}
                       onKeyDown={(e) => {
                         if (e.key === "Enter" || e.key === " ") {
                           e.preventDefault();
-                          select(driver.name);
+                          select(driver.short);
                         }
                       }}
                       style={{ transformBox: "fill-box", transformOrigin: "center" }}
@@ -314,7 +320,7 @@ export function DriversSection() {
             <div className="surface-card relative flex min-h-[340px] flex-col justify-between overflow-hidden rounded-2xl p-6">
               <AnimatePresence mode="wait" initial={false}>
                 <motion.div
-                  key={active.name}
+                  key={active.short}
                   initial={{ opacity: 0, x: 10 }}
                   animate={{ opacity: 1, x: 0 }}
                   exit={{ opacity: 0, x: -10 }}
@@ -369,7 +375,7 @@ export function DriversSection() {
                   <button
                     type="button"
                     onClick={() => step(-1)}
-                    aria-label="上一个驱动"
+                    aria-label={msg.drivers.prevAria}
                     className="flex h-8 w-8 items-center justify-center rounded-lg border border-zinc-900/10 bg-white text-zinc-600 transition hover:bg-zinc-50 hover:text-zinc-950 dark:border-white/10 dark:bg-white/[0.04] dark:text-zinc-300 dark:hover:bg-white/10 dark:hover:text-white"
                   >
                     <ChevronLeft className="h-4 w-4" />
@@ -377,7 +383,7 @@ export function DriversSection() {
                   <button
                     type="button"
                     onClick={() => step(1)}
-                    aria-label="下一个驱动"
+                    aria-label={msg.drivers.nextAria}
                     className="flex h-8 w-8 items-center justify-center rounded-lg border border-zinc-900/10 bg-white text-zinc-600 transition hover:bg-zinc-50 hover:text-zinc-950 dark:border-white/10 dark:bg-white/[0.04] dark:text-zinc-300 dark:hover:bg-white/10 dark:hover:text-white"
                   >
                     <ChevronRight className="h-4 w-4" />
@@ -387,7 +393,7 @@ export function DriversSection() {
             </div>
 
             <p className="mt-3 text-xs leading-relaxed text-zinc-500 dark:text-zinc-500">
-              Neo4j Cypher 与 Cassandra CQL 原生直通并默认只读守卫；Elasticsearch / OpenSearch 默认启用 HTTPS。
+              {msg.drivers.footnote}
             </p>
           </div>
         </div>
@@ -395,7 +401,7 @@ export function DriversSection() {
         {/* Mobile / Tablet compact grid */}
         <div className="mt-8 grid gap-3 sm:grid-cols-2 lg:hidden">
           {filtered.map((driver) => (
-            <div key={driver.name} className="surface-card flex flex-col justify-between rounded-2xl p-4">
+            <div key={driver.short} className="surface-card flex flex-col justify-between rounded-2xl p-4">
               <div className="flex items-center gap-3">
                 <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg border border-zinc-900/[0.07] bg-zinc-50 p-1.5 dark:border-white/10 dark:bg-white/95">
                   <Image src={driver.icon} alt={driver.name} width={24} height={24} style={{ width: "auto", height: "auto" }} className="max-h-6 max-w-6 object-contain" />
@@ -407,7 +413,7 @@ export function DriversSection() {
                   </span>
                 </div>
               </div>
-              <p className="mt-3 text-xs leading-relaxed text-zinc-600 dark:text-zinc-400">{driver.capabilities}</p>
+              <p className="mt-3 text-xs leading-relaxed text-zinc-600 dark:text-zinc-400">{driver.capabilitiesText}</p>
             </div>
           ))}
         </div>

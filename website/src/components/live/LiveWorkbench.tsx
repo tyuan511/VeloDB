@@ -14,9 +14,11 @@ import {
   Sparkles,
   Table2,
 } from "lucide-react";
-import { LIVE_DEMOS, type LiveDemo } from "./liveDemos";
+import { getLiveDemos, type LiveDemo } from "./liveDemos";
 import { tokenize, TOKEN_CLASS } from "./tokenizer";
 import { Kbd } from "@/components/motion/primitives";
+import { useLocale } from "@/i18n/LocaleContext";
+import { getMessages } from "@/i18n/messages";
 
 type Phase = "typing" | "running" | "streaming" | "done";
 
@@ -50,6 +52,10 @@ function StatusDot({ className }: { className: string }) {
 }
 
 export function LiveWorkbench() {
+  const { locale } = useLocale();
+  const msg = getMessages(locale);
+  const lw = msg.liveWorkbench;
+  const demos = useMemo(() => getLiveDemos(locale), [locale]);
   const rootRef = useRef<HTMLDivElement>(null);
   const inView = useInView(rootRef, { amount: 0.3 });
   const reduce = useReducedMotion();
@@ -63,7 +69,7 @@ export function LiveWorkbench() {
   const [autoPlay, setAutoPlay] = useState(true);
   const [interactions, setInteractions] = useState(0);
 
-  const demo = LIVE_DEMOS[demoIndex] ?? LIVE_DEMOS[0];
+  const demo = demos[demoIndex] ?? demos[0];
 
   useEffect(() => {
     let cancelled = false;
@@ -143,10 +149,10 @@ export function LiveWorkbench() {
         skipped = true;
         return;
       }
-      setDemoIndex((i) => (i + 1) % LIVE_DEMOS.length);
+      setDemoIndex((i) => (i + 1) % demos.length);
     }, 7200);
     return () => clearInterval(id);
-  }, [autoPlay, inView, interactions]);
+  }, [autoPlay, inView, interactions, demos.length]);
 
   const reset = () => {
     setPhase("typing");
@@ -183,7 +189,7 @@ export function LiveWorkbench() {
   const totalLines = demo.code.split("\n").length;
   const shownRows = demo.rows.slice(0, visibleRows);
   const isBusy = phase === "running";
-  const rowUnit = demo.lang === "redis" ? "field" : "row";
+  const rowUnit = demo.lang === "redis" ? lw.rowUnitRedis : lw.rowUnitDefault;
 
   return (
     <div ref={rootRef} className="relative">
@@ -198,9 +204,9 @@ export function LiveWorkbench() {
         <div
           className="inline-flex flex-wrap items-center gap-1 rounded-xl border border-zinc-900/[0.08] bg-white/80 p-1 backdrop-blur dark:border-white/[0.08] dark:bg-white/[0.03]"
           role="tablist"
-          aria-label="选择演示引擎"
+          aria-label={lw.engineTablistAria}
         >
-          {LIVE_DEMOS.map((item, i) => {
+          {demos.map((item, i) => {
             const active = i === demoIndex;
             return (
               <button
@@ -240,7 +246,7 @@ export function LiveWorkbench() {
             className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-zinc-900/[0.08] bg-white/80 px-2.5 text-xs font-medium text-zinc-600 transition hover:border-zinc-900/20 hover:text-zinc-950 dark:border-white/[0.08] dark:bg-white/[0.03] dark:text-zinc-300 dark:hover:border-white/20 dark:hover:text-white"
           >
             {autoPlay ? <Pause className="h-3 w-3" /> : <Play className="h-3 w-3" />}
-            <span>{autoPlay ? "暂停轮播" : "自动轮播"}</span>
+            <span>{autoPlay ? lw.pauseAuto : lw.resumeAuto}</span>
           </button>
           <button
             type="button"
@@ -248,7 +254,7 @@ export function LiveWorkbench() {
             className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-zinc-900/[0.08] bg-white/80 px-2.5 text-xs font-medium text-zinc-600 transition hover:border-zinc-900/20 hover:text-zinc-950 dark:border-white/[0.08] dark:bg-white/[0.03] dark:text-zinc-300 dark:hover:border-white/20 dark:hover:text-white"
           >
             <RotateCcw className="h-3 w-3" />
-            <span>重播</span>
+            <span>{lw.replay}</span>
             <span className="hidden items-center gap-0.5 sm:inline-flex">
               <Kbd>⌘</Kbd>
               <Kbd>↩</Kbd>
@@ -264,7 +270,7 @@ export function LiveWorkbench() {
         transition={{ duration: 0.85, ease: [0.16, 1, 0.3, 1], delay: 0.1 }}
         onKeyDown={onKeyDown}
         tabIndex={0}
-        aria-label="VeloDB 工作台交互演示，按 Command Enter 重新运行"
+        aria-label={lw.windowAria}
         className="shadow-mac-window relative flex flex-col overflow-hidden rounded-2xl border border-zinc-900/10 bg-white text-[12px] text-zinc-800 outline-none ring-emerald-500/30 focus-visible:ring-2 dark:border-white/[0.11] dark:bg-[#0c1018] dark:text-zinc-200"
       >
         {/* Title bar */}
@@ -285,7 +291,7 @@ export function LiveWorkbench() {
             className="mx-auto flex h-7 w-full max-w-[380px] items-center gap-2 rounded-md border border-zinc-900/[0.08] bg-white px-2.5 text-zinc-400 transition hover:border-zinc-900/15 hover:text-zinc-600 dark:border-white/[0.08] dark:bg-white/[0.03] dark:text-zinc-500 dark:hover:border-white/15 dark:hover:text-zinc-300"
           >
             <Search className="h-3 w-3" />
-            <span className="truncate text-[11px]">搜索表、命令或切换连接…</span>
+            <span className="truncate text-[11px]">{lw.searchPlaceholder}</span>
             <span className="ml-auto rounded border border-zinc-900/10 px-1 font-sans text-[9.5px] dark:border-white/12">⌘K</span>
           </button>
           <span className="hidden font-mono text-[10.5px] text-zinc-400 dark:text-zinc-500 sm:inline">{demo.server}</span>
@@ -302,7 +308,7 @@ export function LiveWorkbench() {
             {demo.schemaLabel || demo.lang === "redis" ? (
               <div className="flex h-7 items-center gap-2 rounded-md border border-zinc-900/[0.08] bg-white px-2 dark:border-white/[0.08] dark:bg-white/[0.04]">
                 <Sparkles className="h-3 w-3 text-zinc-400" />
-                <span className="truncate text-[11.5px] text-zinc-600 dark:text-zinc-300">{demo.schemaLabel ?? "全部类型 (500)"}</span>
+                <span className="truncate text-[11.5px] text-zinc-600 dark:text-zinc-300">{demo.schemaLabel ?? lw.allTypesLabel}</span>
               </div>
             ) : null}
             <div className="min-h-0 flex-1 pt-0.5">
@@ -357,7 +363,7 @@ export function LiveWorkbench() {
               </div>
               <div className="flex items-center gap-2">
                 <span className="hidden font-mono text-[10.5px] text-zinc-400 dark:text-zinc-500 sm:inline">
-                  {Math.min(codeLines.length, totalLines)}/{totalLines} lines
+                  {Math.min(codeLines.length, totalLines)}/{totalLines} {lw.linesUnit}
                 </span>
                 <button
                   type="button"
@@ -365,7 +371,7 @@ export function LiveWorkbench() {
                   className="inline-flex h-7 items-center gap-1.5 rounded-md bg-[#10785a] px-2.5 text-[11.5px] font-medium text-white transition hover:bg-[#0d634a] dark:bg-emerald-500 dark:text-zinc-950 dark:hover:bg-emerald-400"
                 >
                   <Play className="h-3 w-3 fill-current" />
-                  运行 (⌘↩)
+                  {lw.runButton}
                 </button>
               </div>
             </div>
@@ -431,7 +437,7 @@ export function LiveWorkbench() {
                   </AnimatePresence>
                   <span className="inline-flex min-w-[96px] items-center justify-end font-mono text-[11px] font-medium text-[#10785a] dark:text-emerald-400" aria-live="polite">
                     {phase === "typing" ? (
-                      "就绪"
+                      lw.statusReady
                     ) : isBusy ? (
                       <motion.span key="busy" className="inline-flex items-center gap-1.5" initial={{ opacity: 0 }} animate={{ opacity: 1 }}>
                         <motion.span
@@ -439,7 +445,7 @@ export function LiveWorkbench() {
                           animate={{ rotate: 360 }}
                           transition={{ duration: 0.8, repeat: Infinity, ease: "linear" }}
                         />
-                        执行中
+                        {lw.statusRunning}
                       </motion.span>
                     ) : (
                       <motion.span key="done" initial={{ opacity: 0 }} animate={{ opacity: 1 }}>
@@ -503,7 +509,7 @@ export function LiveWorkbench() {
                     {phase === "typing" ? (
                       <tr>
                         <td colSpan={demo.columns.length + 1} className="px-3 py-12 text-center text-xs text-zinc-400 dark:text-zinc-500">
-                          {reduce ? "" : "正在键入查询 · 按 ⌘↩ 可随时重跑"}
+                          {reduce ? "" : lw.typingHint}
                         </td>
                       </tr>
                     ) : null}

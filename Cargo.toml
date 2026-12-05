@@ -1,6 +1,6 @@
 [package]
 name = "velodb"
-version = "0.9.0"
+version = "0.9.1"
 edition = "2021"
 default-run = "velodb"
 description = "Native cross-platform database GUI & SQL client built with Rust and GPUI — 15 pure-Rust drivers & built-in MCP server"

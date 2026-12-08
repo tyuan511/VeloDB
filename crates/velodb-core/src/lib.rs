@@ -79,6 +79,44 @@ fn is_subsequence(needle: &str, haystack: &str) -> bool {
     true
 }
 
+/// Match-quality tier for a search hit; lower tiers are more precise.
+/// 0 = exact match of `name` or `schema.name`, 1 = prefix, 2 = substring,
+/// 3 = fuzzy subsequence only. Empty query ranks everything 0 so stable
+/// sorting keeps the natural order.
+///
+/// Complements [`matches_search_query`]: whenever that returns true, this
+/// returns a tier in 0..=3, so lists can be sorted to surface exact matches.
+pub fn search_match_rank(schema: &str, name: &str, query: &str) -> u8 {
+    let q = query.trim();
+    if q.is_empty() {
+        return 0;
+    }
+    let q_lower = q.to_lowercase();
+    let name_lower = name.to_lowercase();
+    let full_lower = if schema.is_empty() {
+        name_lower.clone()
+    } else {
+        format!("{}.{}", schema.to_lowercase(), name_lower)
+    };
+    if name_lower == q_lower || full_lower == q_lower {
+        return 0;
+    }
+    // A hit is only as precise as its least precise token.
+    q.split_whitespace()
+        .map(|raw_tok| {
+            let tok = raw_tok.to_lowercase();
+            if name_lower.starts_with(&tok) || full_lower.starts_with(&tok) {
+                1
+            } else if name_lower.contains(&tok) || full_lower.contains(&tok) {
+                2
+            } else {
+                3
+            }
+        })
+        .max()
+        .unwrap_or(0)
+}
+
 /// Case-insensitive cell matcher shared by the Data Grid and SQL Result Grid.
 pub struct GridSearchNeedle {
     lower: String,

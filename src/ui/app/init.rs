@@ -177,11 +177,13 @@ impl VeloDbApp {
                 InputEvent::Change => this.notify_sidebar(cx),
                 InputEvent::PressEnter { .. } if this.data.db_dropdown_open => {
                     let q = input.read(cx).value().to_string();
+                    // Enter jumps to the most precise match (exact first).
                     if let Some(target) = this
                         .data
                         .databases
                         .iter()
-                        .find(|db| crate::ui::sidebar::matches_search_query("", db, &q))
+                        .filter(|db| crate::ui::sidebar::matches_search_query("", db, &q))
+                        .min_by_key(|db| crate::ui::sidebar::search_match_rank("", db, &q))
                         .cloned()
                     {
                         this.switch_database(target, cx);
@@ -198,11 +200,13 @@ impl VeloDbApp {
                 InputEvent::Change => this.notify_sidebar(cx),
                 InputEvent::PressEnter { .. } if this.data.schema_dropdown_open => {
                     let q = input.read(cx).value().to_string();
+                    // Enter jumps to the most precise match (exact first).
                     if let Some(target) = this
                         .data
                         .schemas
                         .iter()
-                        .find(|sch| crate::ui::sidebar::matches_search_query("", sch, &q))
+                        .filter(|sch| crate::ui::sidebar::matches_search_query("", sch, &q))
+                        .min_by_key(|sch| crate::ui::sidebar::search_match_rank("", sch, &q))
                         .cloned()
                     {
                         this.refresh_schema(target, cx);

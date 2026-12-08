@@ -3,12 +3,15 @@ use super::*;
 impl VeloDbApp {
     pub(super) fn render_db_dropdown_popover(&self, t: &VeloTheme, cx: &mut Context<Self>) -> AnyElement {
                 let db_query = self.db_search_input.read(cx).value();
-                let filtered_dbs: Vec<&String> = self
+                let mut filtered_dbs: Vec<&String> = self
                     .data
                     .databases
                     .iter()
                     .filter(|db| matches_search_query("", db, &db_query))
                     .collect();
+                if !db_query.trim().is_empty() {
+                    filtered_dbs.sort_by_key(|db| search_match_rank("", db, &db_query));
+                }
                 let total_dbs = self.data.databases.len();
                     deferred(
                         div()
@@ -281,12 +284,15 @@ impl VeloDbApp {
 
     pub(super) fn render_schema_dropdown_popover(&self, t: &VeloTheme, cx: &mut Context<Self>) -> AnyElement {
                 let sch_query = self.schema_search_input.read(cx).value();
-                let filtered_schemas: Vec<&String> = self
+                let mut filtered_schemas: Vec<&String> = self
                     .data
                     .schemas
                     .iter()
                     .filter(|sch| matches_search_query("", sch, &sch_query))
                     .collect();
+                if !sch_query.trim().is_empty() {
+                    filtered_schemas.sort_by_key(|sch| search_match_rank("", sch, &sch_query));
+                }
                     deferred(
                         div()
                             .id("schema-dropdown-overlay")

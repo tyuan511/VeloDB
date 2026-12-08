@@ -116,21 +116,12 @@ impl VeloDbApp {
         };
         let query = st.search_input.read(cx).value();
         match kind {
-            SchemaDiffPickerKind::Connection { .. } => st
-                .connections
-                .iter()
-                .filter(|c| {
-                    matches_search_query("", &c.name, &query)
-                        || matches_search_query("", c.driver.display_name(), &query)
-                        || matches_search_query("", &c.database, &query)
-                })
-                .count(),
+            SchemaDiffPickerKind::Connection { .. } => {
+                filter_diff_connections(&st.connections, &query).len()
+            }
             SchemaDiffPickerKind::Database { is_source } => {
                 let side = if is_source { &st.source } else { &st.target };
-                side.databases
-                    .iter()
-                    .filter(|db| matches_search_query("", db, &query))
-                    .count()
+                filter_diff_databases(&side.databases, &query).len()
             }
             SchemaDiffPickerKind::Table { is_source } => {
                 let side = if is_source { &st.source } else { &st.target };
@@ -422,28 +413,14 @@ impl VeloDbApp {
 
         match kind {
             SchemaDiffPickerKind::Connection { is_source } => {
-                let filtered: Vec<ConnectionConfig> = st
-                    .connections
-                    .iter()
-                    .filter(|c| {
-                        matches_search_query("", &c.name, &query)
-                            || matches_search_query("", c.driver.display_name(), &query)
-                            || matches_search_query("", &c.database, &query)
-                    })
-                    .cloned()
-                    .collect();
+                let filtered = filter_diff_connections(&st.connections, &query);
                 if let Some(conn) = filtered.get(highlight.min(filtered.len().saturating_sub(1))) {
                     self.select_schema_diff_connection(is_source, conn.clone(), cx);
                 }
             }
             SchemaDiffPickerKind::Database { is_source } => {
                 let side = if is_source { &st.source } else { &st.target };
-                let filtered: Vec<String> = side
-                    .databases
-                    .iter()
-                    .filter(|db| matches_search_query("", db, &query))
-                    .cloned()
-                    .collect();
+                let filtered = filter_diff_databases(&side.databases, &query);
                 if let Some(db) = filtered.get(highlight.min(filtered.len().saturating_sub(1))) {
                     self.select_schema_diff_database(is_source, db.clone(), cx);
                 }

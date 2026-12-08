@@ -27,14 +27,19 @@ impl VeloDbApp {
                 let needs_val = cond.op.needs_value();
                 let current_col = cond.column.clone();
                 let filtered_cols: Vec<String> = if col_open {
-                    all_cols
+                    let mut cols: Vec<(u8, String)> = all_cols
                         .iter()
                         .filter(|c| {
                             matches_search_query("", &c.name, &col_search)
                                 || matches_search_query("", &c.data_type, &col_search)
                         })
-                        .map(|c| c.name.clone())
-                        .collect()
+                        .map(|c| (search_match_rank("", &c.name, &col_search), c.name.clone()))
+                        .collect();
+                    // Exact column matches first; stable sort keeps grid order otherwise.
+                    if !col_search.trim().is_empty() {
+                        cols.sort_by_key(|(rank, _)| *rank);
+                    }
+                    cols.into_iter().map(|(_, name)| name).collect()
                 } else {
                     Vec::new()
                 };

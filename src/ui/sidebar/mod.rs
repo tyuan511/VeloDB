@@ -65,7 +65,7 @@ impl gpui::Render for DraggedTabView {
     }
 }
 
-pub(crate) use velodb_core::matches_search_query;
+pub(crate) use velodb_core::{matches_search_query, search_match_rank};
 
 pub(crate) fn build_sidebar_tooltip(
     text: String,

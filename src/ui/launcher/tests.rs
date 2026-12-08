@@ -108,3 +108,16 @@
         assert!(matches_connection_query(&conn, "postgres"));
         assert!(!matches_connection_query(&conn, "mongodb"));
     }
+
+    #[test]
+    fn launcher_search_ranks_exact_connection_names_first() {
+        let conns = vec![
+            make_conn("1", "my_prod_db", DbDriver::Postgres, "10.0.0.1", "", None, false),
+            make_conn("2", "prod_read", DbDriver::Postgres, "10.0.0.2", "", None, false),
+            make_conn("3", "prod", DbDriver::Postgres, "10.0.0.3", "", None, false),
+        ];
+        let sections =
+            build_launcher_sections(&conns, &[], &LauncherGroupFilter::All, None, "prod");
+        assert_eq!(sections.len(), 1);
+        assert_eq!(sections[0].indices, vec![2, 1, 0]);
+    }

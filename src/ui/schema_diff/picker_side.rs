@@ -238,13 +238,8 @@ impl VeloDbApp {
             let tbl_id_dd = if is_source { SD_SRC_TABLE } else { SD_DST_TABLE };
 
             let conn_opts: Vec<_> = if self.data.open_dropdown == Some(conn_id_dd) {
-                st.connections
-                    .iter()
-                    .filter(|c| {
-                        matches_search_query("", &c.name, &search_query)
-                            || matches_search_query("", c.driver.display_name(), &search_query)
-                            || matches_search_query("", &c.database, &search_query)
-                    })
+                filter_diff_connections(&st.connections, search_query)
+                    .into_iter()
                     .map(|c| {
                         let active = c.id == side.conn_id;
                         let badge = Some(c.driver.display_name().to_string());
@@ -260,16 +255,15 @@ impl VeloDbApp {
             };
 
             let db_opts: Vec<_> = if self.data.open_dropdown == Some(db_id_dd) {
-                side.databases
-                    .iter()
-                    .filter(|db| matches_search_query("", db, &search_query))
+                filter_diff_databases(&side.databases, search_query)
+                    .into_iter()
                     .map(|db| {
-                        let active = db == &side.database;
+                        let active = db == side.database;
                         let db_target = db.clone();
                         let cb: DiffPickerCallback = Box::new(move |app, cx| {
                             app.select_schema_diff_database(is_source, db_target.clone(), cx);
                         });
-                        (db.clone(), None, active, cb)
+                        (db, None, active, cb)
                     })
                     .collect()
             } else {

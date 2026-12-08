@@ -53,12 +53,16 @@ impl VeloDbApp {
         let content = match mode {
             DbDumpMode::Export => {
                 let query = st.table_search_input.read(cx).value();
-                let filtered: Vec<(String, String)> = st
+                let mut filtered: Vec<(String, String)> = st
                     .tables
                     .iter()
                     .filter(|(sch, tbl)| matches_search_query(sch, tbl, &query))
                     .cloned()
                     .collect();
+                // Exact table matches surface first when filtering.
+                if !query.trim().is_empty() {
+                    filtered.sort_by_key(|(sch, tbl)| search_match_rank(sch, tbl, &query));
+                }
                 let total_tables = st.tables.len();
                 let selected_count = st.selected_tables.len();
                 let filtered_all = filtered.clone();

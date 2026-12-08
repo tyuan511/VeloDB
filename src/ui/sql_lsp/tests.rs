@@ -152,3 +152,61 @@ fn missing_tables_detects_cold_tables_and_respects_cache() {
     let missing_after = cat.missing_tables_for_names(&["users".into(), "orders".into()]);
     assert_eq!(missing_after, vec![("public".to_string(), "orders".to_string())]);
 }
+
+#[test]
+fn completion_ranks_exact_table_and_column_matches_first() {
+    let mut cat = SqlLspCatalog::default();
+    let groups = Arc::new(BTreeMap::from([(
+        "tables".into(),
+        ["admin_user_logs", "user_orders", "user"]
+            .iter()
+            .map(|&name| SchemaObject {
+                name: name.into(),
+                schema: "public".into(),
+                object_type: SchemaObjectType::Table,
+                meta: String::new(),
+            })
+            .collect(),
+    )]));
+    cat.update_schema_objects(
+        DbDriver::Postgres,
+        "app".into(),
+        "public".into(),
+        vec![],
+        vec![],
+        groups,
+    );
+    let ranked_tables: Vec<&str> = cat
+        .ranked_matching_objects("user", 10)
+        .into_iter()
+        .map(|o| o.name.as_str())
+        .collect();
+    assert_eq!(
+        ranked_tables,
+        vec!["user", "user_orders", "admin_user_logs"]
+    );
+
+    let make_col = |name: &str| ColumnDef {
+        name: name.into(),
+        data_type: "int8".into(),
+        is_pk: false,
+        is_auto_increment: false,
+        fk_table: None,
+        fk_column: None,
+        nullable: false,
+        default_expr: None,
+        comment: None,
+        enum_values: Vec::new(),
+    };
+    cat.update_table_columns(
+        "user",
+        vec![make_col("parent_id"), make_col("id_extra"), make_col("id")].into(),
+    );
+    let CompletionResponse::Array(items) =
+        cat.complete_with_context(Some("user".into()), "id", "SELECT user.id", "SELECT user.id")
+    else {
+        panic!("expected array");
+    };
+    let labels: Vec<&str> = items.iter().map(|i| i.label.as_str()).collect();
+    assert_eq!(labels, vec!["id", "id_extra", "parent_id"]);
+}

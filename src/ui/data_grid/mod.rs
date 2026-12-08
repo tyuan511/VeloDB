@@ -4,7 +4,9 @@ use crate::tf;
 use crate::ui::app::VeloDbApp;
 use crate::ui::checkbox::checkbox_only;
 use crate::ui::icons::hgi;
-use crate::ui::sidebar::{build_sidebar_tooltip, matches_search_query, SIDEBAR_TOOLTIP_DELAY};
+use crate::ui::sidebar::{
+    build_sidebar_tooltip, matches_search_query, search_match_rank, SIDEBAR_TOOLTIP_DELAY,
+};
 use crate::ui::state::{
     ActiveModal, ColResizeState, ColResizeTarget, DrawerTab, FilterCondition, FilterOp,
     TableSubview, TableTabState,

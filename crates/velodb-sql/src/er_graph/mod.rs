@@ -1,7 +1,7 @@
 use crate::types::{ErEdge, ErNode, ErRoutedEdge};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
-use velodb_core::{config_dir, matches_search_query, TableStructure};
+use velodb_core::{config_dir, matches_search_query, search_match_rank, TableStructure};
 
 pub const CARD_WIDTH: f32 = 240.0;
 pub const CARD_HEADER_H: f32 = 34.0;
@@ -357,7 +357,6 @@ pub fn rank_er_search_matches(
     if q.is_empty() {
         return Vec::new();
     }
-    let q_lower = q.to_ascii_lowercase();
     let mut scored: Vec<(u8, usize, &str, usize)> = nodes
         .iter()
         .enumerate()
@@ -367,17 +366,8 @@ pub fn rank_er_search_matches(
         })
         .map(|(i, n)| {
             let tbl_lower = n.table.to_ascii_lowercase();
-            let full_lower = format!("{}.{}", n.schema.to_ascii_lowercase(), tbl_lower);
-            let tier = if tbl_lower == q_lower || full_lower == q_lower {
-                0
-            } else if tbl_lower.starts_with(&q_lower) {
-                1
-            } else if tbl_lower.contains(&q_lower) {
-                2
-            } else {
-                3
-            };
-            (tier, tbl_lower.len(), n.table.as_str(), i)
+            let rank = search_match_rank(&n.schema, &n.table, q);
+            (rank, tbl_lower.len(), n.table.as_str(), i)
         })
         .collect();
     scored.sort_by(|a, b| {

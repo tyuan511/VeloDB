@@ -14,7 +14,7 @@ use crate::ui::kit::{
     alert_banner, badge_pill, danger_soft_btn, danger_solid_btn, field_label, icon_tooltip_btn,
     input_frame, labeled_input, muted_badge, small_action_btn, sql_preview_box,
 };
-use crate::ui::sidebar::matches_search_query;
+use crate::ui::sidebar::{matches_search_query, search_match_rank};
 use crate::ui::sql_workbench::sql_preview;
 use crate::ui::state::{
     ActiveModal, ExecutionLogConnFilter, ExecutionLogSourceFilter, SettingsCategory,

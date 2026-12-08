@@ -8,13 +8,14 @@ impl VeloDbApp {
     ) -> AnyElement {
         let rb = &self.redis_browser;
         let query = self.data.sidebar_filter.trim().to_ascii_lowercase();
+        let rank_query = self.data.sidebar_filter.trim().to_string();
 
         let mut type_counts: BTreeMap<String, usize> = BTreeMap::new();
         for item in &rb.keys {
             *type_counts.entry(item.key_type.clone()).or_insert(0) += 1;
         }
         let total_loaded = rb.keys.len();
-        let filtered_keys: Vec<RedisKeyItem> = rb
+        let mut filtered_keys: Vec<RedisKeyItem> = rb
             .keys
             .iter()
             .filter(|k| {
@@ -29,6 +30,10 @@ impl VeloDbApp {
             })
             .cloned()
             .collect();
+        // Keys matching the name exactly / by prefix surface first.
+        if !rank_query.is_empty() {
+            filtered_keys.sort_by_key(|k| search_match_rank("", &k.key, &rank_query));
+        }
 
         let current_type_label = match rb.type_filter.as_deref() {
             None => tf!("全部类型 ({total_loaded})", "All Types ({total_loaded})"),

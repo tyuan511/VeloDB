@@ -6,7 +6,7 @@ use crate::ui::checkbox::checkbox_control;
 use crate::ui::icons::hgi;
 use crate::ui::kit::alert_banner;
 use crate::ui::modals::dialog_button;
-use crate::ui::sidebar::matches_search_query;
+use crate::ui::sidebar::{matches_search_query, search_match_rank};
 use crate::ui::state::{ActiveModal, GlobalSearchHit, GlobalSearchState};
 use crate::ui::theme::VeloTheme;
 use gpui::{
@@ -242,7 +242,7 @@ impl VeloDbApp {
                 return;
             }
             let tbl_filter = st.table_filter_input.read(cx).value().trim().to_string();
-            let tables: Vec<(String, String)> = self
+            let mut tables: Vec<(String, String)> = self
                 .data
                 .schema_objects
                 .values()
@@ -251,6 +251,10 @@ impl VeloDbApp {
                 .filter(|o| matches_search_query(&o.schema, &o.name, &tbl_filter))
                 .map(|o| (o.schema.clone(), o.name.clone()))
                 .collect();
+            // Exact table matches are scanned and listed first.
+            if !tbl_filter.is_empty() {
+                tables.sort_by_key(|(schema, name)| search_match_rank(schema, name, &tbl_filter));
+            }
             if tables.is_empty() {
                 st.error = Some(
                     tr(

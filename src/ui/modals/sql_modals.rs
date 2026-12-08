@@ -6,7 +6,7 @@ impl VeloDbApp {
             return div().into_any_element();
         };
         let query = self.columns_search_input.read(cx).value();
-        let filtered: Vec<&crate::adapter::ColumnDef> = ts
+        let mut filtered: Vec<&crate::adapter::ColumnDef> = ts
             .columns
             .iter()
             .filter(|c| {
@@ -14,6 +14,9 @@ impl VeloDbApp {
                     || matches_search_query("", &c.data_type, &query)
             })
             .collect();
+        if !query.trim().is_empty() {
+            filtered.sort_by_key(|c| search_match_rank("", &c.name, &query));
+        }
         let total_count = ts.columns.len();
         let visible_count = total_count.saturating_sub(ts.hidden_cols.len());
         let filtered_names_all: Vec<String> = filtered.iter().map(|c| c.name.clone()).collect();

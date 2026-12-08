@@ -301,3 +301,20 @@ fn database_wide_schema_diff_includes_fks_comments_and_transaction_wrapper() {
     assert!(full_sql.contains("COMMENT ON COLUMN"));
     assert!(full_sql.contains("REFERENCES \"auth\".\"users\" (\"id\")"));
 }
+
+#[test]
+fn filter_tables_ranks_exact_matches_first() {
+    let tables = vec![
+        ("public".into(), "admin_users".into()),
+        ("public".into(), "user_roles".into()),
+        ("public".into(), "user".into()),
+    ];
+    assert_eq!(
+        filter_tables(&tables, "user"),
+        vec![
+            ("public".to_string(), "user".to_string()),
+            ("public".to_string(), "user_roles".to_string()),
+            ("public".to_string(), "admin_users".to_string()),
+        ]
+    );
+}

@@ -9,6 +9,7 @@ use crate::ui::code_editor::{
 use crate::ui::icons::hgi;
 use crate::ui::kit::{alert_banner, labeled_input};
 use crate::ui::modals::dialog_button;
+use crate::ui::sidebar::search_match_rank;
 use crate::ui::state::{ActiveModal, RedisKeyItem, RedisKeyModalState, TableTabState};
 use crate::ui::theme::{with_alpha, VeloTheme};
 use gpui::{

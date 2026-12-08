@@ -6,7 +6,9 @@ use crate::ui::checkbox::checkbox_control;
 use crate::ui::icons::hgi;
 use crate::ui::kit::alert_banner;
 use crate::ui::modals::dialog_button;
-use crate::ui::sidebar::{build_sidebar_tooltip, matches_search_query, SIDEBAR_TOOLTIP_DELAY};
+use crate::ui::sidebar::{
+    build_sidebar_tooltip, matches_search_query, search_match_rank, SIDEBAR_TOOLTIP_DELAY,
+};
 use crate::ui::state::{ActiveModal, DbTableDiffStatus, SchemaDiffKind, SchemaDiffSide, SchemaDiffState};
 use crate::ui::syntax_highlighter::highlight_sql_styled_text;
 use crate::ui::theme::VeloTheme;
@@ -37,6 +39,39 @@ pub(super) enum SchemaDiffPickerKind {
 }
 
 pub(super) use velodb_sql::schema_diff::*;
+
+pub(super) fn filter_diff_connections(
+    connections: &[ConnectionConfig],
+    query: &str,
+) -> Vec<ConnectionConfig> {
+    let q = query.trim();
+    let mut hits: Vec<(u8, &ConnectionConfig)> = connections
+        .iter()
+        .filter(|c| {
+            matches_search_query("", &c.name, q)
+                || matches_search_query("", c.driver.display_name(), q)
+                || matches_search_query("", &c.database, q)
+        })
+        .map(|c| (search_match_rank("", &c.name, q), c))
+        .collect();
+    if !q.is_empty() {
+        hits.sort_by_key(|(rank, _)| *rank);
+    }
+    hits.into_iter().map(|(_, c)| c.clone()).collect()
+}
+
+pub(super) fn filter_diff_databases(databases: &[String], query: &str) -> Vec<String> {
+    let q = query.trim();
+    let mut hits: Vec<(u8, &String)> = databases
+        .iter()
+        .filter(|db| matches_search_query("", db, q))
+        .map(|db| (search_match_rank("", db, q), db))
+        .collect();
+    if !q.is_empty() {
+        hits.sort_by_key(|(rank, _)| *rank);
+    }
+    hits.into_iter().map(|(_, db)| db.clone()).collect()
+}
 
 
 mod actions;

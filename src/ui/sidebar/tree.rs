@@ -48,7 +48,8 @@ impl SidebarTree {
         let mut total_objects = 0;
         let mut matched_objects = 0;
 
-        // Collect favorited items in catalog order for the pinned "收藏" group.
+        // Collect favorited items in catalog order for the pinned "收藏" group,
+        // ranked best-match-first when searching.
         let mut fav_refs: Vec<(String, usize)> = Vec::new();
         for (gname, objects) in catalog.iter() {
             total_objects += objects.len();
@@ -59,6 +60,18 @@ impl SidebarTree {
                     fav_refs.push((gname.clone(), i));
                 }
             }
+        }
+        if has_query && fav_refs.len() > 1 {
+            let mut ranked: Vec<(u8, usize)> = fav_refs
+                .iter()
+                .enumerate()
+                .map(|(pos, (gname, i))| {
+                    let obj = &catalog[gname][*i];
+                    (search_match_rank(&obj.schema, &obj.name, trimmed), pos)
+                })
+                .collect();
+            ranked.sort_by_key(|&(rank, pos)| (rank, pos));
+            fav_refs = ranked.into_iter().map(|(_, pos)| fav_refs[pos].clone()).collect();
         }
 
         if !fav_refs.is_empty() {
@@ -80,23 +93,42 @@ impl SidebarTree {
         }
 
         if !favorites_only {
+            // When searching, matches inside each group are ordered by precision
+            // (exact -> prefix -> substring -> fuzzy, stable otherwise), and groups
+            // are ordered by their best match so exact hits surface on top.
+            let mut entries: Vec<(&str, &Vec<SchemaObject>, Option<Vec<usize>>, u8)> =
+                Vec::with_capacity(catalog.len());
             for (name, objects) in catalog.iter() {
                 let filtered: Option<Vec<usize>> = has_query.then(|| {
-                    objects
+                    let mut hits: Vec<(u8, usize)> = objects
                         .iter()
                         .enumerate()
-                        .filter_map(|(i, obj)| {
-                            matches_search_query(&obj.schema, &obj.name, trimmed).then_some(i)
-                        })
-                        .collect()
+                        .filter(|(_, obj)| matches_search_query(&obj.schema, &obj.name, trimmed))
+                        .map(|(i, obj)| (search_match_rank(&obj.schema, &obj.name, trimmed), i))
+                        .collect();
+                    hits.sort_by_key(|&(rank, i)| (rank, i));
+                    hits.into_iter().map(|(_, i)| i).collect()
                 });
                 let count = filtered.as_ref().map_or(objects.len(), Vec::len);
-                matched_objects += count;
                 if count == 0 {
                     continue;
                 }
+                let best_rank = filtered
+                    .as_ref()
+                    .and_then(|idxs| idxs.first())
+                    .map_or(0, |&i| {
+                        search_match_rank(&objects[i].schema, &objects[i].name, trimmed)
+                    });
+                entries.push((name.as_str(), objects, filtered, best_rank));
+            }
+            if has_query {
+                entries.sort_by_key(|entry| entry.3);
+            }
+            for (name, objects, filtered, _) in entries {
+                let count = filtered.as_ref().map_or(objects.len(), Vec::len);
+                matched_objects += count;
                 groups.push(TreeGroup {
-                    name: name.clone(),
+                    name: name.to_string(),
                     start: rows,
                     count,
                     is_favorites: false,

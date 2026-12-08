@@ -177,7 +177,13 @@ impl VeloDbApp {
             Box<dyn Fn(&mut Self, &mut gpui::Window, &mut Context<Self>)>,
         )> = Vec::new();
 
-        // 1. Currently open tabs
+        // 1. Currently open tabs, best matches first.
+        let mut tab_items: Vec<(
+            u8,
+            String,
+            &'static str,
+            Box<dyn Fn(&mut Self, &mut gpui::Window, &mut Context<Self>)>,
+        )> = Vec::new();
         for tab in &self.data.tabs {
             if tab.id == self.data.active_tab_id {
                 continue;
@@ -189,17 +195,31 @@ impl VeloDbApp {
             {
                 continue;
             }
+            let rank = search_match_rank("", &tab.title, &q);
             let tid = tab.id.clone();
-            items.push((
+            tab_items.push((
+                rank,
                 label,
                 tr("标签", "Tab"),
                 Box::new(move |app, window, cx| app.activate_tab(tid.clone(), window, cx)),
             ));
         }
+        tab_items.sort_by_key(|entry| entry.0);
+        items.extend(
+            tab_items
+                .into_iter()
+                .map(|(_, label, badge, cb)| (label, badge, cb)),
+        );
 
         // 2. Collect openable objects (tables, views, materialized views), pinning favorites first.
-        let mut fav_objects = Vec::new();
-        let mut other_objects = Vec::new();
+        let mut fav_objects: Vec<(
+            u8,
+            (String, &'static str, Box<dyn Fn(&mut Self, &mut gpui::Window, &mut Context<Self>)>),
+        )> = Vec::new();
+        let mut other_objects: Vec<(
+            u8,
+            (String, &'static str, Box<dyn Fn(&mut Self, &mut gpui::Window, &mut Context<Self>)>),
+        )> = Vec::new();
         for objects in self.data.schema_objects.values() {
             for obj in objects {
                 let kind_label = match obj.object_type {
@@ -226,30 +246,42 @@ impl VeloDbApp {
                 } else {
                     tr("跳转", "Go to")
                 };
+                let rank = search_match_rank(&obj.schema, &obj.name, &q);
                 let entry: (
-                    String,
-                    &'static str,
-                    Box<dyn Fn(&mut Self, &mut gpui::Window, &mut Context<Self>)>,
+                    u8,
+                    (String, &'static str, Box<dyn Fn(&mut Self, &mut gpui::Window, &mut Context<Self>)>),
                 ) = (
-                    label,
-                    badge,
-                    Box::new(move |app, window, cx| {
-                        app.open_table_tab(&sch, &name, None, window, cx)
-                    }),
+                    rank,
+                    (
+                        label,
+                        badge,
+                        Box::new(move |app, window, cx| {
+                            app.open_table_tab(&sch, &name, None, window, cx)
+                        }),
+                    ),
                 );
                 if is_fav {
                     fav_objects.push(entry);
-                } else if other_objects.len() < 80 {
+                } else {
                     other_objects.push(entry);
                 }
             }
         }
-        items.extend(fav_objects);
-        items.extend(other_objects);
+        // Exact matches surface first; only then cap the non-favorite list.
+        fav_objects.sort_by_key(|entry| entry.0);
+        other_objects.sort_by_key(|entry| entry.0);
+        other_objects.truncate(80);
+        items.extend(fav_objects.into_iter().map(|(_, entry)| entry));
+        items.extend(other_objects.into_iter().map(|(_, entry)| entry));
 
-        // 3. Databases & Schemas switchers (when connected)
+        // 3. Databases & Schemas switchers (when connected), best matches first.
         if self.data.is_connected && self.data.databases.len() > 1 {
-            let mut db_added = 0usize;
+            let mut db_items: Vec<(
+                u8,
+                String,
+                &'static str,
+                Box<dyn Fn(&mut Self, &mut gpui::Window, &mut Context<Self>)>,
+            )> = Vec::new();
             for db in &self.data.databases {
                 if db == &self.data.current_db {
                     continue;
@@ -259,24 +291,35 @@ impl VeloDbApp {
                     || label.to_lowercase().contains(&q_lower)
                     || matches_search_query("", db, &q)
                 {
+                    let rank = search_match_rank("", db, &q);
                     let db_c = db.clone();
-                    items.push((
+                    db_items.push((
+                        rank,
                         label,
                         tr("切库", "Database"),
                         Box::new(move |app, _, cx| app.switch_database(db_c.clone(), cx)),
                     ));
-                    db_added += 1;
-                    if db_added >= 40 {
-                        break;
-                    }
                 }
             }
+            db_items.sort_by_key(|entry| entry.0);
+            db_items.truncate(40);
+            items.extend(
+                db_items
+                    .into_iter()
+                    .map(|(_, label, badge, cb)| (label, badge, cb)),
+            );
         }
         let has_schema_picker = self.data.is_connected
             && !self.active_driver().is_mysql_family()
             && !self.active_driver().uses_json()
             && self.data.schemas.len() > 1;
         if has_schema_picker {
+            let mut sch_items: Vec<(
+                u8,
+                String,
+                &'static str,
+                Box<dyn Fn(&mut Self, &mut gpui::Window, &mut Context<Self>)>,
+            )> = Vec::new();
             for sch in &self.data.schemas {
                 if sch == &self.data.current_schema {
                     continue;
@@ -286,41 +329,65 @@ impl VeloDbApp {
                     || label.to_lowercase().contains(&q_lower)
                     || matches_search_query("", sch, &q)
                 {
+                    let rank = search_match_rank("", sch, &q);
                     let sch_c = sch.clone();
-                    items.push((
+                    sch_items.push((
+                        rank,
                         label,
                         "Schema",
                         Box::new(move |app, _, cx| app.refresh_schema(sch_c.clone(), cx)),
                     ));
                 }
             }
+            sch_items.sort_by_key(|entry| entry.0);
+            items.extend(
+                sch_items
+                    .into_iter()
+                    .map(|(_, label, badge, cb)| (label, badge, cb)),
+            );
         }
 
-        // 4. Saved connections switcher
+        // 4. Saved connections switcher, best matches first.
         let active_conn_id = self.data.active_conn.as_ref().map(|c| c.id.as_str());
-        for conn in &self.data.connections {
-            if active_conn_id == Some(conn.id.as_str()) {
-                continue;
+        {
+            let mut conn_items: Vec<(
+                u8,
+                String,
+                &'static str,
+                Box<dyn Fn(&mut Self, &mut gpui::Window, &mut Context<Self>)>,
+            )> = Vec::new();
+            for conn in &self.data.connections {
+                if active_conn_id == Some(conn.id.as_str()) {
+                    continue;
+                }
+                let host_display = conn.display_host();
+                let label = tf!(
+                    "切换连接：{} ({} · {})",
+                    "Switch Connection: {} ({} · {})",
+                    conn.name,
+                    conn.driver.display_name(),
+                    host_display,
+                );
+                if q_lower.is_empty()
+                    || label.to_lowercase().contains(&q_lower)
+                    || matches_search_query(&host_display, &conn.name, &q)
+                {
+                    let rank = search_match_rank(&host_display, &conn.name, &q);
+                    let conn_c = conn.clone();
+                    conn_items.push((
+                        rank,
+                        label,
+                        tr("连接", "Connection"),
+                        Box::new(move |app, _, cx| app.connect_with_config(conn_c.clone(), cx)),
+                    ));
+                }
             }
-            let host_display = conn.display_host();
-            let label = tf!(
-                "切换连接：{} ({} · {})",
-                "Switch Connection: {} ({} · {})",
-                conn.name,
-                conn.driver.display_name(),
-                host_display,
+            conn_items.sort_by_key(|entry| entry.0);
+            items.extend(
+                conn_items
+                    .into_iter()
+                    .map(|(_, label, badge, cb)| (label, badge, cb)),
             );
-            if q_lower.is_empty()
-                || label.to_lowercase().contains(&q_lower)
-                || matches_search_query(&host_display, &conn.name, &q)
-            {
-                let conn_c = conn.clone();
-                items.push((
-                    label,
-                    tr("连接", "Connection"),
-                    Box::new(move |app, _, cx| app.connect_with_config(conn_c.clone(), cx)),
-                ));
-            }
         }
 
         let mut cmd_items: Vec<(
@@ -522,11 +589,20 @@ impl VeloDbApp {
             ));
         }
 
-        items.extend(cmd_items.into_iter().filter(|(label, tag, _)| {
-            q_lower.is_empty()
-                || label.to_lowercase().contains(&q_lower)
-                || tag.to_lowercase().contains(&q_lower)
-        }));
+        let mut matched_cmds: Vec<(
+            u8,
+            (String, &'static str, Box<dyn Fn(&mut Self, &mut gpui::Window, &mut Context<Self>)>),
+        )> = cmd_items
+            .into_iter()
+            .filter(|(label, tag, _)| {
+                q_lower.is_empty()
+                    || label.to_lowercase().contains(&q_lower)
+                    || tag.to_lowercase().contains(&q_lower)
+            })
+            .map(|entry| (search_match_rank("", &entry.0, &q), entry))
+            .collect();
+        matched_cmds.sort_by_key(|entry| entry.0);
+        items.extend(matched_cmds.into_iter().map(|(_, entry)| entry));
         items
     }
 

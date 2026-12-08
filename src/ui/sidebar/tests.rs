@@ -86,3 +86,37 @@ fn tree_pins_favorites_and_supports_favorites_only_and_fuzzy_search() {
     assert!(matches_search_query("public", "user_orders", "uo"));
     assert!(!matches_search_query("public", "user_orders", "xyz"));
 }
+
+#[test]
+fn search_ranks_exact_matches_before_prefix_substring_and_fuzzy() {
+    assert_eq!(search_match_rank("public", "users", ""), 0);
+    assert_eq!(search_match_rank("public", "users", "users"), 0);
+    assert_eq!(search_match_rank("public", "users", "PUBLIC.USERS"), 0);
+    assert_eq!(search_match_rank("public", "users_log", "users"), 1);
+    assert_eq!(search_match_rank("public", "admin_users", "users"), 2);
+    assert_eq!(search_match_rank("public", "u_s_e_r_s", "users"), 3);
+
+    // Within a group and across groups, exact match surfaces first.
+    let catalog = Arc::new(BTreeMap::from([
+        (
+            "视图".into(),
+            sample_objects(&["v_users", "users_view", "users"]),
+        ),
+        ("数据表".into(), sample_objects(&["admin_users", "u_s_r"])),
+    ]));
+    let empty_favs = HashSet::new();
+    let tree = SidebarTree::new(
+        Arc::clone(&catalog),
+        "users",
+        &HashSet::new(),
+        &empty_favs,
+        false,
+    );
+    // Group "视图" has exact match `users` (rank 0) so it precedes "数据表" (rank 2).
+    assert!(matches!(tree.row(0), Some(TreeRow::Header(g)) if g.name == "视图"));
+    assert!(matches!(tree.row(1), Some(TreeRow::Object(_, _, obj)) if obj.name == "users"));
+    assert!(matches!(tree.row(2), Some(TreeRow::Object(_, _, obj)) if obj.name == "users_view"));
+    assert!(matches!(tree.row(3), Some(TreeRow::Object(_, _, obj)) if obj.name == "v_users"));
+    assert!(matches!(tree.row(4), Some(TreeRow::Header(g)) if g.name == "数据表"));
+    assert!(matches!(tree.row(5), Some(TreeRow::Object(_, _, obj)) if obj.name == "admin_users"));
+}

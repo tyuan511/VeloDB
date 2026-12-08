@@ -9,7 +9,7 @@ use crate::ui::checkbox::{checkbox_control, checkbox_row, checkbox_size};
 use crate::ui::icons::hgi;
 use crate::ui::kit::alert_banner;
 use crate::ui::modals::dialog_button;
-use crate::ui::sidebar::matches_search_query;
+use crate::ui::sidebar::{matches_search_query, search_match_rank};
 use crate::ui::sql_workbench::split_sql_statements_with_escapes;
 use crate::ui::state::{ActiveModal, DbDumpMode, DbDumpState};
 use crate::ui::theme::{with_alpha, VeloTheme};

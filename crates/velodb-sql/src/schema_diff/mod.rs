@@ -2,7 +2,7 @@ use crate::types::{DatabaseDiffTableEntry, DbTableDiffStatus, SchemaDiffItem, Sc
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use velodb_core::i18n::tr;
-use velodb_core::matches_search_query;
+use velodb_core::{matches_search_query, search_match_rank};
 use velodb_core::{tf, ColumnDef, DatabaseAdapter, DbDriver, IndexDef, SchemaObjectType, TableStructure};
 
 pub fn has_multiple_schemas(tables: &[(String, String)]) -> bool {
@@ -21,11 +21,17 @@ pub fn format_table_label(table: &(String, String), multi_schema: bool) -> Strin
 }
 
 pub fn filter_tables(tables: &[(String, String)], query: &str) -> Vec<(String, String)> {
-    tables
+    let q = query.trim();
+    let mut hits: Vec<(u8, &(String, String))> = tables
         .iter()
         .filter(|(schema, table)| matches_search_query(schema, table, query))
-        .cloned()
-        .collect()
+        .map(|t| (search_match_rank(&t.0, &t.1, q), t))
+        .collect();
+    // Exact table matches first; stable sort keeps the natural order otherwise.
+    if !q.is_empty() {
+        hits.sort_by_key(|(rank, _)| *rank);
+    }
+    hits.into_iter().map(|(_, t)| t.clone()).collect()
 }
 
 pub fn pick_matching_table(

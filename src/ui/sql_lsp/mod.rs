@@ -1,6 +1,7 @@
 use crate::adapter::{ColumnDef, DatabaseAdapter, DbDriver, SchemaObject, SchemaObjectType};
 use crate::i18n::{schema_object_meta_label, tr};
 use crate::tf;
+use crate::ui::sidebar::search_match_rank;
 use anyhow::Result;
 use gpui::{App, Task, Window};
 use gpui_component::input::{CompletionProvider, HoverProvider, Rope};
@@ -105,6 +106,7 @@ impl SqlLspCatalog {
         self.objects.values().map(Vec::as_slice).zip(names)
     }
 
+    #[cfg(test)]
     fn matching_objects<'a>(
         &'a self,
         prefix: &'a str,
@@ -234,6 +236,37 @@ impl SqlLspCatalog {
         }
     }
 
+    /// Matching objects ordered by precision (exact -> prefix -> substring -> fuzzy),
+    /// so completions surface exact table names first; capped at `limit`.
+    pub(super) fn ranked_matching_objects(&self, prefix: &str, limit: usize) -> Vec<&SchemaObject> {
+        if prefix.is_empty() {
+            return self.objects.values().flatten().take(limit).collect();
+        }
+        let mut hits: Vec<(u8, &SchemaObject)> = self
+            .indexed_groups()
+            .flat_map(move |(objects, names)| names.matching(prefix).map(move |row| &objects[row]))
+            .map(|obj| (search_match_rank(&obj.schema, &obj.name, prefix), obj))
+            .collect();
+        hits.sort_by_key(|(rank, _)| *rank);
+        hits.into_iter().map(|(_, obj)| obj).take(limit).collect()
+    }
+
+    /// Columns of one table matching `prefix`, ordered by precision.
+    pub(super) fn ranked_columns<'a>(
+        columns: &'a [ColumnDef],
+        prefix: &str,
+    ) -> Vec<&'a ColumnDef> {
+        let mut hits: Vec<(u8, &ColumnDef)> = columns
+            .iter()
+            .filter(|col| prefix.is_empty() || col.name.to_lowercase().contains(prefix))
+            .map(|col| (search_match_rank("", &col.name, prefix), col))
+            .collect();
+        if !prefix.is_empty() {
+            hits.sort_by_key(|(rank, _)| *rank);
+        }
+        hits.into_iter().map(|(_, col)| col).collect()
+    }
+
     pub(super) fn complete_with_context(
         &self,
         qualifier: Option<String>,
@@ -249,31 +282,26 @@ impl SqlLspCatalog {
             let resolved_table = aliases.get(&qual).cloned().unwrap_or_else(|| qual.clone());
             // 1. Table or alias-qualified column completion: `table_name.` or `u.`
             if let Some(cols) = self.columns_for(&resolved_table) {
-                for col in cols.iter() {
-                    if items.len() == 40 {
-                        break;
-                    }
-                    if prefix.is_empty() || col.name.to_lowercase().contains(prefix) {
-                        let pk_mark = if col.is_pk { " · PK" } else { "" };
-                        let fk_mark = if let Some(ref ft) = col.fk_table {
-                            format!(" · FK → {ft}")
-                        } else {
-                            String::new()
-                        };
-                        items.push(CompletionItem {
-                            label: col.name.clone(),
-                            kind: Some(CompletionItemKind::FIELD),
-                            detail: Some(format!(
-                                "{resolved_table}.{} ({}{pk_mark}{fk_mark})",
-                                col.name, col.data_type
-                            )),
-                            documentation: col
-                                .comment
-                                .as_ref()
-                                .map(|c| Documentation::String(c.clone())),
-                            ..Default::default()
-                        });
-                    }
+                for col in Self::ranked_columns(cols, prefix).into_iter().take(40 - items.len()) {
+                    let pk_mark = if col.is_pk { " · PK" } else { "" };
+                    let fk_mark = if let Some(ref ft) = col.fk_table {
+                        format!(" · FK → {ft}")
+                    } else {
+                        String::new()
+                    };
+                    items.push(CompletionItem {
+                        label: col.name.clone(),
+                        kind: Some(CompletionItemKind::FIELD),
+                        detail: Some(format!(
+                            "{resolved_table}.{} ({}{pk_mark}{fk_mark})",
+                            col.name, col.data_type
+                        )),
+                        documentation: col
+                            .comment
+                            .as_ref()
+                            .map(|c| Documentation::String(c.clone())),
+                        ..Default::default()
+                    });
                 }
             }
             // 2. Database/Schema-qualified table completion: `db_name.`
@@ -282,7 +310,10 @@ impl SqlLspCatalog {
                 || self.databases.iter().any(|d| d.to_lowercase() == qual)
                 || self.schemas.iter().any(|s| s.to_lowercase() == qual)
             {
-                for obj in self.matching_objects(prefix).take(40 - items.len()) {
+                for obj in self
+                    .ranked_matching_objects(prefix, 40usize.saturating_sub(items.len()))
+                    .into_iter()
+                {
                     items.push(CompletionItem {
                         label: obj.name.clone(),
                         kind: Some(CompletionItemKind::STRUCT),
@@ -304,12 +335,10 @@ impl SqlLspCatalog {
                         break;
                     }
                     if let Some(cols) = self.columns_for(tbl) {
-                        for col in cols.iter() {
-                            if items.len() >= 40 {
-                                break;
-                            }
-                            if (prefix.is_empty() || col.name.to_lowercase().contains(prefix))
-                                && seen.insert((tbl.clone(), col.name.clone()))
+                        for col in
+                            Self::ranked_columns(cols, prefix).into_iter().take(40 - items.len())
+                        {
+                            if seen.insert((tbl.clone(), col.name.clone()))
                             {
                                 let pk = if col.is_pk { " · PK" } else { "" };
                                 items.push(CompletionItem {
@@ -372,7 +401,10 @@ impl SqlLspCatalog {
             }
 
             // 1. Tables / Views / Functions in current DB/Schema
-            for obj in self.matching_objects(prefix).take(40usize.saturating_sub(items.len())) {
+            for obj in self
+                .ranked_matching_objects(prefix, 40usize.saturating_sub(items.len()))
+                .into_iter()
+            {
                 let kind = match obj.object_type {
                     crate::adapter::SchemaObjectType::Function => CompletionItemKind::FUNCTION,
                     crate::adapter::SchemaObjectType::View
@@ -399,12 +431,8 @@ impl SqlLspCatalog {
                 if items.len() >= 40 {
                     break;
                 }
-                for col in cols.iter() {
-                    if items.len() >= 40 {
-                        break;
-                    }
-                    if (prefix.is_empty() || col.name.to_lowercase().contains(prefix))
-                        && seen_cols.insert((tbl.clone(), col.name.clone()))
+                for col in Self::ranked_columns(cols, prefix).into_iter().take(40 - items.len()) {
+                    if seen_cols.insert((tbl.clone(), col.name.clone()))
                     {
                         items.push(CompletionItem {
                             label: col.name.clone(),
@@ -416,12 +444,20 @@ impl SqlLspCatalog {
                 }
             }
 
-            // 3. Databases / Schemas
-            for db in &self.databases {
-                if items.len() == 40 {
-                    break;
-                }
-                if !prefix.is_empty() && db.to_lowercase().contains(prefix) {
+            // 3. Databases / Schemas, best matches first
+            {
+                let mut db_hits: Vec<(u8, &String)> = self
+                    .databases
+                    .iter()
+                    .filter(|db| !prefix.is_empty() && db.to_lowercase().contains(prefix))
+                    .map(|db| (search_match_rank("", db, prefix), db))
+                    .collect();
+                db_hits.sort_by_key(|(rank, _)| *rank);
+                for db in db_hits
+                    .into_iter()
+                    .map(|(_, db)| db)
+                    .take(40usize.saturating_sub(items.len()))
+                {
                     items.push(CompletionItem {
                         label: db.clone(),
                         kind: Some(CompletionItemKind::MODULE),

@@ -4,7 +4,9 @@ use crate::tf;
 use crate::ui::app::VeloDbApp;
 use crate::ui::icons::{app_icon, db_driver_icon, hgi};
 use crate::ui::kit::badge_pill;
-use crate::ui::sidebar::{build_sidebar_tooltip, matches_search_query, SIDEBAR_TOOLTIP_DELAY};
+use crate::ui::sidebar::{
+    build_sidebar_tooltip, matches_search_query, search_match_rank, SIDEBAR_TOOLTIP_DELAY,
+};
 use crate::ui::state::{ActiveModal, LauncherGroupFilter, LauncherViewMode, SettingsCategory};
 use crate::ui::theme::{parse_hex, with_alpha, VeloTheme};
 use gpui::{
@@ -53,8 +55,16 @@ pub(crate) fn matches_connection_query(conn: &ConnectionConfig, query: &str) -> 
     })
 }
 
-fn sort_pinned_first(indices: &mut [usize], connections: &[ConnectionConfig]) {
-    indices.sort_by_key(|&idx| (!connections[idx].pinned, idx));
+fn sort_pinned_first(indices: &mut [usize], connections: &[ConnectionConfig], query: &str) {
+    // Pinned first, then most precise name match (exact -> prefix -> substring -> fuzzy),
+    // then original order. With an empty query every rank is 0, keeping the natural order.
+    indices.sort_by_key(|&idx| {
+        (
+            !connections[idx].pinned,
+            search_match_rank("", &connections[idx].name, query),
+            idx,
+        )
+    });
 }
 
 pub(crate) fn build_launcher_sections(
@@ -71,7 +81,7 @@ pub(crate) fn build_launcher_sections(
     match filter {
         LauncherGroupFilter::RecentQuick => Vec::new(),
         LauncherGroupFilter::Pinned => {
-            let indices: Vec<usize> = connections
+            let mut indices: Vec<usize> = connections
                 .iter()
                 .enumerate()
                 .filter(|(_, c)| c.pinned && matches_common(c))
@@ -80,6 +90,7 @@ pub(crate) fn build_launcher_sections(
             if indices.is_empty() {
                 Vec::new()
             } else {
+                sort_pinned_first(&mut indices, connections, query);
                 vec![LauncherSection {
                     key: "__pinned_view__".to_string(),
                     title: String::new(),
@@ -100,7 +111,7 @@ pub(crate) fn build_launcher_sections(
             if indices.is_empty() {
                 Vec::new()
             } else {
-                sort_pinned_first(&mut indices, connections);
+                sort_pinned_first(&mut indices, connections, query);
                 vec![LauncherSection {
                     key: "__ungrouped_view__".to_string(),
                     title: String::new(),
@@ -121,7 +132,7 @@ pub(crate) fn build_launcher_sections(
             if indices.is_empty() {
                 Vec::new()
             } else {
-                sort_pinned_first(&mut indices, connections);
+                sort_pinned_first(&mut indices, connections, query);
                 vec![LauncherSection {
                     key: format!("view:{target}"),
                     title: String::new(),
@@ -143,29 +154,33 @@ pub(crate) fn build_launcher_sections(
                 return Vec::new();
             }
 
-            let pinned: Vec<usize> = matching
+            let mut pinned: Vec<usize> = matching
                 .iter()
                 .copied()
                 .filter(|&i| connections[i].pinned)
                 .collect();
+            sort_pinned_first(&mut pinned, connections, query);
 
             // When no custom groups exist, avoid redundant headings or duplicate cards.
             if groups.is_empty() {
                 if pinned.is_empty() || pinned.len() == matching.len() {
+                    let mut flat = matching;
+                    sort_pinned_first(&mut flat, connections, query);
                     return vec![LauncherSection {
                         key: "__flat__".to_string(),
                         title: String::new(),
                         is_pinned: false,
                         is_ungrouped: false,
                         group_name: None,
-                        indices: matching,
+                        indices: flat,
                     }];
                 }
-                let others: Vec<usize> = matching
+                let mut others: Vec<usize> = matching
                     .iter()
                     .copied()
                     .filter(|&i| !connections[i].pinned)
                     .collect();
+                sort_pinned_first(&mut others, connections, query);
                 return vec![
                     LauncherSection {
                         key: "__pinned__".to_string(),
@@ -205,7 +220,7 @@ pub(crate) fn build_launcher_sections(
                     .filter(|&i| connections[i].normalized_group() == Some(g.as_str()))
                     .collect();
                 if !group_indices.is_empty() {
-                    sort_pinned_first(&mut group_indices, connections);
+                    sort_pinned_first(&mut group_indices, connections, query);
                     sections.push(LauncherSection {
                         key: format!("group:{g}"),
                         title: g.clone(),
@@ -223,7 +238,7 @@ pub(crate) fn build_launcher_sections(
                 .filter(|&i| connections[i].normalized_group().is_none())
                 .collect();
             if !ungrouped.is_empty() {
-                sort_pinned_first(&mut ungrouped, connections);
+                sort_pinned_first(&mut ungrouped, connections, query);
                 sections.push(LauncherSection {
                     key: "__ungrouped__".to_string(),
                     title: tr("未分组", "Ungrouped").to_string(),

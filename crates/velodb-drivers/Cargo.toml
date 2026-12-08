@@ -1,6 +1,6 @@
 [package]
 name = "velodb-drivers"
-version = "0.9.1"
+version = "0.9.2"
 edition = "2021"
 license = "MIT"
 description = "Database driver implementations and SSH tunnel support for VeloDB"

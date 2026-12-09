@@ -53,19 +53,21 @@ actions!(
     ]
 );
 
-pub fn register_actions(
-    cx: &mut App,
-    show_main_window: impl Fn(&mut App) + 'static,
-    new_window: impl Fn(&mut App) + 'static,
-) {
-    cx.on_action(|_: &Hide, cx| cx.hide())
-        .on_action(|_: &HideOthers, cx| cx.hide_other_apps())
-        .on_action(|_: &ShowAll, cx| cx.unhide_other_apps())
-        .on_action(|_: &Quit, cx| cx.quit())
-        .on_action(move |_: &ShowMainWindow, cx| show_main_window(cx))
-        .on_action(move |_: &NewWindow, cx| new_window(cx));
+const fn platform_key(mac: &'static str, other: &'static str) -> &'static str {
+    #[cfg(target_os = "macos")]
+    {
+        let _ = other;
+        mac
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = mac;
+        other
+    }
+}
 
-    cx.bind_keys([
+pub(crate) fn default_key_bindings() -> Vec<KeyBinding> {
+    vec![
         KeyBinding::new("cmd-,", Preferences, None),
         KeyBinding::new("cmd-h", Hide, None),
         KeyBinding::new("cmd-alt-h", HideOthers, None),
@@ -90,16 +92,55 @@ pub fn register_actions(
         KeyBinding::new("cmd-w", CloseTab, None),
         KeyBinding::new("cmd-shift-t", ReopenClosedTab, None),
         KeyBinding::new("cmd-shift-w", CloseWindow, None),
-        KeyBinding::new("secondary-/", ToggleLineComment, Some("Input")),
-        KeyBinding::new("secondary-alt-/", ToggleBlockComment, Some("Input")),
-        KeyBinding::new("secondary-d", DuplicateLine, Some("Input")),
-        KeyBinding::new("secondary-shift-k", DeleteLine, Some("Input")),
+        KeyBinding::new(
+            platform_key("cmd-/", "ctrl-/"),
+            ToggleLineComment,
+            Some("Input"),
+        ),
+        KeyBinding::new(
+            platform_key("cmd-alt-/", "ctrl-alt-/"),
+            ToggleBlockComment,
+            Some("Input"),
+        ),
+        KeyBinding::new(
+            platform_key("cmd-d", "ctrl-d"),
+            DuplicateLine,
+            Some("Input"),
+        ),
+        KeyBinding::new(
+            platform_key("cmd-shift-k", "ctrl-shift-k"),
+            DeleteLine,
+            Some("Input"),
+        ),
         KeyBinding::new("alt-up", MoveLineUp, Some("Input")),
         KeyBinding::new("alt-down", MoveLineDown, Some("Input")),
-        KeyBinding::new("secondary-l", SelectLine, Some("Input")),
-        KeyBinding::new("secondary-shift-u", ToggleCase, Some("Input")),
+        KeyBinding::new(
+            platform_key("cmd-l", "ctrl-l"),
+            SelectLine,
+            Some("Input"),
+        ),
+        KeyBinding::new(
+            platform_key("cmd-shift-u", "ctrl-shift-u"),
+            ToggleCase,
+            Some("Input"),
+        ),
         KeyBinding::new("ctrl-space", ShowCompletions, Some("Input")),
-    ]);
+    ]
+}
+
+pub fn register_actions(
+    cx: &mut App,
+    show_main_window: impl Fn(&mut App) + 'static,
+    new_window: impl Fn(&mut App) + 'static,
+) {
+    cx.on_action(|_: &Hide, cx| cx.hide())
+        .on_action(|_: &HideOthers, cx| cx.hide_other_apps())
+        .on_action(|_: &ShowAll, cx| cx.unhide_other_apps())
+        .on_action(|_: &Quit, cx| cx.quit())
+        .on_action(move |_: &ShowMainWindow, cx| show_main_window(cx))
+        .on_action(move |_: &NewWindow, cx| new_window(cx));
+
+    cx.bind_keys(default_key_bindings());
 }
 
 pub fn refresh_menus(cx: &mut App) {
@@ -306,5 +347,38 @@ impl VeloDbApp {
                     })
                 })
             })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::default_key_bindings;
+
+    #[test]
+    fn default_key_bindings_parse_cleanly() {
+        let bindings = default_key_bindings();
+        assert!(!bindings.is_empty());
+        for spec in [
+            "cmd-/",
+            "ctrl-/",
+            "cmd-alt-/",
+            "ctrl-alt-/",
+            "cmd-d",
+            "ctrl-d",
+            "cmd-shift-k",
+            "ctrl-shift-k",
+            "alt-up",
+            "alt-down",
+            "cmd-l",
+            "ctrl-l",
+            "cmd-shift-u",
+            "ctrl-shift-u",
+            "ctrl-space",
+        ] {
+            assert!(
+                gpui::Keystroke::parse(spec).is_ok(),
+                "failed to parse keystroke {spec}"
+            );
+        }
     }
 }

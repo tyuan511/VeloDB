@@ -298,9 +298,14 @@ impl VeloDbApp {
             )
             // SQL Editor Pane (GPUI Code Editor + tree-sitter-sql + SQL LSP)
             .child({
+                use crate::ui::menus::{
+                    DeleteLine, DuplicateLine, MoveLineDown, MoveLineUp, SelectLine,
+                    ToggleBlockComment, ToggleCase, ToggleLineComment,
+                };
                 let editor_h = self.data.settings.sql_editor_height.clamp(120.0, 560.0);
                 let split_resizing = self.data.sql_split_resizing.is_some();
                 div()
+                    .id("sql-editor-pane")
                     .h(px(editor_h))
                     .w_full()
                     .flex_shrink_0()
@@ -310,6 +315,30 @@ impl VeloDbApp {
                     .border_b_1()
                     .border_color(t.border)
                     .bg(t.panel_bg)
+                    .on_action(cx.listener(|this, _: &ToggleLineComment, window, cx| {
+                        this.toggle_sql_line_comment(window, cx);
+                    }))
+                    .on_action(cx.listener(|this, _: &ToggleBlockComment, window, cx| {
+                        this.toggle_sql_block_comment(window, cx);
+                    }))
+                    .on_action(cx.listener(|this, _: &DuplicateLine, window, cx| {
+                        this.duplicate_sql_line_or_selection(window, cx);
+                    }))
+                    .on_action(cx.listener(|this, _: &DeleteLine, window, cx| {
+                        this.delete_sql_lines(window, cx);
+                    }))
+                    .on_action(cx.listener(|this, _: &MoveLineUp, window, cx| {
+                        this.move_sql_lines(true, window, cx);
+                    }))
+                    .on_action(cx.listener(|this, _: &MoveLineDown, window, cx| {
+                        this.move_sql_lines(false, window, cx);
+                    }))
+                    .on_action(cx.listener(|this, _: &SelectLine, window, cx| {
+                        this.select_sql_line(window, cx);
+                    }))
+                    .on_action(cx.listener(|this, _: &ToggleCase, window, cx| {
+                        this.toggle_sql_case(window, cx);
+                    }))
                     .child(
                         Editor::new(&ss.editor)
                             .h(px(editor_h))

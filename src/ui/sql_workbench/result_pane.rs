@@ -46,10 +46,12 @@ impl VeloDbApp {
                                     .border_color(if is_cur { t.accent } else { t.border })
                                     .text_color(if is_cur { t.accent } else { t.text_2 })
                                     .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.commit_inline_cell_edit(window, cx);
                                         if let Some(ss) =
                                             this.active_tab_mut().and_then(|t| t.sql_state.as_mut())
                                         {
                                             ss.active_result_idx = idx;
+                                            ss.editing_cell = None;
                                             let (sel_row, sel_col) = ss
                                                 .active_result()
                                                 .map(|cur| {

@@ -169,10 +169,74 @@ impl Drop for SqlExecution {
 }
 
 #[derive(Clone, Debug)]
+pub struct SqlResultTableMeta {
+    pub schema: String,
+    pub table: String,
+    pub table_columns: Arc<[ColumnDef]>,
+    pub result_columns: Vec<Option<ColumnDef>>,
+    pub pk_result_cols: Vec<(String, usize)>,
+}
+
+impl SqlResultTableMeta {
+    pub fn is_editable(&self) -> bool {
+        !self.pk_result_cols.is_empty()
+    }
+
+    pub fn col_def(&self, col_idx: usize) -> Option<&ColumnDef> {
+        self.result_columns.get(col_idx).and_then(|c| c.as_ref())
+    }
+
+    pub fn is_col_writable(&self, col_idx: usize) -> bool {
+        self.is_editable() && self.col_def(col_idx).is_some()
+    }
+
+    pub fn extract_row_pks(
+        &self,
+        row: &[Option<String>],
+        tab_id: &str,
+        row_idx: usize,
+        prior_changes: &[StagedChange],
+    ) -> Option<(String, Option<String>, Vec<(String, Option<String>)>)> {
+        if self.pk_result_cols.is_empty() {
+            return None;
+        }
+        let resolve_val = |col_name: &str, res_col_idx: usize| -> Option<String> {
+            if let Some(orig) = prior_changes.iter().find_map(|ch| {
+                if ch.tab_id == tab_id
+                    && ch.schema == self.schema
+                    && ch.table == self.table
+                    && ch.row_idx == row_idx
+                {
+                    if let crate::adapter::StagedChangeKind::Update { col, old_val, .. } = &ch.kind
+                    {
+                        if col == col_name {
+                            return Some(old_val.clone());
+                        }
+                    }
+                }
+                None
+            }) {
+                return orig;
+            }
+            row.get(res_col_idx).cloned().flatten()
+        };
+        let (first_name, first_idx) = &self.pk_result_cols[0];
+        let pk_col = first_name.clone();
+        let pk_val = resolve_val(first_name, *first_idx);
+        let extra_pk = self.pk_result_cols[1..]
+            .iter()
+            .map(|(name, idx)| (name.clone(), resolve_val(name, *idx)))
+            .collect();
+        Some((pk_col, pk_val, extra_pk))
+    }
+}
+
+#[derive(Clone, Debug)]
 pub struct SqlTabState {
     pub editor: gpui::Entity<gpui_component::input::EditorState>,
     pub result_tab: SqlResultTab,
     pub results: Vec<QueryResult>,
+    pub result_metas: Vec<Option<SqlResultTableMeta>>,
     pub active_result_idx: usize,
     pub file_path: Option<std::path::PathBuf>,
     pub explainable_sql: Option<Arc<str>>,
@@ -184,6 +248,7 @@ pub struct SqlTabState {
     pub(in crate::ui) query_generation: u64,
     pub selected_row: Option<usize>,
     pub selected_col_idx: Option<usize>,
+    pub editing_cell: Option<(usize, usize)>,
     pub col_summary_cache: Option<(usize, usize, Option<String>)>,
     pub col_widths: HashMap<usize, f32>,
     pub sort_col_idx: Option<usize>,
@@ -199,6 +264,46 @@ impl SqlTabState {
         self.results
             .get(self.active_result_idx)
             .or_else(|| self.results.first())
+    }
+
+    pub fn active_result_mut(&mut self) -> Option<&mut QueryResult> {
+        let idx = if self.active_result_idx < self.results.len() {
+            self.active_result_idx
+        } else {
+            0
+        };
+        self.results.get_mut(idx)
+    }
+
+    pub fn active_result_meta(&self) -> Option<&SqlResultTableMeta> {
+        let idx = if self.active_result_idx < self.results.len() {
+            self.active_result_idx
+        } else {
+            0
+        };
+        self.result_metas.get(idx).and_then(|m| m.as_ref())
+    }
+
+    pub fn active_result_col_def(&self, col_idx: usize) -> Option<&ColumnDef> {
+        self.active_result_meta()?.col_def(col_idx)
+    }
+
+    pub fn active_result_col_type(&self, col_idx: usize) -> Option<&str> {
+        if let Some(col) = self.active_result_col_def(col_idx) {
+            if !col.data_type.is_empty() {
+                return Some(col.data_type.as_str());
+            }
+        }
+        self.active_result()?
+            .column_types
+            .get(col_idx)
+            .map(String::as_str)
+            .filter(|s| !s.is_empty())
+    }
+
+    pub fn is_active_col_writable(&self, col_idx: usize) -> bool {
+        self.active_result_meta()
+            .is_some_and(|meta| meta.is_col_writable(col_idx))
     }
 }
 

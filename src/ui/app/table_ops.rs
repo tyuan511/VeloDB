@@ -553,6 +553,7 @@ impl VeloDbApp {
                                 );
                                 ss.selected_row = Some(new_r);
                                 ss.selected_col_idx = Some(new_c);
+                                ss.editing_cell = None;
                                 ss.refresh_col_summary();
                                 changed = true;
                             }

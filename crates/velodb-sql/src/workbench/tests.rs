@@ -335,3 +335,136 @@ fn parameter_scan_handles_array_literals_clickhouse_escapes_phones_and_comments(
     );
     assert!(md.contains(r"| a\\\|b |"), "unexpected markdown: {md}");
 }
+
+#[test]
+fn analyze_single_table_select_identifies_editable_and_readonly_queries() {
+    use super::{analyze_single_table_select, SelectColumnOrigin};
+
+    let star = analyze_single_table_select("SELECT * FROM `jobs` WHERE id = 8;").unwrap();
+    assert_eq!(star.schema, None);
+    assert_eq!(star.table, "jobs");
+    assert!(star.table_quoted);
+    assert_eq!(star.columns, vec![SelectColumnOrigin::Wildcard]);
+
+    let aliased = analyze_single_table_select(
+        "SELECT j.id, j.hardware AS hw, 1 + 1 AS two FROM mydb.jobs AS j WHERE j.id IN (SELECT id FROM other) ORDER BY j.id DESC LIMIT 50",
+    )
+    .unwrap();
+    assert_eq!(aliased.schema.as_deref(), Some("mydb"));
+    assert_eq!(aliased.table, "jobs");
+    assert_eq!(aliased.alias.as_deref(), Some("j"));
+    assert_eq!(
+        aliased.columns,
+        vec![
+            SelectColumnOrigin::Column {
+                source_col: "id".into(),
+                output_name: "id".into(),
+            },
+            SelectColumnOrigin::Column {
+                source_col: "hardware".into(),
+                output_name: "hw".into(),
+            },
+            SelectColumnOrigin::Computed,
+        ]
+    );
+
+    assert!(analyze_single_table_select("SELECT DISTINCT user_id FROM jobs").is_none());
+    assert!(analyze_single_table_select("SELECT * FROM jobs JOIN users ON jobs.user_id = users.id").is_none());
+    assert!(analyze_single_table_select("SELECT * FROM jobs, users").is_none());
+    assert!(analyze_single_table_select("SELECT user_id, COUNT(*) FROM jobs GROUP BY user_id").is_none());
+    assert!(analyze_single_table_select("WITH cte AS (SELECT * FROM jobs) SELECT * FROM cte").is_none());
+    assert!(analyze_single_table_select("SELECT * FROM (SELECT * FROM jobs) t").is_none());
+    assert!(analyze_single_table_select("SELECT * FROM jobs UNION ALL SELECT * FROM jobs").is_none());
+}
+
+#[test]
+fn editor_actions_comment_duplicate_delete_move_select_and_case() {
+    use super::{
+        delete_lines, duplicate_line_or_selection, move_lines_down, move_lines_up,
+        select_line_range, toggle_block_comment, toggle_case, toggle_line_comments,
+    };
+
+    let apply = |s: &str, edit: super::EditorTextEdit| -> String {
+        let mut out = s.to_string();
+        out.replace_range(edit.replace_range, &edit.replacement);
+        out
+    };
+
+    // 1. Line comment & uncomment on single line (including UTF-8 and caret tracking)
+    let sql = "SELECT 查询 FROM users;";
+    let c1 = toggle_line_comments(sql, 7, 7, false, "-- ").unwrap();
+    let res1 = apply(sql, c1.clone());
+    assert_eq!(res1, "-- SELECT 查询 FROM users;");
+    assert_eq!(c1.new_selection, 10..10);
+
+    let c2 = toggle_line_comments(&res1, c1.new_selection.start, c1.new_selection.end, false, "-- ").unwrap();
+    assert_eq!(apply(&res1, c2.clone()), sql);
+    assert_eq!(c2.new_selection, 7..7);
+
+    // 2. Line comment on empty line & multi-line selection with indentation + trailing newline
+    let empty_edit = toggle_line_comments("", 0, 0, false, "-- ").unwrap();
+    assert_eq!(apply("", empty_edit.clone()), "-- ");
+    assert_eq!(empty_edit.new_selection, 3..3);
+
+    let multi = "  SELECT id\n    FROM jobs\n  WHERE id = 1;\n";
+    let mc1 = toggle_line_comments(multi, 0, 26, false, "-- ").unwrap();
+    let mres1 = apply(multi, mc1.clone());
+    assert_eq!(mres1, "  -- SELECT id\n  --   FROM jobs\n  WHERE id = 1;\n");
+    let mc2 = toggle_line_comments(&mres1, mc1.new_selection.start, mc1.new_selection.end, false, "-- ").unwrap();
+    assert_eq!(apply(&mres1, mc2), multi);
+
+    // Uncomment tight `--foo` without trailing space
+    let tight = "--SELECT 1\n--SELECT 2";
+    let tu = toggle_line_comments(tight, 0, tight.len(), false, "-- ").unwrap();
+    assert_eq!(apply(tight, tu), "SELECT 1\nSELECT 2");
+
+    // 3. Block comment wrap & unwrap
+    let bc_src = "SELECT id FROM jobs";
+    let bc1 = toggle_block_comment(bc_src, 7, 9, false);
+    let bres1 = apply(bc_src, bc1.clone());
+    assert_eq!(bres1, "SELECT /* id */ FROM jobs");
+    assert_eq!(bc1.new_selection, 10..12);
+    let bc2 = toggle_block_comment(&bres1, bc1.new_selection.start, bc1.new_selection.end, false);
+    assert_eq!(apply(&bres1, bc2.clone()), bc_src);
+    assert_eq!(bc2.new_selection, 7..9);
+
+    // 4. Duplicate line & duplicate selection
+    let dup_line = duplicate_line_or_selection("SELECT 1;\nSELECT 2;", 3, 3, false);
+    assert_eq!(apply("SELECT 1;\nSELECT 2;", dup_line.clone()), "SELECT 1;\nSELECT 1;\nSELECT 2;");
+    assert_eq!(dup_line.new_selection, 13..13);
+
+    let dup_sel = duplicate_line_or_selection("SELECT id FROM t", 7, 9, false);
+    assert_eq!(apply("SELECT id FROM t", dup_sel.clone()), "SELECT idid FROM t");
+    assert_eq!(dup_sel.new_selection, 9..11);
+
+    // 5. Delete line
+    let del1 = delete_lines("a\nbbbbb\ncc", 6, 6).unwrap();
+    assert_eq!(apply("a\nbbbbb\ncc", del1.clone()), "a\ncc");
+    assert_eq!(del1.new_selection, 4..4);
+    let del_last = delete_lines("a\nbb", 3, 3).unwrap();
+    assert_eq!(apply("a\nbb", del_last.clone()), "a");
+    assert_eq!(del_last.new_selection, 1..1);
+
+    // 6. Move lines up & down
+    let doc = "line1\nline2\nline3";
+    let up = move_lines_up(doc, 8, 8, false).unwrap();
+    let up_doc = apply(doc, up.clone());
+    assert_eq!(up_doc, "line2\nline1\nline3");
+    assert_eq!(up.new_selection, 2..2);
+
+    let down = move_lines_down(&up_doc, up.new_selection.start, up.new_selection.end, false).unwrap();
+    assert_eq!(apply(&up_doc, down.clone()), doc);
+    assert_eq!(down.new_selection, 8..8);
+
+    // 7. Select line & extend
+    let s1 = select_line_range(doc, 2, 2);
+    assert_eq!(s1, 0..6);
+    let s2 = select_line_range(doc, s1.start, s1.end);
+    assert_eq!(s2, 0..12);
+
+    // 8. Toggle case on selection and on word under caret
+    let tc1 = toggle_case("select * from jobs", 0, 6, false).unwrap();
+    assert_eq!(apply("select * from jobs", tc1), "SELECT * from jobs");
+    let tc2 = toggle_case("SELECT * FROM JOBS", 15, 15, false).unwrap();
+    assert_eq!(apply("SELECT * FROM JOBS", tc2), "SELECT * FROM jobs");
+}

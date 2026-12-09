@@ -203,6 +203,11 @@ impl VeloDbApp {
         let timeout_secs = self.data.settings.query_timeout_secs;
         let session = self.session_generation;
         let rt = self.rt.clone();
+        let default_schema = if !self.data.current_schema.is_empty() {
+            self.data.current_schema.clone()
+        } else {
+            self.data.current_db.clone()
+        };
 
         let (history_sql, run_gen) = {
             let Some(ss) = self
@@ -229,13 +234,33 @@ impl VeloDbApp {
         let task_started = std::time::Instant::now();
         let task = rt.spawn(async move {
             let started = std::time::Instant::now();
+            let mut structure_cache: std::collections::HashMap<
+                (String, String),
+                Option<Arc<crate::adapter::TableStructure>>,
+            > = std::collections::HashMap::new();
+            let mut session_schema = default_schema;
             let batch_future = async {
                 let mut all_results = Vec::new();
                 let mut msgs = Vec::new();
                 for stmt in &statements {
+                    if let Some(db) = parse_use_database_stmt(stmt) {
+                        session_schema = db;
+                    }
                     let res = adapter.execute_sql(stmt, read_only).await?;
                     msgs.push(res.message.clone());
-                    all_results.push(res);
+                    let meta = if !res.columns.is_empty() && adapter.driver().supports_grid_edit() {
+                        resolve_sql_result_table_meta(
+                            &adapter,
+                            stmt,
+                            &res,
+                            &session_schema,
+                            &mut structure_cache,
+                        )
+                        .await
+                    } else {
+                        None
+                    };
+                    all_results.push((res, meta));
                 }
                 Ok::<_, crate::adapter::AdapterError>((all_results, msgs))
             };
@@ -258,18 +283,25 @@ impl VeloDbApp {
 
             let total_elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
             // If multiple statements ran and some returned tabular results, prioritize tabular results.
-            if all_results.len() > 1 && all_results.iter().any(|r| !r.columns.is_empty()) {
-                all_results.retain(|r| !r.columns.is_empty());
+            if all_results.len() > 1 && all_results.iter().any(|(r, _)| !r.columns.is_empty()) {
+                all_results.retain(|(r, _)| !r.columns.is_empty());
             } else if all_results.len() > 1 {
                 if let Some(last) = all_results.pop() {
                     all_results = vec![last];
                 }
             }
+            let (results, result_metas): (Vec<_>, Vec<_>) = all_results.into_iter().unzip();
+            let fetched_structures: Vec<Arc<crate::adapter::TableStructure>> = structure_cache
+                .into_values()
+                .flatten()
+                .collect();
             let explainable = statements.len() == 1
                 && adapter.driver().supports_explain()
                 && crate::adapter::postgres::is_explainable_read_only_sql(&history_sql);
             Ok::<_, crate::adapter::AdapterError>((
-                all_results,
+                results,
+                result_metas,
+                fetched_structures,
                 msgs,
                 total_elapsed_ms,
                 Arc::<str>::from(history_sql),
@@ -317,7 +349,7 @@ impl VeloDbApp {
                     }
                 }
                 match res {
-                    Ok(Ok((results, msgs, total_elapsed_ms, sql, explainable))) => {
+                    Ok(Ok((results, result_metas, fetched_structures, msgs, total_elapsed_ms, sql, explainable))) => {
                         let ms_str = format!("{total_elapsed_ms:.1} ms");
                         let explainable_sql = explainable.then(|| Arc::clone(&sql));
                         let total_rows: usize = results.iter().map(|r| r.rows.len()).sum();
@@ -330,6 +362,18 @@ impl VeloDbApp {
                             (total_affected > 0).then_some(total_affected),
                             None,
                         );
+                        if !fetched_structures.is_empty() {
+                            if let Ok(mut cat) = app.sql_lsp_catalog.write() {
+                                for st in fetched_structures {
+                                    cat.update_schema_table_columns(
+                                        &st.schema,
+                                        &st.table,
+                                        Arc::clone(&st.columns),
+                                    );
+                                }
+                            }
+                        }
+                        app.data.staged_changes.retain(|c| c.tab_id != tab_id);
 
                         if let Some(t) = app.data.tabs.iter_mut().find(|t| t.id == tab_id) {
                             if let Some(ss) = t.sql_state.as_mut() {
@@ -342,7 +386,9 @@ impl VeloDbApp {
                                     ss.messages.drain(0..drain);
                                 }
                                 ss.results = results;
+                                ss.result_metas = result_metas;
                                 ss.active_result_idx = 0;
+                                ss.editing_cell = None;
                                 ss.sort_col_idx = None;
                                 ss.sort_asc = true;
                                 ss.result_search_query.clear();
@@ -419,4 +465,72 @@ impl VeloDbApp {
         .detach();
     }
 
+}
+
+fn parse_use_database_stmt(stmt: &str) -> Option<String> {
+    let trimmed = stmt.trim().trim_end_matches(';').trim();
+    let rest = trimmed
+        .strip_prefix("USE ")
+        .or_else(|| trimmed.strip_prefix("use "))
+        .or_else(|| {
+            trimmed
+                .get(..4)
+                .filter(|p| p.eq_ignore_ascii_case("USE "))
+                .map(|_| &trimmed[4..])
+        })?;
+    let ident = rest.trim().trim_matches(|c| matches!(c, '`' | '"' | '[' | ']'));
+    (!ident.is_empty() && !ident.contains(char::is_whitespace)).then(|| ident.to_string())
+}
+
+async fn resolve_sql_result_table_meta(
+    adapter: &Arc<dyn crate::adapter::DatabaseAdapter>,
+    stmt: &str,
+    res: &crate::adapter::QueryResult,
+    session_schema: &str,
+    structure_cache: &mut std::collections::HashMap<
+        (String, String),
+        Option<Arc<crate::adapter::TableStructure>>,
+    >,
+) -> Option<crate::ui::state::SqlResultTableMeta> {
+    let info = crate::ui::sql_workbench::analyze_single_table_select(stmt)?;
+    let driver = adapter.driver();
+    let schema = match info.schema.as_deref() {
+        Some(s) if !s.is_empty() => {
+            if !info.schema_quoted && driver.is_postgres() {
+                s.to_ascii_lowercase()
+            } else {
+                s.to_string()
+            }
+        }
+        _ => {
+            if driver == DbDriver::Sqlite {
+                "main".to_string()
+            } else {
+                session_schema.to_string()
+            }
+        }
+    };
+    if schema.is_empty() && driver != DbDriver::Sqlite {
+        return None;
+    }
+    let table = if !info.table_quoted && driver.is_postgres() {
+        info.table.to_ascii_lowercase()
+    } else {
+        info.table.clone()
+    };
+    let key = (schema.to_ascii_lowercase(), table.to_ascii_lowercase());
+    let structure = if let Some(cached) = structure_cache.get(&key) {
+        cached.clone()
+    } else {
+        let fetched = adapter
+            .get_table_structure(&schema, &table)
+            .await
+            .ok()
+            .filter(|st| !st.columns.is_empty())
+            .map(Arc::new);
+        structure_cache.insert(key, fetched.clone());
+        fetched
+    }?;
+
+    crate::ui::sql_workbench::build_sql_result_table_meta(&info, &structure, &res.columns)
 }

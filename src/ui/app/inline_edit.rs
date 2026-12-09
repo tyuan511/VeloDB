@@ -104,16 +104,16 @@ impl VeloDbApp {
             self.sync_inputs_for_active_tab(window, cx);
         }
 
-        let located = self
+        let located = if let Some(ts) = self
             .active_tab_mut()
             .and_then(|t| t.table_state.as_mut())
             .filter(|ts| ts.schema == change.schema && ts.table == change.table)
-            .and_then(|ts| {
-                if change.row_idx >= ts.rows.len()
-                    || ts.cancelled_added_rows.contains(&change.row_idx)
-                {
-                    return None;
-                }
+        {
+            if change.row_idx >= ts.rows.len()
+                || ts.cancelled_added_rows.contains(&change.row_idx)
+            {
+                None
+            } else {
                 ts.subview = TableSubview::Data;
                 let (col_idx, label, pin_top) = match &change.kind {
                     StagedChangeKind::Insert { values } => {
@@ -147,7 +147,43 @@ impl VeloDbApp {
                 ts.selected_col_idx = col_idx;
                 crate::ui::data_grid::reveal_table_cell(ts, change.row_idx, col_idx, pin_top);
                 Some(label)
+            }
+        } else if let Some(ss) = self.active_tab_mut().and_then(|t| t.sql_state.as_mut()) {
+            let target_res = ss.result_metas.iter().enumerate().find_map(|(r_idx, meta_opt)| {
+                let meta = meta_opt.as_ref()?;
+                if meta.schema != change.schema || meta.table != change.table {
+                    return None;
+                }
+                let res = ss.results.get(r_idx)?;
+                if change.row_idx >= res.rows.len() {
+                    return None;
+                }
+                let StagedChangeKind::Update { col, .. } = &change.kind else {
+                    return None;
+                };
+                let col_idx = meta
+                    .result_columns
+                    .iter()
+                    .position(|c| c.as_ref().is_some_and(|def| def.name == *col))?;
+                Some((r_idx, col_idx, col.clone()))
             });
+            if let Some((r_idx, col_idx, col_name)) = target_res {
+                ss.active_result_idx = r_idx;
+                ss.result_tab = SqlResultTab::Result;
+                ss.selected_row = Some(change.row_idx);
+                ss.selected_col_idx = Some(col_idx);
+                ss.col_summary_cache = None;
+                ss.refresh_col_summary();
+                if let Some(res) = ss.results.get(r_idx) {
+                    crate::ui::sql_workbench::reveal_sql_cell(ss, res, change.row_idx, col_idx);
+                }
+                Some(tf!("修改 · {col_name}", "Edit · {col_name}"))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
 
         self.sync_inspector_for_active_cell(window, cx);
         self.focus_handle.focus(window, cx);
@@ -176,39 +212,138 @@ impl VeloDbApp {
             return;
         }
         let tab_id = self.data.active_tab_id.clone();
-        let info = self.active_tab().and_then(|tab| tab.table_state.as_ref()).and_then(|ts| {
-            if ts.deleted_rows.contains(&row_idx) || ts.cancelled_added_rows.contains(&row_idx) {
-                return None;
-            }
-            let col = ts.columns.get(col_idx)?;
-            if ts.hidden_cols.contains(&col.name) {
-                return None;
-            }
-            let val = ts.rows.cell(row_idx, col_idx).map(str::to_owned);
-            let is_added = ts.added_rows.contains(&row_idx);
-            let has_pk = ts.columns.iter().any(|c| c.is_pk) || is_added;
-            let dt = col.data_type.trim().to_ascii_lowercase();
-            let is_complex = matches!(dt.as_str(), "json" | "jsonb" | "array")
-                || val
-                    .as_deref()
-                    .is_some_and(|s| s.contains('\n') || s.contains('\r') || s.chars().count() > 120);
-            Some((
-                ts.schema.clone(),
-                ts.table.clone(),
-                col.name.clone(),
-                col.default_expr.clone(),
-                col.nullable,
-                val,
-                is_added,
-                has_pk,
-                is_complex,
-            ))
+        enum InlineEditPrep {
+            Ready {
+                is_sql: bool,
+                schema: String,
+                table: String,
+                col_name: String,
+                default_expr: Option<String>,
+                nullable: bool,
+                val: Option<String>,
+                is_added: bool,
+                has_pk: bool,
+                is_complex: bool,
+            },
+            ReadOnlyInspector {
+                toast: Option<&'static str>,
+            },
+        }
+        let prep = self.active_tab().and_then(|tab| match tab.kind {
+            TabKind::Table => tab.table_state.as_ref().and_then(|ts| {
+                if ts.deleted_rows.contains(&row_idx) || ts.cancelled_added_rows.contains(&row_idx)
+                {
+                    return None;
+                }
+                let col = ts.columns.get(col_idx)?;
+                if ts.hidden_cols.contains(&col.name) {
+                    return None;
+                }
+                let val = ts.rows.cell(row_idx, col_idx).map(str::to_owned);
+                let is_added = ts.added_rows.contains(&row_idx);
+                let has_pk = ts.columns.iter().any(|c| c.is_pk) || is_added;
+                let dt = col.data_type.trim().to_ascii_lowercase();
+                let is_complex = matches!(dt.as_str(), "json" | "jsonb" | "array")
+                    || val.as_deref().is_some_and(|s| {
+                        s.contains('\n') || s.contains('\r') || s.chars().count() > 120
+                    });
+                Some(InlineEditPrep::Ready {
+                    is_sql: false,
+                    schema: ts.schema.clone(),
+                    table: ts.table.clone(),
+                    col_name: col.name.clone(),
+                    default_expr: col.default_expr.clone(),
+                    nullable: col.nullable,
+                    val,
+                    is_added,
+                    has_pk,
+                    is_complex,
+                })
+            }),
+            TabKind::Sql => tab.sql_state.as_ref().and_then(|ss| {
+                let res = ss.active_result()?;
+                if row_idx >= res.rows.len() || col_idx >= res.columns.len() {
+                    return None;
+                }
+                let Some(meta) = ss.active_result_meta() else {
+                    return Some(InlineEditPrep::ReadOnlyInspector { toast: None });
+                };
+                if !meta.is_editable() {
+                    return Some(InlineEditPrep::ReadOnlyInspector {
+                        toast: Some(tr(
+                            "查询结果缺少主键列，暂不支持直接编辑（请包含主键列）",
+                            "Result lacks primary key columns for editing (include PK columns)",
+                        )),
+                    });
+                }
+                let Some(col) = meta.col_def(col_idx) else {
+                    return Some(InlineEditPrep::ReadOnlyInspector {
+                        toast: Some(tr(
+                            "该列为计算列或只读列，无法修改",
+                            "Computed or read-only column cannot be edited",
+                        )),
+                    });
+                };
+                let val = res.rows.cell(row_idx, col_idx).map(str::to_owned);
+                let dt = col.data_type.trim().to_ascii_lowercase();
+                let is_complex = matches!(dt.as_str(), "json" | "jsonb" | "array")
+                    || val.as_deref().is_some_and(|s| {
+                        s.contains('\n') || s.contains('\r') || s.chars().count() > 120
+                    });
+                Some(InlineEditPrep::Ready {
+                    is_sql: true,
+                    schema: meta.schema.clone(),
+                    table: meta.table.clone(),
+                    col_name: col.name.clone(),
+                    default_expr: col.default_expr.clone(),
+                    nullable: col.nullable,
+                    val,
+                    is_added: false,
+                    has_pk: true,
+                    is_complex,
+                })
+            }),
+            TabKind::Monitor | TabKind::ErDiagram => None,
         });
-        let Some((schema, table, col_name, default_expr, nullable, val, is_added, has_pk, is_complex)) =
-            info
-        else {
+        let Some(prep) = prep else {
             return;
         };
+        let (is_sql, schema, table, col_name, default_expr, nullable, val, is_added, has_pk, is_complex) =
+            match prep {
+                InlineEditPrep::Ready {
+                    is_sql,
+                    schema,
+                    table,
+                    col_name,
+                    default_expr,
+                    nullable,
+                    val,
+                    is_added,
+                    has_pk,
+                    is_complex,
+                } => (
+                    is_sql,
+                    schema,
+                    table,
+                    col_name,
+                    default_expr,
+                    nullable,
+                    val,
+                    is_added,
+                    has_pk,
+                    is_complex,
+                ),
+                InlineEditPrep::ReadOnlyInspector { toast } => {
+                    if let Some(msg) = toast {
+                        self.show_toast(msg, cx);
+                    }
+                    self.data.drawer_open = true;
+                    self.data.drawer_tab = DrawerTab::Cell;
+                    self.sync_inspector_for_active_cell(window, cx);
+                    cx.notify();
+                    return;
+                }
+            };
         if !has_pk {
             self.show_toast(
                 tr(
@@ -244,7 +379,17 @@ impl VeloDbApp {
         } else {
             tr("输入值…", "Enter value…").to_string()
         };
-        if let Some(ts) = self.active_tab_mut().and_then(|t| t.table_state.as_mut()) {
+        if is_sql {
+            if let Some(ss) = self.active_tab_mut().and_then(|t| t.sql_state.as_mut()) {
+                ss.selected_row = Some(row_idx);
+                ss.selected_col_idx = Some(col_idx);
+                ss.editing_cell = Some((row_idx, col_idx));
+                ss.refresh_col_summary();
+                if let Some(res) = ss.active_result() {
+                    crate::ui::sql_workbench::reveal_sql_cell(ss, res, row_idx, col_idx);
+                }
+            }
+        } else if let Some(ts) = self.active_tab_mut().and_then(|t| t.table_state.as_mut()) {
             ts.selected_row = row_idx;
             ts.selected_col_idx = col_idx;
             ts.editing_cell = Some((row_idx, col_idx));
@@ -269,16 +414,23 @@ impl VeloDbApp {
         cx: &mut Context<Self>,
     ) {
         let tab_id = self.data.active_tab_id.clone();
-        let target = self
-            .active_tab_mut()
-            .and_then(|t| t.table_state.as_mut())
-            .and_then(|ts| {
+        let target = self.active_tab_mut().and_then(|t| match t.kind {
+            TabKind::Table => t.table_state.as_mut().and_then(|ts| {
                 let (r, c) = ts.editing_cell.take()?;
                 let cur = ts.rows.cell(r, c).map(str::to_owned);
                 let col_name = ts.columns.get(c)?.name.clone();
                 let is_added = ts.added_rows.contains(&r);
                 Some((r, c, cur, ts.schema.clone(), ts.table.clone(), col_name, is_added))
-            });
+            }),
+            TabKind::Sql => t.sql_state.as_mut().and_then(|ss| {
+                let (r, c) = ss.editing_cell.take()?;
+                let cur = ss.active_result()?.rows.cell(r, c).map(str::to_owned);
+                let meta = ss.active_result_meta()?;
+                let col_name = meta.col_def(c)?.name.clone();
+                Some((r, c, cur, meta.schema.clone(), meta.table.clone(), col_name, false))
+            }),
+            TabKind::Monitor | TabKind::ErDiagram => None,
+        });
         let Some((row_idx, col_idx, cur_val, schema, table, col_name, is_added)) = target else {
             return;
         };
@@ -307,18 +459,17 @@ impl VeloDbApp {
         window: &mut gpui::Window,
         cx: &mut Context<Self>,
     ) {
-        let current = self
-            .active_tab()
-            .and_then(|t| t.table_state.as_ref())
-            .and_then(|ts| ts.editing_cell);
+        let current = self.active_tab().and_then(|t| match t.kind {
+            TabKind::Table => t.table_state.as_ref().and_then(|ts| ts.editing_cell),
+            TabKind::Sql => t.sql_state.as_ref().and_then(|ss| ss.editing_cell),
+            TabKind::Monitor | TabKind::ErDiagram => None,
+        });
         let Some((row_idx, col_idx)) = current else {
             return;
         };
         self.commit_inline_cell_edit_inner(false, window, cx);
-        let next_col = self
-            .active_tab()
-            .and_then(|t| t.table_state.as_ref())
-            .and_then(|ts| {
+        let next_col = self.active_tab().and_then(|t| match t.kind {
+            TabKind::Table => t.table_state.as_ref().and_then(|ts| {
                 let visible: Vec<usize> = ts
                     .columns
                     .iter()
@@ -336,10 +487,36 @@ impl VeloDbApp {
                     .columns
                     .get(nc)
                     .is_some_and(crate::ui::data_grid::is_inline_editable_col);
-                Some((nc, can_edit))
-            });
-        if let Some((next_c, can_edit)) = next_col {
-            if let Some(ts) = self.active_tab_mut().and_then(|t| t.table_state.as_mut()) {
+                Some((false, nc, can_edit))
+            }),
+            TabKind::Sql => t.sql_state.as_ref().and_then(|ss| {
+                let res = ss.active_result()?;
+                let next_pos = col_idx as isize + delta;
+                if next_pos < 0 || next_pos >= res.columns.len() as isize {
+                    return None;
+                }
+                let nc = next_pos as usize;
+                let can_edit = ss.active_result_meta().is_some_and(|meta| {
+                    meta.is_col_writable(nc)
+                        && meta
+                            .col_def(nc)
+                            .is_some_and(crate::ui::data_grid::is_inline_editable_col)
+                });
+                Some((true, nc, can_edit))
+            }),
+            TabKind::Monitor | TabKind::ErDiagram => None,
+        });
+        if let Some((is_sql, next_c, can_edit)) = next_col {
+            if is_sql {
+                if let Some(ss) = self.active_tab_mut().and_then(|t| t.sql_state.as_mut()) {
+                    ss.selected_row = Some(row_idx);
+                    ss.selected_col_idx = Some(next_c);
+                    ss.refresh_col_summary();
+                    if let Some(res) = ss.active_result() {
+                        crate::ui::sql_workbench::reveal_sql_cell(ss, res, row_idx, next_c);
+                    }
+                }
+            } else if let Some(ts) = self.active_tab_mut().and_then(|t| t.table_state.as_mut()) {
                 ts.selected_row = row_idx;
                 ts.selected_col_idx = next_c;
                 crate::ui::data_grid::reveal_table_cell(ts, row_idx, next_c, false);
@@ -363,8 +540,11 @@ impl VeloDbApp {
     ) -> bool {
         let had_edit = self
             .active_tab_mut()
-            .and_then(|t| t.table_state.as_mut())
-            .and_then(|ts| ts.editing_cell.take())
+            .and_then(|t| match t.kind {
+                TabKind::Table => t.table_state.as_mut().and_then(|ts| ts.editing_cell.take()),
+                TabKind::Sql => t.sql_state.as_mut().and_then(|ss| ss.editing_cell.take()),
+                TabKind::Monitor | TabKind::ErDiagram => None,
+            })
             .is_some();
         if had_edit {
             self.focus_handle.focus(window, cx);
@@ -463,16 +643,30 @@ impl VeloDbApp {
         window: &mut gpui::Window,
         cx: &mut Context<Self>,
     ) {
-        let parent_val = self
-            .active_tab()
-            .and_then(|t| t.table_state.as_ref())
-            .and_then(|ts| {
+        let parent_val = self.active_tab().and_then(|t| match t.kind {
+            TabKind::Table => t.table_state.as_ref().and_then(|ts| {
                 let p_idx = ts
                     .columns
                     .iter()
                     .position(|c| c.name.eq_ignore_ascii_case(&fk.parent_col))?;
                 ts.rows.cell(row_idx, p_idx).map(str::to_owned)
-            });
+            }),
+            TabKind::Sql => t.sql_state.as_ref().and_then(|ss| {
+                let meta = ss.active_result_meta()?;
+                let p_idx = meta
+                    .result_columns
+                    .iter()
+                    .position(|c| {
+                        c.as_ref()
+                            .is_some_and(|def| def.name.eq_ignore_ascii_case(&fk.parent_col))
+                    })?;
+                ss.active_result()?
+                    .rows
+                    .cell(row_idx, p_idx)
+                    .map(str::to_owned)
+            }),
+            TabKind::Monitor | TabKind::ErDiagram => None,
+        });
         let Some(val) = parent_val else {
             self.show_toast(
                 tf!(

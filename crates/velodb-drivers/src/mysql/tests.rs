@@ -85,3 +85,62 @@ use velodb_core::sql_dialect::{
         assert!(is_read_only_sql("DESCRIBE users"));
         assert!(!is_read_only_sql("DROP TABLE users"));
     }
+
+    #[test]
+    fn test_format_mysql_column_type() {
+        use super::decode::format_mysql_column_type;
+        use mysql_async::consts::{ColumnFlags, ColumnType};
+        use mysql_async::Column;
+
+        assert_eq!(
+            format_mysql_column_type(&Column::new(ColumnType::MYSQL_TYPE_LONG)),
+            "int"
+        );
+        assert_eq!(
+            format_mysql_column_type(
+                &Column::new(ColumnType::MYSQL_TYPE_LONGLONG)
+                    .with_flags(ColumnFlags::UNSIGNED_FLAG)
+            ),
+            "bigint unsigned"
+        );
+        assert_eq!(
+            format_mysql_column_type(
+                &Column::new(ColumnType::MYSQL_TYPE_TINY).with_column_length(1)
+            ),
+            "tinyint(1)"
+        );
+        assert_eq!(
+            format_mysql_column_type(&Column::new(ColumnType::MYSQL_TYPE_VAR_STRING)),
+            "varchar"
+        );
+        assert_eq!(
+            format_mysql_column_type(
+                &Column::new(ColumnType::MYSQL_TYPE_VAR_STRING)
+                    .with_flags(ColumnFlags::BINARY_FLAG)
+                    .with_character_set(63)
+            ),
+            "varbinary"
+        );
+        assert_eq!(
+            format_mysql_column_type(&Column::new(ColumnType::MYSQL_TYPE_JSON)),
+            "json"
+        );
+        assert_eq!(
+            format_mysql_column_type(
+                &Column::new(ColumnType::MYSQL_TYPE_STRING).with_flags(ColumnFlags::ENUM_FLAG)
+            ),
+            "enum"
+        );
+        assert_eq!(
+            format_mysql_column_type(
+                &Column::new(ColumnType::MYSQL_TYPE_BLOB).with_character_set(45)
+            ),
+            "text"
+        );
+        assert_eq!(
+            format_mysql_column_type(
+                &Column::new(ColumnType::MYSQL_TYPE_BLOB).with_character_set(63)
+            ),
+            "blob"
+        );
+    }

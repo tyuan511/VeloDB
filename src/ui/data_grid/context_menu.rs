@@ -13,6 +13,19 @@ impl VeloDbApp {
         let is_sql = cm.is_sql;
         let driver = self.active_driver();
         let grid_writable = !is_sql && self.is_grid_writable();
+        let sql_cell_writable = is_sql
+            && self.is_grid_writable()
+            && self
+                .active_tab()
+                .and_then(|t| t.sql_state.as_ref())
+                .is_some_and(|ss| ss.is_active_col_writable(col_idx));
+        let cell_writable = grid_writable || sql_cell_writable;
+        let sql_has_update_meta = is_sql
+            && self
+                .active_tab()
+                .and_then(|t| t.sql_state.as_ref())
+                .and_then(|ss| ss.active_result_meta())
+                .is_some_and(|m| m.is_editable() && m.result_columns.iter().all(Option::is_some));
         let is_sql_driver = !driver.uses_json();
         let checked_count = if !is_sql {
             self.active_tab()
@@ -35,13 +48,31 @@ impl VeloDbApp {
                     )
                 })
         } else {
-            None
-        };
-        let incoming_fks: Vec<crate::ui::app::IncomingForeignKey> = if !is_sql && is_sql_driver {
             self.active_tab()
-                .and_then(|t| t.table_state.as_ref())
-                .map(|ts| self.find_incoming_references(&ts.table))
-                .unwrap_or_default()
+                .and_then(|t| t.sql_state.as_ref())
+                .and_then(|ss| ss.active_result_col_def(col_idx))
+                .map(|c| {
+                    (
+                        c.name.clone(),
+                        c.data_type.clone(),
+                        c.enum_values.clone(),
+                        c.nullable,
+                    )
+                })
+        };
+        let incoming_fks: Vec<crate::ui::app::IncomingForeignKey> = if is_sql_driver {
+            if !is_sql {
+                self.active_tab()
+                    .and_then(|t| t.table_state.as_ref())
+                    .map(|ts| self.find_incoming_references(&ts.table))
+                    .unwrap_or_default()
+            } else {
+                self.active_tab()
+                    .and_then(|t| t.sql_state.as_ref())
+                    .and_then(|ss| ss.active_result_meta())
+                    .map(|m| self.find_incoming_references(&m.table))
+                    .unwrap_or_default()
+            }
         } else {
             Vec::new()
         };
@@ -50,7 +81,7 @@ impl VeloDbApp {
         } else {
             String::new()
         };
-        let approx_h = if grid_writable {
+        let approx_h = if cell_writable {
             620.0
         } else if is_sql_driver {
             360.0
@@ -91,7 +122,7 @@ impl VeloDbApp {
             .p(px(5.0))
             .flex()
             .flex_col()
-            .when(grid_writable, |d| {
+            .when(cell_writable, |d| {
                 d.child(item(
                     "ctx-inline-edit",
                     tr("编辑单元格 (Enter)", "Edit Cell (Enter)").to_string(),
@@ -189,7 +220,7 @@ impl VeloDbApp {
                         this.copy_ctx_rows_formatted(row_idx, is_sql, "insert", cx);
                     })),
                 ))
-                .when(!is_sql, |d2| {
+                .when(!is_sql || sql_has_update_meta, |d2| {
                     d2.child(item(
                         "ctx-copy-update-sql",
                         tf!(
@@ -198,7 +229,7 @@ impl VeloDbApp {
                         ),
                         false,
                         Box::new(cx.listener(move |this, _, _, cx| {
-                            this.copy_ctx_rows_formatted(row_idx, false, "update", cx);
+                            this.copy_ctx_rows_formatted(row_idx, is_sql, "update", cx);
                         })),
                     ))
                 })
@@ -460,7 +491,7 @@ impl VeloDbApp {
                         },
                     ))
             })
-            .when(grid_writable, |d| {
+            .when(cell_writable, |d| {
                 let enum_vals = active_col_meta
                     .as_ref()
                     .map(|m| m.2.clone())
@@ -605,164 +636,172 @@ impl VeloDbApp {
                         ))
                         .child(div().h(px(1.0)).bg(t.border).my(px(4.0)))
                     })
-                    .child(item(
-                        "ctx-paste-tsv",
-                        tr(
-                            "从剪贴板粘贴 TSV 新增行 (⌘V)",
-                            "Paste TSV as New Rows (⌘V)",
-                        )
-                        .to_string(),
-                        false,
-                        Box::new(cx.listener(move |this, _, _, cx| {
-                            this.data.ctx_menu.open = false;
-                            if !this.paste_tsv_into_staged_rows(cx) {
-                                this.show_toast(
-                                    tr(
-                                        "剪贴板不是多列/多行 TSV 表格数据",
-                                        "Clipboard does not contain multi-column/row TSV data",
-                                    ),
-                                    cx,
-                                );
-                            }
-                        })),
-                    ))
+                    .when(grid_writable, |d2| {
+                        d2.child(item(
+                            "ctx-paste-tsv",
+                            tr(
+                                "从剪贴板粘贴 TSV 新增行 (⌘V)",
+                                "Paste TSV as New Rows (⌘V)",
+                            )
+                            .to_string(),
+                            false,
+                            Box::new(cx.listener(move |this, _, _, cx| {
+                                this.data.ctx_menu.open = false;
+                                if !this.paste_tsv_into_staged_rows(cx) {
+                                    this.show_toast(
+                                        tr(
+                                            "剪贴板不是多列/多行 TSV 表格数据",
+                                            "Clipboard does not contain multi-column/row TSV data",
+                                        ),
+                                        cx,
+                                    );
+                                }
+                            })),
+                        ))
+                    })
                     .child(item(
                         "ctx-set-null",
                         tr("设为 NULL", "Set NULL").to_string(),
                         false,
-                        Box::new(cx.listener(move |this, _, _, cx| {
+                        Box::new(cx.listener(move |this, _, window, cx| {
                             this.data.ctx_menu.open = false;
                             this.stage_cell_update(row_idx, col_idx, None, cx);
+                            this.sync_inspector_for_active_cell(window, cx);
                         })),
                     ))
                     .child(item(
                         "ctx-set-empty",
                         tr("设为空字符串 ''", "Set Empty String ''").to_string(),
                         false,
-                        Box::new(cx.listener(move |this, _, _, cx| {
+                        Box::new(cx.listener(move |this, _, window, cx| {
                             this.data.ctx_menu.open = false;
                             this.stage_cell_update(row_idx, col_idx, Some(String::new()), cx);
+                            this.sync_inspector_for_active_cell(window, cx);
                         })),
                     ))
                     .child(item(
                         "ctx-set-now",
                         tr("设为当前时间 (NOW)", "Set Current Time (NOW)").to_string(),
                         false,
-                        Box::new(cx.listener(move |this, _, _, cx| {
+                        Box::new(cx.listener(move |this, _, window, cx| {
                             this.data.ctx_menu.open = false;
                             let now = current_timestamp_for_timezone(&this.data.settings.timezone);
                             this.stage_cell_update(row_idx, col_idx, Some(now), cx);
+                            this.sync_inspector_for_active_cell(window, cx);
                         })),
                     ))
                     .child(item(
                         "ctx-set-uuid",
                         tr("生成 UUID v4", "Generate UUID v4").to_string(),
                         false,
-                        Box::new(cx.listener(move |this, _, _, cx| {
+                        Box::new(cx.listener(move |this, _, window, cx| {
                             this.data.ctx_menu.open = false;
                             let id = uuid::Uuid::new_v4().to_string();
                             this.stage_cell_update(row_idx, col_idx, Some(id), cx);
+                            this.sync_inspector_for_active_cell(window, cx);
                         })),
                     ))
-                    .child(item(
-                        "ctx-clone-row",
-                        tr("克隆该行", "Duplicate Row").to_string(),
-                        false,
-                        Box::new(cx.listener(move |this, _, _, cx| {
-                            this.data.ctx_menu.open = false;
-                            this.duplicate_table_row(row_idx, cx);
-                        })),
-                    ))
-                    .child(item(
-                        "ctx-del-row",
-                        tr("删除该行", "Delete Row").to_string(),
-                        true,
-                        Box::new(cx.listener(move |this, _, _, cx| {
-                            this.data.ctx_menu.open = false;
-                            let staged_snapshot = this.data.staged_changes.clone();
-                            let tab_id = this.data.active_tab_id.clone();
-                            if let Some(ts) =
-                                this.active_tab_mut().and_then(|t| t.table_state.as_mut())
-                            {
-                                if row_idx < ts.rows.len()
-                                    && !ts.deleted_rows.contains(&row_idx)
-                                    && !ts.cancelled_added_rows.contains(&row_idx)
+                    .when(grid_writable, |d2| {
+                        d2.child(item(
+                            "ctx-clone-row",
+                            tr("克隆该行", "Duplicate Row").to_string(),
+                            false,
+                            Box::new(cx.listener(move |this, _, _, cx| {
+                                this.data.ctx_menu.open = false;
+                                this.duplicate_table_row(row_idx, cx);
+                            })),
+                        ))
+                        .child(item(
+                            "ctx-del-row",
+                            tr("删除该行", "Delete Row").to_string(),
+                            true,
+                            Box::new(cx.listener(move |this, _, _, cx| {
+                                this.data.ctx_menu.open = false;
+                                let staged_snapshot = this.data.staged_changes.clone();
+                                let tab_id = this.data.active_tab_id.clone();
+                                if let Some(ts) =
+                                    this.active_tab_mut().and_then(|t| t.table_state.as_mut())
                                 {
-                                    let schema = ts.schema.clone();
-                                    let table = ts.table.clone();
-                                    if ts.added_rows.remove(&row_idx) {
-                                        ts.cancelled_added_rows.insert(row_idx);
-                                        ts.checked_rows.remove(&row_idx);
-                                        ts.data_revision = ts.data_revision.wrapping_add(1);
-                                        if ts.editing_cell.is_some_and(|(r, _)| r == row_idx) {
-                                            ts.editing_cell = None;
-                                        }
-                                        if ts.selected_row == row_idx {
-                                            if let Some(&first_vis) =
-                                                compute_displayed_table_rows(ts).first()
-                                            {
-                                                ts.selected_row = first_vis;
+                                    if row_idx < ts.rows.len()
+                                        && !ts.deleted_rows.contains(&row_idx)
+                                        && !ts.cancelled_added_rows.contains(&row_idx)
+                                    {
+                                        let schema = ts.schema.clone();
+                                        let table = ts.table.clone();
+                                        if ts.added_rows.remove(&row_idx) {
+                                            ts.cancelled_added_rows.insert(row_idx);
+                                            ts.checked_rows.remove(&row_idx);
+                                            ts.data_revision = ts.data_revision.wrapping_add(1);
+                                            if ts.editing_cell.is_some_and(|(r, _)| r == row_idx) {
+                                                ts.editing_cell = None;
                                             }
+                                            if ts.selected_row == row_idx {
+                                                if let Some(&first_vis) =
+                                                    compute_displayed_table_rows(ts).first()
+                                                {
+                                                    ts.selected_row = first_vis;
+                                                }
+                                            }
+                                            this.data.staged_changes.retain(|c| {
+                                                !(c.tab_id == tab_id
+                                                    && c.schema == schema
+                                                    && c.table == table
+                                                    && c.row_idx == row_idx
+                                                    && matches!(c.kind, StagedChangeKind::Insert { .. }))
+                                            });
+                                            this.show_toast(
+                                                tr("已取消该新增行", "New row cancelled"),
+                                                cx,
+                                            );
+                                            cx.notify();
+                                            return;
                                         }
-                                        this.data.staged_changes.retain(|c| {
-                                            !(c.tab_id == tab_id
-                                                && c.schema == schema
-                                                && c.table == table
-                                                && c.row_idx == row_idx
-                                                && matches!(c.kind, StagedChangeKind::Insert { .. }))
+                                        let row_vec = ts
+                                            .rows
+                                            .get(row_idx)
+                                            .map(|r| r.to_owned_vec())
+                                            .unwrap_or_default();
+                                        let Some((pk_col, pk_val, extra_pk)) =
+                                            StagedChange::extract_row_pks(
+                                                &ts.columns,
+                                                &row_vec,
+                                                &tab_id,
+                                                &schema,
+                                                &table,
+                                                row_idx,
+                                                &staged_snapshot,
+                                            )
+                                        else {
+                                            this.show_toast(
+                                                tr(
+                                                    "当前表没有主键，暂不支持网格删除（请使用 SQL 删除）",
+                                                    "Table has no primary key; grid delete is unavailable (use SQL)",
+                                                ),
+                                                cx,
+                                            );
+                                            return;
+                                        };
+                                        ts.deleted_rows.insert(row_idx);
+                                        this.data.staged_changes.push(StagedChange {
+                                            tab_id,
+                                            schema,
+                                            table,
+                                            row_idx,
+                                            pk_col,
+                                            pk_val,
+                                            extra_pk,
+                                            kind: StagedChangeKind::Delete,
                                         });
                                         this.show_toast(
-                                            tr("已取消该新增行", "New row cancelled"),
+                                            tr("已标记删除该行", "Row marked for deletion"),
                                             cx,
                                         );
-                                        cx.notify();
-                                        return;
                                     }
-                                    let row_vec = ts
-                                        .rows
-                                        .get(row_idx)
-                                        .map(|r| r.to_owned_vec())
-                                        .unwrap_or_default();
-                                    let Some((pk_col, pk_val, extra_pk)) =
-                                        StagedChange::extract_row_pks(
-                                            &ts.columns,
-                                            &row_vec,
-                                            &tab_id,
-                                            &schema,
-                                            &table,
-                                            row_idx,
-                                            &staged_snapshot,
-                                        )
-                                    else {
-                                        this.show_toast(
-                                            tr(
-                                                "当前表没有主键，暂不支持网格删除（请使用 SQL 删除）",
-                                                "Table has no primary key; grid delete is unavailable (use SQL)",
-                                            ),
-                                            cx,
-                                        );
-                                        return;
-                                    };
-                                    ts.deleted_rows.insert(row_idx);
-                                    this.data.staged_changes.push(StagedChange {
-                                        tab_id,
-                                        schema,
-                                        table,
-                                        row_idx,
-                                        pk_col,
-                                        pk_val,
-                                        extra_pk,
-                                        kind: StagedChangeKind::Delete,
-                                    });
-                                    this.show_toast(
-                                        tr("已标记删除该行", "Row marked for deletion"),
-                                        cx,
-                                    );
                                 }
-                            }
-                            cx.notify();
-                        })),
-                    ))
+                                cx.notify();
+                            })),
+                        ))
+                    })
             });
 
         div()

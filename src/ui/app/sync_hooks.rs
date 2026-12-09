@@ -727,31 +727,73 @@ impl VeloDbApp {
                             }
                         }
                         Some(TabKind::Sql) => {
-                            self.data.drawer_open = true;
-                            self.data.drawer_tab = DrawerTab::Cell;
-                            self.sync_inspector_for_active_cell(window, cx);
-                            cx.notify();
+                            let info = self
+                                .active_tab()
+                                .and_then(|t| t.sql_state.as_ref())
+                                .filter(|ss| ss.result_tab == SqlResultTab::Result)
+                                .and_then(|ss| {
+                                    Some((
+                                        ss.selected_row?,
+                                        ss.selected_col_idx?,
+                                        ss.active_result_meta().is_some(),
+                                    ))
+                                });
+                            if let Some((r, c, has_meta)) = info {
+                                if self.is_grid_writable() && has_meta {
+                                    self.start_inline_cell_edit(r, c, window, cx);
+                                } else {
+                                    self.data.drawer_open = true;
+                                    self.data.drawer_tab = DrawerTab::Cell;
+                                    self.sync_inspector_for_active_cell(window, cx);
+                                    cx.notify();
+                                }
+                            }
                         }
                         _ => {}
                     }
                 }
                 "space" => {
                     let toggled_bool = if self.is_grid_writable() {
-                        self.active_tab()
-                            .and_then(|t| t.table_state.as_ref())
-                            .filter(|ts| ts.subview == TableSubview::Data)
-                            .and_then(|ts| {
-                                let col = ts.columns.get(ts.selected_col_idx)?;
-                                if !crate::ui::data_grid::is_boolean_col_type(&col.data_type) {
-                                    return None;
-                                }
-                                let cur = ts
-                                    .rows
-                                    .get(ts.selected_row)?
-                                    .get(ts.selected_col_idx)?
-                                    .clone();
-                                Some((ts.selected_row, ts.selected_col_idx, cur, col.nullable))
-                            })
+                        self.active_tab().and_then(|t| match t.kind {
+                            TabKind::Table => t
+                                .table_state
+                                .as_ref()
+                                .filter(|ts| ts.subview == TableSubview::Data)
+                                .and_then(|ts| {
+                                    let col = ts.columns.get(ts.selected_col_idx)?;
+                                    if !crate::ui::data_grid::is_boolean_col_type(&col.data_type) {
+                                        return None;
+                                    }
+                                    let cur = ts
+                                        .rows
+                                        .get(ts.selected_row)?
+                                        .get(ts.selected_col_idx)?
+                                        .map(str::to_owned);
+                                    Some((ts.selected_row, ts.selected_col_idx, cur, col.nullable))
+                                }),
+                            TabKind::Sql => t
+                                .sql_state
+                                .as_ref()
+                                .filter(|ss| ss.result_tab == SqlResultTab::Result)
+                                .and_then(|ss| {
+                                    let r = ss.selected_row?;
+                                    let c = ss.selected_col_idx?;
+                                    if !ss.is_active_col_writable(c) {
+                                        return None;
+                                    }
+                                    let col = ss.active_result_col_def(c)?;
+                                    if !crate::ui::data_grid::is_boolean_col_type(&col.data_type) {
+                                        return None;
+                                    }
+                                    let cur = ss
+                                        .active_result()?
+                                        .rows
+                                        .cell(r, c)
+                                        .map(str::to_owned);
+                                    Some((r, c, cur, col.nullable))
+                                }),
+                            TabKind::Monitor | TabKind::ErDiagram => None,
+                        })
                     } else {
                         None
                     };

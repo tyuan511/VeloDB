@@ -151,9 +151,13 @@ pub(super) fn has_executable_sql(sql: &str) -> bool {
     false
 }
 
+mod editor_actions;
 mod params;
+mod select_meta;
 mod statements;
+pub use editor_actions::*;
 pub use params::*;
+pub use select_meta::*;
 pub use statements::*;
 
 #[cfg(test)]

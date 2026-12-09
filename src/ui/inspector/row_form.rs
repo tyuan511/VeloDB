@@ -33,16 +33,27 @@ impl VeloDbApp {
 
             let fields: Vec<AnyElement> = (0..column_count)
                 .filter_map(|ci| {
-                    let (fname, ftype) = if let Some(ts) = &active_tab.table_state {
+                    let (fname, ftype, staged_col_name, field_writable) = if let Some(ts) = &active_tab.table_state {
                         let col = ts.columns.get(ci)?;
-                        (col.name.clone(), col.data_type.clone())
+                        (col.name.clone(), col.data_type.clone(), col.name.clone(), can_stage)
                     } else {
-                        let res = active_tab.sql_state.as_ref()?.active_result()?;
-                        (res.columns.get(ci)?.clone(), "result".to_owned())
+                        let ss = active_tab.sql_state.as_ref()?;
+                        let res = ss.active_result()?;
+                        let display_name = res.columns.get(ci)?.clone();
+                        let col_def = ss.active_result_col_def(ci);
+                        let real_name = col_def
+                            .map(|c| c.name.clone())
+                            .unwrap_or_else(|| display_name.clone());
+                        let ftype = ss
+                            .active_result_col_type(ci)
+                            .unwrap_or("SQL")
+                            .to_owned();
+                        let writable = can_stage && ss.is_active_col_writable(ci);
+                        (display_name, ftype, real_name, writable)
                     };
                     let raw = active_tab.cell_value(sel_r, ci);
                     let is_null = raw.is_none();
-                    let is_field_modified = row_staged_cols.contains(&fname);
+                    let is_field_modified = row_staged_cols.contains(&staged_col_name);
 
                     if only_modified && !is_field_modified {
                         return None;
@@ -67,7 +78,7 @@ impl VeloDbApp {
                         .map(|s| compact_cell_preview(s, 140))
                         .unwrap_or_else(|| self.data.settings.null_label.clone());
                     let is_cur_col = ci == sel_c;
-                    let is_editing = can_stage && editing_col == Some(ci);
+                    let is_editing = field_writable && editing_col == Some(ci);
                     let raw_owned = raw.unwrap_or_default().to_owned();
 
                     Some(
@@ -203,7 +214,7 @@ impl VeloDbApp {
                                                     ))
                                                     .child(tr("复制", "Copy")),
                                             )
-                                            .when(can_stage, |d| {
+                                            .when(field_writable, |d| {
                                                 d.child(
                                                     div()
                                                         .id(("row-form-null", ci))
@@ -329,7 +340,7 @@ impl VeloDbApp {
                                         {
                                             ss.selected_col_idx = Some(ci);
                                         }
-                                        if can_stage && !is_json && !raw_owned.contains('\n') {
+                                        if field_writable && !is_json && !raw_owned.contains('\n') {
                                             this.data.row_form_editing_col = Some(ci);
                                             let initial = raw_owned.clone();
                                             this.row_form_edit_input.update(cx, |inp, cx| {
@@ -505,7 +516,15 @@ impl VeloDbApp {
                             active_tab
                                 .table_state
                                 .as_ref()
-                                .map(|ts| self.find_incoming_references(&ts.table))
+                                .map(|ts| ts.table.as_str())
+                                .or_else(|| {
+                                    active_tab
+                                        .sql_state
+                                        .as_ref()
+                                        .and_then(|ss| ss.active_result_meta())
+                                        .map(|m| m.table.as_str())
+                                })
+                                .map(|tbl| self.find_incoming_references(tbl))
                                 .filter(|v| !v.is_empty()),
                             |d, fks| {
                                 d.child(

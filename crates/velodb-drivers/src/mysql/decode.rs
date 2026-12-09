@@ -1,6 +1,7 @@
 use crate::*;
+use mysql_async::consts::{ColumnFlags, ColumnType};
 use mysql_async::prelude::*;
-use mysql_async::{Row, Value};
+use mysql_async::{Column, Row, Value};
 use std::time::Instant;
 use velodb_core::tf;
 
@@ -68,6 +69,85 @@ pub(super) fn mysql_query_error(error: mysql_async::Error) -> AdapterError {
     AdapterError::Query(error.to_string())
 }
 
+pub(super) fn format_mysql_column_type(col: &Column) -> String {
+    let flags = col.flags();
+    let unsigned = flags.contains(ColumnFlags::UNSIGNED_FLAG);
+    let is_binary_charset = col.character_set() == 63;
+    let suffix = if unsigned { " unsigned" } else { "" };
+
+    match col.column_type() {
+        ColumnType::MYSQL_TYPE_TINY => {
+            if col.column_length() == 1 && !unsigned {
+                "tinyint(1)".to_string()
+            } else {
+                format!("tinyint{suffix}")
+            }
+        }
+        ColumnType::MYSQL_TYPE_SHORT => format!("smallint{suffix}"),
+        ColumnType::MYSQL_TYPE_INT24 => format!("mediumint{suffix}"),
+        ColumnType::MYSQL_TYPE_LONG => format!("int{suffix}"),
+        ColumnType::MYSQL_TYPE_LONGLONG => format!("bigint{suffix}"),
+        ColumnType::MYSQL_TYPE_FLOAT => format!("float{suffix}"),
+        ColumnType::MYSQL_TYPE_DOUBLE => format!("double{suffix}"),
+        ColumnType::MYSQL_TYPE_DECIMAL | ColumnType::MYSQL_TYPE_NEWDECIMAL => {
+            "decimal".to_string()
+        }
+        ColumnType::MYSQL_TYPE_BIT => {
+            if col.column_length() == 1 {
+                "bit(1)".to_string()
+            } else {
+                "bit".to_string()
+            }
+        }
+        ColumnType::MYSQL_TYPE_YEAR => "year".to_string(),
+        ColumnType::MYSQL_TYPE_DATE | ColumnType::MYSQL_TYPE_NEWDATE => "date".to_string(),
+        ColumnType::MYSQL_TYPE_TIME | ColumnType::MYSQL_TYPE_TIME2 => "time".to_string(),
+        ColumnType::MYSQL_TYPE_DATETIME | ColumnType::MYSQL_TYPE_DATETIME2 => {
+            "datetime".to_string()
+        }
+        ColumnType::MYSQL_TYPE_TIMESTAMP | ColumnType::MYSQL_TYPE_TIMESTAMP2 => {
+            "timestamp".to_string()
+        }
+        ColumnType::MYSQL_TYPE_JSON => "json".to_string(),
+        ColumnType::MYSQL_TYPE_ENUM => "enum".to_string(),
+        ColumnType::MYSQL_TYPE_SET => "set".to_string(),
+        ColumnType::MYSQL_TYPE_VARCHAR | ColumnType::MYSQL_TYPE_VAR_STRING => {
+            if flags.contains(ColumnFlags::BINARY_FLAG) && is_binary_charset {
+                "varbinary".to_string()
+            } else {
+                "varchar".to_string()
+            }
+        }
+        ColumnType::MYSQL_TYPE_STRING => {
+            if flags.contains(ColumnFlags::ENUM_FLAG) {
+                "enum".to_string()
+            } else if flags.contains(ColumnFlags::SET_FLAG) {
+                "set".to_string()
+            } else if flags.contains(ColumnFlags::BINARY_FLAG) && is_binary_charset {
+                "binary".to_string()
+            } else {
+                "char".to_string()
+            }
+        }
+        ColumnType::MYSQL_TYPE_TINY_BLOB => {
+            if is_binary_charset { "tinyblob" } else { "tinytext" }.to_string()
+        }
+        ColumnType::MYSQL_TYPE_MEDIUM_BLOB => {
+            if is_binary_charset { "mediumblob" } else { "mediumtext" }.to_string()
+        }
+        ColumnType::MYSQL_TYPE_LONG_BLOB => {
+            if is_binary_charset { "longblob" } else { "longtext" }.to_string()
+        }
+        ColumnType::MYSQL_TYPE_BLOB => {
+            if is_binary_charset { "blob" } else { "text" }.to_string()
+        }
+        ColumnType::MYSQL_TYPE_GEOMETRY => "geometry".to_string(),
+        ColumnType::MYSQL_TYPE_VECTOR => "vector".to_string(),
+        ColumnType::MYSQL_TYPE_NULL => "null".to_string(),
+        other => format!("{other:?}").to_lowercase(),
+    }
+}
+
 pub(super) async fn collect_query_result<P: Protocol>(
     mut result_set: mysql_async::QueryResult<'_, '_, P>,
     started: Instant,
@@ -77,10 +157,7 @@ pub(super) async fn collect_query_result<P: Protocol>(
         .iter()
         .map(|c| c.name_str().to_string())
         .collect();
-    let column_types: Vec<String> = cols_arc
-        .iter()
-        .map(|c| format!("{:?}", c.column_type()).to_lowercase())
-        .collect();
+    let column_types: Vec<String> = cols_arc.iter().map(format_mysql_column_type).collect();
 
     let affected_rows = result_set.affected_rows();
     let mut rows = RowStore::with_capacity(64, columns.len(), 4096);

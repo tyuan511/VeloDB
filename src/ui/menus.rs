@@ -5,7 +5,7 @@ use gpui::{
     actions, prelude::*, App, Context, Div, KeyBinding, Menu, MenuItem, OsAction, Stateful,
     SystemMenuType,
 };
-use gpui_component::input::{Copy, Cut, Paste, Redo, SelectAll, Undo};
+use gpui_component::input::{Copy, Cut, Paste, Redo, SelectAll, ShowCompletions, Undo};
 
 actions!(
     velodb,
@@ -27,6 +27,14 @@ actions!(
         ExplainQuery,
         FormatQuery,
         SqlSnippets,
+        ToggleLineComment,
+        ToggleBlockComment,
+        DuplicateLine,
+        DeleteLine,
+        MoveLineUp,
+        MoveLineDown,
+        SelectLine,
+        ToggleCase,
         CommandPalette,
         GlobalSearch,
         ExecutionLog,
@@ -82,6 +90,15 @@ pub fn register_actions(
         KeyBinding::new("cmd-w", CloseTab, None),
         KeyBinding::new("cmd-shift-t", ReopenClosedTab, None),
         KeyBinding::new("cmd-shift-w", CloseWindow, None),
+        KeyBinding::new("secondary-/", ToggleLineComment, Some("Input")),
+        KeyBinding::new("secondary-alt-/", ToggleBlockComment, Some("Input")),
+        KeyBinding::new("secondary-d", DuplicateLine, Some("Input")),
+        KeyBinding::new("secondary-shift-k", DeleteLine, Some("Input")),
+        KeyBinding::new("alt-up", MoveLineUp, Some("Input")),
+        KeyBinding::new("alt-down", MoveLineDown, Some("Input")),
+        KeyBinding::new("secondary-l", SelectLine, Some("Input")),
+        KeyBinding::new("secondary-shift-u", ToggleCase, Some("Input")),
+        KeyBinding::new("ctrl-space", ShowCompletions, Some("Input")),
     ]);
 }
 
@@ -113,6 +130,15 @@ pub fn refresh_menus(cx: &mut App) {
             MenuItem::os_action(tr("复制", "Copy"), Copy, OsAction::Copy),
             MenuItem::os_action(tr("粘贴", "Paste"), Paste, OsAction::Paste),
             MenuItem::os_action(tr("全选", "Select All"), SelectAll, OsAction::SelectAll),
+            MenuItem::separator(),
+            MenuItem::action(tr("切换行注释", "Toggle Line Comment"), ToggleLineComment),
+            MenuItem::action(tr("切换块注释", "Toggle Block Comment"), ToggleBlockComment),
+            MenuItem::action(tr("复制行或选区", "Duplicate Line or Selection"), DuplicateLine),
+            MenuItem::action(tr("删除当前行", "Delete Line"), DeleteLine),
+            MenuItem::action(tr("上移当前行", "Move Line Up"), MoveLineUp),
+            MenuItem::action(tr("下移当前行", "Move Line Down"), MoveLineDown),
+            MenuItem::action(tr("选中当前行", "Select Line"), SelectLine),
+            MenuItem::action(tr("切换大小写", "Toggle Case"), ToggleCase),
         ]),
         Menu::new(tr("查询", "Query")).items([
             MenuItem::action(tr("新建 SQL 查询", "New SQL Query"), NewQuery),

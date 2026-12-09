@@ -398,6 +398,12 @@ impl VeloDbApp {
                         .table_state
                         .as_ref()
                         .and_then(|ts| ts.columns.get(sel_c))
+                        .or_else(|| {
+                            active_tab
+                                .sql_state
+                                .as_ref()
+                                .and_then(|ss| ss.active_result_col_def(sel_c))
+                        })
                         .map(|c| (c.enum_values.clone(), c.data_type.clone()));
                     let Some((enum_vals, dt)) = meta_opt else {
                         return d;

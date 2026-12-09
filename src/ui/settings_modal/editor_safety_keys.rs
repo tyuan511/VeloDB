@@ -523,7 +523,7 @@ impl VeloDbApp {
     ) -> AnyElement {
         let font_family = cx.theme().mono_font_family.to_string();
 
-        let groups: [(&'static str, &[(&'static str, &'static str)]); 3] = [
+        let groups: [(&'static str, &[(&'static str, &'static str)]); 4] = [
             (
                 tr("导航与搜索", "NAVIGATION & SEARCH"),
                 &[
@@ -612,6 +612,46 @@ impl VeloDbApp {
                             "Edit Cell Inline / Quick Inspector Preview",
                         ),
                         "Enter / Space",
+                    ),
+                ],
+            ),
+            (
+                tr("SQL 编辑器", "SQL EDITOR"),
+                &[
+                    (
+                        tr("切换行注释 / 块注释", "Toggle Line / Block Comment"),
+                        "⌘ / / ⌘ ⌥ /",
+                    ),
+                    (
+                        tr(
+                            "复制当前行或选区 / 删除当前行",
+                            "Duplicate Line or Selection / Delete Line",
+                        ),
+                        "⌘ D / ⌘ ⇧ K",
+                    ),
+                    (
+                        tr("上移 / 下移当前行", "Move Line Up / Down"),
+                        "⌥ ↑ / ⌥ ↓",
+                    ),
+                    (
+                        tr("选中当前行 / 切换大小写", "Select Line / Toggle Case"),
+                        "⌘ L / ⌘ ⇧ U",
+                    ),
+                    (
+                        tr("缩进 / 取消缩进", "Indent / Outdent"),
+                        "⌘ ] / ⌘ [",
+                    ),
+                    (
+                        tr("触发 SQL 自动补全", "Trigger SQL Completions"),
+                        "⌃ Space",
+                    ),
+                    (
+                        tr("编辑器内查找 / 替换", "Find / Replace in Editor"),
+                        "⌘ F / ⌘ ⇧ F",
+                    ),
+                    (
+                        tr("上下添加多光标", "Add Cursor Above / Below"),
+                        "⌘ ⌥ ↑ / ⌘ ⌥ ↓",
                     ),
                 ],
             ),

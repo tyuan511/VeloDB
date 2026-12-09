@@ -49,10 +49,7 @@ impl VeloDbApp {
                     .map(|col| col.data_type.as_str())
             }),
             TabKind::Sql => tab.sql_state.as_ref().and_then(|ss| {
-                ss.active_result()?
-                    .column_types
-                    .get(ss.selected_col_idx?)
-                    .map(String::as_str)
+                ss.active_result_col_type(ss.selected_col_idx?)
             }),
             TabKind::Monitor | TabKind::ErDiagram => None,
         }
@@ -69,6 +66,7 @@ impl VeloDbApp {
         };
         let Some(sel_r) = self.active_tab().and_then(|tab| match tab.kind {
             TabKind::Table => tab.table_state.as_ref().map(|ts| ts.selected_row),
+            TabKind::Sql => tab.sql_state.as_ref().and_then(|ss| ss.selected_row),
             _ => None,
         }) else {
             cx.notify();
@@ -374,21 +372,38 @@ impl VeloDbApp {
                 let sel_r = ss.selected_row.unwrap_or(0);
                 let sel_c = ss.selected_col_idx.unwrap_or(0);
                 if let Some(res) = ss.active_result() {
+                    let meta = ss.active_result_meta();
                     let col_name = res
                         .columns
                         .get(sel_c)
-                        .map(|c| format!("{} (row #{})", c, sel_r + 1))
+                        .map(|c| match meta {
+                            Some(m) => format!("{}.{c} (row #{})", m.table, sel_r + 1),
+                            None => format!("{c} (row #{})", sel_r + 1),
+                        })
                         .unwrap_or_else(|| tr("未选中单元格", "No cell selected").into());
                     let orig = active_tab.cell_value(sel_r, sel_c);
                     let row_num = sel_r + 1;
-                    let title = &active_tab.title;
+                    let title = meta
+                        .map(|m| m.table.as_str())
+                        .unwrap_or(active_tab.title.as_str());
+                    let col_type = ss
+                        .active_result_col_type(sel_c)
+                        .unwrap_or("SQL")
+                        .to_string();
+                    let can_stage = !conn_read_only
+                        && !res.rows.is_empty()
+                        && if is_cell {
+                            ss.is_active_col_writable(sel_c)
+                        } else {
+                            meta.is_some_and(|m| m.is_editable())
+                        };
 
                     (
                         col_name,
-                        res.column_types.get(sel_c).cloned().unwrap_or_else(|| "SQL".into()),
+                        col_type,
                         sel_r,
                         sel_c,
-                        false,
+                        can_stage,
                         tf!("{title} · 第 {row_num} 行", "{title} · Row {row_num}"),
                         res.columns.len(),
                         orig,

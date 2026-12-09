@@ -219,13 +219,23 @@ pub fn extract_ctx_copy_rows(
     Option<(String, String, Vec<ColumnDef>)>,
 )> {
     if is_sql {
-        let res = app
+        let ss = app
             .active_tab()
-            .and_then(|t| t.sql_state.as_ref())
-            .and_then(|ss| ss.active_result())?;
+            .and_then(|t| t.sql_state.as_ref())?;
+        let res = ss.active_result()?;
         let row = res.rows.get(row_idx)?.to_owned_vec();
-        let types = (!res.column_types.is_empty()).then(|| res.column_types.clone());
-        Some((res.columns.clone(), types, vec![row], None))
+        let types: Vec<String> = (0..res.columns.len())
+            .map(|ci| ss.active_result_col_type(ci).unwrap_or("").to_string())
+            .collect();
+        let types = types.iter().any(|t| !t.is_empty()).then_some(types);
+        let table_meta = ss.active_result_meta().and_then(|meta| {
+            if !meta.is_editable() {
+                return None;
+            }
+            let defs: Option<Vec<ColumnDef>> = meta.result_columns.iter().cloned().collect();
+            defs.map(|d| (meta.schema.clone(), meta.table.clone(), d))
+        });
+        Some((res.columns.clone(), types, vec![row], table_meta))
     } else {
         let ts = app.active_tab().and_then(|t| t.table_state.as_ref())?;
         let use_checked = ts.checked_rows.len() > 1 || ts.checked_rows.contains(&row_idx);

@@ -143,3 +143,80 @@
         assert!(tricky_upd.contains(":where_col"), "{tricky_upd}");
         assert!(tricky_upd.contains(":where_p_2fa_enabled"), "{tricky_upd}");
     }
+
+    #[test]
+    fn sql_result_table_meta_maps_columns_aliases_and_pks() {
+        use crate::ui::sql_workbench::{analyze_single_table_select, build_sql_result_table_meta};
+
+        let make_col = |name: &str, data_type: &str, is_pk: bool| crate::adapter::ColumnDef {
+            name: name.into(),
+            data_type: data_type.into(),
+            is_pk,
+            is_auto_increment: false,
+            fk_table: None,
+            fk_column: None,
+            nullable: !is_pk,
+            default_expr: None,
+            comment: None,
+            enum_values: Vec::new(),
+        };
+        let structure = crate::adapter::TableStructure {
+            schema: "matcloud".into(),
+            table: "jobs".into(),
+            columns: Arc::from(vec![
+                make_col("id", "bigint", true),
+                make_col("hardware", "json", false),
+                make_col("is_active", "tinyint(1)", false),
+            ]),
+            indexes: Vec::new(),
+            constraints: Vec::new(),
+            ddl: String::new(),
+        };
+
+        // Wildcard SELECT * preserves full ColumnDef and PK
+        let info_star = analyze_single_table_select("SELECT * FROM jobs WHERE id = 8").unwrap();
+        let meta_star = build_sql_result_table_meta(
+            &info_star,
+            &structure,
+            &["id".into(), "hardware".into(), "is_active".into()],
+        )
+        .unwrap();
+        assert!(meta_star.is_editable());
+        assert!(meta_star.is_col_writable(1));
+        assert_eq!(meta_star.col_def(1).unwrap().data_type, "json");
+        assert_eq!(meta_star.pk_result_cols, vec![("id".into(), 0)]);
+
+        // Aliased + computed projection maps real ColumnDef and marks computed col read-only
+        let info_alias = analyze_single_table_select(
+            "SELECT id AS job_id, hardware AS hw, 1 + 1 AS calc FROM jobs",
+        )
+        .unwrap();
+        let meta_alias = build_sql_result_table_meta(
+            &info_alias,
+            &structure,
+            &["job_id".into(), "hw".into(), "calc".into()],
+        )
+        .unwrap();
+        assert!(meta_alias.is_editable());
+        assert!(meta_alias.is_col_writable(0));
+        assert!(meta_alias.is_col_writable(1));
+        assert!(!meta_alias.is_col_writable(2));
+        assert_eq!(meta_alias.col_def(1).unwrap().name, "hardware");
+        assert_eq!(
+            meta_alias.extract_row_pks(
+                &[Some("8".into()), Some("{}".into()), Some("2".into())],
+                "tab-1",
+                0,
+                &[],
+            ),
+            Some(("id".into(), Some("8".into()), Vec::new()))
+        );
+
+        // Missing PK disables editing while preserving column types
+        let info_no_pk = analyze_single_table_select("SELECT hardware FROM jobs").unwrap();
+        let meta_no_pk =
+            build_sql_result_table_meta(&info_no_pk, &structure, &["hardware".into()]).unwrap();
+        assert!(!meta_no_pk.is_editable());
+        assert!(!meta_no_pk.is_col_writable(0));
+        assert_eq!(meta_no_pk.col_def(0).unwrap().data_type, "json");
+    }

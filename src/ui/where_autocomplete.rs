@@ -8,25 +8,27 @@ use gpui::{
     deferred, div, prelude::*, px, uniform_list, AnyElement, Context, MouseButton, Pixels,
     ScrollStrategy, UniformListScrollHandle, Window,
 };
+use std::collections::HashMap;
 use std::ops::Range;
 
 const POPUP_MAX_HEIGHT: f32 = 252.0;
 const POPUP_ROW_HEIGHT: f32 = 28.0;
-const POPUP_WIDTH: f32 = 340.0;
+const POPUP_WIDTH: f32 = 400.0;
 
 pub use velodb_sql::where_ac::{
-    build_where_completions, format_where_completion, WhereCompletionItem,
+    build_where_completions_with_json, extract_json_fields_for_columns, JsonFieldHint,
+    WhereCompletionItem, WhereCompletionKind,
 };
 
 pub struct WhereAutocompleteState {
     pub open: bool,
     pub replace_range: Range<usize>,
-    pub leading_quote: Option<char>,
-    pub is_json_key: bool,
     pub items: Vec<WhereCompletionItem>,
     pub selected_idx: usize,
     pub scroll_handle: UniformListScrollHandle,
     pub suppress_next_change: bool,
+    pub json_cache_key: Option<(String, String, usize, usize)>,
+    pub json_fields_by_col: HashMap<String, Vec<JsonFieldHint>>,
 }
 
 impl Default for WhereAutocompleteState {
@@ -34,12 +36,12 @@ impl Default for WhereAutocompleteState {
         Self {
             open: false,
             replace_range: 0..0,
-            leading_quote: None,
-            is_json_key: false,
             items: Vec::new(),
             selected_idx: 0,
             scroll_handle: UniformListScrollHandle::new(),
             suppress_next_change: false,
+            json_cache_key: None,
+            json_fields_by_col: HashMap::new(),
         }
     }
 }
@@ -76,39 +78,64 @@ impl VeloDbApp {
             }
             return;
         }
-        let columns = self
-            .active_tab()
-            .and_then(|t| t.table_state.as_ref())
-            .map(|ts| ts.columns.clone());
-        let Some(columns) = columns else {
-            if self.where_autocomplete.close() {
-                cx.notify();
-            }
-            return;
+        let (columns, updated_cache) = {
+            let Some(ts) = self.active_tab().and_then(|t| t.table_state.as_ref()) else {
+                if self.where_autocomplete.close() {
+                    cx.notify();
+                }
+                return;
+            };
+            let cache_key = (
+                ts.schema.clone(),
+                ts.table.clone(),
+                ts.rows.cache_ptr(),
+                ts.columns.len(),
+            );
+            let updated_cache = if self.where_autocomplete.json_cache_key.as_ref() != Some(&cache_key)
+            {
+                let fields = if driver.uses_json() {
+                    HashMap::new()
+                } else {
+                    extract_json_fields_for_columns(&ts.columns, ts.rows.len(), |ri, ci| {
+                        ts.rows.cell(ri, ci)
+                    })
+                };
+                Some((cache_key, fields))
+            } else {
+                None
+            };
+            (ts.columns.clone(), updated_cache)
         };
+        if let Some((cache_key, fields)) = updated_cache {
+            self.where_autocomplete.json_fields_by_col = fields;
+            self.where_autocomplete.json_cache_key = Some(cache_key);
+        }
 
         let (text, cursor) = {
             let input = self.where_input.read(cx);
             (input.value().to_string(), input.cursor())
         };
 
-        let prev_selected_name = self
+        let prev_selected_label = self
             .where_autocomplete
             .items
             .get(self.where_autocomplete.selected_idx)
-            .map(|it| it.column.name.clone());
+            .map(|it| it.label.clone());
 
-        if let Some((ctx, items)) =
-            build_where_completions(&text, cursor, &columns, driver, manual)
-        {
-            let selected_idx = prev_selected_name
+        if let Some((ctx, items)) = build_where_completions_with_json(
+            &text,
+            cursor,
+            &columns,
+            &self.where_autocomplete.json_fields_by_col,
+            driver,
+            manual,
+        ) {
+            let selected_idx = prev_selected_label
                 .as_deref()
-                .and_then(|name| items.iter().position(|it| it.column.name == name))
+                .and_then(|label| items.iter().position(|it| it.label == label))
                 .unwrap_or(0);
             self.where_autocomplete.open = true;
             self.where_autocomplete.replace_range = ctx.replace_range;
-            self.where_autocomplete.leading_quote = ctx.leading_quote;
-            self.where_autocomplete.is_json_key = ctx.is_json_key;
             self.where_autocomplete.items = items;
             self.where_autocomplete.selected_idx = selected_idx;
             self.where_autocomplete
@@ -136,12 +163,9 @@ impl VeloDbApp {
             return;
         };
         let replace_range = self.where_autocomplete.replace_range.clone();
-        let leading_quote = self.where_autocomplete.leading_quote;
-        let is_json_key = self.where_autocomplete.is_json_key;
-        let driver = self.active_driver();
-
-        let replacement =
-            format_where_completion(&item.column.name, driver, leading_quote, is_json_key);
+        let replacement = item.insert_text.clone();
+        let cursor_offset = item.cursor_offset;
+        let auto_retrigger = item.auto_retrigger;
 
         self.where_autocomplete.suppress_next_change = true;
         self.where_autocomplete.close();
@@ -152,11 +176,20 @@ impl VeloDbApp {
             let end = replace_range.end.min(text_len).max(start);
             s.set_selected_range(start..end, cx);
             s.replace(replacement, window, cx);
+            let new_len = s.text().len();
+            let mut target_cursor = (start + cursor_offset).min(new_len);
+            while target_cursor > 0 && !s.text().is_char_boundary(target_cursor) {
+                target_cursor -= 1;
+            }
+            s.set_selected_range(target_cursor..target_cursor, cx);
         });
 
         let updated = self.where_input.read(cx).value().to_string();
         if let Some(ts) = self.active_tab_mut().and_then(|t| t.table_state.as_mut()) {
             ts.where_clause = updated;
+        }
+        if auto_retrigger {
+            self.refresh_where_autocomplete(true, cx);
         }
         cx.notify();
     }
@@ -171,6 +204,11 @@ impl VeloDbApp {
         }
 
         let item_count = self.where_autocomplete.items.len();
+        let all_cols = self
+            .where_autocomplete
+            .items
+            .iter()
+            .all(|it| it.kind == WhereCompletionKind::Column);
         let list_h = (item_count as f32 * POPUP_ROW_HEIGHT).min(POPUP_MAX_HEIGHT);
         let popup_w = px(POPUP_WIDTH);
 
@@ -198,14 +236,30 @@ impl VeloDbApp {
                             return div().h(px(POPUP_ROW_HEIGHT)).into_any_element();
                         };
                         let selected = idx == selected_idx;
-                        let col = &item.column;
-                        let is_pk = col.is_pk;
-                        let is_fk = col.fk_table.is_some();
+
+                        let icon_el = match item.kind {
+                            WhereCompletionKind::Column => {
+                                let is_pk = item.column.as_ref().is_some_and(|c| c.is_pk);
+                                let is_fk = item
+                                    .column
+                                    .as_ref()
+                                    .is_some_and(|c| c.fk_table.is_some());
+                                if is_pk {
+                                    hgi("key", 11.0, theme.amber)
+                                } else if is_fk {
+                                    hgi("link-up", 11.0, theme.accent)
+                                } else {
+                                    hgi("columns", 11.0, theme.text_3)
+                                }
+                            }
+                            WhereCompletionKind::Function => hgi("func", 11.0, theme.purple),
+                            WhereCompletionKind::JsonPath => hgi("code", 11.0, theme.cyan),
+                        };
 
                         let name_el: AnyElement = if let Some(ref mr) = item.match_range {
-                            let pre = col.name[..mr.start].to_string();
-                            let hit = col.name[mr.start..mr.end].to_string();
-                            let post = col.name[mr.end..].to_string();
+                            let pre = item.label[..mr.start].to_string();
+                            let hit = item.label[mr.start..mr.end].to_string();
+                            let post = item.label[mr.end..].to_string();
                             div()
                                 .flex()
                                 .items_center()
@@ -233,16 +287,31 @@ impl VeloDbApp {
                                     gpui::FontWeight::NORMAL
                                 })
                                 .text_color(theme.text_1)
-                                .child(col.name.clone())
+                                .child(item.label.clone())
                                 .into_any_element()
                         };
 
-                        let comment = col
-                            .comment
-                            .as_deref()
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                            .map(str::to_string);
+                        let doc = item.doc.clone();
+                        let badge_bg = match item.kind {
+                            WhereCompletionKind::Function if selected => {
+                                with_alpha(theme.purple, 0.16)
+                            }
+                            WhereCompletionKind::Function => with_alpha(theme.purple, 0.10),
+                            WhereCompletionKind::JsonPath if selected => {
+                                with_alpha(theme.cyan, 0.16)
+                            }
+                            WhereCompletionKind::JsonPath => with_alpha(theme.cyan, 0.10),
+                            WhereCompletionKind::Column if selected => {
+                                with_alpha(theme.accent, 0.14)
+                            }
+                            WhereCompletionKind::Column => theme.surface_2,
+                        };
+                        let badge_fg = match item.kind {
+                            WhereCompletionKind::Function => theme.purple,
+                            WhereCompletionKind::JsonPath => theme.cyan,
+                            WhereCompletionKind::Column if selected => theme.accent,
+                            WhereCompletionKind::Column => theme.text_3,
+                        };
 
                         div()
                             .id(("where-ac-item", idx))
@@ -288,19 +357,13 @@ impl VeloDbApp {
                                             .flex()
                                             .items_center()
                                             .justify_center()
-                                            .child(if is_pk {
-                                                hgi("key", 11.0, theme.amber)
-                                            } else if is_fk {
-                                                hgi("link-up", 11.0, theme.accent)
-                                            } else {
-                                                hgi("columns", 11.0, theme.text_3)
-                                            }),
+                                            .child(icon_el),
                                     )
                                     .child(name_el)
-                                    .when_some(comment, |d, cmt| {
+                                    .when_some(doc, |d, cmt| {
                                         d.child(
                                             div()
-                                                .max_w(px(110.0))
+                                                .max_w(px(120.0))
                                                 .min_w_0()
                                                 .truncate()
                                                 .text_size(theme.fs_xs())
@@ -309,7 +372,7 @@ impl VeloDbApp {
                                         )
                                     }),
                             )
-                            .when(!col.data_type.is_empty(), |d| {
+                            .when(!item.detail.is_empty(), |d| {
                                 d.child(
                                     div()
                                         .flex_shrink(1.0)
@@ -318,20 +381,12 @@ impl VeloDbApp {
                                         .px(px(5.0))
                                         .py(px(1.0))
                                         .rounded(px(4.0))
-                                        .bg(if selected {
-                                            with_alpha(theme.accent, 0.14)
-                                        } else {
-                                            theme.surface_2
-                                        })
+                                        .bg(badge_bg)
                                         .text_size(theme.fs_xs())
-                                        .text_color(if selected {
-                                            theme.accent
-                                        } else {
-                                            theme.text_3
-                                        })
+                                        .text_color(badge_fg)
                                         .truncate()
                                         .child(super::data_grid::compact_type_badge_label(
-                                            &col.data_type,
+                                            &item.detail,
                                         )),
                                 )
                             })
@@ -382,7 +437,11 @@ impl VeloDbApp {
                                 "↑↓ 选择 · Tab / Enter 补全 · Esc 关闭",
                                 "↑↓ Select · Tab / Enter Complete · Esc Close",
                             ))
-                            .child(tf!("{item_count} 个字段", "{item_count} cols")),
+                            .child(if all_cols {
+                                tf!("{item_count} 个字段", "{item_count} cols")
+                            } else {
+                                tf!("{item_count} 项补全", "{item_count} items")
+                            }),
                     ),
             )
             .with_priority(30)
@@ -390,4 +449,3 @@ impl VeloDbApp {
         )
     }
 }
-

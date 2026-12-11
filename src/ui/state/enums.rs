@@ -254,3 +254,17 @@ pub enum LauncherResourceFilter {
     Ssh,
     ObjectStorage,
 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum SidebarPaneMode {
+    #[default]
+    Auto,
+    Resources,
+    Outline,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ResolvedSidebarMode {
+    Resources,
+    Outline,
+}

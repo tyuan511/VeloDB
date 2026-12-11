@@ -352,6 +352,7 @@ impl VeloDbApp {
                     });
                 }
                 app.persist_workspace_session(cx);
+                app.notify_sidebar(cx);
                 app.show_toast(message, cx);
             },
             cx,
@@ -503,6 +504,7 @@ impl VeloDbApp {
             .window_cx
             .update(|window, _| window.set_window_title("VeloDeck"));
         self.persist_workspace_session(cx);
+        self.notify_sidebar(cx);
         self.show_toast(tr("已断开连接", "Disconnected"), cx);
     }
 

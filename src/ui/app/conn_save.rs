@@ -194,6 +194,7 @@ impl VeloDbApp {
             ActiveModal::None
         };
         self.nc_inputs = None;
+        self.notify_sidebar(cx);
         if needs_reconnect_hint {
             self.show_toast(
                 tr(

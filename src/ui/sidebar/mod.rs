@@ -91,6 +91,7 @@ mod panel;
 mod popovers;
 mod tabbar;
 mod tree;
+mod unified;
 pub(in crate::ui) use tree::*;
 
 #[cfg(test)]

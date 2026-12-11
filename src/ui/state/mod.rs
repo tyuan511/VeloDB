@@ -516,6 +516,7 @@ pub struct AppData {
     pub rtt_ms: u64,
 
     pub sidebar_open: bool,
+    pub sidebar_mode: SidebarPaneMode,
     pub sidebar_resizing: bool,
     pub inspector_resizing: bool,
     pub sql_split_resizing: Option<(f32, f32)>,
@@ -528,6 +529,7 @@ pub struct AppData {
     pub schema_dropdown_open: bool,
     pub schema_objects: Arc<BTreeMap<String, Vec<crate::adapter::SchemaObject>>>,
     pub collapsed_groups: HashSet<String>,
+    pub unified_sidebar_collapsed: HashSet<String>,
     pub favorites: HashSet<String>,
     pub sidebar_filter: String,
     pub sidebar_favorites_only: bool,

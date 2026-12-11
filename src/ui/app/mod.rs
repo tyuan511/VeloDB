@@ -26,7 +26,8 @@ use crate::ui::state::{
     ActiveModal, AppData, ContextMenuState, DrawerTab, ExecutionLogConnFilter,
     ExecutionLogSourceFilter, HeaderContextMenu, InspectorViewMode, LauncherGroupFilter,
     LauncherResourceFilter, LauncherViewMode, NewConnForm, NewSshForm, SettingsCategory,
-    SidebarContextMenu, SqlResultTab, SqlTabState, StructTab, TabContextMenu, TabItem, TabKind,
+    SidebarContextMenu, SidebarPaneMode, SqlResultTab, SqlTabState, StructTab, TabContextMenu,
+    TabItem, TabKind,
     TableDangerAction, TableRead, TableSubview, TableTabState, TerminalDrawerTab,
 };
 use crate::ui::code_editor::{build_code_editor_state, new_code_editor_state, CodeEditorOptions};
@@ -596,23 +597,10 @@ impl Render for SidebarView {
         self.app
             .update(cx, |app, app_cx| {
                 let t = app.theme(window);
-                let is_file_manager = !app.data.show_home_tab
-                    && app
-                        .active_tab()
-                        .is_some_and(|tab| tab.kind.is_file_manager());
-                let is_terminal = !is_file_manager
-                    && (!app.data.is_connected
-                        || app.active_tab().is_some_and(|tab| tab.kind.is_terminal()));
                 div()
                     .size_full()
                     .flex()
-                    .child(if is_file_manager {
-                        app.render_file_manager_sidebar(&t, app_cx)
-                    } else if is_terminal {
-                        app.render_terminal_sidebar(&t, app_cx)
-                    } else {
-                        app.render_sidebar(&t, app_cx)
-                    })
+                    .child(app.render_unified_sidebar(&t, app_cx))
                     .into_any_element()
             })
             .unwrap_or_else(|_| div().into_any_element())

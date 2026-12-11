@@ -2,7 +2,6 @@ pub mod drawers;
 pub mod ime;
 pub mod pane_tree;
 pub mod session;
-pub mod sidebar;
 
 use std::collections::HashMap;
 use std::path::PathBuf;

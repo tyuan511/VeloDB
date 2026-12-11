@@ -250,17 +250,330 @@ impl VeloDbApp {
     }
 
     pub fn render_titlebar(&self, t: &VeloTheme, cx: &mut Context<Self>) -> AnyElement {
-        let conn = self.data.active_conn.as_ref();
-        let conn_label = conn.map_or(Some("DB"), ConnectionConfig::display_label);
-        let conn_color = conn
-            .and_then(|c| crate::ui::theme::parse_hex(&c.color))
-            .unwrap_or(t.accent);
-        let conn_name = conn
-            .map(|c| c.name.clone())
-            .unwrap_or_else(|| "velodeck".into());
-        let conn_tip = conn
-            .map(|c| format!("{} · {}", c.name, c.display_host()))
-            .unwrap_or_else(|| tr("切换或管理连接", "Switch or Manage Connections").to_string());
+        let is_home_view = self.is_home_view();
+        let has_sessions = self.has_workspace_sessions();
+        let sidebar_icon_color = if self.data.sidebar_open {
+            t.accent
+        } else {
+            t.text_2
+        };
+        let sidebar_tip_theme = *t;
+        let ctx_tip_theme = *t;
+
+        let context_pill: AnyElement = if is_home_view {
+            let db_n = self.data.connections.len();
+            let ssh_n = self.data.ssh_resources.len();
+            let s3_n = self.data.object_storage_resources.len();
+            let badge_label = format!("{db_n} DB · {ssh_n} SSH · {s3_n} S3");
+            let tip = if has_sessions {
+                tr(
+                    "VeloDeck 工作台（点击返回当前会话）",
+                    "VeloDeck Workbench (click to return to active tab)",
+                )
+            } else {
+                tr("VeloDeck 统一资源工作台", "VeloDeck Unified Workbench")
+            }
+            .to_string();
+
+            div()
+                .id("home-pill-btn")
+                .min_w_0()
+                .max_w_full()
+                .h(px(28.0))
+                .px(px(9.0))
+                .rounded(px(6.0))
+                .bg(t.surface_1)
+                .border_1()
+                .border_color(t.border)
+                .flex()
+                .items_center()
+                .gap(px(7.0))
+                .cursor_pointer()
+                .hover(|s| s.bg(t.surface_2).border_color(t.border_strong))
+                .tooltip_show_delay(SIDEBAR_TOOLTIP_DELAY)
+                .tooltip(move |window, cx| {
+                    build_sidebar_tooltip(tip.clone(), ctx_tip_theme, window, cx)
+                })
+                .on_mouse_down(MouseButton::Left, |_, window, _| {
+                    window.prevent_default();
+                })
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    cx.stop_propagation();
+                    this.data.open_dropdown = None;
+                    if has_sessions {
+                        this.toggle_home_tab(window, cx);
+                    } else {
+                        this.open_command_palette(window, cx);
+                    }
+                }))
+                .child(
+                    gpui::img(crate::ui::icons::app_icon())
+                        .size(px(14.0))
+                        .rounded(px(3.5))
+                        .flex_shrink_0(),
+                )
+                .child(
+                    div()
+                        .text_size(t.fs_md())
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(t.text_1)
+                        .child("VeloDeck"),
+                )
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .px(px(5.0))
+                        .py(px(1.0))
+                        .rounded(px(4.0))
+                        .bg(t.surface_2)
+                        .text_color(t.text_3)
+                        .text_size(t.fs_xs())
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .child(badge_label),
+                )
+                .into_any_element()
+        } else if let Some(fm) = self
+            .active_tab()
+            .filter(|tab| tab.kind.is_file_manager())
+            .and_then(|_| self.active_file_manager_view())
+        {
+            let fm_ref = fm.read(cx);
+            let proto = fm_ref.protocol();
+            let pill_color = match proto {
+                velodeck_core::storage::FileProtocol::Local => t.green,
+                velodeck_core::storage::FileProtocol::Sftp => t.cyan,
+                velodeck_core::storage::FileProtocol::S3 => t.amber,
+            };
+            let pill_title = fm_ref.target().title();
+            let badge_lbl = proto.short_badge();
+            let fm_tip = format!(
+                "{} · {}",
+                fm_ref.target().subtitle(),
+                fm_ref.current_path()
+            );
+            div()
+                .id("fm-pill-btn")
+                .min_w_0()
+                .max_w_full()
+                .h(px(28.0))
+                .px(px(9.0))
+                .rounded(px(6.0))
+                .bg(t.surface_1)
+                .border_1()
+                .border_color(t.border)
+                .flex()
+                .items_center()
+                .gap(px(7.0))
+                .cursor_pointer()
+                .hover(|s| s.bg(t.surface_2).border_color(t.border_strong))
+                .tooltip_show_delay(SIDEBAR_TOOLTIP_DELAY)
+                .tooltip(move |window, cx| {
+                    build_sidebar_tooltip(fm_tip.clone(), ctx_tip_theme, window, cx)
+                })
+                .on_mouse_down(MouseButton::Left, |_, window, _| {
+                    window.prevent_default();
+                })
+                .on_click(cx.listener(|this, _, window, cx| {
+                    cx.stop_propagation();
+                    this.data.open_dropdown = None;
+                    this.toggle_home_tab(window, cx);
+                }))
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .w(px(7.0))
+                        .h(px(7.0))
+                        .rounded_full()
+                        .bg(pill_color),
+                )
+                .child(
+                    div()
+                        .flex_initial()
+                        .min_w_0()
+                        .truncate()
+                        .text_size(t.fs_md())
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .text_color(t.text_1)
+                        .child(pill_title),
+                )
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .px(px(5.0))
+                        .py(px(1.0))
+                        .rounded(px(4.0))
+                        .bg(with_alpha(pill_color, 0.14))
+                        .text_color(pill_color)
+                        .text_size(t.fs_xs())
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .child(badge_lbl),
+                )
+                .into_any_element()
+        } else if let Some(tv) = self
+            .active_tab()
+            .filter(|tab| tab.kind.is_terminal())
+            .and_then(|_| self.active_terminal_view())
+        {
+            let tv_ref = tv.read(cx);
+            let is_ssh = tv_ref.target.is_ssh();
+            let dot_color = match tv_ref.active_status(cx) {
+                Some(crate::ui::terminal::session::TerminalStatus::Connected) => t.green,
+                Some(crate::ui::terminal::session::TerminalStatus::Connecting(_)) => t.amber,
+                Some(crate::ui::terminal::session::TerminalStatus::Error(_)) => t.red,
+                _ => t.text_3,
+            };
+            let badge_color = if is_ssh { t.cyan } else { t.green };
+            let badge_lbl = if is_ssh { "SSH" } else { "LOCAL" };
+            let pill_title = tv_ref.target.default_title();
+            let term_tip = match &tv_ref.target {
+                crate::ui::terminal::session::TerminalTarget::Ssh { host, .. } => host.endpoint(),
+                crate::ui::terminal::session::TerminalTarget::Local { .. } => tv_ref
+                    .active_cwd(cx)
+                    .unwrap_or_else(|| tr("本地终端", "Local Terminal").to_owned()),
+            };
+            div()
+                .id("term-pill-btn")
+                .min_w_0()
+                .max_w_full()
+                .h(px(28.0))
+                .px(px(9.0))
+                .rounded(px(6.0))
+                .bg(t.surface_1)
+                .border_1()
+                .border_color(t.border)
+                .flex()
+                .items_center()
+                .gap(px(7.0))
+                .cursor_pointer()
+                .hover(|s| s.bg(t.surface_2).border_color(t.border_strong))
+                .tooltip_show_delay(SIDEBAR_TOOLTIP_DELAY)
+                .tooltip(move |window, cx| {
+                    build_sidebar_tooltip(term_tip.clone(), ctx_tip_theme, window, cx)
+                })
+                .on_mouse_down(MouseButton::Left, |_, window, _| {
+                    window.prevent_default();
+                })
+                .on_click(cx.listener(|this, _, window, cx| {
+                    cx.stop_propagation();
+                    this.data.open_dropdown = None;
+                    this.toggle_home_tab(window, cx);
+                }))
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .w(px(7.0))
+                        .h(px(7.0))
+                        .rounded_full()
+                        .bg(dot_color),
+                )
+                .child(
+                    div()
+                        .flex_initial()
+                        .min_w_0()
+                        .truncate()
+                        .text_size(t.fs_md())
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .text_color(t.text_1)
+                        .child(pill_title),
+                )
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .px(px(5.0))
+                        .py(px(1.0))
+                        .rounded(px(4.0))
+                        .bg(with_alpha(badge_color, 0.14))
+                        .text_color(badge_color)
+                        .text_size(t.fs_xs())
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .child(badge_lbl),
+                )
+                .into_any_element()
+        } else if let Some(conn) = self.data.active_conn.as_ref().filter(|_| self.data.is_connected) {
+            let conn_label = conn.display_label();
+            let conn_color = crate::ui::theme::parse_hex(&conn.color).unwrap_or(t.accent);
+            let conn_name = conn.name.clone();
+            let conn_tip = format!(
+                "{} · {} — {}",
+                conn.name,
+                conn.display_host(),
+                tr("点击返回资源首页", "Click for Home")
+            );
+            div()
+                .id("conn-pill-btn")
+                .min_w_0()
+                .max_w_full()
+                .h(px(28.0))
+                .px(px(9.0))
+                .rounded(px(6.0))
+                .bg(t.surface_1)
+                .border_1()
+                .border_color(t.border)
+                .flex()
+                .items_center()
+                .gap(px(7.0))
+                .cursor_pointer()
+                .hover(|s| s.bg(t.surface_2).border_color(t.border_strong))
+                .tooltip_show_delay(SIDEBAR_TOOLTIP_DELAY)
+                .tooltip(move |window, cx| {
+                    build_sidebar_tooltip(conn_tip.clone(), ctx_tip_theme, window, cx)
+                })
+                .on_mouse_down(MouseButton::Left, |_, window, _| {
+                    window.prevent_default();
+                })
+                .on_click(cx.listener(|this, _, window, cx| {
+                    cx.stop_propagation();
+                    this.data.open_dropdown = None;
+                    this.toggle_home_tab(window, cx);
+                }))
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .w(px(7.0))
+                        .h(px(7.0))
+                        .rounded_full()
+                        .bg(conn_color),
+                )
+                .child(
+                    div()
+                        .flex_initial()
+                        .min_w_0()
+                        .truncate()
+                        .text_size(t.fs_md())
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .text_color(t.text_1)
+                        .child(conn_name),
+                )
+                .when_some(conn_label, |row, label| {
+                    row.child(
+                        div()
+                            .flex_shrink_0()
+                            .px(px(5.0))
+                            .py(px(1.0))
+                            .rounded(px(4.0))
+                            .bg(with_alpha(conn_color, 0.14))
+                            .text_color(conn_color)
+                            .text_size(t.fs_xs())
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .child(display_env_label(label).to_owned()),
+                    )
+                })
+                .into_any_element()
+        } else {
+            div().into_any_element()
+        };
+
+        let show_inspector_btn = !is_home_view
+            && self.data.is_connected
+            && self
+                .active_tab()
+                .is_some_and(|tab| matches!(tab.kind, TabKind::Table | TabKind::Sql));
+        let inspector_icon_color = if self.data.drawer_open {
+            t.accent
+        } else {
+            t.text_2
+        };
+        let inspector_tip_theme = *t;
 
         TitleBar::new()
             .h(px(44.0))
@@ -283,323 +596,43 @@ impl VeloDbApp {
                             .flex()
                             .items_center()
                             .gap(px(8.0))
-                            .when(self.has_workspace_sessions(), |d| {
-                                let sidebar_icon_color = if self.data.sidebar_open {
-                                    t.accent
-                                } else {
-                                    t.text_2
-                                };
-                                let sidebar_tip_theme = *t;
-                                let conn_tip_theme = *t;
-                                d.child(
-                                    div()
-                                        .id("toggle-sidebar-btn")
-                                        .flex_shrink_0()
-                                        .h(px(28.0))
-                                        .w(px(28.0))
-                                        .rounded(px(6.0))
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .cursor_pointer()
-                                        .bg(if self.data.sidebar_open {
-                                            t.accent_soft
-                                        } else {
-                                            gpui::transparent_black()
-                                        })
-                                        .hover(|s| s.bg(t.surface_2))
-                                        .tooltip_show_delay(SIDEBAR_TOOLTIP_DELAY)
-                                        .tooltip(move |window, cx| {
-                                            build_sidebar_tooltip(
-                                                tr("切换左侧栏 (⌘B)", "Toggle Sidebar (⌘B)")
-                                                    .to_string(),
-                                                sidebar_tip_theme,
-                                                window,
-                                                cx,
-                                            )
-                                        })
-                                        .on_mouse_down(MouseButton::Left, |_, window, _| {
-                                            window.prevent_default();
-                                        })
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            cx.stop_propagation();
-                                            this.data.open_dropdown = None;
-                                            this.toggle_sidebar(cx);
-                                        }))
-                                        .child(hgi("sidebar-left", 15.0, sidebar_icon_color)),
-                                )
-                                .when(self.has_workspace_sessions(), |d| {
-                                    let active_fm = if !self.data.show_home_tab
-                                        && self
-                                            .active_tab()
-                                            .is_some_and(|tab| tab.kind.is_file_manager())
-                                    {
-                                        self.active_file_manager_view()
+                            .child(
+                                div()
+                                    .id("toggle-sidebar-btn")
+                                    .flex_shrink_0()
+                                    .h(px(28.0))
+                                    .w(px(28.0))
+                                    .rounded(px(6.0))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .cursor_pointer()
+                                    .bg(if self.data.sidebar_open {
+                                        t.accent_soft
                                     } else {
-                                        None
-                                    };
-                                    let active_term = if !self.data.show_home_tab
-                                        && self
-                                            .active_tab()
-                                            .is_some_and(|tab| tab.kind.is_terminal())
-                                    {
-                                        self.active_terminal_view()
-                                    } else {
-                                        None
-                                    };
-
-                                    if let Some(fm) = active_fm {
-                                        let fm_ref = fm.read(cx);
-                                        let proto = fm_ref.protocol();
-                                        let pill_color = match proto {
-                                            velodeck_core::storage::FileProtocol::Local => t.green,
-                                            velodeck_core::storage::FileProtocol::Sftp => t.cyan,
-                                            velodeck_core::storage::FileProtocol::S3 => t.amber,
-                                        };
-                                        let pill_title = fm_ref.target().title();
-                                        let badge_lbl = proto.short_badge();
-                                        let fm_tip = format!(
-                                            "{} · {}",
-                                            fm_ref.target().subtitle(),
-                                            fm_ref.current_path()
-                                        );
-                                        let fm_tip_theme = *t;
-                                        d.child(
-                                            div()
-                                                .id("fm-pill-btn")
-                                                .min_w_0()
-                                                .max_w_full()
-                                                .h(px(28.0))
-                                                .px(px(9.0))
-                                                .rounded(px(6.0))
-                                                .bg(t.surface_1)
-                                                .border_1()
-                                                .border_color(t.border)
-                                                .flex()
-                                                .items_center()
-                                                .gap(px(7.0))
-                                                .cursor_pointer()
-                                                .hover(|s| {
-                                                    s.bg(t.surface_2).border_color(t.border_strong)
-                                                })
-                                                .tooltip_show_delay(SIDEBAR_TOOLTIP_DELAY)
-                                                .tooltip(move |window, cx| {
-                                                    build_sidebar_tooltip(
-                                                        fm_tip.clone(),
-                                                        fm_tip_theme,
-                                                        window,
-                                                        cx,
-                                                    )
-                                                })
-                                                .on_mouse_down(MouseButton::Left, |_, window, _| {
-                                                    window.prevent_default();
-                                                })
-                                                .on_click(cx.listener(|this, _, window, cx| {
-                                                    cx.stop_propagation();
-                                                    this.data.open_dropdown = None;
-                                                    this.toggle_home_tab(window, cx);
-                                                }))
-                                                .child(
-                                                    div()
-                                                        .flex_shrink_0()
-                                                        .w(px(7.0))
-                                                        .h(px(7.0))
-                                                        .rounded_full()
-                                                        .bg(pill_color),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .flex_initial()
-                                                        .min_w_0()
-                                                        .truncate()
-                                                        .text_size(t.fs_md())
-                                                        .font_weight(gpui::FontWeight::MEDIUM)
-                                                        .text_color(t.text_1)
-                                                        .child(pill_title),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .flex_shrink_0()
-                                                        .px(px(5.0))
-                                                        .py(px(1.0))
-                                                        .rounded(px(4.0))
-                                                        .bg(with_alpha(pill_color, 0.14))
-                                                        .text_color(pill_color)
-                                                        .text_size(t.fs_xs())
-                                                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                                                        .child(badge_lbl),
-                                                ),
+                                        gpui::transparent_black()
+                                    })
+                                    .hover(|s| s.bg(t.surface_2))
+                                    .tooltip_show_delay(SIDEBAR_TOOLTIP_DELAY)
+                                    .tooltip(move |window, cx| {
+                                        build_sidebar_tooltip(
+                                            tr("切换左侧栏 (⌘B)", "Toggle Sidebar (⌘B)").to_string(),
+                                            sidebar_tip_theme,
+                                            window,
+                                            cx,
                                         )
-                                    } else if let Some(tv) = active_term {
-                                        let tv_ref = tv.read(cx);
-                                        let is_ssh = tv_ref.target.is_ssh();
-                                        let dot_color = match tv_ref.active_status(cx) {
-                                            Some(crate::ui::terminal::session::TerminalStatus::Connected) => t.green,
-                                            Some(crate::ui::terminal::session::TerminalStatus::Connecting(_)) => t.amber,
-                                            Some(crate::ui::terminal::session::TerminalStatus::Error(_)) => t.red,
-                                            _ => t.text_3,
-                                        };
-                                        let badge_color = if is_ssh { t.cyan } else { t.green };
-                                        let badge_lbl = if is_ssh { "SSH" } else { "LOCAL" };
-                                        let pill_title = tv_ref.target.default_title();
-                                        let term_tip = match &tv_ref.target {
-                                            crate::ui::terminal::session::TerminalTarget::Ssh { host, .. } => {
-                                                host.endpoint()
-                                            }
-                                            crate::ui::terminal::session::TerminalTarget::Local { .. } => {
-                                                tv_ref.active_cwd(cx).unwrap_or_else(|| {
-                                                    tr("本地终端", "Local Terminal").to_owned()
-                                                })
-                                            }
-                                        };
-                                        let term_tip_theme = *t;
-                                        d.child(
-                                            div()
-                                                .id("term-pill-btn")
-                                                .min_w_0()
-                                                .max_w_full()
-                                                .h(px(28.0))
-                                                .px(px(9.0))
-                                                .rounded(px(6.0))
-                                                .bg(t.surface_1)
-                                                .border_1()
-                                                .border_color(t.border)
-                                                .flex()
-                                                .items_center()
-                                                .gap(px(7.0))
-                                                .cursor_pointer()
-                                                .hover(|s| {
-                                                    s.bg(t.surface_2).border_color(t.border_strong)
-                                                })
-                                                .tooltip_show_delay(SIDEBAR_TOOLTIP_DELAY)
-                                                .tooltip(move |window, cx| {
-                                                    build_sidebar_tooltip(
-                                                        term_tip.clone(),
-                                                        term_tip_theme,
-                                                        window,
-                                                        cx,
-                                                    )
-                                                })
-                                                .on_mouse_down(MouseButton::Left, |_, window, _| {
-                                                    window.prevent_default();
-                                                })
-                                                .on_click(cx.listener(|this, _, window, cx| {
-                                                    cx.stop_propagation();
-                                                    this.data.open_dropdown = None;
-                                                    this.toggle_home_tab(window, cx);
-                                                }))
-                                                .child(
-                                                    div()
-                                                        .flex_shrink_0()
-                                                        .w(px(7.0))
-                                                        .h(px(7.0))
-                                                        .rounded_full()
-                                                        .bg(dot_color),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .flex_initial()
-                                                        .min_w_0()
-                                                        .truncate()
-                                                        .text_size(t.fs_md())
-                                                        .font_weight(gpui::FontWeight::MEDIUM)
-                                                        .text_color(t.text_1)
-                                                        .child(pill_title),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .flex_shrink_0()
-                                                        .px(px(5.0))
-                                                        .py(px(1.0))
-                                                        .rounded(px(4.0))
-                                                        .bg(with_alpha(badge_color, 0.14))
-                                                        .text_color(badge_color)
-                                                        .text_size(t.fs_xs())
-                                                        .font_weight(gpui::FontWeight::SEMIBOLD)
-                                                        .child(badge_lbl),
-                                                ),
-                                        )
-                                    } else {
-                                        d.when(self.data.is_connected, |d| {
-                                            d.child(
-                                                div()
-                                                    .id("conn-pill-btn")
-                                                    .min_w_0()
-                                                    .max_w_full()
-                                                    .h(px(28.0))
-                                                    .px(px(9.0))
-                                                    .rounded(px(6.0))
-                                                    .bg(t.surface_1)
-                                                    .border_1()
-                                                    .border_color(t.border)
-                                                    .flex()
-                                                    .items_center()
-                                                    .gap(px(7.0))
-                                                    .cursor_pointer()
-                                                    .hover(|s| {
-                                                        s.bg(t.surface_2).border_color(t.border_strong)
-                                                    })
-                                                    .tooltip_show_delay(SIDEBAR_TOOLTIP_DELAY)
-                                                    .tooltip(move |window, cx| {
-                                                        build_sidebar_tooltip(
-                                                            conn_tip.clone(),
-                                                            conn_tip_theme,
-                                                            window,
-                                                            cx,
-                                                        )
-                                                    })
-                                                    .on_mouse_down(MouseButton::Left, |_, window, _| {
-                                                        window.prevent_default();
-                                                    })
-                                                    .on_click(cx.listener(|this, _, _, cx| {
-                                                        cx.stop_propagation();
-                                                        this.data.open_dropdown = None;
-                                                        this.data.active_modal =
-                                                            ActiveModal::ConnectionManager;
-                                                        cx.notify();
-                                                    }))
-                                                    .child(
-                                                        div()
-                                                            .flex_shrink_0()
-                                                            .w(px(7.0))
-                                                            .h(px(7.0))
-                                                            .rounded_full()
-                                                            .bg(conn_color),
-                                                    )
-                                                    .child(
-                                                        div()
-                                                            .flex_initial()
-                                                            .min_w_0()
-                                                            .truncate()
-                                                            .text_size(t.fs_md())
-                                                            .font_weight(gpui::FontWeight::MEDIUM)
-                                                            .text_color(t.text_1)
-                                                            .child(conn_name),
-                                                    )
-                                                    .when_some(conn_label, |row, label| {
-                                                        row.child(
-                                                            div()
-                                                                .flex_shrink_0()
-                                                                .px(px(5.0))
-                                                                .py(px(1.0))
-                                                                .rounded(px(4.0))
-                                                                .bg(with_alpha(conn_color, 0.14))
-                                                                .text_color(conn_color)
-                                                                .text_size(t.fs_xs())
-                                                                .font_weight(gpui::FontWeight::SEMIBOLD)
-                                                                .child(display_env_label(label).to_owned()),
-                                                        )
-                                                    })
-                                                    .child(
-                                                        div()
-                                                            .flex_shrink_0()
-                                                            .child(hgi("arrow-down", 12.0, t.text_3)),
-                                                    ),
-                                            )
-                                        })
-                                    }
-                                })
-                            }),
+                                    })
+                                    .on_mouse_down(MouseButton::Left, |_, window, _| {
+                                        window.prevent_default();
+                                    })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.data.open_dropdown = None;
+                                        this.toggle_sidebar(cx);
+                                    }))
+                                    .child(hgi("sidebar-left", 15.0, sidebar_icon_color)),
+                            )
+                            .child(context_pill),
                     )
                     .child(
                         div()
@@ -674,72 +707,61 @@ impl VeloDbApp {
                             .items_center()
                             .justify_end()
                             .gap(px(4.0))
-                            .when(self.has_workspace_sessions(), |d| {
-                                let inspector_icon_color = if self.data.drawer_open {
-                                    t.accent
-                                } else {
-                                    t.text_2
-                                };
-                                let inspector_tip_theme = *t;
-                                let is_non_db_tab = self
-                                    .active_tab()
-                                    .is_some_and(|tab| tab.kind.is_non_db_workspace());
-                                d.child(self.render_titlebar_tools_menu(t, cx))
-                                    .when(self.data.is_connected && !is_non_db_tab, |row| {
-                                        row.child(
-                                            div()
-                                                .id("toggle-inspector-btn")
-                                            .flex_shrink_0()
-                                            .h(px(28.0))
-                                            .w(px(28.0))
-                                            .rounded(px(6.0))
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .cursor_pointer()
-                                            .bg(if self.data.drawer_open {
-                                                t.accent_soft
-                                            } else {
-                                                gpui::transparent_black()
-                                            })
-                                            .hover(|s| s.bg(t.surface_2))
-                                            .tooltip_show_delay(SIDEBAR_TOOLTIP_DELAY)
-                                            .tooltip(move |window, cx| {
-                                                build_sidebar_tooltip(
-                                                    tr(
-                                                        "切换右侧检视器 (⌘J)",
-                                                        "Toggle Inspector (⌘J)",
-                                                    )
-                                                    .to_string(),
-                                                    inspector_tip_theme,
-                                                    window,
-                                                    cx,
+                            .child(self.render_titlebar_tools_menu(t, cx))
+                            .when(show_inspector_btn, |row| {
+                                row.child(
+                                    div()
+                                        .id("toggle-inspector-btn")
+                                        .flex_shrink_0()
+                                        .h(px(28.0))
+                                        .w(px(28.0))
+                                        .rounded(px(6.0))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .cursor_pointer()
+                                        .bg(if self.data.drawer_open {
+                                            t.accent_soft
+                                        } else {
+                                            gpui::transparent_black()
+                                        })
+                                        .hover(|s| s.bg(t.surface_2))
+                                        .tooltip_show_delay(SIDEBAR_TOOLTIP_DELAY)
+                                        .tooltip(move |window, cx| {
+                                            build_sidebar_tooltip(
+                                                tr(
+                                                    "切换右侧检视器 (⌘J)",
+                                                    "Toggle Inspector (⌘J)",
                                                 )
-                                            })
-                                            .on_mouse_down(MouseButton::Left, |_, window, _| {
-                                                window.prevent_default();
-                                            })
-                                            .on_click(cx.listener(|this, _, window, cx| {
-                                                cx.stop_propagation();
-                                                this.data.open_dropdown = None;
-                                                this.toggle_inspector(window, cx);
-                                            }))
-                                            .child(hgi(
-                                                "sidebar-right",
-                                                15.0,
-                                                inspector_icon_color,
-                                            )),
-                                        )
-                                    })
-                                    .child(
-                                        div()
-                                            .flex_shrink_0()
-                                            .w(px(1.0))
-                                            .h(px(16.0))
-                                            .bg(t.border_strong)
-                                            .mx(px(2.0)),
-                                    )
+                                                .to_string(),
+                                                inspector_tip_theme,
+                                                window,
+                                                cx,
+                                            )
+                                        })
+                                        .on_mouse_down(MouseButton::Left, |_, window, _| {
+                                            window.prevent_default();
+                                        })
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            cx.stop_propagation();
+                                            this.data.open_dropdown = None;
+                                            this.toggle_inspector(window, cx);
+                                        }))
+                                        .child(hgi(
+                                            "sidebar-right",
+                                            15.0,
+                                            inspector_icon_color,
+                                        )),
+                                )
                             })
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .w(px(1.0))
+                                    .h(px(16.0))
+                                    .bg(t.border_strong)
+                                    .mx(px(2.0)),
+                            )
                             .when_some(self.update_state.badge(), |d, label| {
                                 d.child(
                                     div()

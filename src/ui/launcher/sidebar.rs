@@ -1,7 +1,7 @@
 use super::*;
 
 impl VeloDbApp {
-    pub fn render_launcher(
+    pub fn render_launcher_canvas(
         &self,
         t: &VeloTheme,
         window: &Window,
@@ -351,36 +351,7 @@ impl VeloDbApp {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let total_count = self.data.connections.len()
-            + self.data.ssh_resources.len()
-            + self.data.object_storage_resources.len();
-        let pinned_count = self.data.connections.iter().filter(|c| c.pinned).count()
-            + self.data.ssh_resources.iter().filter(|h| h.pinned).count()
-            + self
-                .data
-                .object_storage_resources
-                .iter()
-                .filter(|s| s.pinned)
-                .count();
         let recent_quick_count = self.data.recent_quick_connections.len();
-        let ungrouped_count = self
-            .data
-            .connections
-            .iter()
-            .filter(|c| c.normalized_group().is_none())
-            .count()
-            + self
-                .data
-                .ssh_resources
-                .iter()
-                .filter(|h| h.normalized_group().is_none())
-                .count()
-            + self
-                .data
-                .object_storage_resources
-                .iter()
-                .filter(|s| s.normalized_group().is_none())
-                .count();
 
         let res_filter = self.data.launcher_resource_filter;
         let show_db =
@@ -582,7 +553,12 @@ impl VeloDbApp {
             }
         }
 
-        let main_w = (f32::from(window.viewport_size().width) - 224.0).max(320.0);
+        let sidebar_w = if self.data.sidebar_open {
+            self.data.settings.sidebar_width.clamp(180.0, 520.0)
+        } else {
+            0.0
+        };
+        let main_w = (f32::from(window.viewport_size().width) - sidebar_w).max(320.0);
         let grid_cols: u16 = if main_w >= 1020.0 {
             3
         } else if main_w >= 620.0 {
@@ -591,43 +567,53 @@ impl VeloDbApp {
             1
         };
 
-        div()
-            .flex_1()
-            .min_h_0()
-            .flex()
-            .flex_row()
-            .overflow_hidden()
-            .child(self.render_launcher_sidebar(
-                total_count,
-                pinned_count,
-                recent_quick_count,
-                ungrouped_count,
-                t,
-                cx,
-            ))
-            .child(self.render_launcher_main(
-                &sections,
-                &recent_quick_indices,
-                scope_total,
-                matched_count,
-                &distinct_drivers,
-                grid_cols,
-                t,
-                cx,
-            ))
-            .into_any_element()
+        self.render_launcher_main(
+            &sections,
+            &recent_quick_indices,
+            scope_total,
+            matched_count,
+            &distinct_drivers,
+            grid_cols,
+            t,
+            cx,
+        )
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn render_launcher_sidebar(
+    pub(in crate::ui) fn render_launcher_sidebar_body(
         &self,
-        total_count: usize,
-        pinned_count: usize,
-        recent_quick_count: usize,
-        ungrouped_count: usize,
         t: &VeloTheme,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let total_count = self.data.connections.len()
+            + self.data.ssh_resources.len()
+            + self.data.object_storage_resources.len();
+        let pinned_count = self.data.connections.iter().filter(|c| c.pinned).count()
+            + self.data.ssh_resources.iter().filter(|h| h.pinned).count()
+            + self
+                .data
+                .object_storage_resources
+                .iter()
+                .filter(|s| s.pinned)
+                .count();
+        let recent_quick_count = self.data.recent_quick_connections.len();
+        let ungrouped_count = self
+            .data
+            .connections
+            .iter()
+            .filter(|c| c.normalized_group().is_none())
+            .count()
+            + self
+                .data
+                .ssh_resources
+                .iter()
+                .filter(|h| h.normalized_group().is_none())
+                .count()
+            + self
+                .data
+                .object_storage_resources
+                .iter()
+                .filter(|s| s.normalized_group().is_none())
+                .count();
         let active_filter = &self.data.launcher_filter;
         let new_group_tip_theme = *t;
 
@@ -664,6 +650,7 @@ impl VeloDbApp {
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.data.launcher_filter = target.clone();
                     this.data.launcher_driver_filter = None;
+                    this.notify_sidebar(cx);
                     cx.notify();
                 }))
                 .child(
@@ -747,6 +734,7 @@ impl VeloDbApp {
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.data.launcher_filter = LauncherGroupFilter::Group(grp_select.clone());
                         this.data.launcher_driver_filter = None;
+                        this.notify_sidebar(cx);
                         cx.notify();
                     }))
                     .child(
@@ -847,57 +835,12 @@ impl VeloDbApp {
             .collect();
 
         div()
-            .w(px(224.0))
-            .flex_shrink_0()
-            .h_full()
-            .bg(t.sidebar_bg)
-            .border_r_1()
-            .border_color(t.border)
+            .flex_1()
+            .w_full()
+            .min_h_0()
+            .pt(px(8.0))
             .flex()
             .flex_col()
-            // Brand header
-            .child(
-                div()
-                    .px(px(14.0))
-                    .pt(px(14.0))
-                    .pb(px(10.0))
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(9.0))
-                            .child(
-                                div()
-                                    .w(px(24.0))
-                                    .h(px(24.0))
-                                    .rounded(px(6.0))
-                                    .overflow_hidden()
-                                    .shadow_sm()
-                                    .child(img(app_icon()).w(px(24.0)).h(px(24.0))),
-                            )
-                            .child(
-                                div()
-                                    .text_size(t.fs_lg())
-                                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .text_color(t.text_1)
-                                    .child("VeloDeck"),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .px(px(6.0))
-                            .py(px(1.5))
-                            .rounded(px(999.0))
-                            .bg(t.surface_2)
-                            .text_size(t.fs_xs())
-                            .font_weight(gpui::FontWeight::MEDIUM)
-                            .text_color(t.text_2)
-                            .child(format!("{total_count}")),
-                    ),
-            )
             // Smart views
             .child(
                 div()

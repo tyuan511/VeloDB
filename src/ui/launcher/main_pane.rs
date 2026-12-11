@@ -185,29 +185,6 @@ impl VeloDbApp {
                                     .gap(px(6.0))
                                     .child(
                                         div()
-                                            .id("launcher-new-local-term-btn")
-                                            .h(px(30.0))
-                                            .px(px(10.0))
-                                            .rounded(px(7.0))
-                                            .bg(t.panel_bg)
-                                            .border_1()
-                                            .border_color(t.border_strong)
-                                            .text_size(t.fs_md())
-                                            .font_weight(gpui::FontWeight::MEDIUM)
-                                            .text_color(t.text_1)
-                                            .flex()
-                                            .items_center()
-                                            .gap(px(5.0))
-                                            .cursor_pointer()
-                                            .hover(|s| s.bg(t.surface_2))
-                                            .on_click(cx.listener(|this, _, window, cx| {
-                                                this.open_local_terminal_tab(None, window, cx);
-                                            }))
-                                            .child(hgi("terminal", 13.0, t.text_2))
-                                            .child(tr("本地终端", "Terminal")),
-                                    )
-                                    .child(
-                                        div()
                                             .id("launcher-quick-uri-btn")
                                             .h(px(30.0))
                                             .px(px(10.0))
@@ -235,29 +212,6 @@ impl VeloDbApp {
                                         t,
                                         cx,
                                     ))
-                                    .child(
-                                        div()
-                                            .id("launcher-open-files-btn")
-                                            .h(px(30.0))
-                                            .px(px(10.0))
-                                            .rounded(px(7.0))
-                                            .bg(t.panel_bg)
-                                            .border_1()
-                                            .border_color(t.border)
-                                            .text_size(t.fs_md())
-                                            .font_weight(gpui::FontWeight::MEDIUM)
-                                            .text_color(t.text_1)
-                                            .flex()
-                                            .items_center()
-                                            .gap(px(5.0))
-                                            .cursor_pointer()
-                                            .hover(|s| s.bg(t.surface_2))
-                                            .on_click(cx.listener(|this, _, window, cx| {
-                                                this.open_local_files_tab(None, window, cx);
-                                            }))
-                                            .child(hgi("folder", 13.0, t.amber))
-                                            .child(tr("文件", "Files")),
-                                    )
                                     .child(match res_filter {
                                         LauncherResourceFilter::Database => div()
                                             .id("launcher-new-conn-btn")

@@ -46,7 +46,7 @@ impl VeloDbApp {
         });
         let fm_sidebar_filter_input = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder(tr("筛选 SSH / S3 资源…", "Filter SSH / S3…"))
+                .placeholder(tr("筛选数据库、SSH、S3…", "Filter DB, SSH, S3…"))
         });
         cx.subscribe(&fm_sidebar_filter_input, |this, input, ev: &InputEvent, cx| {
             if matches!(ev, InputEvent::Change) {
@@ -443,6 +443,7 @@ impl VeloDbApp {
             server_version: "PostgreSQL".to_string(),
             rtt_ms: 0,
             sidebar_open: true,
+            sidebar_mode: SidebarPaneMode::Auto,
             sidebar_resizing: false,
             inspector_resizing: false,
             sql_split_resizing: None,
@@ -455,6 +456,7 @@ impl VeloDbApp {
             schema_dropdown_open: false,
             schema_objects: Arc::default(),
             collapsed_groups: HashSet::new(),
+            unified_sidebar_collapsed: HashSet::new(),
             favorites,
             sidebar_filter: String::new(),
             sidebar_favorites_only: false,

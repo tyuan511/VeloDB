@@ -438,6 +438,7 @@ impl VeloDbApp {
                 self.data.launcher_filter = LauncherGroupFilter::Group(new_name.clone());
                 self.data.active_modal = ActiveModal::None;
                 self.maybe_auto_push_sync(cx);
+                self.notify_sidebar(cx);
                 self.show_toast(
                     tf!("已创建分组「{new_name}」", "Created group \"{new_name}\""),
                     cx,
@@ -508,6 +509,7 @@ impl VeloDbApp {
                 save_connection_groups(&self.data.connection_groups);
                 self.data.active_modal = ActiveModal::None;
                 self.maybe_auto_push_sync(cx);
+                self.notify_sidebar(cx);
                 self.show_toast(tf!("已重命名为「{new_name}」", "Renamed to \"{new_name}\""), cx);
             }
         }
@@ -556,6 +558,7 @@ impl VeloDbApp {
         }
         save_connection_groups(&self.data.connection_groups);
         self.maybe_auto_push_sync(cx);
+        self.notify_sidebar(cx);
         let msg = if moved > 0 {
             tf!(
                 "已删除分组「{name}」，{moved} 项资源已移至未分组",
@@ -582,6 +585,7 @@ impl VeloDbApp {
 
     fn finish_move_group(&mut self, clean_group: Option<String>, cx: &mut Context<Self>) {
         self.maybe_auto_push_sync(cx);
+        self.notify_sidebar(cx);
         let msg = match clean_group {
             Some(g) => tf!("已移至分组「{g}」", "Moved to group \"{g}\""),
             None => tr("已移至未分组", "Moved to Ungrouped").to_string(),
@@ -654,6 +658,7 @@ impl VeloDbApp {
         }
         save_connections(&self.data.connections);
         self.maybe_auto_push_sync(cx);
+        self.notify_sidebar(cx);
         self.show_toast(
             if now_pinned {
                 tr("已添加到星标置顶", "Pinned connection")
@@ -684,6 +689,7 @@ impl VeloDbApp {
         self.data.connections.insert(pos + 1, cloned);
         save_connections(&self.data.connections);
         self.maybe_auto_push_sync(cx);
+        self.notify_sidebar(cx);
         self.show_toast(tr("已复制连接配置", "Duplicated connection"), cx);
     }
 
@@ -699,6 +705,7 @@ impl VeloDbApp {
         }
         save_connections(&self.data.connections);
         self.maybe_auto_push_sync(cx);
+        self.notify_sidebar(cx);
         self.show_toast(tr("已删除连接", "Deleted connection"), cx);
     }
 

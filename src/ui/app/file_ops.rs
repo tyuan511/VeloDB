@@ -24,6 +24,50 @@ impl VeloDbApp {
         self.data.is_connected || self.has_terminal_tabs() || self.has_file_manager_tabs()
     }
 
+    pub fn is_home_view(&self) -> bool {
+        !self.has_workspace_sessions() || self.data.show_home_tab
+    }
+
+    pub fn effective_sidebar_mode(&self) -> crate::ui::state::ResolvedSidebarMode {
+        resolve_sidebar_mode(
+            self.data.sidebar_mode,
+            self.data.is_connected,
+            self.is_home_view(),
+            self.active_tab()
+                .is_some_and(|tab| tab.kind.is_non_db_workspace()),
+        )
+    }
+
+    pub fn focus_or_connect_db(
+        &mut self,
+        conn: crate::adapter::ConnectionConfig,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.data.is_connected
+            && self
+                .data
+                .active_conn
+                .as_ref()
+                .is_some_and(|active| active.id == conn.id)
+        {
+            if let Some(first_db_id) = self
+                .data
+                .tabs
+                .iter()
+                .find(|tab| !tab.kind.is_non_db_workspace())
+                .map(|tab| tab.id.clone())
+            {
+                self.activate_tab(first_db_id, window, cx);
+            } else {
+                self.add_sql_tab(window, cx);
+                self.notify_sidebar(cx);
+            }
+        } else {
+            self.connect_with_config(conn, cx);
+        }
+    }
+
     pub fn active_file_manager_view(&self) -> Option<&Entity<FileManagerView>> {
         self.file_manager_tabs.get(&self.data.active_tab_id)
     }
@@ -517,5 +561,80 @@ impl VeloDbApp {
         if let Some(fm) = self.active_file_manager_view().cloned() {
             fm.update(cx, |view, cx| view.refresh(cx));
         }
+    }
+}
+
+pub(crate) fn resolve_sidebar_mode(
+    mode: crate::ui::state::SidebarPaneMode,
+    is_connected: bool,
+    is_home_view: bool,
+    active_is_non_db: bool,
+) -> crate::ui::state::ResolvedSidebarMode {
+    use crate::ui::state::{ResolvedSidebarMode, SidebarPaneMode};
+    if !is_connected {
+        return ResolvedSidebarMode::Resources;
+    }
+    match mode {
+        SidebarPaneMode::Resources => ResolvedSidebarMode::Resources,
+        SidebarPaneMode::Outline => ResolvedSidebarMode::Outline,
+        SidebarPaneMode::Auto => {
+            if is_home_view || active_is_non_db {
+                ResolvedSidebarMode::Resources
+            } else {
+                ResolvedSidebarMode::Outline
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::resolve_sidebar_mode;
+    use crate::ui::state::{ResolvedSidebarMode, SidebarPaneMode};
+
+    #[test]
+    fn resolve_sidebar_mode_disconnected_always_shows_resources() {
+        for mode in [
+            SidebarPaneMode::Auto,
+            SidebarPaneMode::Resources,
+            SidebarPaneMode::Outline,
+        ] {
+            for is_home in [false, true] {
+                for is_non_db in [false, true] {
+                    assert!(matches!(
+                        resolve_sidebar_mode(mode, false, is_home, is_non_db),
+                        ResolvedSidebarMode::Resources
+                    ));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn resolve_sidebar_mode_auto_adapts_to_active_context() {
+        assert!(matches!(
+            resolve_sidebar_mode(SidebarPaneMode::Auto, true, false, false),
+            ResolvedSidebarMode::Outline
+        ));
+        assert!(matches!(
+            resolve_sidebar_mode(SidebarPaneMode::Auto, true, true, false),
+            ResolvedSidebarMode::Resources
+        ));
+        assert!(matches!(
+            resolve_sidebar_mode(SidebarPaneMode::Auto, true, false, true),
+            ResolvedSidebarMode::Resources
+        ));
+    }
+
+    #[test]
+    fn resolve_sidebar_mode_honors_manual_overrides_when_connected() {
+        assert!(matches!(
+            resolve_sidebar_mode(SidebarPaneMode::Resources, true, false, false),
+            ResolvedSidebarMode::Resources
+        ));
+        assert!(matches!(
+            resolve_sidebar_mode(SidebarPaneMode::Outline, true, true, true),
+            ResolvedSidebarMode::Outline
+        ));
     }
 }

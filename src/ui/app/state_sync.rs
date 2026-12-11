@@ -96,7 +96,7 @@ impl VeloDbApp {
             (&self.launcher_search_input, tr("搜索数据库、SSH 主机、S3 存储、分组或标签...", "Search databases, SSH hosts, S3 storage, groups, or tags...")),
             (&self.group_name_input, tr("输入分组名称（例如：生产业务、数据仓库、本地开发）", "Enter group name (e.g. Production, Analytics, Local Dev)")),
             (&self.sidebar_filter_input, tr("搜索表、集合或键名...", "Search tables, collections, or keys...")),
-            (&self.fm_sidebar_filter_input, tr("筛选 SSH / S3 资源…", "Filter SSH / S3…")),
+            (&self.fm_sidebar_filter_input, tr("筛选数据库、SSH、S3…", "Filter DB, SSH, S3…")),
             (&self.where_input, tr("输入筛选条件…", "Enter filter condition…")),
             (&self.cmd_search_input, tr("搜索表名、打开监控、切换连接或执行命令...", "Search tables, open monitor, switch connections, or run commands...")),
             (&self.snippet_name_input, tr("输入片段名称（例如：月活用户统计）", "Enter snippet name (e.g. Monthly Active Users)")),

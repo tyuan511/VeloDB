@@ -239,7 +239,7 @@ impl VeloDbApp {
         let home_tip_theme = *t;
         let new_term_tip_theme = *t;
         let open_files_tip_theme = *t;
-        let home_active = self.data.show_home_tab;
+        let home_active = self.is_home_view();
         div()
             .h(px(38.0))
             .w_full()

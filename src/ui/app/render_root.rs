@@ -15,94 +15,118 @@ impl Render for VeloDbApp {
         }
         let t = self.theme(window);
 
-        let has_workspace_sessions = self.has_workspace_sessions();
-        let main_content = if !has_workspace_sessions {
-            self.render_launcher(&t, window, cx)
-        } else if self.data.show_home_tab {
-            div()
-                .flex_1()
-                .flex()
-                .flex_col()
-                .min_w_0()
-                .min_h_0()
-                .relative()
-                .child(self.render_tabbar(&t, cx))
-                .child(
-                    div()
-                        .flex_1()
-                        .flex()
-                        .min_w_0()
-                        .min_h_0()
-                        .child(self.render_launcher(&t, window, cx)),
-                )
-                .into_any_element()
-        } else {
-            let active_kind = self.active_tab().map(|tab| tab.kind);
-            let sidebar_w = self.data.settings.sidebar_width.clamp(180.0, 520.0);
-            let inspector_w = self.data.settings.inspector_width.clamp(260.0, 900.0);
+        let is_home_view = self.is_home_view();
+        let active_kind = (!is_home_view)
+            .then(|| self.active_tab().map(|tab| tab.kind))
+            .flatten();
+        let sidebar_w = self.data.settings.sidebar_width.clamp(180.0, 520.0);
+        let inspector_w = self.data.settings.inspector_width.clamp(260.0, 900.0);
+        let resizing_sidebar = self.data.sidebar_resizing;
 
-            div()
-                .flex_1()
-                .flex()
-                .min_h_0()
-                .relative()
-                .when(self.data.sidebar_open, |d| {
-                    d.child(
-                        div()
-                            .w(px(sidebar_w))
-                            .h_full()
-                            .flex_shrink_0()
-                            .relative()
-                            .child(
-                                self.sidebar_view
-                                    .clone()
-                                    .cached(gpui::StyleRefinement::default().absolute().size_full()),
-                            ),
-                    )
-                })
-                .child(
+        let main_content = div()
+            .flex_1()
+            .flex()
+            .min_h_0()
+            .relative()
+            .when(self.data.sidebar_open, |d| {
+                d.child(
                     div()
-                        .flex_1()
-                        .flex()
-                        .flex_col()
-                        .min_w_0()
-                        .min_h_0()
+                        .w(px(sidebar_w))
+                        .h_full()
+                        .flex_shrink_0()
                         .relative()
-                        .child(self.render_tabbar(&t, cx))
+                        .child(
+                            self.sidebar_view
+                                .clone()
+                                .cached(gpui::StyleRefinement::default().absolute().size_full()),
+                        )
+                        // Shared right-edge draggable resize handle across all sidebar modes
                         .child(
                             div()
-                                .flex_1()
-                                .min_w_0()
-                                .min_h_0()
-                                .relative()
+                                .id("sidebar-resize-handle")
+                                .absolute()
+                                .top_0()
+                                .bottom_0()
+                                .right(px(-3.0))
+                                .w(px(6.0))
+                                .cursor_col_resize()
+                                .flex()
+                                .justify_center()
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, window, cx| {
+                                        window.prevent_default();
+                                        cx.stop_propagation();
+                                        this.data.sidebar_resizing = true;
+                                        cx.notify();
+                                    }),
+                                )
                                 .child(
-                                    self.workspace_view
-                                        .clone()
-                                        .cached(gpui::StyleRefinement::default().absolute().size_full()),
+                                    div()
+                                        .w(px(2.0))
+                                        .h_full()
+                                        .bg(if resizing_sidebar {
+                                            t.accent
+                                        } else {
+                                            gpui::transparent_black()
+                                        })
+                                        .hover(|s| s.bg(t.accent)),
                                 ),
-                        )
-                        .when(!self.data.staged_changes.is_empty(), |d| {
-                            d.child(self.render_staged_bar(&t, cx))
-                        }),
+                        ),
                 )
-                .when(
-                    self.data.drawer_open
-                        && matches!(active_kind, Some(TabKind::Table | TabKind::Sql)),
-                    |d| {
-                        d.child(
-                            self.inspector_view.clone().cached(
-                                gpui::StyleRefinement::default()
-                                    .absolute()
-                                    .top_0()
-                                    .right_0()
-                                    .bottom_0()
-                                    .w(px(inspector_w)),
-                            ),
-                        )
-                    },
-                )
-                .into_any_element()
-        };
+            })
+            .child(
+                div()
+                    .flex_1()
+                    .flex()
+                    .flex_col()
+                    .min_w_0()
+                    .min_h_0()
+                    .relative()
+                    .child(self.render_tabbar(&t, cx))
+                    .child(if is_home_view {
+                        div()
+                            .flex_1()
+                            .flex()
+                            .min_w_0()
+                            .min_h_0()
+                            .child(self.render_launcher_canvas(&t, window, cx))
+                            .into_any_element()
+                    } else {
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .min_h_0()
+                            .relative()
+                            .child(
+                                self.workspace_view
+                                    .clone()
+                                    .cached(gpui::StyleRefinement::default().absolute().size_full()),
+                            )
+                            .into_any_element()
+                    })
+                    .when(!is_home_view && !self.data.staged_changes.is_empty(), |d| {
+                        d.child(self.render_staged_bar(&t, cx))
+                    }),
+            )
+            .when(
+                !is_home_view
+                    && self.data.drawer_open
+                    && matches!(active_kind, Some(TabKind::Table | TabKind::Sql)),
+                |d| {
+                    d.child(
+                        self.inspector_view.clone().cached(
+                            gpui::StyleRefinement::default()
+                                .absolute()
+                                .top_0()
+                                .right_0()
+                                .bottom_0()
+                                .w(px(inspector_w)),
+                        ),
+                    )
+                },
+            )
+            .into_any_element();
 
         div()
             .id("velodeck-root")

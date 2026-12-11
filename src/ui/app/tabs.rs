@@ -16,6 +16,7 @@ impl VeloDbApp {
             fm.focus_handle(cx).focus(window, cx);
         }
         self.persist_workspace_session(cx);
+        self.notify_sidebar(cx);
         cx.notify();
     }
 
@@ -130,6 +131,7 @@ impl VeloDbApp {
         self.sync_terminal_telemetry_visibility(cx);
         self.persist_sql_drafts(cx);
         self.persist_workspace_session(cx);
+        self.notify_sidebar(cx);
         cx.notify();
     }
 
@@ -182,6 +184,7 @@ impl VeloDbApp {
         }
         self.persist_sql_drafts(cx);
         self.persist_workspace_session(cx);
+        self.notify_sidebar(cx);
         cx.notify();
     }
 
@@ -240,6 +243,7 @@ impl VeloDbApp {
         self.sync_terminal_telemetry_visibility(cx);
         self.persist_sql_drafts(cx);
         self.persist_workspace_session(cx);
+        self.notify_sidebar(cx);
         cx.notify();
     }
 
@@ -772,6 +776,7 @@ impl VeloDbApp {
             }
         }
         self.restoring_workspace_session = false;
+        self.notify_sidebar(cx);
         cx.notify();
     }
 

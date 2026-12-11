@@ -1,7 +1,7 @@
 use super::*;
 
 impl VeloDbApp {
-    pub fn render_sidebar(&mut self, t: &VeloTheme, cx: &mut Context<Self>) -> AnyElement {
+    pub fn render_sidebar_outline_body(&mut self, t: &VeloTheme, cx: &mut Context<Self>) -> AnyElement {
         let has_schema_picker = self.active_driver().is_postgres() || (self.active_driver().uses_uri_form() && !self.active_driver().uses_json());
         let has_selected_db = !self.data.current_db.trim().is_empty();
 
@@ -44,19 +44,12 @@ impl VeloDbApp {
         };
         let is_switching_scope = switching_db.is_some() || switching_schema.is_some();
 
-        let sidebar_w = self.data.settings.sidebar_width.clamp(180.0, 520.0);
-        let resizing = self.data.sidebar_resizing;
-
         div()
-            .w(px(sidebar_w))
-            .h_full()
-            .flex_shrink_0()
-            .bg(t.sidebar_bg)
-            .border_r_1()
-            .border_color(t.border)
+            .flex_1()
+            .w_full()
+            .min_h_0()
             .flex()
             .flex_col()
-            .min_h_0()
             .relative()
             // Sidebar top: database switcher + (PG schema switcher) + refresh + filter
             .child(
@@ -750,38 +743,6 @@ impl VeloDbApp {
             .when(self.data.schema_dropdown_open && has_schema_picker, |d| {
                 d.child(self.render_schema_dropdown_popover(t, cx))
             })
-            // Right-edge draggable resize handle
-            .child(
-                div()
-                    .id("sidebar-resize-handle")
-                    .absolute()
-                    .top_0()
-                    .bottom_0()
-                    .right(px(-3.0))
-                    .w(px(6.0))
-                    .cursor_col_resize()
-                    .flex()
-                    .justify_center()
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, _, _, cx| {
-                            cx.stop_propagation();
-                            this.data.sidebar_resizing = true;
-                            cx.notify();
-                        }),
-                    )
-                    .child(
-                        div()
-                            .w(px(2.0))
-                            .h_full()
-                            .bg(if resizing {
-                                t.accent
-                            } else {
-                                gpui::transparent_black()
-                            })
-                            .hover(|s| s.bg(t.accent)),
-                    ),
-            )
             .into_any_element()
     }
 

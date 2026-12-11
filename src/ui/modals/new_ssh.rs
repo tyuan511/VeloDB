@@ -244,6 +244,7 @@ impl VeloDbApp {
         if connect_after {
             self.open_ssh_tab(host, window, cx);
         } else {
+            self.notify_sidebar(cx);
             self.show_toast(tr("已保存 SSH 主机配置", "Saved SSH host"), cx);
             cx.notify();
         }
@@ -256,6 +257,7 @@ impl VeloDbApp {
         self.refresh_resource_groups();
         self.sync_file_manager_copy_targets(cx);
         self.maybe_auto_push_sync(cx);
+        self.notify_sidebar(cx);
         self.show_toast(tr("已删除 SSH 主机", "Deleted SSH host"), cx);
         cx.notify();
     }
@@ -274,6 +276,7 @@ impl VeloDbApp {
         self.refresh_resource_groups();
         self.sync_file_manager_copy_targets(cx);
         self.maybe_auto_push_sync(cx);
+        self.notify_sidebar(cx);
         self.show_toast(tr("已复制 SSH 主机", "Duplicated SSH host"), cx);
         cx.notify();
     }
@@ -282,6 +285,7 @@ impl VeloDbApp {
         if let Some(host) = self.data.ssh_resources.iter_mut().find(|h| h.id == id) {
             host.pinned = !host.pinned;
             let _ = save_ssh_resources(&self.data.ssh_resources);
+            self.notify_sidebar(cx);
             cx.notify();
         }
     }

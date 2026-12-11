@@ -73,6 +73,7 @@ impl VeloDbApp {
         self.sync_terminal_telemetry_visibility(cx);
         term_view.update(cx, |v, cx| v.focus_active_pane(window, cx));
         self.persist_workspace_session(cx);
+        self.notify_sidebar(cx);
         cx.notify();
     }
 
@@ -134,6 +135,7 @@ impl VeloDbApp {
         self.sync_terminal_telemetry_visibility(cx);
         term_view.update(cx, |v, cx| v.focus_active_pane(window, cx));
         self.persist_workspace_session(cx);
+        self.notify_sidebar(cx);
         cx.notify();
     }
 
@@ -265,6 +267,7 @@ impl VeloDbApp {
                 tv.update(cx, |v, cx| v.focus_active_pane(window, cx));
             }
         }
+        self.notify_sidebar(cx);
         cx.notify();
     }
 
@@ -307,15 +310,18 @@ impl VeloDbApp {
                         TunnelEvent::Active(id) => {
                             app.data.tunnel_errors.remove(&id);
                             app.data.active_tunnel_ids.insert(id);
+                            app.notify_sidebar(cx);
                             cx.notify();
                         }
                         TunnelEvent::Stopped(id) => {
                             app.data.active_tunnel_ids.remove(&id);
                             app.active_tunnels.remove(&id);
+                            app.notify_sidebar(cx);
                             cx.notify();
                         }
                         TunnelEvent::Error(id, msg) => {
                             app.data.tunnel_errors.insert(id, msg);
+                            app.notify_sidebar(cx);
                             cx.notify();
                         }
                     })
@@ -338,6 +344,7 @@ impl VeloDbApp {
             handle.stop();
         }
         self.data.active_tunnel_ids.remove(rule_id);
+        self.notify_sidebar(cx);
         cx.notify();
     }
 
@@ -382,6 +389,7 @@ impl VeloDbApp {
                     tf!("从 ~/.ssh/config 导入 {added} 台主机", "Imported {added} host(s) from ~/.ssh/config"),
                     cx,
                 );
+                self.notify_sidebar(cx);
                 cx.notify();
             }
             Err(err) => {
@@ -446,6 +454,7 @@ impl VeloDbApp {
                     ),
                     cx,
                 );
+                self.notify_sidebar(cx);
                 cx.notify();
             }
             Err(err) => {

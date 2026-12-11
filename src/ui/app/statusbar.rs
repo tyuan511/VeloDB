@@ -2,8 +2,11 @@ use super::*;
 
 impl VeloDbApp {
     pub fn render_statusbar(&self, t: &VeloTheme, cx: &mut Context<Self>) -> AnyElement {
-        if let Some(tab) = self.active_tab() {
-            if tab.kind.is_file_manager() && !self.data.show_home_tab {
+        let is_home_view = self.is_home_view();
+        let active_tab = (!is_home_view).then(|| self.active_tab()).flatten();
+
+        let (left_content, trailing_badge): (AnyElement, String) = if let Some(tab) = active_tab {
+            if tab.kind.is_file_manager() {
                 if let Some(fm) = self.file_manager_tabs.get(&tab.id) {
                     let fm_ref = fm.read(cx);
                     let proto = fm_ref.protocol();
@@ -17,51 +20,77 @@ impl VeloDbApp {
                         velodeck_core::storage::FileProtocol::Sftp => t.cyan,
                         velodeck_core::storage::FileProtocol::S3 => t.amber,
                     };
-                    return div()
-                        .h(px(26.0))
-                        .px(px(14.0))
-                        .bg(t.panel_bg)
-                        .border_t_1()
-                        .border_color(t.border)
+                    let left = div()
+                        .flex_1()
+                        .min_w_0()
                         .flex()
                         .items_center()
-                        .justify_between()
-                        .text_size(t.fs_xs())
-                        .text_color(t.text_3)
+                        .gap(px(8.0))
                         .child(
                             div()
+                                .flex_shrink_0()
                                 .flex()
                                 .items_center()
-                                .gap(px(10.0))
-                                .min_w_0()
-                                .child(
-                                    div()
-                                        .w(px(6.0))
-                                        .h(px(6.0))
-                                        .rounded_full()
-                                        .flex_shrink_0()
-                                        .bg(proto_color),
-                                )
-                                .child(div().text_color(t.text_1).child(proto.display_name()))
-                                .child(div().text_color(t.text_2).truncate().child(subtitle))
-                                .child(div().truncate().child(cur_path))
-                                .when(shared_ssh, |row| {
-                                    row.child(div().text_color(t.green).child(tr("复用 SSH", "Shared SSH")))
-                                })
-                                .when(read_only, |row| {
-                                    row.child(div().text_color(t.amber).child(tr("只读", "Read-only")))
-                                }),
+                                .gap(px(5.0))
+                                .text_color(t.text_2)
+                                .child(div().w(px(6.0)).h(px(6.0)).rounded_full().bg(proto_color))
+                                .child(proto.display_name()),
                         )
-                        .child(div().child(format!(
-                            "{count} {}",
-                            tr("项", "items")
-                        )))
+                        .child(div().w(px(1.0)).h(px(11.0)).bg(t.border_strong).flex_shrink_0())
+                        .child(div().text_color(t.text_2).truncate().child(subtitle))
+                        .child(div().w(px(1.0)).h(px(11.0)).bg(t.border_strong).flex_shrink_0())
+                        .child(div().min_w_0().truncate().child(cur_path))
+                        .when(shared_ssh, |row| {
+                            row.child(
+                                div()
+                                    .flex_shrink_0()
+                                    .px(px(5.0))
+                                    .py(px(1.0))
+                                    .rounded(px(4.0))
+                                    .bg(t.green_soft)
+                                    .text_color(t.green)
+                                    .text_size(t.fs_xs())
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .child(tr("复用 SSH", "Shared SSH")),
+                            )
+                        })
+                        .when(read_only, |row| {
+                            row.child(
+                                div()
+                                    .flex_shrink_0()
+                                    .px(px(5.0))
+                                    .py(px(1.0))
+                                    .rounded(px(4.0))
+                                    .bg(t.amber_soft)
+                                    .text_color(t.amber)
+                                    .text_size(t.fs_xs())
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .child(tr("只读", "Read-only")),
+                            )
+                        })
                         .into_any_element();
+                    (left, format!("{count} {}", tr("项", "items")))
+                } else {
+                    (
+                        div()
+                            .text_color(t.text_2)
+                            .child(tr("文件管理", "File Manager"))
+                            .into_any_element(),
+                        "FILES".to_string(),
+                    )
                 }
-            }
-            if tab.kind.is_terminal() && !self.data.show_home_tab {
+            } else if tab.kind.is_terminal() {
                 if let Some(tv) = self.terminal_tabs.get(&tab.id) {
                     let tv_ref = tv.read(cx);
+                    let is_ssh = tv_ref.target.is_ssh();
+                    let dot_color = match tv_ref.active_status(cx) {
+                        Some(crate::ui::terminal::session::TerminalStatus::Connected) => t.green,
+                        Some(crate::ui::terminal::session::TerminalStatus::Connecting(_)) => {
+                            t.amber
+                        }
+                        Some(crate::ui::terminal::session::TerminalStatus::Error(_)) => t.red,
+                        _ => t.text_3,
+                    };
                     let tele = tv_ref.active_telemetry(cx);
                     let cwd = tv_ref.active_cwd(cx);
                     let endpoint = tv_ref
@@ -70,130 +99,143 @@ impl VeloDbApp {
                         .map(|h| h.endpoint())
                         .unwrap_or_else(|| tr("本地终端", "Local PTY").to_owned());
                     let tunnels = self.data.active_tunnel_ids.len();
-                    let right_text = if let Some(tele) = tele {
+                    let metric_text = if let Some(tele) = tele {
                         format!(
                             "CPU {}% · RAM {}/{}M · Disk {}% · {}ms",
-                            tele.cpu_pct, tele.mem_used_mb, tele.mem_total_mb, tele.disk_pct, tele.latency_ms
+                            tele.cpu_pct,
+                            tele.mem_used_mb,
+                            tele.mem_total_mb,
+                            tele.disk_pct,
+                            tele.latency_ms
                         )
                     } else {
                         cwd.unwrap_or_else(|| tr("就绪", "Ready").to_owned())
                     };
-                    return div()
-                        .h(px(24.0))
-                        .w_full()
-                        .flex_shrink_0()
-                        .px(px(12.0))
-                        .bg(t.titlebar_bg)
-                        .border_t_1()
-                        .border_color(t.border)
+                    let left = div()
+                        .flex_1()
+                        .min_w_0()
                         .flex()
                         .items_center()
-                        .justify_between()
-                        .text_size(t.fs_xs())
-                        .text_color(t.text_3)
+                        .gap(px(8.0))
                         .child(
                             div()
+                                .flex_shrink_0()
                                 .flex()
                                 .items_center()
-                                .gap(px(8.0))
-                                .child(endpoint)
-                                .when(tunnels > 0, |row| {
-                                    row.child(format!("· {tunnels} tunnel(s)"))
+                                .gap(px(5.0))
+                                .text_color(t.text_2)
+                                .child(div().w(px(6.0)).h(px(6.0)).rounded_full().bg(dot_color))
+                                .child(if is_ssh {
+                                    tr("SSH 终端", "SSH Terminal")
+                                } else {
+                                    tr("本地终端", "Local Terminal")
                                 }),
                         )
-                        .child(right_text)
+                        .child(div().w(px(1.0)).h(px(11.0)).bg(t.border_strong).flex_shrink_0())
+                        .child(div().text_color(t.text_2).truncate().child(endpoint))
+                        .child(div().w(px(1.0)).h(px(11.0)).bg(t.border_strong).flex_shrink_0())
+                        .child(div().min_w_0().truncate().child(metric_text))
+                        .when(tunnels > 0, |row| {
+                            row.child(div().flex_shrink_0().text_color(t.green).child(format!(
+                                "{tunnels} {}",
+                                tr("条隧道", "tunnels")
+                            )))
+                        })
                         .into_any_element();
-                }
-            }
-        }
-        if !self.data.is_connected || self.data.show_home_tab {
-            return div().into_any_element();
-        }
-        let is_ssh = self
-            .data
-            .active_conn
-            .as_ref()
-            .and_then(|c| c.ssh.as_ref())
-            .is_some_and(|s| s.enabled);
-        let is_ro = self
-            .data
-            .active_conn
-            .as_ref()
-            .is_some_and(|c| c.read_only);
-        let ssh_label = if is_ssh {
-            "SSH"
-        } else if self.active_driver().is_file_based() {
-            tr("本地文件", "Local File")
-        } else {
-            "Direct"
-        };
-
-        let table_info = self
-            .active_tab()
-            .and_then(|tab| tab.table_state.as_ref())
-            .map(|ts| format!("{}.{}", ts.schema, ts.table))
-            .unwrap_or_else(|| {
-                if self.data.current_db.is_empty() {
-                    tr("未选择数据库", "No database selected").to_string()
-                } else if self.active_driver().is_mysql_family()
-                    || self.active_driver().is_file_based()
-                    || self.active_driver().uses_json()
-                {
-                    format!("db: {}", self.data.current_db)
+                    (
+                        left,
+                        if is_ssh {
+                            "SSH".to_string()
+                        } else {
+                            "PTY".to_string()
+                        },
+                    )
                 } else {
-                    format!(
-                        "db: {} · schema: {}",
-                        self.data.current_db, self.data.current_schema
+                    (
+                        div()
+                            .text_color(t.text_2)
+                            .child(tr("终端", "Terminal"))
+                            .into_any_element(),
+                        "PTY".to_string(),
                     )
                 }
-            });
+            } else {
+                let is_ssh = self
+                    .data
+                    .active_conn
+                    .as_ref()
+                    .and_then(|c| c.ssh.as_ref())
+                    .is_some_and(|s| s.enabled);
+                let is_ro = self
+                    .data
+                    .active_conn
+                    .as_ref()
+                    .is_some_and(|c| c.read_only);
+                let ssh_label = if is_ssh {
+                    "SSH"
+                } else if self.active_driver().is_file_based() {
+                    tr("本地文件", "Local File")
+                } else {
+                    "Direct"
+                };
 
-        let selection_info = self.active_tab().and_then(|tab| {
-            if let Some(ts) = tab.table_state.as_ref() {
-                if !ts.rows.is_empty() {
-                    let mut s = tf!(
-                        "行 {} · 列 {}",
-                        "Row {} · Col {}",
-                        ts.selected_row + 1,
-                        ts.selected_col_idx + 1
-                    );
-                    if !ts.checked_rows.is_empty() {
-                        s.push_str(&tf!(
-                            " · 已选 {} 行",
-                            " · {} selected",
-                            ts.checked_rows.len()
-                        ));
+                let table_info = tab
+                    .table_state
+                    .as_ref()
+                    .map(|ts| format!("{}.{}", ts.schema, ts.table))
+                    .unwrap_or_else(|| {
+                        if self.data.current_db.is_empty() {
+                            tr("未选择数据库", "No database selected").to_string()
+                        } else if self.active_driver().is_mysql_family()
+                            || self.active_driver().is_file_based()
+                            || self.active_driver().uses_json()
+                        {
+                            format!("db: {}", self.data.current_db)
+                        } else {
+                            format!(
+                                "db: {} · schema: {}",
+                                self.data.current_db, self.data.current_schema
+                            )
+                        }
+                    });
+
+                let selection_info = if let Some(ts) = tab.table_state.as_ref() {
+                    if !ts.rows.is_empty() {
+                        let mut s = tf!(
+                            "行 {} · 列 {}",
+                            "Row {} · Col {}",
+                            ts.selected_row + 1,
+                            ts.selected_col_idx + 1
+                        );
+                        if !ts.checked_rows.is_empty() {
+                            s.push_str(&tf!(
+                                " · 已选 {} 行",
+                                " · {} selected",
+                                ts.checked_rows.len()
+                            ));
+                        }
+                        Some(s)
+                    } else {
+                        None
                     }
-                    return Some(s);
-                }
-            } else if let Some(ss) = tab.sql_state.as_ref() {
-                if let Some(r) = ss.selected_row {
-                    let c = ss.selected_col_idx.map(|i| i + 1).unwrap_or(1);
-                    return Some(tf!("行 {} · 列 {}", "Row {} · Col {}", r + 1, c));
-                }
-            }
-            None
-        });
+                } else if let Some(ss) = tab.sql_state.as_ref() {
+                    ss.selected_row.map(|r| {
+                        let c = ss.selected_col_idx.map(|i| i + 1).unwrap_or(1);
+                        tf!("行 {} · 列 {}", "Row {} · Col {}", r + 1, c)
+                    })
+                } else {
+                    None
+                };
 
-        div()
-            .h(px(26.0))
-            .flex_shrink_0()
-            .bg(t.titlebar_bg)
-            .border_t_1()
-            .border_color(t.border)
-            .px(px(10.0))
-            .flex()
-            .items_center()
-            .justify_between()
-            .text_size(t.fs_sm())
-            .text_color(t.text_3)
-            .child(
-                div()
+                let left = div()
+                    .flex_1()
+                    .min_w_0()
                     .flex()
                     .items_center()
                     .gap(px(8.0))
                     .child(
                         div()
+                            .flex_shrink_0()
                             .flex()
                             .items_center()
                             .gap(px(5.0))
@@ -201,9 +243,10 @@ impl VeloDbApp {
                             .child(div().w(px(6.0)).h(px(6.0)).rounded_full().bg(t.green))
                             .child(self.data.server_version.clone()),
                     )
-                    .child(div().w(px(1.0)).h(px(11.0)).bg(t.border_strong))
+                    .child(div().w(px(1.0)).h(px(11.0)).bg(t.border_strong).flex_shrink_0())
                     .child(
                         div()
+                            .flex_shrink_0()
                             .when(is_ssh, |d| {
                                 d.px(px(5.0))
                                     .py(px(1.0))
@@ -218,6 +261,7 @@ impl VeloDbApp {
                     .when(is_ro, |d| {
                         d.child(
                             div()
+                                .flex_shrink_0()
                                 .px(px(5.0))
                                 .py(px(1.0))
                                 .rounded(px(4.0))
@@ -228,15 +272,85 @@ impl VeloDbApp {
                                 .child(tr("只读", "Read-only")),
                         )
                     })
-                    .child(div().w(px(1.0)).h(px(11.0)).bg(t.border_strong))
-                    .child(table_info)
+                    .child(div().w(px(1.0)).h(px(11.0)).bg(t.border_strong).flex_shrink_0())
+                    .child(div().min_w_0().truncate().child(table_info))
                     .when_some(selection_info, |d, info| {
-                        d.child(div().w(px(1.0)).h(px(11.0)).bg(t.border_strong))
-                            .child(div().text_color(t.text_2).child(info))
-                    }),
-            )
+                        d.child(div().w(px(1.0)).h(px(11.0)).bg(t.border_strong).flex_shrink_0())
+                            .child(div().flex_shrink_0().text_color(t.text_2).child(info))
+                    })
+                    .into_any_element();
+                (left, "UTF-8".to_string())
+            }
+        } else {
+            // Home view (or connected DB with 0 open workspace tabs)
+            let db_n = self.data.connections.len();
+            let ssh_n = self.data.ssh_resources.len();
+            let s3_n = self.data.object_storage_resources.len();
+            let dot_color = if self.data.is_connected {
+                t.green
+            } else {
+                t.accent
+            };
+            let left = div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .items_center()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .gap(px(5.0))
+                        .text_color(t.text_2)
+                        .child(div().w(px(6.0)).h(px(6.0)).rounded_full().bg(dot_color))
+                        .child("VeloDeck"),
+                )
+                .child(div().w(px(1.0)).h(px(11.0)).bg(t.border_strong).flex_shrink_0())
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .child(format!("{db_n} DB · {ssh_n} SSH · {s3_n} S3")),
+                )
+                .when_some(
+                    self.data
+                        .active_conn
+                        .as_ref()
+                        .filter(|_| self.data.is_connected),
+                    |row, conn| {
+                        row.child(div().w(px(1.0)).h(px(11.0)).bg(t.border_strong).flex_shrink_0())
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .text_color(t.green)
+                                    .child(tf!("已连接: {}", "Connected: {}", conn.name)),
+                            )
+                    },
+                )
+                .into_any_element();
+            (left, "⌘K".to_string())
+        };
+
+        div()
+            .h(px(26.0))
+            .w_full()
+            .flex_shrink_0()
+            .bg(t.titlebar_bg)
+            .border_t_1()
+            .border_color(t.border)
+            .px(px(12.0))
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(12.0))
+            .text_size(t.fs_xs())
+            .text_color(t.text_3)
+            .child(left_content)
             .child(
                 div()
+                    .flex_shrink_0()
                     .flex()
                     .items_center()
                     .gap(px(8.0))
@@ -258,52 +372,58 @@ impl VeloDbApp {
                             .child(hgi("clock", 12.0, t.text_2))
                             .child(tr("执行日志", "Logs")),
                     )
-                    .child(div().w(px(1.0)).h(px(11.0)).bg(t.border_strong))
-                    .child(
-                        div()
-                            .id("safe-mode-btn")
-                            .px(px(6.0))
-                            .py(px(2.0))
-                            .rounded(px(4.0))
-                            .flex()
-                            .items_center()
-                            .gap(px(4.0))
-                            .cursor_pointer()
-                            .text_color(if self.data.settings.safe_mode {
-                                t.green
-                            } else {
-                                t.amber
-                            })
-                            .hover(|s| s.bg(t.surface_2))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.data.settings.safe_mode = !this.data.settings.safe_mode;
-                                save_settings(&this.data.settings);
-                                let msg = if this.data.settings.safe_mode {
-                                    tr("Safe Mode 已开启", "Safe Mode enabled")
-                                } else {
-                                    tr("已切换为直接执行模式", "Switched to Direct Mode")
-                                };
-                                this.show_toast(msg, cx);
-                            }))
-                            .child(hgi(
-                                if self.data.settings.safe_mode {
-                                    "shield-check"
-                                } else {
-                                    "alert"
-                                },
-                                12.0,
-                                if self.data.settings.safe_mode {
-                                    t.green
-                                } else {
-                                    t.amber
-                                },
-                            ))
-                            .child(if self.data.settings.safe_mode {
-                                tr("安全模式", "Safe Mode")
-                            } else {
-                                tr("直连模式", "Direct Mode")
-                            }),
-                    )
+                    .when(self.data.is_connected, |row| {
+                        row.child(div().w(px(1.0)).h(px(11.0)).bg(t.border_strong))
+                            .child(
+                                div()
+                                    .id("safe-mode-btn")
+                                    .px(px(6.0))
+                                    .py(px(2.0))
+                                    .rounded(px(4.0))
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(4.0))
+                                    .cursor_pointer()
+                                    .text_color(if self.data.settings.safe_mode {
+                                        t.green
+                                    } else {
+                                        t.amber
+                                    })
+                                    .hover(|s| s.bg(t.surface_2))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.data.settings.safe_mode =
+                                            !this.data.settings.safe_mode;
+                                        save_settings(&this.data.settings);
+                                        let msg = if this.data.settings.safe_mode {
+                                            tr("Safe Mode 已开启", "Safe Mode enabled")
+                                        } else {
+                                            tr(
+                                                "已切换为直接执行模式",
+                                                "Switched to Direct Mode",
+                                            )
+                                        };
+                                        this.show_toast(msg, cx);
+                                    }))
+                                    .child(hgi(
+                                        if self.data.settings.safe_mode {
+                                            "shield-check"
+                                        } else {
+                                            "alert"
+                                        },
+                                        12.0,
+                                        if self.data.settings.safe_mode {
+                                            t.green
+                                        } else {
+                                            t.amber
+                                        },
+                                    ))
+                                    .child(if self.data.settings.safe_mode {
+                                        tr("安全模式", "Safe Mode")
+                                    } else {
+                                        tr("直连模式", "Direct Mode")
+                                    }),
+                            )
+                    })
                     .child(div().w(px(1.0)).h(px(11.0)).bg(t.border_strong))
                     .child(
                         div()
@@ -336,7 +456,7 @@ impl VeloDbApp {
                             .child(self.mcp_status_label(cx)),
                     )
                     .child(div().w(px(1.0)).h(px(11.0)).bg(t.border_strong))
-                    .child("UTF-8"),
+                    .child(trailing_badge),
             )
             .into_any_element()
     }

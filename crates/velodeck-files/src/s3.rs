@@ -1,22 +1,28 @@
 use std::collections::{BTreeMap, HashSet};
 use std::net::IpAddr;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use hmac::{Hmac, Mac};
 use reqwest::header::{HeaderName, HeaderValue, HOST};
 use reqwest::{Client, Method, StatusCode};
 use sha2::{Digest, Sha256};
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use url::Url;
 use velodeck_core::resource::{ObjectStorageConfig, ObjectStorageProvider};
-use velodeck_core::storage::{FileResourceProvider, StorageEntry, StorageError};
+use velodeck_core::storage::{
+    FileResourceProvider, ListPageResult, ObjectMetadata, StorageEntry, StorageError,
+};
 
 type HmacSha256 = Hmac<Sha256>;
 
 const DEFAULT_TIMEOUT_SECS: u64 = 45;
 const MAX_LIST_PAGES: usize = 50;
+pub const DEFAULT_MULTIPART_THRESHOLD: u64 = 5 * 1024 * 1024;
+pub const DEFAULT_MULTIPART_PART_SIZE: usize = 5 * 1024 * 1024;
 
 #[derive(Clone)]
 pub struct S3FileProvider {
@@ -157,6 +163,30 @@ impl S3FileProvider {
         payload: Vec<u8>,
         extra_headers: &[(&str, &str)],
     ) -> Result<reqwest::Response, StorageError> {
+        let (url, host_header, canonical_uri) = self.resolve_target(key, query_pairs)?;
+        self.send_signed_to(
+            method,
+            &url,
+            &host_header,
+            &canonical_uri,
+            query_pairs,
+            payload,
+            extra_headers,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn send_signed_to(
+        &self,
+        method: Method,
+        url: &str,
+        host_header: &str,
+        canonical_uri: &str,
+        query_pairs: &[(&str, &str)],
+        payload: Vec<u8>,
+        extra_headers: &[(&str, &str)],
+    ) -> Result<reqwest::Response, StorageError> {
         let access_key = self.config.access_key_id.trim();
         let secret_key = self.config.secret_access_key.trim();
         if access_key.is_empty() || secret_key.is_empty() {
@@ -165,7 +195,6 @@ impl S3FileProvider {
             ));
         }
 
-        let (url, host_header, canonical_uri) = self.resolve_target(key, query_pairs)?;
         let canonical_query = build_canonical_query(query_pairs);
         let region = self.effective_region();
         let now = Utc::now();
@@ -174,7 +203,7 @@ impl S3FileProvider {
         let payload_hash = hex::encode(Sha256::digest(&payload));
 
         let mut signed_map: BTreeMap<String, String> = BTreeMap::new();
-        signed_map.insert("host".to_owned(), host_header.clone());
+        signed_map.insert("host".to_owned(), host_header.to_owned());
         signed_map.insert("x-amz-content-sha256".to_owned(), payload_hash.clone());
         signed_map.insert("x-amz-date".to_owned(), amz_date.clone());
         let session_token = self
@@ -223,7 +252,7 @@ impl S3FileProvider {
             "AWS4-HMAC-SHA256 Credential={access_key}/{scope}, SignedHeaders={signed_headers}, Signature={signature}"
         );
 
-        let mut req = self.client.request(method, &url);
+        let mut req = self.client.request(method, url);
         req = req.header(HOST, host_header);
         for (k, v) in &signed_map {
             if k == "host" {
@@ -243,6 +272,425 @@ impl S3FileProvider {
         req.send()
             .await
             .map_err(|e| StorageError::Connection(format!("S3 request failed: {e}")))
+    }
+
+    pub async fn list_buckets(&self) -> Result<Vec<String>, StorageError> {
+        let endpoint = self.normalized_endpoint()?;
+        let scheme = endpoint.scheme();
+        let host = endpoint
+            .host_str()
+            .ok_or_else(|| StorageError::Connection("Endpoint URL has no host".to_owned()))?;
+        let port_suffix = endpoint
+            .port()
+            .map(|p| format!(":{p}"))
+            .unwrap_or_default();
+        let host_header = format!("{host}{port_suffix}");
+        let base_path = endpoint.path().trim_end_matches('/');
+        let raw_path = if base_path.is_empty() {
+            "/".to_owned()
+        } else {
+            format!("{base_path}/")
+        };
+        let canonical_uri = encode_s3_uri_path(&raw_path);
+        let url = format!("{scheme}://{host_header}{canonical_uri}");
+
+        let resp = self
+            .send_signed_to(
+                Method::GET,
+                &url,
+                &host_header,
+                &canonical_uri,
+                &[],
+                Vec::new(),
+                &[],
+            )
+            .await?;
+        let status = resp.status();
+        let body = resp
+            .text()
+            .await
+            .map_err(|e| StorageError::Io(format!("Failed reading S3 buckets response: {e}")))?;
+        if !status.is_success() {
+            return Err(map_s3_http_error(status, &body));
+        }
+        parse_list_buckets_xml(&body)
+    }
+
+    pub async fn list_page(
+        &self,
+        path: &str,
+        continuation_token: Option<&str>,
+        max_keys: usize,
+    ) -> Result<ListPageResult, StorageError> {
+        let prefix = dir_prefix_from_storage_path(path);
+        let page = self
+            .list_objects_v2(&prefix, Some("/"), continuation_token, max_keys.clamp(1, 1000))
+            .await?;
+        let mut entries = page.entries;
+        StorageEntry::sort(&mut entries);
+        let next_cursor = if page.is_truncated {
+            page.next_token
+        } else {
+            None
+        };
+        Ok(ListPageResult {
+            entries,
+            next_cursor,
+        })
+    }
+
+    pub async fn head_metadata(&self, remote_path: &str) -> Result<ObjectMetadata, StorageError> {
+        let key = object_key_from_storage_path(remote_path)?;
+        let resp = self
+            .send_signed(Method::HEAD, &key, &[], Vec::new(), &[])
+            .await?;
+        let status = resp.status();
+        if status == StatusCode::NOT_FOUND {
+            return Err(StorageError::NotFound(remote_path.to_owned()));
+        }
+        if !status.is_success() {
+            let msg = resp.text().await.unwrap_or_default();
+            return Err(map_s3_http_error(status, &msg));
+        }
+        let header_str = |name: reqwest::header::HeaderName| {
+            resp.headers()
+                .get(name)
+                .and_then(|v| v.to_str().ok())
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+        };
+        let header_name_str = |name: &str| {
+            resp.headers()
+                .get(name)
+                .and_then(|v| v.to_str().ok())
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+        };
+        let mut custom = Vec::new();
+        for (name, value) in resp.headers() {
+            let lower = name.as_str().to_ascii_lowercase();
+            if let Some(meta_key) = lower.strip_prefix("x-amz-meta-") {
+                if let Ok(val) = value.to_str() {
+                    custom.push((meta_key.to_owned(), val.trim().to_owned()));
+                }
+            }
+        }
+        custom.sort_by(|a, b| a.0.cmp(&b.0));
+
+        Ok(ObjectMetadata {
+            content_type: header_str(reqwest::header::CONTENT_TYPE),
+            content_length: resp
+                .headers()
+                .get(reqwest::header::CONTENT_LENGTH)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.parse::<u64>().ok()),
+            etag: header_str(reqwest::header::ETAG).map(|s| s.trim_matches('"').to_owned()),
+            last_modified: header_str(reqwest::header::LAST_MODIFIED),
+            storage_class: header_name_str("x-amz-storage-class"),
+            cache_control: header_str(reqwest::header::CACHE_CONTROL),
+            custom,
+        })
+    }
+
+    pub fn presign_get_url(
+        &self,
+        remote_path: &str,
+        expires_secs: u64,
+    ) -> Result<String, StorageError> {
+        self.presign_get_url_at(remote_path, expires_secs, Utc::now())
+    }
+
+    pub fn presign_get_url_at(
+        &self,
+        remote_path: &str,
+        expires_secs: u64,
+        now: DateTime<Utc>,
+    ) -> Result<String, StorageError> {
+        let access_key = self.config.access_key_id.trim();
+        let secret_key = self.config.secret_access_key.trim();
+        if access_key.is_empty() || secret_key.is_empty() {
+            return Err(StorageError::PermissionDenied(
+                "Access Key ID and Secret Access Key are required".to_owned(),
+            ));
+        }
+
+        let key = object_key_from_storage_path(remote_path)?;
+        let (base_url, host_header, canonical_uri) = self.resolve_target(&key, &[])?;
+        let scheme = base_url.split("://").next().unwrap_or("https");
+        let region = self.effective_region();
+        let amz_date = now.format("%Y%m%dT%H%M%SZ").to_string();
+        let date_stamp = now.format("%Y%m%d").to_string();
+        let scope = format!("{date_stamp}/{region}/s3/aws4_request");
+        let credential = format!("{access_key}/{scope}");
+        let exp = expires_secs.clamp(1, 604_800).to_string();
+
+        let mut query_pairs: Vec<(&str, &str)> = vec![
+            ("X-Amz-Algorithm", "AWS4-HMAC-SHA256"),
+            ("X-Amz-Credential", &credential),
+            ("X-Amz-Date", &amz_date),
+            ("X-Amz-Expires", &exp),
+            ("X-Amz-SignedHeaders", "host"),
+        ];
+        let session_token = self
+            .config
+            .session_token
+            .as_deref()
+            .map(str::trim)
+            .unwrap_or("");
+        if !session_token.is_empty() {
+            query_pairs.push(("X-Amz-Security-Token", session_token));
+        }
+
+        let canonical_query = build_canonical_query(&query_pairs);
+        let canonical_headers = format!("host:{host_header}\n");
+        let canonical_request = format!(
+            "GET\n{canonical_uri}\n{canonical_query}\n{canonical_headers}\nhost\nUNSIGNED-PAYLOAD"
+        );
+        let canonical_req_hash = hex::encode(Sha256::digest(canonical_request.as_bytes()));
+        let string_to_sign =
+            format!("AWS4-HMAC-SHA256\n{amz_date}\n{scope}\n{canonical_req_hash}");
+        let signing_key = derive_signing_key(secret_key, &date_stamp, region, "s3");
+        let signature = hex::encode(hmac_sha256(&signing_key, string_to_sign.as_bytes()));
+
+        Ok(format!(
+            "{scheme}://{host_header}{canonical_uri}?{canonical_query}&X-Amz-Signature={signature}"
+        ))
+    }
+
+    pub async fn download_to_file_with_progress(
+        &self,
+        remote_path: &str,
+        local_path: &Path,
+        cancel: &AtomicBool,
+        on_progress: &(dyn Fn(u64, Option<u64>) + Send + Sync),
+    ) -> Result<u64, StorageError> {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(StorageError::Io("Transfer cancelled".to_owned()));
+        }
+        let key = object_key_from_storage_path(remote_path)?;
+        let mut resp = self
+            .send_signed(Method::GET, &key, &[], Vec::new(), &[])
+            .await?;
+        let status = resp.status();
+        if !status.is_success() {
+            let body = resp.text().await.unwrap_or_default();
+            return Err(map_s3_http_error(status, &body));
+        }
+        let total = resp
+            .headers()
+            .get(reqwest::header::CONTENT_LENGTH)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.parse::<u64>().ok());
+
+        if let Some(parent) = local_path.parent() {
+            if !parent.as_os_str().is_empty() {
+                tokio::fs::create_dir_all(parent)
+                    .await
+                    .map_err(|e| StorageError::Io(e.to_string()))?;
+            }
+        }
+        let mut file = tokio::fs::File::create(local_path)
+            .await
+            .map_err(|e| StorageError::Io(e.to_string()))?;
+        let mut done = 0u64;
+        while let Some(chunk) = resp
+            .chunk()
+            .await
+            .map_err(|e| StorageError::Io(format!("Failed reading download stream: {e}")))?
+        {
+            if cancel.load(Ordering::Relaxed) {
+                drop(file);
+                let _ = tokio::fs::remove_file(local_path).await;
+                return Err(StorageError::Io("Transfer cancelled".to_owned()));
+            }
+            file.write_all(&chunk)
+                .await
+                .map_err(|e| StorageError::Io(e.to_string()))?;
+            done += chunk.len() as u64;
+            on_progress(done, total);
+        }
+        if done == 0 {
+            on_progress(0, total);
+        }
+        file.flush()
+            .await
+            .map_err(|e| StorageError::Io(e.to_string()))?;
+        file.shutdown()
+            .await
+            .map_err(|e| StorageError::Io(e.to_string()))?;
+        Ok(done)
+    }
+
+    pub async fn upload_from_file_with_progress(
+        &self,
+        local_path: &Path,
+        remote_path: &str,
+        cancel: &AtomicBool,
+        on_progress: &(dyn Fn(u64, u64) + Send + Sync),
+    ) -> Result<u64, StorageError> {
+        self.upload_from_file_with_threshold(
+            local_path,
+            remote_path,
+            DEFAULT_MULTIPART_THRESHOLD,
+            DEFAULT_MULTIPART_PART_SIZE,
+            cancel,
+            on_progress,
+        )
+        .await
+    }
+
+    pub(crate) async fn upload_from_file_with_threshold(
+        &self,
+        local_path: &Path,
+        remote_path: &str,
+        threshold: u64,
+        part_size: usize,
+        cancel: &AtomicBool,
+        on_progress: &(dyn Fn(u64, u64) + Send + Sync),
+    ) -> Result<u64, StorageError> {
+        if self.config.read_only {
+            return Err(StorageError::ReadOnly);
+        }
+        if cancel.load(Ordering::Relaxed) {
+            return Err(StorageError::Io("Transfer cancelled".to_owned()));
+        }
+        let meta = tokio::fs::metadata(local_path)
+            .await
+            .map_err(|e| StorageError::Io(e.to_string()))?;
+        let total_size = meta.len();
+
+        if total_size <= threshold {
+            let bytes = tokio::fs::read(local_path)
+                .await
+                .map_err(|e| StorageError::Io(e.to_string()))?;
+            self.write_bytes(remote_path, &bytes).await?;
+            on_progress(total_size, total_size);
+            return Ok(total_size);
+        }
+
+        let key = object_key_from_storage_path(remote_path)?;
+        let part_cap = part_size.max(1);
+        let init_resp = self
+            .send_signed(Method::POST, &key, &[("uploads", "")], Vec::new(), &[])
+            .await?;
+        let init_status = init_resp.status();
+        let init_body = init_resp.text().await.unwrap_or_default();
+        if !init_status.is_success() {
+            return Err(map_s3_http_error(init_status, &init_body));
+        }
+        let upload_id = parse_upload_id_xml(&init_body)?;
+
+        let mut file = match tokio::fs::File::open(local_path).await {
+            Ok(f) => f,
+            Err(e) => {
+                let _ = self.abort_multipart_upload(&key, &upload_id).await;
+                return Err(StorageError::Io(e.to_string()));
+            }
+        };
+
+        let mut parts: Vec<(usize, String)> = Vec::new();
+        let mut uploaded = 0u64;
+        let mut part_number = 0usize;
+
+        loop {
+            if cancel.load(Ordering::Relaxed) {
+                let _ = self.abort_multipart_upload(&key, &upload_id).await;
+                return Err(StorageError::Io("Transfer cancelled".to_owned()));
+            }
+
+            let mut chunk = Vec::with_capacity(part_cap);
+            let mut buf = vec![0u8; 64 * 1024];
+            while chunk.len() < part_cap {
+                let want = (part_cap - chunk.len()).min(buf.len());
+                match file.read(&mut buf[..want]).await {
+                    Ok(0) => break,
+                    Ok(n) => chunk.extend_from_slice(&buf[..n]),
+                    Err(e) => {
+                        let _ = self.abort_multipart_upload(&key, &upload_id).await;
+                        return Err(StorageError::Io(e.to_string()));
+                    }
+                }
+            }
+            if chunk.is_empty() {
+                break;
+            }
+
+            part_number += 1;
+            let part_num_str = part_number.to_string();
+            let chunk_len = chunk.len() as u64;
+            let part_resp = match self
+                .send_signed(
+                    Method::PUT,
+                    &key,
+                    &[("partNumber", &part_num_str), ("uploadId", &upload_id)],
+                    chunk,
+                    &[],
+                )
+                .await
+            {
+                Ok(r) => r,
+                Err(err) => {
+                    let _ = self.abort_multipart_upload(&key, &upload_id).await;
+                    return Err(err);
+                }
+            };
+            let part_status = part_resp.status();
+            let etag = part_resp
+                .headers()
+                .get(reqwest::header::ETAG)
+                .and_then(|v| v.to_str().ok())
+                .map(|s| s.trim().to_owned())
+                .unwrap_or_else(|| format!("\"part-{part_number}\""));
+            if !part_status.is_success() {
+                let body = part_resp.text().await.unwrap_or_default();
+                let _ = self.abort_multipart_upload(&key, &upload_id).await;
+                return Err(map_s3_http_error(part_status, &body));
+            }
+            parts.push((part_number, etag));
+            uploaded += chunk_len;
+            on_progress(uploaded, total_size);
+        }
+
+        let mut complete_xml = String::from("<CompleteMultipartUpload>");
+        for (num, etag) in parts {
+            complete_xml.push_str(&format!(
+                "<Part><PartNumber>{num}</PartNumber><ETag>{}</ETag></Part>",
+                xml_escape(&etag)
+            ));
+        }
+        complete_xml.push_str("</CompleteMultipartUpload>");
+
+        let complete_resp = match self
+            .send_signed(
+                Method::POST,
+                &key,
+                &[("uploadId", &upload_id)],
+                complete_xml.into_bytes(),
+                &[("content-type", "application/xml")],
+            )
+            .await
+        {
+            Ok(r) => r,
+            Err(err) => {
+                let _ = self.abort_multipart_upload(&key, &upload_id).await;
+                return Err(err);
+            }
+        };
+        let complete_status = complete_resp.status();
+        if !complete_status.is_success() {
+            let body = complete_resp.text().await.unwrap_or_default();
+            let _ = self.abort_multipart_upload(&key, &upload_id).await;
+            return Err(map_s3_http_error(complete_status, &body));
+        }
+
+        Ok(uploaded)
+    }
+
+    async fn abort_multipart_upload(&self, key: &str, upload_id: &str) -> Result<(), StorageError> {
+        let _ = self
+            .send_signed(Method::DELETE, key, &[("uploadId", upload_id)], Vec::new(), &[])
+            .await?;
+        Ok(())
     }
 
     async fn list_objects_v2(
@@ -500,30 +948,9 @@ impl FileResourceProvider for S3FileProvider {
         remote_path: &str,
         local_path: &Path,
     ) -> Result<u64, StorageError> {
-        let key = object_key_from_storage_path(remote_path)?;
-        let resp = self
-            .send_signed(Method::GET, &key, &[], Vec::new(), &[])
-            .await?;
-        let status = resp.status();
-        if !status.is_success() {
-            let body = resp.text().await.unwrap_or_default();
-            return Err(map_s3_http_error(status, &body));
-        }
-        let bytes = resp
-            .bytes()
+        let cancel = AtomicBool::new(false);
+        self.download_to_file_with_progress(remote_path, local_path, &cancel, &|_, _| {})
             .await
-            .map_err(|e| StorageError::Io(format!("Failed reading download stream: {e}")))?;
-        if let Some(parent) = local_path.parent() {
-            if !parent.as_os_str().is_empty() {
-                tokio::fs::create_dir_all(parent)
-                    .await
-                    .map_err(|e| StorageError::Io(e.to_string()))?;
-            }
-        }
-        tokio::fs::write(local_path, &bytes)
-            .await
-            .map_err(|e| StorageError::Io(e.to_string()))?;
-        Ok(bytes.len() as u64)
     }
 
     async fn upload_from_file(
@@ -531,15 +958,9 @@ impl FileResourceProvider for S3FileProvider {
         local_path: &Path,
         remote_path: &str,
     ) -> Result<u64, StorageError> {
-        if self.config.read_only {
-            return Err(StorageError::ReadOnly);
-        }
-        let bytes = tokio::fs::read(local_path)
+        let cancel = AtomicBool::new(false);
+        self.upload_from_file_with_progress(local_path, remote_path, &cancel, &|_, _| {})
             .await
-            .map_err(|e| StorageError::Io(e.to_string()))?;
-        let len = bytes.len() as u64;
-        self.write_bytes(remote_path, &bytes).await?;
-        Ok(len)
     }
 }
 
@@ -688,6 +1109,54 @@ fn parse_list_objects_v2_xml(xml: &str, current_prefix: &str) -> Result<ListPage
         is_truncated,
         next_token,
     })
+}
+
+fn parse_list_buckets_xml(xml: &str) -> Result<Vec<String>, StorageError> {
+    let doc = roxmltree::Document::parse(xml)
+        .map_err(|e| StorageError::Io(format!("Invalid S3 buckets XML: {e}")))?;
+    let mut names: Vec<String> = doc
+        .descendants()
+        .filter(|n| n.is_element() && n.tag_name().name() == "Bucket")
+        .filter_map(|bucket| {
+            bucket
+                .children()
+                .find(|c| c.is_element() && c.tag_name().name() == "Name")
+                .and_then(|c| c.text())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        })
+        .collect();
+    names.sort();
+    names.dedup();
+    Ok(names)
+}
+
+fn parse_upload_id_xml(xml: &str) -> Result<String, StorageError> {
+    let doc = roxmltree::Document::parse(xml)
+        .map_err(|e| StorageError::Io(format!("Invalid multipart init XML: {e}")))?;
+    doc.descendants()
+        .find(|n| n.is_element() && n.tag_name().name() == "UploadId")
+        .and_then(|n| n.text())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .ok_or_else(|| StorageError::Io("Missing UploadId in multipart init response".to_owned()))
+}
+
+fn xml_escape(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            _ => out.push(ch),
+        }
+    }
+    out
 }
 
 fn map_s3_http_error(status: StatusCode, body: &str) -> StorageError {
@@ -1088,6 +1557,232 @@ mod tests {
         provider.delete("/reports", true).await.unwrap();
         let after_delete = provider.list("/").await.unwrap();
         assert!(after_delete.is_empty());
+
+        server.abort();
+    }
+
+    #[test]
+    fn presign_get_url_signs_query_parameters_deterministically() {
+        let ts = chrono::DateTime::parse_from_rfc3339("2026-12-10T01:02:03Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let path_cfg = test_s3_config("http://127.0.0.1:9000".into());
+        let p1 = S3FileProvider::new(path_cfg).unwrap();
+        let u1 = p1
+            .presign_get_url_at("/reports/q4 report.csv", 0, ts)
+            .unwrap();
+        assert!(u1.starts_with(
+            "http://127.0.0.1:9000/velodeck-bucket/reports/q4%20report.csv?"
+        ));
+        assert!(u1.contains("X-Amz-Algorithm=AWS4-HMAC-SHA256"));
+        assert!(u1.contains("X-Amz-Expires=1"));
+        assert!(u1.contains("X-Amz-Date=20261210T010203Z"));
+        assert!(u1.contains("&X-Amz-Signature="));
+
+        let mut vhost_cfg = test_s3_config("https://s3.us-east-1.amazonaws.com".into());
+        vhost_cfg.force_path_style = false;
+        let p2 = S3FileProvider::new(vhost_cfg).unwrap();
+        let u2 = p2.presign_get_url_at("/data/dump.json", 999_999, ts).unwrap();
+        assert!(u2.starts_with(
+            "https://velodeck-bucket.s3.us-east-1.amazonaws.com/data/dump.json?"
+        ));
+        assert!(u2.contains("X-Amz-Expires=604800"));
+        assert!(u2.contains("&X-Amz-Signature="));
+    }
+
+    #[test]
+    fn parses_list_buckets_xml_sorted() {
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<ListAllMyBucketsResult>
+  <Buckets>
+    <Bucket><Name>zeta-logs</Name></Bucket>
+    <Bucket><Name>alpha-data</Name></Bucket>
+    <Bucket><Name>zeta-logs</Name></Bucket>
+  </Buckets>
+</ListAllMyBucketsResult>"#;
+        let buckets = parse_list_buckets_xml(xml).unwrap();
+        assert_eq!(buckets, vec!["alpha-data", "zeta-logs"]);
+    }
+
+    #[tokio::test]
+    async fn multipart_upload_head_metadata_and_pagination_against_mock_s3() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let store: Arc<Mutex<HashMap<String, Vec<u8>>>> = Arc::new(Mutex::new(HashMap::new()));
+        let uploads: Arc<Mutex<HashMap<String, Vec<(usize, Vec<u8>)>>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        store
+            .lock()
+            .unwrap()
+            .insert("items/a.txt".into(), b"aaa".to_vec());
+        store
+            .lock()
+            .unwrap()
+            .insert("items/b.txt".into(), b"bbb".to_vec());
+
+        let s_store = Arc::clone(&store);
+        let s_uploads = Arc::clone(&uploads);
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let store = Arc::clone(&s_store);
+                let uploads = Arc::clone(&s_uploads);
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut tmp = [0_u8; 4096];
+                    let header_end;
+                    loop {
+                        let n = sock.read(&mut tmp).await.unwrap_or(0);
+                        if n == 0 {
+                            return;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            header_end = pos + 4;
+                            break;
+                        }
+                    }
+                    let header_text = String::from_utf8_lossy(&buf[..header_end]).to_string();
+                    let req_line = header_text.lines().next().unwrap_or("");
+                    let mut parts = req_line.split_whitespace();
+                    let method = parts.next().unwrap_or("");
+                    let target = parts.next().unwrap_or("/");
+                    let mut content_length = 0usize;
+                    for line in header_text.lines().skip(1) {
+                        if let Some((k, v)) = line.split_once(':') {
+                            if k.trim().eq_ignore_ascii_case("content-length") {
+                                content_length = v.trim().parse().unwrap_or(0);
+                            }
+                        }
+                    }
+                    while buf.len() < header_end + content_length {
+                        let n = sock.read(&mut tmp).await.unwrap_or(0);
+                        if n == 0 {
+                            break;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                    }
+                    let body = buf[header_end..header_end + content_length].to_vec();
+                    let (path_only, query_only) = target.split_once('?').unwrap_or((target, ""));
+                    let key = path_only
+                        .strip_prefix("/velodeck-bucket/")
+                        .or_else(|| path_only.strip_prefix("/velodeck-bucket"))
+                        .unwrap_or("")
+                        .to_owned();
+
+                    let mut extra_headers = String::new();
+                    let (status_line, resp_body): (&str, Vec<u8>) = match method {
+                        "GET" if query_only.contains("list-type=2") => {
+                            if query_only.contains("continuation-token=p2") {
+                                (
+                                    "200 OK",
+                                    b"<ListBucketResult><IsTruncated>false</IsTruncated><Contents><Key>items/b.txt</Key><Size>3</Size></Contents></ListBucketResult>".to_vec(),
+                                )
+                            } else {
+                                (
+                                    "200 OK",
+                                    b"<ListBucketResult><IsTruncated>true</IsTruncated><NextContinuationToken>p2</NextContinuationToken><Contents><Key>items/a.txt</Key><Size>3</Size></Contents></ListBucketResult>".to_vec(),
+                                )
+                            }
+                        }
+                        "GET" if path_only == "/" => (
+                            "200 OK",
+                            b"<ListAllMyBucketsResult><Buckets><Bucket><Name>velodeck-bucket</Name></Bucket><Bucket><Name>archive-bucket</Name></Bucket></Buckets></ListAllMyBucketsResult>".to_vec(),
+                        ),
+                        "POST" if query_only.contains("uploads") => {
+                            uploads.lock().unwrap().insert("up-1".into(), Vec::new());
+                            (
+                                "200 OK",
+                                b"<InitiateMultipartUploadResult><UploadId>up-1</UploadId></InitiateMultipartUploadResult>".to_vec(),
+                            )
+                        }
+                        "PUT" if query_only.contains("uploadId=up-1") => {
+                            let part_num = query_only
+                                .split('&')
+                                .find_map(|p| p.strip_prefix("partNumber="))
+                                .and_then(|s| s.parse::<usize>().ok())
+                                .unwrap_or(1);
+                            uploads
+                                .lock()
+                                .unwrap()
+                                .entry("up-1".into())
+                                .or_default()
+                                .push((part_num, body));
+                            extra_headers.push_str("ETag: \"part-etag\"\r\n");
+                            ("200 OK", Vec::new())
+                        }
+                        "POST" if query_only.contains("uploadId=up-1") => {
+                            let mut part_list =
+                                uploads.lock().unwrap().remove("up-1").unwrap_or_default();
+                            part_list.sort_by_key(|(n, _)| *n);
+                            let mut combined = Vec::new();
+                            for (_, data) in part_list {
+                                combined.extend_from_slice(&data);
+                            }
+                            store.lock().unwrap().insert(key, combined);
+                            ("200 OK", b"<CompleteMultipartUploadResult/>".to_vec())
+                        }
+                        "HEAD" => {
+                            let map = store.lock().unwrap();
+                            if let Some(data) = map.get(&key) {
+                                extra_headers.push_str(&format!(
+                                    "Content-Length: {}\r\nContent-Type: application/octet-stream\r\nETag: \"abc\"\r\nx-amz-storage-class: STANDARD_IA\r\nx-amz-meta-owner: velodeck\r\n",
+                                    data.len()
+                                ));
+                                ("200 OK", Vec::new())
+                            } else {
+                                ("404 Not Found", Vec::new())
+                            }
+                        }
+                        _ => ("400 Bad Request", Vec::new()),
+                    };
+
+                    let resp = format!(
+                        "HTTP/1.1 {status_line}\r\n{extra_headers}Content-Length: {}\r\nConnection: close\r\n\r\n",
+                        resp_body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.write_all(&resp_body).await;
+                });
+            }
+        });
+
+        let provider = S3FileProvider::new(test_s3_config(format!("http://{addr}"))).unwrap();
+        let buckets = provider.list_buckets().await.unwrap();
+        assert_eq!(buckets, vec!["archive-bucket", "velodeck-bucket"]);
+
+        let p1 = provider.list_page("/items", None, 1).await.unwrap();
+        assert_eq!(p1.entries.len(), 1);
+        assert_eq!(p1.entries[0].name, "a.txt");
+        assert_eq!(p1.next_cursor.as_deref(), Some("p2"));
+
+        let p2 = provider
+            .list_page("/items", p1.next_cursor.as_deref(), 1)
+            .await
+            .unwrap();
+        assert_eq!(p2.entries.len(), 1);
+        assert_eq!(p2.entries[0].name, "b.txt");
+        assert!(p2.next_cursor.is_none());
+
+        let tmp = tempfile::tempdir().unwrap();
+        let src_file = tmp.path().join("big.bin");
+        std::fs::write(&src_file, b"abcdefghij").unwrap();
+        let cancel = AtomicBool::new(false);
+        let uploaded = provider
+            .upload_from_file_with_threshold(&src_file, "/big.bin", 3, 4, &cancel, &|_, _| {})
+            .await
+            .unwrap();
+        assert_eq!(uploaded, 10);
+        assert_eq!(store.lock().unwrap().get("big.bin").unwrap(), b"abcdefghij");
+
+        let meta = provider.head_metadata("/big.bin").await.unwrap();
+        assert_eq!(meta.content_length, Some(10));
+        assert_eq!(meta.content_type.as_deref(), Some("application/octet-stream"));
+        assert_eq!(meta.etag.as_deref(), Some("abc"));
+        assert_eq!(meta.storage_class.as_deref(), Some("STANDARD_IA"));
+        assert_eq!(meta.custom, vec![("owner".into(), "velodeck".into())]);
 
         server.abort();
     }

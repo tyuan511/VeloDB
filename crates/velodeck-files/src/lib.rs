@@ -5,10 +5,12 @@ use tokio::runtime::{Handle, Runtime};
 pub mod local;
 pub mod s3;
 pub mod session;
+pub mod transfer;
 
 pub use local::{default_local_dir, LocalFileProvider};
 pub use s3::S3FileProvider;
 pub use session::{FileSessionClient, FileSessionEvent, FileSessionTarget};
+pub use transfer::copy_entries_between_targets;
 
 static EXTERNAL_RUNTIME: OnceLock<Handle> = OnceLock::new();
 static FALLBACK_RUNTIME: OnceLock<Runtime> = OnceLock::new();

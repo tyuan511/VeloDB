@@ -2,7 +2,14 @@ use crate::i18n::tr;
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use thiserror::Error;
+
+static NEXT_TRANSFER_ID: AtomicU64 = AtomicU64::new(1);
+
+pub fn next_transfer_id() -> u64 {
+    NEXT_TRANSFER_ID.fetch_add(1, Ordering::Relaxed)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -83,6 +90,81 @@ pub fn parent_storage_path(path: &str) -> String {
     match trimmed.rsplit_once('/') {
         Some(("", _)) | None => "/".to_string(),
         Some((parent, _)) => parent.to_string(),
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ObjectMetadata {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content_length: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub etag: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_modified: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub storage_class: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_control: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub custom: Vec<(String, String)>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ListPageResult {
+    pub entries: Vec<StorageEntry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TransferKind {
+    Upload,
+    Download,
+    Copy,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TransferState {
+    Queued,
+    Running,
+    Completed,
+    Cancelled,
+    Failed(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TransferProgress {
+    pub id: u64,
+    pub kind: TransferKind,
+    pub label: String,
+    pub source: String,
+    pub destination: String,
+    pub transferred_bytes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_bytes: Option<u64>,
+    pub state: TransferState,
+}
+
+impl TransferProgress {
+    pub fn is_terminal(&self) -> bool {
+        matches!(
+            self.state,
+            TransferState::Completed | TransferState::Cancelled | TransferState::Failed(_)
+        )
+    }
+
+    pub fn percent(&self) -> f32 {
+        match (&self.state, self.total_bytes) {
+            (TransferState::Completed, _) => 100.0,
+            (_, Some(total)) if total > 0 => {
+                ((self.transferred_bytes as f64 / total as f64) * 100.0).clamp(0.0, 100.0) as f32
+            }
+            _ => 0.0,
+        }
     }
 }
 

@@ -1,30 +1,41 @@
 pub mod sidebar;
 
+use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
 use gpui::{
     div, prelude::*, px, AnyElement, Context, Entity, EventEmitter, ExternalPaths, FocusHandle,
-    Focusable, Hsla, KeyDownEvent, MouseButton, MouseMoveEvent, ParentElement, PathPromptOptions,
-    SharedString, Styled, Window,
+    Focusable, Hsla, KeyDownEvent, Modifiers, MouseButton, MouseMoveEvent, ParentElement,
+    PathPromptOptions, SharedString, Styled, Window,
 };
-use gpui_component::input::{Input, InputEvent, InputState};
+use gpui_component::input::{EditorState, Input, InputEvent, InputState};
 use gpui_component::scroll::ScrollableElement;
 use gpui_component::ActiveTheme as _;
 use velodeck_core::i18n::tr;
 use velodeck_core::storage::{
-    join_storage_path, parent_storage_path, FileProtocol, StorageEntry,
+    join_storage_path, parent_storage_path, FileProtocol, ObjectMetadata, StorageEntry,
+    TransferKind, TransferProgress, TransferState,
 };
 use velodeck_files::{FileSessionClient, FileSessionEvent, FileSessionTarget};
 use velodeck_ssh::ssh::{supports_sftp, SshControl, SshPrompt, SshPromptKind};
 
 use crate::config::AppSettings;
+use crate::ui::code_editor::{
+    new_code_editor_state, render_code_editor_box, CodeEditorBoxOptions, CodeEditorOptions,
+};
 use crate::ui::icons::hgi;
-use crate::ui::kit::{badge_pill, icon_action_btn, small_action_btn, toggle_chip};
+use crate::ui::kit::{
+    badge_pill, icon_action_btn, mini_progress_bar, small_action_btn, toggle_chip,
+};
 use crate::ui::theme::{with_alpha, VeloTheme};
 
 const PREVIEW_MAX_BYTES: usize = 64 * 1024;
+const EDIT_MAX_BYTES: usize = 512 * 1024;
 const PREVIEW_MAX_LINES: usize = 400;
 const MAX_HISTORY_ENTRIES: usize = 50;
+const MAX_TRANSFER_HISTORY: usize = 40;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FileManagerMode {
@@ -44,6 +55,12 @@ pub enum FileManagerEvent {
     PopOutTab {
         target: FileSessionTarget,
         current_path: String,
+    },
+    CopyToTarget {
+        src_target: FileSessionTarget,
+        items: Vec<(String, bool)>,
+        dst_target: FileSessionTarget,
+        dst_dir: String,
     },
     TitleChanged(String),
 }
@@ -74,28 +91,49 @@ pub struct FileManagerView {
     connected: bool,
     connecting: bool,
     loading: bool,
+    loading_more: bool,
     initial_path: String,
     pending_initial_path: Option<String>,
     current_path: String,
     history_back: Vec<String>,
     history_forward: Vec<String>,
     entries: Vec<StorageEntry>,
+    next_cursor: Option<String>,
     filter_query: String,
     show_hidden: bool,
     sort_field: FileSortField,
     sort_asc: bool,
     selected_path: Option<String>,
+    selected_paths: BTreeSet<String>,
+    selection_anchor: Option<String>,
     preview: Option<FilePreviewState>,
     preview_open: bool,
     preview_width: f32,
     preview_resizing: Option<(f32, f32)>,
     pretty_json: bool,
+    s3_metadata: Option<(String, ObjectMetadata)>,
+    presign_ttl_secs: u64,
+    presigned_url: Option<(String, String, u64)>,
+    editor_state: Entity<EditorState>,
+    editing_path: Option<String>,
+    edit_dirty: bool,
+    edit_saving: bool,
+    pending_edit_open: bool,
+    pending_editor_sync: Option<(String, &'static str)>,
+    transfers: Vec<TransferProgress>,
+    transfer_panel_open: bool,
+    external_cancels: HashMap<u64, Arc<AtomicBool>>,
+    copy_targets: Vec<FileSessionTarget>,
+    copy_picker_open: bool,
+    copy_dest_idx: usize,
+    copy_dest_dir_input: Entity<InputState>,
     error: Option<String>,
     status: Option<String>,
     path_edit_open: bool,
     mkdir_open: bool,
     rename_target: Option<StorageEntry>,
     armed_delete_path: Option<String>,
+    armed_batch_delete: bool,
     active_prompt: Option<SshPrompt>,
     prompt_needs_reset: bool,
     focus_handle: FocusHandle,
@@ -155,6 +193,25 @@ impl FileManagerView {
             InputState::new(window, cx).placeholder(tr("输入新名称…", "New name…"))
         });
         let prompt_input = cx.new(|cx| InputState::new(window, cx));
+        let copy_dest_dir_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(tr("目标目录路径…", "Destination directory…"))
+        });
+        let editor_state = new_code_editor_state(
+            CodeEditorOptions::json(settings.show_line_numbers)
+                .language("text")
+                .soft_wrap(false)
+                .placeholder(tr("文件内容…", "File contents…")),
+            window,
+            cx,
+        );
+
+        cx.subscribe_in(&editor_state, window, |this, _, ev: &InputEvent, _, cx| {
+            if matches!(ev, InputEvent::Change) && this.editing_path.is_some() {
+                this.edit_dirty = true;
+                cx.notify();
+            }
+        })
+        .detach();
 
         cx.subscribe_in(&path_input, window, |this, input, ev: &InputEvent, window, cx| {
             if matches!(ev, InputEvent::PressEnter { .. }) {
@@ -213,28 +270,49 @@ impl FileManagerView {
             connected: false,
             connecting: false,
             loading: false,
+            loading_more: false,
             initial_path: default_path,
             pending_initial_path: initial_path,
             current_path,
             history_back: Vec::new(),
             history_forward: Vec::new(),
             entries: Vec::new(),
+            next_cursor: None,
             filter_query: String::new(),
             show_hidden,
             sort_field: FileSortField::Name,
             sort_asc: true,
             selected_path: None,
+            selected_paths: BTreeSet::new(),
+            selection_anchor: None,
             preview: None,
             preview_open: true,
             preview_width: 340.0,
             preview_resizing: None,
             pretty_json: true,
+            s3_metadata: None,
+            presign_ttl_secs: 3600,
+            presigned_url: None,
+            editor_state,
+            editing_path: None,
+            edit_dirty: false,
+            edit_saving: false,
+            pending_edit_open: false,
+            pending_editor_sync: None,
+            transfers: Vec::new(),
+            transfer_panel_open: false,
+            external_cancels: HashMap::new(),
+            copy_targets: Vec::new(),
+            copy_picker_open: false,
+            copy_dest_idx: 0,
+            copy_dest_dir_input,
             error: None,
             status: None,
             path_edit_open: false,
             mkdir_open: false,
             rename_target: None,
             armed_delete_path: None,
+            armed_batch_delete: false,
             active_prompt: None,
             prompt_needs_reset: true,
             focus_handle: cx.focus_handle(),
@@ -280,6 +358,51 @@ impl FileManagerView {
         self.target.read_only()
     }
 
+    pub fn set_copy_targets(&mut self, targets: Vec<FileSessionTarget>) {
+        self.copy_targets = targets;
+        let writable_len = self.writable_copy_targets().len();
+        if self.copy_dest_idx >= writable_len {
+            self.copy_dest_idx = 0;
+        }
+    }
+
+    pub fn target_matches_id(&self, protocol: FileProtocol, target_id: &str) -> bool {
+        self.target.protocol() == protocol && self.target.target_id() == target_id
+    }
+
+    pub fn register_external_cancel(&mut self, transfer_id: u64, cancel: Arc<AtomicBool>) {
+        self.external_cancels.insert(transfer_id, cancel);
+    }
+
+    pub fn push_transfer_progress(&mut self, prog: TransferProgress, cx: &mut Context<Self>) {
+        let was_new = !self.transfers.iter().any(|t| t.id == prog.id);
+        let is_running = matches!(prog.state, TransferState::Running | TransferState::Queued);
+        if prog.is_terminal() {
+            self.external_cancels.remove(&prog.id);
+        }
+        upsert_transfer_progress(&mut self.transfers, prog);
+        if was_new && is_running {
+            self.transfer_panel_open = true;
+        }
+        cx.notify();
+    }
+
+    fn writable_copy_targets(&self) -> Vec<FileSessionTarget> {
+        let mut out: Vec<FileSessionTarget> = self
+            .copy_targets
+            .iter()
+            .filter(|t| !t.read_only())
+            .filter(|t| {
+                !(t.protocol() == self.target.protocol() && t.target_id() == self.target.target_id())
+            })
+            .cloned()
+            .collect();
+        if out.is_empty() && !self.target.read_only() {
+            out.push(self.target.clone());
+        }
+        out
+    }
+
     pub fn apply_settings(&mut self, settings: AppSettings, cx: &mut Context<Self>) {
         self.settings = settings;
         cx.notify();
@@ -315,6 +438,7 @@ impl FileManagerView {
         self.connected = false;
         self.connecting = false;
         self.loading = false;
+        self.loading_more = false;
         self.initial_path = default_path.clone();
         self.pending_initial_path = initial_path.clone();
         self.current_path = initial_path
@@ -323,16 +447,28 @@ impl FileManagerView {
         self.history_back.clear();
         self.history_forward.clear();
         self.entries.clear();
+        self.next_cursor = None;
         self.filter_query.clear();
         self.selected_path = None;
+        self.selected_paths.clear();
+        self.selection_anchor = None;
         self.preview = None;
         self.preview_resizing = None;
+        self.s3_metadata = None;
+        self.presigned_url = None;
+        self.editing_path = None;
+        self.edit_dirty = false;
+        self.edit_saving = false;
+        self.pending_edit_open = false;
+        self.pending_editor_sync = None;
+        self.copy_picker_open = false;
         self.error = None;
         self.status = None;
         self.path_edit_open = false;
         self.mkdir_open = false;
         self.rename_target = None;
         self.armed_delete_path = None;
+        self.armed_batch_delete = false;
         self.active_prompt = None;
         self.prompt_needs_reset = true;
 
@@ -372,12 +508,16 @@ impl FileManagerView {
     }
 
     fn any_child_input_focused(&self, window: &Window, cx: &gpui::App) -> bool {
+        if self.editor_state.focus_handle(cx).is_focused(window) {
+            return true;
+        }
         [
             &self.path_input,
             &self.filter_input,
             &self.mkdir_input,
             &self.rename_input,
             &self.prompt_input,
+            &self.copy_dest_dir_input,
         ]
         .into_iter()
         .any(|inp| inp.focus_handle(cx).is_focused(window))
@@ -429,11 +569,13 @@ impl FileManagerView {
             FileSessionEvent::Ready {
                 path,
                 entries,
+                next_cursor,
                 shared_ssh,
                 ..
             } => {
                 self.connected = true;
                 self.connecting = false;
+                self.loading_more = false;
                 self.shared_ssh = shared_ssh;
                 self.initial_path = path.clone();
                 self.status = None;
@@ -453,20 +595,48 @@ impl FileManagerView {
                     self.loading = false;
                     self.current_path = path;
                     self.entries = entries;
+                    self.next_cursor = next_cursor;
                 }
                 cx.emit(FileManagerEvent::TitleChanged(self.target.title()));
             }
-            FileSessionEvent::Listed { path, entries } => {
+            FileSessionEvent::Listed {
+                path,
+                entries,
+                next_cursor,
+            } => {
                 self.loading = false;
+                self.loading_more = false;
                 self.error = None;
                 self.current_path = path;
                 self.entries = entries;
+                self.next_cursor = next_cursor;
                 self.armed_delete_path = None;
+                self.armed_batch_delete = false;
+                self.selected_paths
+                    .retain(|p| self.entries.iter().any(|e| &e.path == p));
                 if let Some(sel) = &self.selected_path {
                     if !self.entries.iter().any(|e| &e.path == sel) {
                         self.selected_path = None;
                         self.preview = None;
+                        self.editing_path = None;
+                        self.edit_dirty = false;
                     }
+                }
+            }
+            FileSessionEvent::PageAppended {
+                path,
+                entries,
+                next_cursor,
+            } => {
+                if self.current_path == path {
+                    self.loading = false;
+                    self.loading_more = false;
+                    for entry in entries {
+                        if !self.entries.iter().any(|e| e.path == entry.path) {
+                            self.entries.push(entry);
+                        }
+                    }
+                    self.next_cursor = next_cursor;
                 }
             }
             FileSessionEvent::PreviewReady {
@@ -474,13 +644,90 @@ impl FileManagerView {
                 bytes,
                 truncated,
             } => {
+                let decoded = decode_preview_bytes(&bytes);
+                let wants_edit =
+                    self.pending_edit_open && self.selected_path.as_deref() == Some(path.as_str());
+                if wants_edit {
+                    self.pending_edit_open = false;
+                }
                 if let Some(preview) = self.preview.as_mut() {
                     if preview.entry.path == path {
                         preview.loading = false;
                         preview.truncated = truncated;
                         preview.error = None;
-                        preview.body = Some(decode_preview_bytes(&bytes));
+                        preview.body = Some(decoded.clone());
+                        if wants_edit {
+                            match &decoded {
+                                PreviewBody::Text(raw) => {
+                                    let lang = editor_language_for_name(&preview.entry.name);
+                                    self.editing_path = Some(path.clone());
+                                    self.edit_dirty = false;
+                                    self.edit_saving = false;
+                                    self.pending_editor_sync = Some((raw.clone(), lang));
+                                    if truncated {
+                                        self.status = Some(
+                                            tr(
+                                                "文件超过 512 KB 限制，暂不支持在线编辑（请下载后编辑）",
+                                                "File exceeds 512 KB edit limit (download to edit)",
+                                            )
+                                            .to_owned(),
+                                        );
+                                        self.editing_path = None;
+                                        self.pending_editor_sync = None;
+                                    }
+                                }
+                                PreviewBody::Binary(_) => {
+                                    self.status = Some(
+                                        tr("二进制文件不支持文本编辑", "Binary file cannot be edited")
+                                            .to_owned(),
+                                    );
+                                }
+                            }
+                        }
                     }
+                }
+            }
+            FileSessionEvent::Saved { path, size } => {
+                self.edit_saving = false;
+                if self.editing_path.as_deref() == Some(path.as_str()) {
+                    self.edit_dirty = false;
+                    let saved_text = self.editor_state.read(cx).text().to_string();
+                    if let Some(preview) = self.preview.as_mut() {
+                        if preview.entry.path == path {
+                            preview.body = Some(PreviewBody::Text(saved_text));
+                            preview.entry.size = size;
+                            preview.truncated = false;
+                        }
+                    }
+                }
+                self.status = Some(format!(
+                    "{} ({})",
+                    tr("已保存文件", "Saved file"),
+                    format_bytes(size)
+                ));
+            }
+            FileSessionEvent::MetadataReady { path, metadata } => {
+                self.s3_metadata = Some((path, metadata));
+            }
+            FileSessionEvent::PresignedUrlReady {
+                path,
+                url,
+                expires_secs,
+            } => {
+                cx.write_to_clipboard(gpui::ClipboardItem::new_string(url.clone()));
+                self.presigned_url = Some((path, url, expires_secs));
+                self.status = Some(
+                    tr("已生成预签名链接并复制到剪贴板", "Presigned URL copied to clipboard")
+                        .to_owned(),
+                );
+            }
+            FileSessionEvent::Transfer(prog) => {
+                let was_new = !self.transfers.iter().any(|t| t.id == prog.id);
+                let is_running =
+                    matches!(prog.state, TransferState::Running | TransferState::Queued);
+                upsert_transfer_progress(&mut self.transfers, prog);
+                if was_new && is_running {
+                    self.transfer_panel_open = true;
                 }
             }
             FileSessionEvent::Status(msg) => {
@@ -490,6 +737,9 @@ impl FileManagerView {
             FileSessionEvent::Error(err) => {
                 self.connecting = false;
                 self.loading = false;
+                self.loading_more = false;
+                self.edit_saving = false;
+                self.pending_edit_open = false;
                 self.error = Some(err.clone());
                 if let Some(preview) = self.preview.as_mut() {
                     if preview.loading {
@@ -502,6 +752,7 @@ impl FileManagerView {
                 self.connected = false;
                 self.connecting = false;
                 self.loading = false;
+                self.loading_more = false;
                 self.status = Some(tr("文件会话已断开", "Session disconnected").to_owned());
             }
         }
@@ -525,10 +776,22 @@ impl FileManagerView {
             self.history_forward.clear();
         }
         self.loading = true;
+        self.loading_more = false;
         self.error = None;
         self.armed_delete_path = None;
+        self.armed_batch_delete = false;
         self.selected_path = None;
+        self.selected_paths.clear();
+        self.selection_anchor = None;
         self.preview = None;
+        self.s3_metadata = None;
+        self.presigned_url = None;
+        self.editing_path = None;
+        self.edit_dirty = false;
+        self.edit_saving = false;
+        self.pending_edit_open = false;
+        self.pending_editor_sync = None;
+        self.next_cursor = None;
         session.list_dir(path);
         cx.notify();
     }
@@ -568,6 +831,14 @@ impl FileManagerView {
 
     fn highlight_entry(&mut self, entry: &StorageEntry, cx: &mut Context<Self>) {
         self.selected_path = Some(entry.path.clone());
+        self.editing_path = None;
+        self.edit_dirty = false;
+        self.edit_saving = false;
+        self.pending_edit_open = false;
+        self.pending_editor_sync = None;
+        self.presigned_url = None;
+        self.s3_metadata = None;
+
         if entry.is_dir {
             self.preview = None;
             cx.notify();
@@ -583,17 +854,301 @@ impl FileManagerView {
             });
             if let Some(session) = &self.session {
                 session.read_preview(&entry.path, PREVIEW_MAX_BYTES);
+                if self.protocol() == FileProtocol::S3 {
+                    session.fetch_metadata(&entry.path);
+                }
             }
         }
         cx.notify();
     }
 
-    fn select_entry(&mut self, entry: &StorageEntry, cx: &mut Context<Self>) {
+    fn handle_row_click(
+        &mut self,
+        entry: &StorageEntry,
+        mods: Modifiers,
+        cx: &mut Context<Self>,
+    ) {
+        let toggle_mod = mods.platform || mods.control;
+        if mods.shift {
+            let visible = self.visible_entries();
+            let paths: Vec<String> = visible.into_iter().map(|e| e.path).collect();
+            let anchor = self
+                .selection_anchor
+                .as_deref()
+                .or(self.selected_path.as_deref())
+                .unwrap_or(&entry.path);
+            let range = range_selection_paths(&paths, anchor, &entry.path);
+            if !toggle_mod {
+                self.selected_paths.clear();
+            }
+            for p in range {
+                self.selected_paths.insert(p);
+            }
+            self.selected_path = Some(entry.path.clone());
+            self.armed_batch_delete = false;
+            cx.notify();
+            return;
+        }
+
+        if toggle_mod {
+            if self.selected_paths.contains(&entry.path) {
+                self.selected_paths.remove(&entry.path);
+                if self.selected_path.as_deref() == Some(entry.path.as_str()) {
+                    self.selected_path = self.selected_paths.iter().next().cloned();
+                }
+            } else {
+                self.selected_paths.insert(entry.path.clone());
+                self.selected_path = Some(entry.path.clone());
+                self.selection_anchor = Some(entry.path.clone());
+            }
+            self.armed_batch_delete = false;
+            cx.notify();
+            return;
+        }
+
         if entry.is_dir {
             self.navigate_to(&entry.path, cx);
             return;
         }
+        self.selected_paths.clear();
+        self.selected_paths.insert(entry.path.clone());
+        self.selection_anchor = Some(entry.path.clone());
         self.highlight_entry(entry, cx);
+    }
+
+    fn begin_edit_active_preview(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.read_only() || !self.connected {
+            return;
+        }
+        let Some(preview) = self.preview.clone() else {
+            return;
+        };
+        if preview.loading {
+            return;
+        }
+        if preview.truncated {
+            self.pending_edit_open = true;
+            if let Some(p) = self.preview.as_mut() {
+                p.loading = true;
+            }
+            if let Some(session) = &self.session {
+                session.read_preview(&preview.entry.path, EDIT_MAX_BYTES);
+            }
+            cx.notify();
+            return;
+        }
+        if let Some(PreviewBody::Text(raw)) = preview.body {
+            let lang = editor_language_for_name(&preview.entry.name);
+            self.editing_path = Some(preview.entry.path);
+            self.edit_dirty = false;
+            self.edit_saving = false;
+            self.pending_editor_sync = None;
+            self.editor_state.update(cx, |ed, cx| {
+                ed.set_value(raw, window, cx);
+                ed.set_highlighter(lang, cx);
+            });
+            self.editor_state.focus_handle(cx).focus(window, cx);
+            cx.notify();
+        }
+    }
+
+    fn save_active_edit(&mut self, cx: &mut Context<Self>) {
+        if self.read_only() || self.edit_saving {
+            return;
+        }
+        let Some(path) = self.editing_path.clone() else {
+            return;
+        };
+        let Some(session) = &self.session else {
+            return;
+        };
+        let text = self.editor_state.read(cx).text().to_string();
+        self.edit_saving = true;
+        self.error = None;
+        session.write_file(path, text.into_bytes(), self.current_path.clone());
+        cx.notify();
+    }
+
+    fn action_selected_entries(&self) -> Vec<StorageEntry> {
+        if !self.selected_paths.is_empty() {
+            let out: Vec<StorageEntry> = self
+                .entries
+                .iter()
+                .filter(|e| self.selected_paths.contains(&e.path))
+                .cloned()
+                .collect();
+            if !out.is_empty() {
+                return out;
+            }
+        }
+        self.selected_entry().cloned().into_iter().collect()
+    }
+
+    fn open_copy_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.connected || self.action_selected_entries().is_empty() {
+            return;
+        }
+        let targets = self.writable_copy_targets();
+        if targets.is_empty() {
+            self.status = Some(
+                tr("没有可写入的目标资源", "No writable destination resource available")
+                    .to_owned(),
+            );
+            cx.notify();
+            return;
+        }
+        if self.copy_dest_idx >= targets.len() {
+            self.copy_dest_idx = 0;
+        }
+        let default_dir = default_display_path(&targets[self.copy_dest_idx]);
+        self.copy_dest_dir_input
+            .update(cx, |s, cx| s.set_value(default_dir, window, cx));
+        self.copy_picker_open = true;
+        self.mkdir_open = false;
+        self.rename_target = None;
+        cx.notify();
+    }
+
+    fn submit_copy_to_target(&mut self, cx: &mut Context<Self>) {
+        let items: Vec<(String, bool)> = self
+            .action_selected_entries()
+            .into_iter()
+            .map(|e| (e.path, e.is_dir))
+            .collect();
+        if items.is_empty() {
+            self.copy_picker_open = false;
+            cx.notify();
+            return;
+        }
+        let targets = self.writable_copy_targets();
+        let Some(dst_target) = targets.get(self.copy_dest_idx).cloned() else {
+            self.copy_picker_open = false;
+            cx.notify();
+            return;
+        };
+        let raw_dir = self.copy_dest_dir_input.read(cx).value().trim().to_owned();
+        let dst_dir = if raw_dir.is_empty() {
+            default_display_path(&dst_target)
+        } else {
+            raw_dir
+        };
+        self.copy_picker_open = false;
+        self.transfer_panel_open = true;
+        cx.emit(FileManagerEvent::CopyToTarget {
+            src_target: self.target.clone(),
+            items,
+            dst_target,
+            dst_dir,
+        });
+        cx.notify();
+    }
+
+    fn start_batch_download(&mut self, cx: &mut Context<Self>) {
+        if !self.connected {
+            return;
+        }
+        let selected: Vec<(String, bool)> = self
+            .action_selected_entries()
+            .into_iter()
+            .map(|e| (e.path, e.is_dir))
+            .collect();
+        if selected.is_empty() {
+            return;
+        }
+        if selected.len() == 1 && !selected[0].1 {
+            if let Some(entry) = self.action_selected_entries().into_iter().next() {
+                self.start_download(&entry, cx);
+                return;
+            }
+        }
+        let picker = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some(tr("选择批量下载保存目录", "Select folder to save downloaded items").into()),
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(paths))) = picker.await else {
+                return;
+            };
+            let Some(local_dir) = paths.into_iter().next() else {
+                return;
+            };
+            let _ = this.update(cx, |view, cx| {
+                if let Some(session) = &view.session {
+                    view.status = Some(
+                        tr("正在添加到下载队列…", "Queued batch download…").to_owned(),
+                    );
+                    view.transfer_panel_open = true;
+                    session.download_many(selected, local_dir);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn batch_delete_or_arm(&mut self, cx: &mut Context<Self>) {
+        if self.read_only() || !self.connected {
+            return;
+        }
+        let items: Vec<(String, bool)> = self
+            .action_selected_entries()
+            .into_iter()
+            .map(|e| (e.path, e.is_dir))
+            .collect();
+        if items.is_empty() {
+            return;
+        }
+        if self.armed_batch_delete {
+            self.armed_batch_delete = false;
+            if let Some(session) = &self.session {
+                self.loading = true;
+                self.error = None;
+                session.remove_many(items, self.current_path.clone());
+            }
+        } else {
+            self.armed_batch_delete = true;
+        }
+        cx.notify();
+    }
+
+    fn cancel_transfer(&mut self, id: u64, cx: &mut Context<Self>) {
+        if let Some(flag) = self.external_cancels.get(&id) {
+            flag.store(true, Ordering::Relaxed);
+        }
+        if let Some(session) = &self.session {
+            session.cancel_transfer(id);
+        }
+        if let Some(item) = self.transfers.iter_mut().find(|t| t.id == id) {
+            if !item.is_terminal() {
+                item.state = TransferState::Cancelled;
+            }
+        }
+        cx.notify();
+    }
+
+    fn trigger_presign(&mut self, path: &str) {
+        if self.protocol() != FileProtocol::S3 {
+            return;
+        }
+        if let Some(session) = &self.session {
+            session.presign_url(path, self.presign_ttl_secs);
+        }
+    }
+
+    fn load_more_entries(&mut self, cx: &mut Context<Self>) {
+        if self.loading_more {
+            return;
+        }
+        let Some(cursor) = self.next_cursor.clone() else {
+            return;
+        };
+        if let Some(session) = &self.session {
+            self.loading_more = true;
+            session.load_more(&self.current_path, cursor);
+            cx.notify();
+        }
     }
 
     fn trigger_preview(&mut self, entry: &StorageEntry, cx: &mut Context<Self>) {
@@ -632,11 +1187,22 @@ impl FileManagerView {
 
     fn on_key_down(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let ks = &ev.keystroke;
+        let cmd_or_ctrl = (ks.modifiers.platform || ks.modifiers.control)
+            && !ks.modifiers.alt
+            && !ks.modifiers.shift;
+
+        if self.editing_path.is_some() && cmd_or_ctrl && ks.key.eq_ignore_ascii_case("s") {
+            self.save_active_edit(cx);
+            cx.stop_propagation();
+            return;
+        }
+
         if self.any_child_input_focused(window, cx) {
             if ks.key.as_str() == "escape" {
                 self.path_edit_open = false;
                 self.mkdir_open = false;
                 self.rename_target = None;
+                self.copy_picker_open = false;
                 if let Some(p) = self.active_prompt.take() {
                     p.respond(None);
                 }
@@ -650,9 +1216,19 @@ impl FileManagerView {
             return;
         }
 
-        let cmd_or_ctrl = (ks.modifiers.platform || ks.modifiers.control)
-            && !ks.modifiers.alt
-            && !ks.modifiers.shift;
+        if cmd_or_ctrl && ks.key.eq_ignore_ascii_case("a") {
+            let list = self.visible_entries();
+            if !list.is_empty() {
+                self.selected_paths = list.iter().map(|e| e.path.clone()).collect();
+                self.selected_path = list.first().map(|e| e.path.clone());
+                self.selection_anchor = self.selected_path.clone();
+                self.armed_batch_delete = false;
+                cx.stop_propagation();
+                cx.notify();
+                return;
+            }
+        }
+
         if cmd_or_ctrl && ks.key.eq_ignore_ascii_case("l") {
             let cur = self.current_path.clone();
             self.path_edit_open = true;
@@ -698,6 +1274,9 @@ impl FileManagerView {
                     }
                 };
                 let entry = list[next_idx].clone();
+                self.selected_paths.clear();
+                self.selected_paths.insert(entry.path.clone());
+                self.selection_anchor = Some(entry.path.clone());
                 self.highlight_entry(&entry, cx);
                 cx.stop_propagation();
             }
@@ -722,11 +1301,26 @@ impl FileManagerView {
                 if self.armed_delete_path.take().is_some() {
                     changed = true;
                 }
+                if self.armed_batch_delete {
+                    self.armed_batch_delete = false;
+                    changed = true;
+                }
+                if self.selected_paths.len() > 1 {
+                    self.selected_paths.clear();
+                    if let Some(sel) = &self.selected_path {
+                        self.selected_paths.insert(sel.clone());
+                    }
+                    changed = true;
+                }
                 if self.mkdir_open {
                     self.mkdir_open = false;
                     changed = true;
                 }
                 if self.rename_target.take().is_some() {
+                    changed = true;
+                }
+                if self.copy_picker_open {
+                    self.copy_picker_open = false;
                     changed = true;
                 }
                 if self.path_edit_open {
@@ -751,26 +1345,22 @@ impl FileManagerView {
         if self.read_only() || !self.connected || dropped.is_empty() {
             return;
         }
-        let files: Vec<PathBuf> = dropped.iter().filter(|p| p.is_file()).cloned().collect();
-        if files.is_empty() {
-            self.status = Some(
-                tr(
-                    "仅支持拖拽上传文件（暂不支持直接上传文件夹）",
-                    "Drop files to upload (directory upload not supported)",
-                )
-                .to_owned(),
-            );
-            cx.notify();
+        let items: Vec<PathBuf> = dropped
+            .iter()
+            .filter(|p| p.is_file() || p.is_dir())
+            .cloned()
+            .collect();
+        if items.is_empty() {
             return;
         }
-        let count = files.len();
+        let count = items.len();
         if let Some(session) = &self.session {
             self.status = Some(format!(
                 "{} ({count})",
-                tr("正在上传拖拽文件...", "Uploading dropped files...")
+                tr("正在上传拖拽项目...", "Uploading dropped items...")
             ));
-            self.loading = true;
-            session.upload_files(files, self.current_path.clone());
+            self.transfer_panel_open = true;
+            session.upload_files(items, self.current_path.clone());
             cx.notify();
         }
     }
@@ -837,9 +1427,15 @@ impl FileManagerView {
         let target_dir = self.current_path.clone();
         let picker = cx.prompt_for_paths(PathPromptOptions {
             files: true,
-            directories: false,
+            directories: true,
             multiple: true,
-            prompt: Some(tr("选择要上传的本地文件", "Select local files to upload").into()),
+            prompt: Some(
+                tr(
+                    "选择要上传的本地文件或文件夹",
+                    "Select local files or folders to upload",
+                )
+                .into(),
+            ),
         });
         cx.spawn(async move |this, cx| {
             let Ok(Ok(Some(paths))) = picker.await else {
@@ -851,7 +1447,7 @@ impl FileManagerView {
             let _ = this.update(cx, |view, cx| {
                 if let Some(session) = &view.session {
                     view.status = Some(tr("正在上传文件...", "Uploading files...").to_owned());
-                    view.loading = true;
+                    view.transfer_panel_open = true;
                     session.upload_files(paths, target_dir);
                     cx.notify();
                 }
@@ -1409,6 +2005,32 @@ impl FileManagerView {
                         )
                         .on_click(cx.listener(|this, _, _, cx| this.refresh(cx))),
                     )
+                    .when(!self.transfers.is_empty() || !is_compact, |row| {
+                        let active_xfers = self
+                            .transfers
+                            .iter()
+                            .filter(|x| matches!(x.state, TransferState::Running | TransferState::Queued))
+                            .count();
+                        let xfer_label = if active_xfers > 0 {
+                            format!("{} {active_xfers}", tr("传输中", "Transfers"))
+                        } else if !self.transfers.is_empty() {
+                            format!("{} ({})", tr("传输", "Transfers"), self.transfers.len())
+                        } else {
+                            tr("传输", "Transfers").to_owned()
+                        };
+                        row.child(
+                            toggle_chip(
+                                "fm-toggle-transfers",
+                                xfer_label,
+                                self.transfer_panel_open,
+                                t,
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.transfer_panel_open = !this.transfer_panel_open;
+                                cx.notify();
+                            })),
+                        )
+                    })
                     .when(!is_compact, |row| {
                         row.child(
                             icon_action_btn(
@@ -1554,6 +2176,194 @@ impl FileManagerView {
                                     this.focus_handle.focus(window, cx);
                                     cx.notify();
                                 })),
+                        ),
+                )
+            })
+            .when(self.selected_paths.len() > 1, |d| {
+                let count = self.selected_paths.len();
+                let read_only = self.read_only();
+                d.child(
+                    div()
+                        .px(px(10.0))
+                        .py(px(5.0))
+                        .border_b_1()
+                        .border_color(t.border)
+                        .bg(with_alpha(t.accent, 0.08))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.0))
+                                .child(badge_pill(
+                                    format!("{} {count} {}", tr("已选", "Selected"), tr("项", "items")),
+                                    t.accent_soft,
+                                    t.accent,
+                                    t,
+                                ))
+                                .child(
+                                    div()
+                                        .text_size(t.fs_xs())
+                                        .text_color(t.text_3)
+                                        .child(tr("⌘A 全选 · Esc 清除", "⌘A all · Esc clear")),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(5.0))
+                                .child(
+                                    small_action_btn("fm-batch-dl", tr("批量下载", "Download"), t)
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.start_batch_download(cx);
+                                        })),
+                                )
+                                .when(!self.writable_copy_targets().is_empty(), |row| {
+                                    row.child(
+                                        small_action_btn(
+                                            "fm-batch-copy",
+                                            tr("复制到…", "Copy To…"),
+                                            t,
+                                        )
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.open_copy_picker(window, cx);
+                                        })),
+                                    )
+                                })
+                                .when(!read_only, |row| {
+                                    row.child(
+                                        div()
+                                            .id("fm-batch-del")
+                                            .px(px(8.0))
+                                            .py(px(3.0))
+                                            .rounded(px(5.0))
+                                            .cursor_pointer()
+                                            .text_size(t.fs_xs())
+                                            .bg(if self.armed_batch_delete {
+                                                t.red_soft
+                                            } else {
+                                                t.panel_bg
+                                            })
+                                            .border_1()
+                                            .border_color(if self.armed_batch_delete {
+                                                t.red
+                                            } else {
+                                                t.border
+                                            })
+                                            .text_color(if self.armed_batch_delete {
+                                                t.red
+                                            } else {
+                                                t.text_2
+                                            })
+                                            .hover(|s| s.bg(t.red_soft).text_color(t.red))
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.batch_delete_or_arm(cx);
+                                            }))
+                                            .child(if self.armed_batch_delete {
+                                                tr("确认批量删除", "Confirm Delete")
+                                            } else {
+                                                tr("批量删除", "Delete")
+                                            }),
+                                    )
+                                })
+                                .child(
+                                    small_action_btn("fm-batch-clear", tr("清除", "Clear"), t)
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.selected_paths.clear();
+                                            this.armed_batch_delete = false;
+                                            cx.notify();
+                                        })),
+                                ),
+                        ),
+                )
+            })
+            .when(self.copy_picker_open, |d| {
+                let targets = self.writable_copy_targets();
+                d.child(
+                    div()
+                        .px(px(10.0))
+                        .py(px(6.0))
+                        .border_b_1()
+                        .border_color(t.border)
+                        .bg(t.surface_1)
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(hgi("link-up", 13.0, t.cyan))
+                        .child(
+                            div()
+                                .text_size(t.fs_xs())
+                                .text_color(t.text_2)
+                                .child(tr("复制到目标:", "Copy to:")),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .items_center()
+                                .gap(px(4.0))
+                                .children(targets.iter().enumerate().map(|(ti, tgt)| {
+                                    let active = ti == self.copy_dest_idx;
+                                    let next_dir = default_display_path(tgt);
+                                    div()
+                                        .id(("fm-copy-tgt", ti))
+                                        .px(px(7.0))
+                                        .py(px(2.5))
+                                        .rounded(px(5.0))
+                                        .border_1()
+                                        .border_color(if active { t.accent } else { t.border })
+                                        .bg(if active { t.accent_soft } else { t.panel_bg })
+                                        .cursor_pointer()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(4.0))
+                                        .text_size(t.fs_xs())
+                                        .text_color(if active { t.accent } else { t.text_2 })
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.copy_dest_idx = ti;
+                                            let dir = next_dir.clone();
+                                            this.copy_dest_dir_input
+                                                .update(cx, |s, cx| s.set_value(dir, window, cx));
+                                            cx.notify();
+                                        }))
+                                        .child(tgt.protocol().short_badge())
+                                        .child(tgt.title())
+                                })),
+                        )
+                        .child(
+                            div()
+                                .w(px(170.0))
+                                .rounded(px(6.0))
+                                .bg(t.panel_bg)
+                                .border_1()
+                                .border_color(t.border_strong)
+                                .px(px(8.0))
+                                .child(
+                                    Input::new(&self.copy_dest_dir_input)
+                                        .appearance(false)
+                                        .px_0()
+                                        .py_0()
+                                        .h(px(24.0))
+                                        .text_size(t.fs_xs()),
+                                ),
+                        )
+                        .child(
+                            small_action_btn("fm-copy-go", tr("开始复制", "Copy"), t).on_click(
+                                cx.listener(|this, _, _, cx| this.submit_copy_to_target(cx)),
+                            ),
+                        )
+                        .child(
+                            small_action_btn("fm-copy-cancel", tr("取消", "Cancel"), t).on_click(
+                                cx.listener(|this, _, window, cx| {
+                                    this.copy_picker_open = false;
+                                    this.focus_handle.focus(window, cx);
+                                    cx.notify();
+                                }),
+                            ),
                         ),
                 )
             })
@@ -1802,7 +2612,8 @@ impl FileManagerView {
             let entry_rename = entry.clone();
             let entry_del = entry.clone();
             let copy_path = entry.path.clone();
-            let is_selected = self.selected_path.as_deref() == Some(entry.path.as_str());
+            let is_selected = self.selected_paths.contains(&entry.path)
+                || self.selected_path.as_deref() == Some(entry.path.as_str());
             let is_armed = self.armed_delete_path.as_deref() == Some(entry.path.as_str());
             let (icon_name, icon_color) = file_icon_and_color(&entry.name, entry.is_dir, t);
             let row_group = SharedString::from(format!("fm-row-grp-{idx}"));
@@ -1850,7 +2661,8 @@ impl FileManagerView {
                     })
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.focus_handle.focus(window, cx);
-                        this.select_entry(&entry_click, cx);
+                        let mods = window.modifiers();
+                        this.handle_row_click(&entry_click, mods, cx);
                     }))
                     .when(is_selected, |row| {
                         row.child(
@@ -2022,6 +2834,39 @@ impl FileManagerView {
             );
         }
 
+        if let Some(cursor) = self.next_cursor.as_ref() {
+            let _ = cursor;
+            list = list.child(
+                div()
+                    .pt(px(8.0))
+                    .pb(px(12.0))
+                    .flex()
+                    .justify_center()
+                    .child(
+                        div()
+                            .id("fm-load-more-btn")
+                            .px(px(12.0))
+                            .py(px(5.0))
+                            .rounded(px(6.0))
+                            .bg(t.surface_1)
+                            .border_1()
+                            .border_color(t.border_strong)
+                            .cursor_pointer()
+                            .text_size(t.fs_xs())
+                            .text_color(t.text_1)
+                            .hover(|s| s.border_color(t.accent).bg(t.accent_soft))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.load_more_entries(cx);
+                            }))
+                            .child(if self.loading_more {
+                                tr("正在加载更多对象…", "Loading more objects…")
+                            } else {
+                                tr("加载更多对象…", "Load More Objects…")
+                            }),
+                    ),
+            );
+        }
+
         div()
             .flex_1()
             .min_w_0()
@@ -2049,7 +2894,11 @@ impl FileManagerView {
             let entry_dl = entry.clone();
             let entry_ren = entry.clone();
             let entry_reload = entry.clone();
+            let entry_presign_path = entry.path.clone();
             let copy_path = entry.path.clone();
+            let is_editing_here = self.editing_path.as_deref() == Some(entry.path.as_str());
+            let is_s3 = proto == FileProtocol::S3;
+            let is_text_preview = matches!(&preview.body, Some(PreviewBody::Text(_)));
             let is_json = entry.name.to_ascii_lowercase().ends_with(".json");
             let (icon_name, icon_color) = file_icon_and_color(&entry.name, entry.is_dir, t);
             let copy_body_text = match &preview.body {
@@ -2061,19 +2910,42 @@ impl FileManagerView {
                 _ => None,
             };
 
-            let mut meta_rows: Vec<(&'static str, String)> = vec![
-                (tr("协议", "Protocol"), proto.display_name().to_owned()),
-                (tr("大小", "Size"), format_bytes(entry.size)),
+            let mut meta_rows: Vec<(String, String)> = vec![
+                (tr("协议", "Protocol").to_owned(), proto.display_name().to_owned()),
+                (tr("大小", "Size").to_owned(), format_bytes(entry.size)),
             ];
             if let Some(ts) = entry.modified_at {
-                meta_rows.push((tr("修改时间", "Modified"), format_modified_ts(ts)));
+                meta_rows.push((tr("修改时间", "Modified").to_owned(), format_modified_ts(ts)));
             }
             if let Some(perm) = &entry.permissions {
-                meta_rows.push((tr("权限", "Permissions"), perm.clone()));
+                meta_rows.push((tr("权限", "Permissions").to_owned(), perm.clone()));
             }
             if let Some(etag) = &entry.etag {
-                meta_rows.push(("ETag", etag.clone()));
+                meta_rows.push(("ETag".to_owned(), etag.clone()));
             }
+            if is_s3 {
+                if let Some((meta_path, meta)) = &self.s3_metadata {
+                    if meta_path == &entry.path {
+                        if let Some(ct) = &meta.content_type {
+                            meta_rows.push(("Content-Type".to_owned(), ct.clone()));
+                        }
+                        if let Some(sc) = &meta.storage_class {
+                            meta_rows.push(("Storage-Class".to_owned(), sc.clone()));
+                        }
+                        if let Some(cc) = &meta.cache_control {
+                            meta_rows.push(("Cache-Control".to_owned(), cc.clone()));
+                        }
+                        for (mk, mv) in &meta.custom {
+                            meta_rows.push((format!("meta:{mk}"), mv.clone()));
+                        }
+                    }
+                }
+            }
+            let active_presigned = self
+                .presigned_url
+                .as_ref()
+                .filter(|(p, _, _)| p == &entry.path)
+                .map(|(_, url, exp)| (url.clone(), *exp));
 
             div()
                 .flex_1()
@@ -2221,7 +3093,67 @@ impl FileManagerView {
                                             })),
                                     )
                                 })
-                                .when(!read_only, |row| {
+                                .when(!read_only && is_text_preview && !is_editing_here, |row| {
+                                    row.child(
+                                        small_action_btn("fm-prev-edit", tr("编辑", "Edit"), t)
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.begin_edit_active_preview(window, cx);
+                                            })),
+                                    )
+                                })
+                                .when(is_editing_here, |row| {
+                                    row.child(
+                                        div()
+                                            .id("fm-prev-save")
+                                            .px(px(8.0))
+                                            .py(px(3.0))
+                                            .rounded(px(5.0))
+                                            .bg(t.accent)
+                                            .cursor_pointer()
+                                            .text_size(t.fs_xs())
+                                            .font_weight(gpui::FontWeight::MEDIUM)
+                                            .text_color(gpui::white())
+                                            .hover(|s| s.opacity(0.9))
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.save_active_edit(cx);
+                                            }))
+                                            .child(if self.edit_saving {
+                                                tr("保存中…", "Saving…")
+                                            } else {
+                                                tr("保存 (⌘S)", "Save (⌘S)")
+                                            }),
+                                    )
+                                    .child(
+                                        small_action_btn(
+                                            "fm-prev-edit-cancel",
+                                            tr("退出编辑", "Close Editor"),
+                                            t,
+                                        )
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.editing_path = None;
+                                            this.edit_dirty = false;
+                                            this.focus_handle.focus(window, cx);
+                                            cx.notify();
+                                        })),
+                                    )
+                                    .when(self.edit_dirty, |r| {
+                                        r.child(badge_pill(
+                                            tr("未保存", "Unsaved"),
+                                            t.amber_soft,
+                                            t.amber,
+                                            t,
+                                        ))
+                                    })
+                                })
+                                .when(!self.writable_copy_targets().is_empty(), |row| {
+                                    row.child(
+                                        small_action_btn("fm-prev-copy-tgt", tr("复制到…", "Copy To…"), t)
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.open_copy_picker(window, cx);
+                                            })),
+                                    )
+                                })
+                                .when(!read_only && !is_editing_here, |row| {
                                     row.child(
                                         small_action_btn("fm-prev-ren", tr("重命名", "Rename"), t)
                                             .on_click(cx.listener(move |this, _, window, cx| {
@@ -2229,7 +3161,127 @@ impl FileManagerView {
                                             })),
                                     )
                                 }),
-                        ),
+                        )
+                        .when(is_s3, |box_d| {
+                            box_d.child(
+                                div()
+                                    .pt(px(4.0))
+                                    .border_t_1()
+                                    .border_color(t.border)
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(5.0))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap(px(6.0))
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap(px(4.0))
+                                                    .children(
+                                                        [
+                                                            ("15m", 900_u64),
+                                                            ("1h", 3600_u64),
+                                                            ("24h", 86_400_u64),
+                                                        ]
+                                                        .into_iter()
+                                                        .map(|(lbl, secs)| {
+                                                            let active = self.presign_ttl_secs == secs;
+                                                            div()
+                                                                .id(("fm-ttl", secs as usize))
+                                                                .px(px(6.0))
+                                                                .py(px(1.5))
+                                                                .rounded(px(4.0))
+                                                                .border_1()
+                                                                .border_color(if active {
+                                                                    t.accent
+                                                                } else {
+                                                                    t.border
+                                                                })
+                                                                .bg(if active {
+                                                                    t.accent_soft
+                                                                } else {
+                                                                    t.surface_1
+                                                                })
+                                                                .text_size(t.fs_xs())
+                                                                .text_color(if active {
+                                                                    t.accent
+                                                                } else {
+                                                                    t.text_3
+                                                                })
+                                                                .cursor_pointer()
+                                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                                    this.presign_ttl_secs = secs;
+                                                                    cx.notify();
+                                                                }))
+                                                                .child(lbl)
+                                                        }),
+                                                    ),
+                                            )
+                                            .child(
+                                                small_action_btn(
+                                                    "fm-presign-go",
+                                                    tr("临时链接", "Presign URL"),
+                                                    t,
+                                                )
+                                                .on_click(cx.listener(move |this, _, _, _| {
+                                                    this.trigger_presign(&entry_presign_path);
+                                                })),
+                                            ),
+                                    )
+                                    .when_some(active_presigned, |col, (url, exp)| {
+                                        let copy_url = url.clone();
+                                        col.child(
+                                            div()
+                                                .px(px(8.0))
+                                                .py(px(5.0))
+                                                .rounded(px(6.0))
+                                                .bg(t.surface_1)
+                                                .border_1()
+                                                .border_color(t.border)
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(6.0))
+                                                .child(
+                                                    div()
+                                                        .flex_1()
+                                                        .min_w_0()
+                                                        .truncate()
+                                                        .font_family(mono_font.clone())
+                                                        .text_size(t.fs_xs())
+                                                        .text_color(t.cyan)
+                                                        .child(format!("({}s) {url}", exp)),
+                                                )
+                                                .child(
+                                                    small_action_btn(
+                                                        "fm-presign-copy",
+                                                        tr("复制", "Copy"),
+                                                        t,
+                                                    )
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        cx.write_to_clipboard(
+                                                            gpui::ClipboardItem::new_string(
+                                                                copy_url.clone(),
+                                                            ),
+                                                        );
+                                                        this.status = Some(
+                                                            tr(
+                                                                "已复制预签名链接",
+                                                                "Presigned URL copied",
+                                                            )
+                                                            .to_owned(),
+                                                        );
+                                                        cx.notify();
+                                                    })),
+                                                ),
+                                        )
+                                    }),
+                            )
+                        }),
                 )
                 .child(
                     div()
@@ -2238,7 +3290,16 @@ impl FileManagerView {
                         .min_h_0()
                         .overflow_y_scrollbar()
                         .p(px(12.0))
-                        .child(if preview.loading {
+                        .flex()
+                        .flex_col()
+                        .child(if is_editing_here {
+                            render_code_editor_box(
+                                &self.editor_state,
+                                CodeEditorBoxOptions::from_theme(t)
+                                    .border_color(t.accent)
+                                    .min_height(px(260.0)),
+                            )
+                        } else if preview.loading {
                             div()
                                 .text_size(t.fs_xs())
                                 .text_color(t.text_3)
@@ -2514,12 +3575,213 @@ impl FileManagerView {
             .into_any_element()
     }
 
+    fn render_transfer_drawer(&self, t: &VeloTheme, cx: &mut Context<Self>) -> AnyElement {
+        let mono_font = cx.theme().mono_font_family.clone();
+        let active_count = self
+            .transfers
+            .iter()
+            .filter(|x| matches!(x.state, TransferState::Running | TransferState::Queued))
+            .count();
+
+        div()
+            .h(px(148.0))
+            .w_full()
+            .flex_shrink_0()
+            .border_t_1()
+            .border_color(t.border_strong)
+            .bg(t.panel_bg)
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .h(px(28.0))
+                    .px(px(12.0))
+                    .border_b_1()
+                    .border_color(t.border)
+                    .bg(t.surface_1)
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .text_size(t.fs_xs())
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(t.text_1)
+                            .child(hgi("upload", 12.0, t.accent))
+                            .child(tr("传输队列", "Transfer Queue"))
+                            .when(active_count > 0, |r| {
+                                r.child(badge_pill(
+                                    format!("{active_count} {}", tr("进行中", "active")),
+                                    t.accent_soft,
+                                    t.accent,
+                                    t,
+                                ))
+                            }),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .when(!self.transfers.is_empty(), |r| {
+                                r.child(
+                                    small_action_btn(
+                                        "fm-xfer-clear",
+                                        tr("清理已完成", "Clear Finished"),
+                                        t,
+                                    )
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.transfers.retain(|x| !x.is_terminal());
+                                        cx.notify();
+                                    })),
+                                )
+                            })
+                            .child(
+                                small_action_btn("fm-xfer-hide", tr("收起", "Hide"), t)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.transfer_panel_open = false;
+                                        cx.notify();
+                                    })),
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .id("fm-xfer-list")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scrollbar()
+                    .p(px(8.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(5.0))
+                    .when(self.transfers.is_empty(), |d| {
+                        d.child(
+                            div()
+                                .py(px(20.0))
+                                .w_full()
+                                .flex()
+                                .justify_center()
+                                .text_size(t.fs_xs())
+                                .text_color(t.text_3)
+                                .child(tr("暂无传输任务", "No transfer jobs yet")),
+                        )
+                    })
+                    .children(self.transfers.iter().enumerate().map(|(i, xfer)| {
+                        let xfer_id = xfer.id;
+                        let is_running = matches!(
+                            xfer.state,
+                            TransferState::Running | TransferState::Queued
+                        );
+                        let (kind_icon, kind_color) = match xfer.kind {
+                            TransferKind::Upload => ("upload", t.cyan),
+                            TransferKind::Download => ("download", t.amber),
+                            TransferKind::Copy => ("copy", t.purple),
+                        };
+                        let state_text = match &xfer.state {
+                            TransferState::Queued => tr("排队中", "Queued").to_owned(),
+                            TransferState::Running => {
+                                if let Some(tot) = xfer.total_bytes {
+                                    format!(
+                                        "{} / {}",
+                                        format_bytes(xfer.transferred_bytes),
+                                        format_bytes(tot)
+                                    )
+                                } else {
+                                    format_bytes(xfer.transferred_bytes)
+                                }
+                            }
+                            TransferState::Completed => format!(
+                                "{} ({})",
+                                tr("已完成", "Done"),
+                                format_bytes(xfer.transferred_bytes)
+                            ),
+                            TransferState::Cancelled => tr("已取消", "Cancelled").to_owned(),
+                            TransferState::Failed(err) => {
+                                format!("{}: {err}", tr("失败", "Failed"))
+                            }
+                        };
+                        div()
+                            .id(("fm-xfer-row", i))
+                            .px(px(10.0))
+                            .py(px(6.0))
+                            .rounded(px(6.0))
+                            .bg(t.surface_1)
+                            .border_1()
+                            .border_color(t.border)
+                            .flex()
+                            .items_center()
+                            .gap(px(10.0))
+                            .child(hgi(kind_icon, 13.0, kind_color))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(3.0))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap(px(8.0))
+                                            .child(
+                                                div()
+                                                    .truncate()
+                                                    .text_size(t.fs_xs())
+                                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                                    .text_color(t.text_1)
+                                                    .child(format!(
+                                                        "{} → {}",
+                                                        xfer.label, xfer.destination
+                                                    )),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex_shrink_0()
+                                                    .font_family(mono_font.clone())
+                                                    .text_size(t.fs_xs())
+                                                    .text_color(match &xfer.state {
+                                                        TransferState::Failed(_) => t.red,
+                                                        TransferState::Completed => t.green,
+                                                        _ => t.text_3,
+                                                    })
+                                                    .child(state_text),
+                                            ),
+                                    )
+                                    .child(mini_progress_bar(xfer.percent(), t)),
+                            )
+                            .when(is_running, |row| {
+                                row.child(
+                                    small_action_btn(("fm-xfer-cancel", i), tr("取消", "Cancel"), t)
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.cancel_transfer(xfer_id, cx);
+                                        })),
+                                )
+                            })
+                    })),
+            )
+            .into_any_element()
+    }
+
     pub fn render_with_theme(
         &mut self,
         t: &VeloTheme,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        if let Some((text, lang)) = self.pending_editor_sync.take() {
+            self.editor_state.update(cx, |ed, cx| {
+                ed.set_value(text, window, cx);
+                ed.set_highlighter(lang, cx);
+            });
+            self.editor_state.focus_handle(cx).focus(window, cx);
+        }
+
         if !self.supported {
             return div()
                 .size_full()
@@ -2662,6 +3924,9 @@ impl FileManagerView {
                     .child(file_table)
                     .when(show_preview, |row| row.child(self.render_preview_pane(t, cx))),
             )
+            .when(self.transfer_panel_open, |d| {
+                d.child(self.render_transfer_drawer(t, cx))
+            })
             .into_any_element()
     }
 }
@@ -2790,6 +4055,40 @@ fn file_icon_and_color(name: &str, is_dir: bool, t: &VeloTheme) -> (&'static str
         "zip" | "tar" | "gz" | "tgz" | "bz2" | "xz" | "7z" | "rar" => ("inbox", t.amber),
         "pem" | "key" | "crt" | "pub" | "p12" => ("key", t.red),
         _ => ("file", t.text_2),
+    }
+}
+
+fn editor_language_for_name(name: &str) -> &'static str {
+    let lower = name.to_ascii_lowercase();
+    if lower.ends_with(".json") {
+        "json"
+    } else if lower.ends_with(".sql") {
+        "sql"
+    } else {
+        "text"
+    }
+}
+
+fn range_selection_paths(paths: &[String], anchor: &str, target: &str) -> Vec<String> {
+    let a = paths.iter().position(|p| p == anchor);
+    let b = paths.iter().position(|p| p == target);
+    match (a, b) {
+        (Some(i), Some(j)) => {
+            let (lo, hi) = if i <= j { (i, j) } else { (j, i) };
+            paths[lo..=hi].to_vec()
+        }
+        _ => vec![target.to_owned()],
+    }
+}
+
+fn upsert_transfer_progress(list: &mut Vec<TransferProgress>, prog: TransferProgress) {
+    if let Some(slot) = list.iter_mut().find(|item| item.id == prog.id) {
+        *slot = prog;
+    } else {
+        list.insert(0, prog);
+        if list.len() > MAX_TRANSFER_HISTORY {
+            list.truncate(MAX_TRANSFER_HISTORY);
+        }
     }
 }
 
@@ -2925,5 +4224,54 @@ mod tests {
             "{\n  \"a\": 1,\n  \"b\": [\n    2,\n    3\n  ]\n}"
         );
         assert!(format_pretty_json_preview("{not json").is_none());
+    }
+
+    #[test]
+    fn editor_language_and_range_selection_and_transfer_upsert_work() {
+        assert_eq!(editor_language_for_name("users.json"), "json");
+        assert_eq!(editor_language_for_name("MIGRATION.SQL"), "sql");
+        assert_eq!(editor_language_for_name("nginx.conf"), "text");
+
+        let ordered = vec![
+            "/a".into(),
+            "/b".into(),
+            "/c".into(),
+            "/d".into(),
+        ];
+        assert_eq!(
+            range_selection_paths(&ordered, "/c", "/a"),
+            vec!["/a".to_owned(), "/b".to_owned(), "/c".to_owned()]
+        );
+
+        let mut list = Vec::new();
+        let tid = velodeck_core::storage::next_transfer_id();
+        upsert_transfer_progress(
+            &mut list,
+            TransferProgress {
+                id: tid,
+                kind: TransferKind::Upload,
+                label: "a.bin".into(),
+                source: "/tmp/a.bin".into(),
+                destination: "/a.bin".into(),
+                transferred_bytes: 50,
+                total_bytes: Some(100),
+                state: TransferState::Running,
+            },
+        );
+        upsert_transfer_progress(
+            &mut list,
+            TransferProgress {
+                id: tid,
+                kind: TransferKind::Upload,
+                label: "a.bin".into(),
+                source: "/tmp/a.bin".into(),
+                destination: "/a.bin".into(),
+                transferred_bytes: 100,
+                total_bytes: Some(100),
+                state: TransferState::Completed,
+            },
+        );
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].percent(), 100.0);
     }
 }

@@ -1,9 +1,12 @@
 use std::path::PathBuf;
+use std::sync::atomic::AtomicBool;
+use std::sync::Arc;
 
-use gpui::{AppContext as _, Context, Entity, Focusable as _, Window};
+use gpui::{AppContext as _, Context, Entity, Focusable as _, WeakEntity, Window};
 use velodeck_core::i18n::tr;
 use velodeck_core::resource::{ObjectStorageConfig, SshResourceConfig};
-use velodeck_files::FileSessionTarget;
+use velodeck_core::storage::next_transfer_id;
+use velodeck_files::{copy_entries_between_targets, FileSessionTarget};
 use velodeck_ssh::ssh::SshControl;
 
 use crate::ui::app::VeloDbApp;
@@ -21,6 +24,144 @@ impl VeloDbApp {
 
     pub fn active_file_manager_view(&self) -> Option<&Entity<FileManagerView>> {
         self.file_manager_tabs.get(&self.data.active_tab_id)
+    }
+
+    pub fn all_file_copy_targets(&self) -> Vec<FileSessionTarget> {
+        let mut out = vec![FileSessionTarget::Local {
+            id: "local-home".into(),
+            name: tr("本地文件", "Local Files").to_owned(),
+            initial_dir: velodeck_files::default_local_dir(),
+            read_only: false,
+        }];
+        for host in &self.data.ssh_resources {
+            out.push(FileSessionTarget::Sftp {
+                host: Box::new(host.clone()),
+                all_hosts: self.data.ssh_resources.clone(),
+            });
+        }
+        for store in &self.data.object_storage_resources {
+            out.push(FileSessionTarget::S3 {
+                store: Box::new(store.clone()),
+            });
+        }
+        out
+    }
+
+    pub fn sync_file_manager_copy_targets(&mut self, cx: &mut Context<Self>) {
+        let targets = self.all_file_copy_targets();
+        for fm in self.file_manager_tabs.values() {
+            let targets_clone = targets.clone();
+            fm.update(cx, |view, _| view.set_copy_targets(targets_clone));
+        }
+    }
+
+    fn subscribe_file_manager_tab(
+        &self,
+        tab_id: String,
+        fm_view: &Entity<FileManagerView>,
+        cx: &mut Context<Self>,
+    ) -> gpui::Subscription {
+        let fm_weak: WeakEntity<FileManagerView> = fm_view.downgrade();
+        cx.subscribe(fm_view, move |this, _, ev: &FileManagerEvent, cx| match ev {
+            FileManagerEvent::TitleChanged(new_title) => {
+                if let Some(tab) = this.data.tabs.iter_mut().find(|t| t.id == tab_id) {
+                    tab.title = new_title.clone();
+                    cx.notify();
+                }
+            }
+            FileManagerEvent::CopyToTarget {
+                src_target,
+                items,
+                dst_target,
+                dst_dir,
+            } => {
+                this.start_cross_protocol_copy(
+                    &fm_weak,
+                    src_target.clone(),
+                    items.clone(),
+                    dst_target.clone(),
+                    dst_dir.clone(),
+                    cx,
+                );
+            }
+            FileManagerEvent::PopOutTab { .. } => {}
+        })
+    }
+
+    fn start_cross_protocol_copy(
+        &mut self,
+        fm_weak: &WeakEntity<FileManagerView>,
+        src_target: FileSessionTarget,
+        items: Vec<(String, bool)>,
+        dst_target: FileSessionTarget,
+        dst_dir: String,
+        cx: &mut Context<Self>,
+    ) {
+        let src_ssh = match &src_target {
+            FileSessionTarget::Sftp { host, .. } => self.find_reusable_ssh_control(&host.id, cx),
+            _ => None,
+        };
+        let dst_ssh = match &dst_target {
+            FileSessionTarget::Sftp { host, .. } => self.find_reusable_ssh_control(&host.id, cx),
+            _ => None,
+        };
+        let transfer_id = next_transfer_id();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let _ = fm_weak.update(cx, |view, _| {
+            view.register_external_cancel(transfer_id, Arc::clone(&cancel));
+        });
+
+        let (prog_tx, prog_rx) = async_channel::unbounded();
+        let (done_tx, done_rx) = async_channel::bounded(1);
+        let dst_proto = dst_target.protocol();
+        let dst_id = dst_target.target_id().to_owned();
+
+        self.rt.spawn(async move {
+            let res = copy_entries_between_targets(
+                src_target,
+                src_ssh,
+                items,
+                dst_target,
+                dst_ssh,
+                dst_dir,
+                transfer_id,
+                cancel,
+                prog_tx,
+            )
+            .await
+            .map_err(|e| e.to_string());
+            let _ = done_tx.send(res).await;
+        });
+
+        let fm_weak_ui = fm_weak.clone();
+        cx.spawn(async move |this, cx| {
+            while let Ok(prog) = prog_rx.recv().await {
+                let _ = fm_weak_ui.update(cx, |view, cx| {
+                    view.push_transfer_progress(prog, cx);
+                });
+            }
+            if let Ok(res) = done_rx.recv().await {
+                let _ = this.update(cx, |app, cx| match res {
+                    Ok(copied) => {
+                        app.show_toast(
+                            tr("跨协议复制完成", "Cross-protocol copy completed"),
+                            cx,
+                        );
+                        let _ = copied;
+                        for fm in app.file_manager_tabs.values() {
+                            let matches_dst = fm.read(cx).target_matches_id(dst_proto, &dst_id);
+                            if matches_dst {
+                                fm.update(cx, |view, cx| view.refresh(cx));
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        app.show_toast(err, cx);
+                    }
+                });
+            }
+        })
+        .detach();
     }
 
     pub fn find_reusable_ssh_control(&self, host_id: &str, cx: &gpui::App) -> Option<SshControl> {
@@ -100,8 +241,9 @@ impl VeloDbApp {
         let id = format!("files-{}", uuid::Uuid::new_v4());
         let title = target.title();
         let settings = self.data.settings.clone();
+        let copy_targets = self.all_file_copy_targets();
         let fm_view = cx.new(|cx| {
-            FileManagerView::new(
+            let mut view = FileManagerView::new(
                 target,
                 FileManagerMode::Full,
                 reusable,
@@ -109,18 +251,12 @@ impl VeloDbApp {
                 settings,
                 window,
                 cx,
-            )
+            );
+            view.set_copy_targets(copy_targets);
+            view
         });
 
-        let tab_id_sub = id.clone();
-        let sub = cx.subscribe(&fm_view, move |this, _, ev: &FileManagerEvent, cx| {
-            if let FileManagerEvent::TitleChanged(new_title) = ev {
-                if let Some(tab) = this.data.tabs.iter_mut().find(|t| t.id == tab_id_sub) {
-                    tab.title = new_title.clone();
-                    cx.notify();
-                }
-            }
-        });
+        let sub = self.subscribe_file_manager_tab(id.clone(), &fm_view, cx);
 
         self.file_manager_tabs.insert(id.clone(), fm_view.clone());
         self.file_manager_tab_subs.insert(id.clone(), sub);
@@ -165,7 +301,9 @@ impl VeloDbApp {
                     let title = target.title();
                     let proto = target.protocol();
                     let res_id = target.target_id().to_owned();
+                    let copy_targets = self.all_file_copy_targets();
                     fm.update(cx, |view, cx| {
+                        view.set_copy_targets(copy_targets);
                         view.switch_target(target, reusable, initial_path, cx);
                     });
                     if let Some(tab) = self.data.tabs.iter_mut().find(|t| t.id == active_id) {

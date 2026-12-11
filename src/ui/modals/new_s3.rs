@@ -204,6 +204,7 @@ impl VeloDbApp {
         self.data.object_storage_resources.push(copy);
         velodeck_config::save_object_storage_resources(&self.data.object_storage_resources);
         self.refresh_resource_groups();
+        self.sync_file_manager_copy_targets(cx);
         self.show_toast(tr("已复制对象存储配置", "Duplicated object storage"), cx);
         cx.notify();
     }
@@ -215,6 +216,7 @@ impl VeloDbApp {
         velodeck_config::secrets::delete_object_storage_secrets(store_id);
         velodeck_config::save_object_storage_resources(&self.data.object_storage_resources);
         self.refresh_resource_groups();
+        self.sync_file_manager_copy_targets(cx);
         self.show_toast(tr("已删除对象存储", "Deleted object storage"), cx);
         cx.notify();
     }
@@ -329,6 +331,119 @@ impl VeloDbApp {
         })
     }
 
+    fn discover_s3_buckets_from_form(&mut self, cx: &mut Context<Self>) {
+        self.sync_new_s3_inputs(cx);
+        let f = &self.data.new_s3;
+        let endpoint = f.endpoint.trim().to_owned();
+        if endpoint.is_empty() && f.provider != ObjectStorageProvider::AwsS3 {
+            self.data.new_s3.error =
+                Some(tr("请先填写 Endpoint 地址", "Endpoint URL is required").to_owned());
+            cx.notify();
+            return;
+        }
+        let access_key_id = f.access_key_id.trim().to_owned();
+        let secret_access_key = f.secret_access_key.trim().to_owned();
+        if access_key_id.is_empty() || secret_access_key.is_empty() {
+            self.data.new_s3.error = Some(
+                tr(
+                    "请先填写 Access Key ID 与 Secret Access Key",
+                    "Access Key ID and Secret are required",
+                )
+                .to_owned(),
+            );
+            cx.notify();
+            return;
+        }
+        let region = {
+            let trimmed = f.region.trim();
+            if trimmed.is_empty() {
+                match f.provider {
+                    ObjectStorageProvider::CloudflareR2 => "auto".to_owned(),
+                    ObjectStorageProvider::AliyunOss => "cn-hangzhou".to_owned(),
+                    _ => "us-east-1".to_owned(),
+                }
+            } else {
+                trimmed.to_owned()
+            }
+        };
+        let session_token = {
+            let t = f.session_token.trim();
+            if t.is_empty() {
+                None
+            } else {
+                Some(t.to_owned())
+            }
+        };
+
+        let probe_cfg = ObjectStorageConfig {
+            id: "probe".into(),
+            name: "probe".into(),
+            provider: f.provider,
+            endpoint,
+            region,
+            bucket: "probe".into(),
+            prefix: String::new(),
+            access_key_id,
+            secret_access_key,
+            session_token,
+            force_path_style: f.force_path_style,
+            env: f.env.clone(),
+            label: String::new(),
+            color: f.color.clone(),
+            group: None,
+            tags: Vec::new(),
+            pinned: false,
+            read_only: true,
+            mcp_allowed: false,
+            last_connected_at: None,
+        };
+
+        self.data.new_s3.error = None;
+        self.data.new_s3.discovering_buckets = true;
+        cx.notify();
+
+        let (tx, rx) = async_channel::bounded(1);
+        self.rt.spawn(async move {
+            let res = match S3FileProvider::new(probe_cfg) {
+                Ok(provider) => provider.list_buckets().await.map_err(|e| e.to_string()),
+                Err(e) => Err(e.to_string()),
+            };
+            let _ = tx.send(res).await;
+        });
+
+        cx.spawn(async move |this, cx| {
+            let Ok(result) = rx.recv().await else {
+                return;
+            };
+            let _ = this.update(cx, |app, cx| {
+                app.data.new_s3.discovering_buckets = false;
+                match result {
+                    Ok(buckets) => {
+                        if buckets.is_empty() {
+                            app.data.new_s3.test_status = Some(Ok(
+                                tr("账号下暂未发现可用存储桶", "No buckets found on account")
+                                    .to_owned(),
+                            ));
+                        } else {
+                            app.data.new_s3.test_status = Some(Ok(format!(
+                                "{} ({})",
+                                tr("已发现存储桶", "Discovered buckets"),
+                                buckets.len()
+                            )));
+                        }
+                        app.data.new_s3.discovered_buckets = buckets;
+                    }
+                    Err(err) => {
+                        app.data.new_s3.error = Some(err);
+                    }
+                }
+                app.notify_modal(cx);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     fn test_s3_connection_from_form(&mut self, cx: &mut Context<Self>) {
         let cfg = match self.build_s3_config_from_form(cx) {
             Ok(cfg) => cfg,
@@ -397,6 +512,7 @@ impl VeloDbApp {
 
         velodeck_config::save_object_storage_resources(&self.data.object_storage_resources);
         self.refresh_resource_groups();
+        self.sync_file_manager_copy_targets(cx);
         self.data.active_modal = ActiveModal::None;
         self.new_s3_inputs = None;
         self.data.new_s3.error = None;
@@ -647,21 +763,91 @@ impl VeloDbApp {
                                 t,
                             ))),
                     )
-                    .child(
+                    .child({
+                        let bucket_entity = inputs.bucket.clone();
+                        let discovering = f.discovering_buckets;
+                        let discovered = f.discovered_buckets.clone();
                         div()
                             .flex()
-                            .gap(px(10.0))
-                            .child(div().flex_1().child(labeled_input(
-                                "Bucket",
-                                &inputs.bucket,
-                                t,
-                            )))
-                            .child(div().flex_1().child(labeled_input(
-                                tr("起始目录前缀 (可选)", "Root Prefix (Optional)"),
-                                &inputs.prefix,
-                                t,
-                            ))),
-                    )
+                            .flex_col()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_end()
+                                    .gap(px(10.0))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .flex()
+                                            .items_end()
+                                            .gap(px(6.0))
+                                            .child(div().flex_1().child(labeled_input(
+                                                "Bucket",
+                                                &inputs.bucket,
+                                                t,
+                                            )))
+                                            .child(
+                                                div().mb(px(2.0)).child(
+                                                    small_action_btn(
+                                                        "s3-discover-buckets",
+                                                        if discovering {
+                                                            tr("获取中…", "Listing…")
+                                                        } else {
+                                                            tr("获取桶", "List")
+                                                        },
+                                                        t,
+                                                    )
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        if !this.data.new_s3.discovering_buckets {
+                                                            this.discover_s3_buckets_from_form(cx);
+                                                        }
+                                                    })),
+                                                ),
+                                            ),
+                                    )
+                                    .child(div().flex_1().child(labeled_input(
+                                        tr("起始目录前缀 (可选)", "Root Prefix (Optional)"),
+                                        &inputs.prefix,
+                                        t,
+                                    ))),
+                            )
+                            .when(!discovered.is_empty(), |col| {
+                                col.child(
+                                    div()
+                                        .flex()
+                                        .flex_wrap()
+                                        .items_center()
+                                        .gap(px(5.0))
+                                        .children(discovered.into_iter().enumerate().map(|(bi, bname)| {
+                                            let active = live_bucket.trim() == bname;
+                                            let pick = bname.clone();
+                                            let b_ent = bucket_entity.clone();
+                                            div()
+                                                .id(("s3-bkt-pick", bi))
+                                                .px(px(7.0))
+                                                .py(px(2.0))
+                                                .rounded(px(5.0))
+                                                .border_1()
+                                                .border_color(if active { t.accent } else { t.border })
+                                                .bg(if active { t.accent_soft } else { t.panel_bg })
+                                                .cursor_pointer()
+                                                .text_size(t.fs_xs())
+                                                .text_color(if active { t.accent } else { t.text_2 })
+                                                .hover(|s| s.border_color(t.accent))
+                                                .on_click(cx.listener(move |this, _, window, cx| {
+                                                    let chosen = pick.clone();
+                                                    this.data.new_s3.bucket = chosen.clone();
+                                                    b_ent.update(cx, |s, cx| {
+                                                        s.set_value(chosen, window, cx)
+                                                    });
+                                                    cx.notify();
+                                                }))
+                                                .child(bname)
+                                        })),
+                                )
+                            })
+                    })
                     .child(
                         div()
                             .px(px(10.0))

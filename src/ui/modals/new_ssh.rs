@@ -214,6 +214,7 @@ impl VeloDbApp {
         let _ = save_ssh_resources(&self.data.ssh_resources);
         let _ = save_connections(&self.data.connections);
         self.refresh_resource_groups();
+        self.sync_file_manager_copy_targets(cx);
         if self.data.launcher_resource_filter == LauncherResourceFilter::Database {
             self.data.launcher_resource_filter = LauncherResourceFilter::All;
         }
@@ -232,6 +233,7 @@ impl VeloDbApp {
         let _ = save_ssh_resources(&self.data.ssh_resources);
         delete_ssh_resource_secrets(id);
         self.refresh_resource_groups();
+        self.sync_file_manager_copy_targets(cx);
         self.show_toast(tr("已删除 SSH 主机", "Deleted SSH host"), cx);
         cx.notify();
     }

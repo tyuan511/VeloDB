@@ -616,6 +616,8 @@ pub struct NewS3Form {
     pub test_status: Option<Result<String, String>>,
     pub error: Option<String>,
     pub show_secrets: bool,
+    pub discovering_buckets: bool,
+    pub discovered_buckets: Vec<String>,
 }
 
 impl Default for NewS3Form {
@@ -641,6 +643,8 @@ impl Default for NewS3Form {
             test_status: None,
             error: None,
             show_secrets: false,
+            discovering_buckets: false,
+            discovered_buckets: Vec::new(),
         }
     }
 }
@@ -668,6 +672,8 @@ impl NewS3Form {
             test_status: None,
             error: None,
             show_secrets: false,
+            discovering_buckets: false,
+            discovered_buckets: Vec::new(),
         }
     }
 }

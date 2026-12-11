@@ -37,9 +37,9 @@ use parking_lot::Mutex;
 
 use std::{cell::Cell, mem, mem::MaybeUninit, ops::Range, ptr, slice, sync::Arc};
 
-#[cfg(not(feature = "runtime_shaders"))]
+#[cfg(not(any(feature = "runtime_shaders", gpui_runtime_shaders)))]
 const SHADERS_METALLIB: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/shaders.metallib"));
-#[cfg(feature = "runtime_shaders")]
+#[cfg(any(feature = "runtime_shaders", gpui_runtime_shaders))]
 const SHADERS_SOURCE_FILE: &str = include_str!(concat!(env!("OUT_DIR"), "/stitched_shaders.metal"));
 /// Metal requires the offset a buffer is bound at to be 256-byte aligned.
 const INSTANCE_BUFFER_ALIGNMENT: usize = 256;
@@ -272,14 +272,14 @@ impl MetalRenderer {
         opaque: bool,
         instance_buffer_pool: Arc<Mutex<InstanceBufferPool>>,
     ) -> Result<Self> {
-        #[cfg(feature = "runtime_shaders")]
+        #[cfg(any(feature = "runtime_shaders", gpui_runtime_shaders))]
         let library = device
             .newLibraryWithSource_options_error(
                 &NSString::from_str(SHADERS_SOURCE_FILE),
                 Some(&objc2_metal::MTLCompileOptions::new()),
             )
             .context("building Metal library")?;
-        #[cfg(not(feature = "runtime_shaders"))]
+        #[cfg(not(any(feature = "runtime_shaders", gpui_runtime_shaders)))]
         let library = device
             .newLibraryWithData_error(&dispatch2::DispatchData::from_static_bytes(
                 SHADERS_METALLIB,

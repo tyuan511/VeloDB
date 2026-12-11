@@ -22,12 +22,16 @@ mod apple_build {
     use cbindgen::Config;
 
     pub fn run() {
+        println!("cargo::rustc-check-cfg=cfg(gpui_runtime_shaders)");
         let header_path = generate_shader_bindings();
 
         #[cfg(feature = "runtime_shaders")]
-        emit_stitched_shaders(&header_path);
+        {
+            emit_stitched_shaders(&header_path);
+            println!("cargo::rustc-cfg=gpui_runtime_shaders");
+        }
         #[cfg(not(feature = "runtime_shaders"))]
-        compile_metal_shaders(&header_path);
+        compile_or_fallback_metal_shaders(&header_path);
     }
 
     fn generate_shader_bindings() -> PathBuf {
@@ -112,7 +116,6 @@ mod apple_build {
 
     /// To enable runtime compilation, we need to "stitch" the shaders file with the generated header
     /// so that it is self-contained.
-    #[cfg(feature = "runtime_shaders")]
     fn emit_stitched_shaders(header_path: &Path) {
         fn stitch_header(header: &Path, shader_path: &Path) -> std::io::Result<PathBuf> {
             let header_contents = std::fs::read_to_string(header)?;
@@ -131,11 +134,32 @@ mod apple_build {
     }
 
     #[cfg(not(feature = "runtime_shaders"))]
-    fn compile_metal_shaders(header_path: &Path) {
+    fn has_metal_toolchain(sdk: &std::ffi::OsStr) -> bool {
+        use std::process::Command;
+        let has_metal = Command::new("xcrun")
+            .arg("-sdk")
+            .arg(sdk)
+            .args(["metal", "--version"])
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false);
+        let has_metallib = Command::new("xcrun")
+            .arg("-sdk")
+            .arg(sdk)
+            .args(["--find", "metallib"])
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false);
+        has_metal && has_metallib
+    }
+
+    #[cfg(not(feature = "runtime_shaders"))]
+    fn compile_or_fallback_metal_shaders(header_path: &Path) {
         use std::process::{self, Command};
 
         println!("cargo:rerun-if-env-changed=SDKROOT");
         println!("cargo:rerun-if-env-changed=DEVELOPER_DIR");
+        println!("cargo:rerun-if-env-changed=PATH");
 
         // Build scripts run on the host, so the target platform must come from
         // Cargo's environment rather than `cfg!`. The target environment, not the
@@ -161,6 +185,12 @@ mod apple_build {
         } else {
             OsString::from(sdk)
         };
+
+        if !has_metal_toolchain(&sdk) {
+            emit_stitched_shaders(header_path);
+            println!("cargo::rustc-cfg=gpui_runtime_shaders");
+            return;
+        }
 
         let shader_path = "./src/shaders.metal";
         let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());

@@ -6,18 +6,19 @@ BENCH_OUT_DIR="${BENCH_OUT_DIR:-$BENCH_ROOT_DIR/target/bench}"
 mkdir -p "$BENCH_OUT_DIR"
 
 resolve_release_bin() {
-  if [[ -n "${BENCH_VELODB_BIN:-}" ]]; then
-    if [[ ! -f "$BENCH_VELODB_BIN" || ! -x "$BENCH_VELODB_BIN" ]]; then
-      echo "BENCH_VELODB_BIN is not an executable file: $BENCH_VELODB_BIN" >&2
+  local override="${BENCH_VELODECK_BIN:-${BENCH_VELODB_BIN:-}}"
+  if [[ -n "$override" ]]; then
+    if [[ ! -f "$override" || ! -x "$override" ]]; then
+      echo "BENCH_VELODECK_BIN is not an executable file: $override" >&2
       return 1
     fi
-    printf '%s\n' "$BENCH_VELODB_BIN"
+    printf '%s\n' "$override"
     return
   fi
-  local bin_path="$BENCH_ROOT_DIR/target/release/velodb"
+  local bin_path="$BENCH_ROOT_DIR/target/release/velodeck"
   if [[ ! -x "$bin_path" ]]; then
-    echo "Building release binary (velodb)..." >&2
-    (cd "$BENCH_ROOT_DIR" && cargo build --release --bin velodb --bin velodb-mcp)
+    echo "Building release binary (velodeck)..." >&2
+    (cd "$BENCH_ROOT_DIR" && cargo build --release --bin velodeck --bin velodeck-mcp)
   fi
   echo "$bin_path"
 }

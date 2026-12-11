@@ -14,6 +14,14 @@ pub enum ResourceKind {
     ObjectStorage,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ResourceProtocolSpec {
+    pub kind: ResourceKind,
+    pub schemes: &'static [&'static str],
+    pub default_port: Option<u16>,
+    pub capabilities: &'static [ResourceCapability],
+}
+
 impl ResourceKind {
     pub const ALL: &'static [ResourceKind] = &[
         ResourceKind::Database,
@@ -37,6 +45,46 @@ impl ResourceKind {
             Self::Ssh => "server",
             Self::LocalTerminal => "terminal",
             Self::ObjectStorage => "bucket",
+        }
+    }
+
+    pub fn protocol_spec(&self) -> ResourceProtocolSpec {
+        match self {
+            Self::Database => ResourceProtocolSpec {
+                kind: Self::Database,
+                schemes: &[
+                    "postgres",
+                    "postgresql",
+                    "mysql",
+                    "mariadb",
+                    "sqlite",
+                    "mongodb",
+                    "redis",
+                    "clickhouse",
+                    "mssql",
+                    "sqlserver",
+                ],
+                default_port: Some(5432),
+                capabilities: DB_SQL_CAPABILITIES,
+            },
+            Self::Ssh => ResourceProtocolSpec {
+                kind: Self::Ssh,
+                schemes: &["ssh", "sftp"],
+                default_port: Some(22),
+                capabilities: SSH_CAPABILITIES,
+            },
+            Self::LocalTerminal => ResourceProtocolSpec {
+                kind: Self::LocalTerminal,
+                schemes: &["file", "local"],
+                default_port: None,
+                capabilities: LOCAL_TERM_CAPABILITIES,
+            },
+            Self::ObjectStorage => ResourceProtocolSpec {
+                kind: Self::ObjectStorage,
+                schemes: &["s3", "r2", "oss"],
+                default_port: Some(443),
+                capabilities: OBJECT_STORAGE_CAPABILITIES,
+            },
         }
     }
 }
@@ -743,6 +791,153 @@ impl ResourceRegistry {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum QuickS3Target {
+    Direct(ObjectStorageConfig, Option<String>),
+    SavedBucket {
+        bucket: String,
+        path: Option<String>,
+    },
+}
+
+pub fn parse_quick_file_uri(raw: &str) -> Option<std::path::PathBuf> {
+    let trimmed = raw.trim();
+    if trimmed.len() < 7 || !trimmed[..7].eq_ignore_ascii_case("file://") {
+        return None;
+    }
+    url::Url::parse(trimmed).ok()?.to_file_path().ok()
+}
+
+pub fn parse_quick_sftp_uri(raw: &str) -> Option<(SshResourceConfig, Option<String>)> {
+    let trimmed = raw.trim();
+    if trimmed.len() < 7 || !trimmed[..7].eq_ignore_ascii_case("sftp://") {
+        return None;
+    }
+    let url = url::Url::parse(trimmed).ok()?;
+    let host = url.host_str()?.trim();
+    if host.is_empty() {
+        return None;
+    }
+    let raw_user = url.username();
+    let username = if raw_user.is_empty() {
+        "root".to_owned()
+    } else {
+        crate::types::percent_decode(raw_user)
+    };
+    let password = url
+        .password()
+        .map(crate::types::percent_decode)
+        .unwrap_or_default();
+    let port = url.port().unwrap_or(22);
+    let auth_mode = if password.is_empty() {
+        SshAuthMode::Key
+    } else {
+        SshAuthMode::Password
+    };
+    let raw_path = crate::types::percent_decode(url.path());
+    let initial_path = (!raw_path.trim().is_empty() && raw_path.trim() != "/").then_some(raw_path);
+
+    let cfg = SshResourceConfig {
+        id: format!("quick-sftp-{}", uuid::Uuid::new_v4().simple()),
+        name: format!("{username}@{host}"),
+        address: host.to_owned(),
+        port,
+        username,
+        auth_mode,
+        password,
+        default_dir: initial_path.clone(),
+        ..SshResourceConfig::default()
+    };
+    Some((cfg, initial_path))
+}
+
+pub fn parse_quick_s3_uri(raw: &str) -> Option<QuickS3Target> {
+    let trimmed = raw.trim();
+    if trimmed.len() < 5 || !trimmed[..5].eq_ignore_ascii_case("s3://") {
+        return None;
+    }
+    let url = url::Url::parse(trimmed).ok()?;
+    let host = url.host_str()?.trim();
+    if host.is_empty() {
+        return None;
+    }
+    let access_key = crate::types::percent_decode(url.username());
+    let secret_key = url
+        .password()
+        .map(crate::types::percent_decode)
+        .unwrap_or_default();
+
+    if !access_key.is_empty() && !secret_key.is_empty() {
+        let path_trimmed = url.path().trim_start_matches('/');
+        let (bucket_raw, rest_prefix) = path_trimmed.split_once('/').unwrap_or((path_trimmed, ""));
+        let bucket = crate::types::percent_decode(bucket_raw.trim());
+        if bucket.is_empty() {
+            return None;
+        }
+        let mut scheme: Option<String> = None;
+        let mut region: Option<String> = None;
+        let mut path_style: Option<bool> = None;
+        let mut session_token: Option<String> = None;
+        for (k, v) in url.query_pairs() {
+            match k.as_ref() {
+                "scheme" if v == "http" || v == "https" => scheme = Some(v.into_owned()),
+                "region" if !v.trim().is_empty() => region = Some(v.trim().to_owned()),
+                "path_style" => {
+                    path_style = match v.as_ref() {
+                        "true" | "1" => Some(true),
+                        "false" | "0" => Some(false),
+                        _ => path_style,
+                    };
+                }
+                "session_token" if !v.is_empty() => session_token = Some(v.into_owned()),
+                _ => {}
+            }
+        }
+        let default_scheme = if host.eq_ignore_ascii_case("localhost")
+            || host == "127.0.0.1"
+            || host == "::1"
+            || host == "[::1]"
+        {
+            "http"
+        } else {
+            "https"
+        };
+        let scheme_str = scheme.as_deref().unwrap_or(default_scheme);
+        let endpoint_host = if let Some(p) = url.port() {
+            format!("{host}:{p}")
+        } else {
+            host.to_owned()
+        };
+        let clean_prefix = crate::types::percent_decode(rest_prefix)
+            .trim_matches('/')
+            .to_owned();
+        let initial_path = (!clean_prefix.is_empty()).then(|| format!("/{clean_prefix}"));
+        let cfg = ObjectStorageConfig {
+            id: format!("quick-s3-{}", uuid::Uuid::new_v4().simple()),
+            name: bucket.clone(),
+            provider: ObjectStorageProvider::GenericS3,
+            endpoint: format!("{scheme_str}://{endpoint_host}"),
+            region: region.unwrap_or_else(|| "us-east-1".to_owned()),
+            bucket,
+            prefix: clean_prefix,
+            access_key_id: access_key,
+            secret_access_key: secret_key,
+            session_token,
+            force_path_style: path_style.unwrap_or(true),
+            ..ObjectStorageConfig::default()
+        };
+        Some(QuickS3Target::Direct(cfg, initial_path))
+    } else {
+        let decoded_path = crate::types::percent_decode(url.path());
+        let path =
+            (!decoded_path.trim().is_empty() && decoded_path.trim() != "/").then_some(decoded_path);
+        Some(QuickS3Target::SavedBucket {
+            bucket: host.to_owned(),
+            path,
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -874,5 +1069,53 @@ mod tests {
         assert!(descriptors
             .iter()
             .any(|d| d.kind == ResourceKind::ObjectStorage && d.available));
+    }
+
+    #[test]
+    fn protocol_specs_and_quick_uri_parsers_handle_sftp_s3_and_file() {
+        assert_eq!(ResourceKind::Ssh.protocol_spec().default_port, Some(22));
+        assert!(ResourceKind::ObjectStorage
+            .protocol_spec()
+            .schemes
+            .contains(&"s3"));
+
+        assert_eq!(
+            parse_quick_file_uri("file:///tmp/data").unwrap(),
+            std::path::PathBuf::from("/tmp/data")
+        );
+
+        let (sftp, sftp_path) =
+            parse_quick_sftp_uri("sftp://deploy:p%40ss@10.0.1.9:2222/var/log/app").unwrap();
+        assert_eq!(sftp.username, "deploy");
+        assert_eq!(sftp.password, "p@ss");
+        assert_eq!(sftp.port, 2222);
+        assert_eq!(sftp.auth_mode, SshAuthMode::Password);
+        assert_eq!(sftp_path.as_deref(), Some("/var/log/app"));
+
+        match parse_quick_s3_uri(
+            "s3://AKIA:SEC%2FRET@127.0.0.1:9000/my-bucket/logs/app?region=ap-east-1",
+        )
+        .unwrap()
+        {
+            QuickS3Target::Direct(cfg, path) => {
+                assert_eq!(cfg.endpoint, "http://127.0.0.1:9000");
+                assert_eq!(cfg.bucket, "my-bucket");
+                assert_eq!(cfg.prefix, "logs/app");
+                assert_eq!(cfg.access_key_id, "AKIA");
+                assert_eq!(cfg.secret_access_key, "SEC/RET");
+                assert_eq!(cfg.region, "ap-east-1");
+                assert!(cfg.force_path_style);
+                assert_eq!(path.as_deref(), Some("/logs/app"));
+            }
+            other => panic!("expected Direct, got {other:?}"),
+        }
+
+        match parse_quick_s3_uri("s3://prod-logs/archive/2026").unwrap() {
+            QuickS3Target::SavedBucket { bucket, path } => {
+                assert_eq!(bucket, "prod-logs");
+                assert_eq!(path.as_deref(), Some("/archive/2026"));
+            }
+            other => panic!("expected SavedBucket, got {other:?}"),
+        }
     }
 }

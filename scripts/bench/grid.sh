@@ -97,7 +97,7 @@ try:
     sampler.join(timeout=2)
     if rc != 0:
         stderr = proc.stderr.read()
-        raise RuntimeError(f"velodb grid_scroll failed (rc={rc}): {stderr}")
+        raise RuntimeError(f"velodeck grid_scroll failed (rc={rc}): {stderr}")
 finally:
     stop_sampler.set()
     if proc.poll() is None:

@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use gpui::{
     Bounds, ClipboardItem, Context, ExternalPaths, Keystroke, MouseButton as GpuiMouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, ScrollDelta, ScrollWheelEvent,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, ScrollDelta, ScrollEvent,
     Window,
 };
 
@@ -427,7 +427,7 @@ impl<T: Transport> TerminalView<T> {
     /// direction scrolled. On the alternate screen with ALTERNATE_SCROLL enabled
     /// and mouse reporting off, wheel ticks translate into Up/Down arrow keys.
     /// Otherwise the wheel scrolls the view through the scrollback.
-    pub(super) fn on_scroll(&mut self, event: &ScrollWheelEvent, _window: &mut Window,
+    pub(super) fn on_scroll(&mut self, event: &ScrollEvent, _window: &mut Window,
                             cx: &mut Context<Self>) {
         let Some(metrics) = self.metrics
         else {

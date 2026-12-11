@@ -53,7 +53,7 @@ try:
             break
     if not ready:
         stderr = proc.stderr.read()
-        raise RuntimeError(f"velodb idle bench did not become ready: {stderr}")
+        raise RuntimeError(f"velodeck idle bench did not become ready: {stderr}")
 
     # Let initial window animations/compositor settle
     time.sleep(2.0)

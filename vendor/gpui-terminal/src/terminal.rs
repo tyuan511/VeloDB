@@ -191,11 +191,6 @@ impl<T: Transport> Terminal<T> {
     }
 
     #[cfg(test)]
-    pub(crate) fn sync_update_active(&self) -> bool {
-        self.sink.grid().lock().sync_update_active()
-    }
-
-    #[cfg(test)]
     pub(crate) fn take_dirty(&self) -> bool {
         self.sink.grid().lock().take_dirty()
     }

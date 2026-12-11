@@ -10,7 +10,6 @@ velodeck-core = { path = "../velodeck-core" }
 calamine = "0.39"
 chrono = "0.4"
 csv = "1"
-lsp-types = "0.97"
 rust_xlsxwriter = "0.105"
 serde_json = "1"
 sqlformat = "0.3"

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Aggregate VeloDB benchmark JSON outputs into Markdown + baseline JSON."""
+"""Aggregate VeloDeck benchmark JSON outputs into Markdown + baseline JSON."""
 import argparse
 import json
 import os
@@ -83,16 +83,17 @@ def main():
             base_rust_map[r["name"]] = r
 
     lines = []
-    lines.append("# VeloDB Benchmark Report")
+    lines.append("# VeloDeck Benchmark Report")
     lines.append("")
     lines.append(f"- **Generated (UTC)**: `{combined['generated_at_utc']}`")
     lines.append(f"- **Commit / Branch**: `{meta.get('git_commit', 'unknown')}` (`{meta.get('git_branch', 'unknown')}`)")
     lines.append(f"- **Machine**: {meta.get('cpu', 'unknown')} · {meta.get('cores', '?')} cores · {meta.get('ram_gb', '?')} GB RAM · {meta.get('os', 'unknown')} ({meta.get('arch', 'unknown')})")
     lines.append(f"- **Rust Toolchain**: `{meta.get('rustc', 'unknown')}`")
-    if meta.get("velodb_bin_mb") is not None:
-        mcp_mb = meta.get("velodb_mcp_bin_mb")
-        mcp_part = f" · `velodb-mcp`: **{mcp_mb:.2f} MB**" if mcp_mb is not None else ""
-        lines.append(f"- **Release Binary Size**: `velodb`: **{meta['velodb_bin_mb']:.2f} MB**{mcp_part}")
+    app_mb = meta.get("velodeck_bin_mb") or meta.get("velodb_bin_mb")
+    if app_mb is not None:
+        mcp_mb = meta.get("velodeck_mcp_bin_mb") or meta.get("velodb_mcp_bin_mb")
+        mcp_part = f" · `velodeck-mcp`: **{mcp_mb:.2f} MB**" if mcp_mb is not None else ""
+        lines.append(f"- **Release Binary Size**: `velodeck`: **{app_mb:.2f} MB**{mcp_part}")
     lines.append("")
 
     # Executive Summary

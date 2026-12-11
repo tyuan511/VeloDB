@@ -44,7 +44,7 @@ for i in range(runs + 1):
     )
     wall_ms = (time.perf_counter() - t0) * 1000.0
     if proc.returncode != 0:
-        raise RuntimeError(f"velodb startup bench failed (rc={proc.returncode}): {proc.stderr}")
+        raise RuntimeError(f"velodeck startup bench failed (rc={proc.returncode}): {proc.stderr}")
     payload = None
     for line in proc.stdout.splitlines():
         if line.startswith("VELODB_BENCH_JSON:"):

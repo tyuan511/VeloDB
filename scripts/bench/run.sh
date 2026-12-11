@@ -54,11 +54,11 @@ cd "$BENCH_ROOT_DIR"
 
 echo "==> Building binaries & benchmark harness..."
 if [[ "$RELEASE_LTO" -eq 1 ]]; then
-  cargo build --release --bin velodb --bin velodb-mcp
+  cargo build --release --bin velodeck --bin velodeck-mcp
 else
-  cargo build --profile bench --bin velodb --bin velodb-mcp
+  cargo build --profile bench --bin velodeck --bin velodeck-mcp
 fi
-cargo bench --bench velodb_bench --no-run
+cargo bench --bench velodeck_bench --no-run
 
 META_JSON="$BENCH_OUT_DIR/meta.json"
 STARTUP_JSON="$BENCH_OUT_DIR/startup.json"
@@ -99,8 +99,8 @@ else:
         pass
     os_str = f"{platform.system()} {platform.release()}"
 
-velodb_bin = os.path.join(root, "target/release/velodb")
-mcp_bin = os.path.join(root, "target/release/velodb-mcp")
+velodeck_bin = os.path.join(root, "target/release/velodeck")
+mcp_bin = os.path.join(root, "target/release/velodeck-mcp")
 
 meta = {
     "git_commit": cmd(["git", "rev-parse", "--short", "HEAD"]),
@@ -111,8 +111,8 @@ meta = {
     "os": os_str,
     "arch": platform.machine(),
     "rustc": cmd(["rustc", "--version"]),
-    "velodb_bin_mb": round(os.path.getsize(velodb_bin) / (1024 * 1024), 2) if os.path.exists(velodb_bin) else None,
-    "velodb_mcp_bin_mb": round(os.path.getsize(mcp_bin) / (1024 * 1024), 2) if os.path.exists(mcp_bin) else None,
+    "velodeck_bin_mb": round(os.path.getsize(velodeck_bin) / (1024 * 1024), 2) if os.path.exists(velodeck_bin) else None,
+    "velodeck_mcp_bin_mb": round(os.path.getsize(mcp_bin) / (1024 * 1024), 2) if os.path.exists(mcp_bin) else None,
 }
 with open(out, "w") as f:
     json.dump(meta, f, indent=2)
@@ -143,7 +143,7 @@ RUST_ARGS=(--json "$RUST_JSON")
 if [[ "$QUICK" -eq 1 ]]; then
   RUST_ARGS+=(--quick)
 fi
-cargo bench --bench velodb_bench -- "${RUST_ARGS[@]}"
+cargo bench --bench velodeck_bench -- "${RUST_ARGS[@]}"
 
 REPORT_ARGS=(
   --meta "$META_JSON"

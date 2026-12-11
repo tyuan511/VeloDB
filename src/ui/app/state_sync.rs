@@ -92,7 +92,7 @@ impl VeloDbApp {
     pub fn refresh_localized_placeholders(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         use crate::i18n::tr;
         let entries: [(&Entity<InputState>, &'static str); 23] = [
-            (&self.quick_uri_input, tr("粘贴数据库连接 URI，如 postgresql://user:pass@host:5432/db", "Paste database URI, e.g. postgresql://user:pass@host:5432/db")),
+            (&self.quick_uri_input, tr("粘贴 DB / ssh:// / sftp:// / s3:// / file:// URI 直连", "Paste DB, ssh://, sftp://, s3://, or file:// URI to connect")),
             (&self.launcher_search_input, tr("搜索连接名称、地址、标签或数据库类型...", "Search connections by name, host, tag, or driver...")),
             (&self.group_name_input, tr("输入分组名称（例如：生产业务、数据仓库、本地开发）", "Enter group name (e.g. Production, Analytics, Local Dev)")),
             (&self.sidebar_filter_input, tr("搜索表、集合或键名...", "Search tables, collections, or keys...")),

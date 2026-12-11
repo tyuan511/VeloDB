@@ -23,8 +23,8 @@ impl VeloDbApp {
 
         let quick_uri_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder(tr(
-                "粘贴 DB URI 或 ssh://user@host:22 直连",
-                "Paste DB URI or ssh://user@host:22 to connect",
+                "粘贴 DB / ssh:// / sftp:// / s3:// / file:// URI 直连",
+                "Paste DB, ssh://, sftp://, s3://, or file:// URI to connect",
             ))
         });
         let launcher_search_input = cx.new(|cx| {

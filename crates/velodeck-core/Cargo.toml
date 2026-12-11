@@ -6,7 +6,6 @@ license = "MIT"
 description = "Core resource, database, storage, i18n, and crash context types for VeloDeck"
 
 [dependencies]
-anyhow = "1"
 async-trait = "0.1"
 chrono = { version = "0.4", features = ["serde"] }
 dirs = "5"

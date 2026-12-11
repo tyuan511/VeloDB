@@ -256,6 +256,65 @@ impl VeloDbApp {
             );
             return;
         }
+        if target.len() >= 7 && target[..7].eq_ignore_ascii_case("file://") {
+            if let Some(path) = velodeck_core::resource::parse_quick_file_uri(target) {
+                if self.data.active_modal == ActiveModal::QuickUriConnect {
+                    self.data.active_modal = ActiveModal::None;
+                }
+                self.open_local_files_tab(Some(path), window, cx);
+            } else {
+                self.show_toast(
+                    tr("无效的 file:// 本地目录路径", "Invalid file:// local directory URI"),
+                    cx,
+                );
+            }
+            return;
+        }
+        if let Some((sftp_host, initial_path)) =
+            velodeck_core::resource::parse_quick_sftp_uri(target)
+        {
+            if self.data.active_modal == ActiveModal::QuickUriConnect {
+                self.data.active_modal = ActiveModal::None;
+            }
+            self.open_sftp_files_tab(sftp_host, initial_path, window, cx);
+            return;
+        }
+        if let Some(s3_target) = velodeck_core::resource::parse_quick_s3_uri(target) {
+            match s3_target {
+                velodeck_core::resource::QuickS3Target::Direct(store, path) => {
+                    if self.data.active_modal == ActiveModal::QuickUriConnect {
+                        self.data.active_modal = ActiveModal::None;
+                    }
+                    self.open_s3_files_tab_at(store, path, window, cx);
+                }
+                velodeck_core::resource::QuickS3Target::SavedBucket { bucket, path } => {
+                    if let Some(store) = self
+                        .data
+                        .object_storage_resources
+                        .iter()
+                        .find(|s| {
+                            s.bucket.eq_ignore_ascii_case(&bucket)
+                                || s.name.eq_ignore_ascii_case(&bucket)
+                        })
+                        .cloned()
+                    {
+                        if self.data.active_modal == ActiveModal::QuickUriConnect {
+                            self.data.active_modal = ActiveModal::None;
+                        }
+                        self.open_s3_files_tab_at(store, path, window, cx);
+                    } else {
+                        self.show_toast(
+                            tf!(
+                                "未找到 Bucket 为 '{bucket}' 的已保存 S3 配置，或请使用 s3://AK:SK@endpoint/bucket",
+                                "No saved S3 profile matches bucket '{bucket}'; use s3://AK:SK@endpoint/bucket"
+                            ),
+                            cx,
+                        );
+                    }
+                }
+            }
+            return;
+        }
         if let Some(ssh_host) = parse_quick_ssh_uri(target) {
             if self.data.active_modal == ActiveModal::QuickUriConnect {
                 self.data.active_modal = ActiveModal::None;

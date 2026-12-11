@@ -9,51 +9,62 @@ impl VeloDbApp {
         cx: &mut Context<Self>,
     ) {
         let defaults = NewConnForm::default();
-        let (ssh_enabled, ssh_host, ssh_port, ssh_user, ssh_auth, ssh_key_path, ssh_password, ssh_passphrase) =
-            if let Some(ssh) = conn.ssh {
-                let auth = if ssh.auth_type.is_empty() {
-                    defaults.ssh_auth
-                } else {
-                    ssh.auth_type
-                };
-                (
-                    ssh.enabled,
-                    if ssh.host.is_empty() {
-                        defaults.ssh_host
-                    } else {
-                        ssh.host
-                    },
-                    if ssh.port == 0 {
-                        defaults.ssh_port
-                    } else {
-                        ssh.port.to_string()
-                    },
-                    if ssh.username.is_empty() {
-                        defaults.ssh_user
-                    } else {
-                        ssh.username
-                    },
-                    auth,
-                    if ssh.private_key_path.is_empty() {
-                        defaults.ssh_key_path
-                    } else {
-                        ssh.private_key_path
-                    },
-                    ssh.password.unwrap_or_default(),
-                    ssh.passphrase.unwrap_or_default(),
-                )
+        let (
+            ssh_enabled,
+            ssh_resource_id,
+            ssh_host,
+            ssh_port,
+            ssh_user,
+            ssh_auth,
+            ssh_key_path,
+            ssh_password,
+            ssh_passphrase,
+        ) = if let Some(ssh) = conn.ssh {
+            let auth = if ssh.auth_type.is_empty() {
+                defaults.ssh_auth
             } else {
-                (
-                    false,
-                    defaults.ssh_host,
-                    defaults.ssh_port,
-                    defaults.ssh_user,
-                    defaults.ssh_auth,
-                    defaults.ssh_key_path,
-                    String::new(),
-                    String::new(),
-                )
+                ssh.auth_type
             };
+            (
+                ssh.enabled,
+                ssh.ssh_resource_id,
+                if ssh.host.is_empty() {
+                    defaults.ssh_host
+                } else {
+                    ssh.host
+                },
+                if ssh.port == 0 {
+                    defaults.ssh_port
+                } else {
+                    ssh.port.to_string()
+                },
+                if ssh.username.is_empty() {
+                    defaults.ssh_user
+                } else {
+                    ssh.username
+                },
+                auth,
+                if ssh.private_key_path.is_empty() {
+                    defaults.ssh_key_path
+                } else {
+                    ssh.private_key_path
+                },
+                ssh.password.unwrap_or_default(),
+                ssh.passphrase.unwrap_or_default(),
+            )
+        } else {
+            (
+                false,
+                None,
+                defaults.ssh_host,
+                defaults.ssh_port,
+                defaults.ssh_user,
+                defaults.ssh_auth,
+                defaults.ssh_key_path,
+                String::new(),
+                String::new(),
+            )
+        };
 
         self.data.new_conn = NewConnForm {
             editing_id: Some(conn.id),
@@ -74,6 +85,7 @@ impl VeloDbApp {
             sqlite_path: conn.file_path.unwrap_or(defaults.sqlite_path),
             ssl_mode: conn.ssl_mode,
             ssh_enabled,
+            ssh_resource_id,
             ssh_host,
             ssh_port,
             ssh_user,
@@ -255,6 +267,7 @@ impl VeloDbApp {
             };
             Some(SshTunnelConfig {
                 enabled: true,
+                ssh_resource_id: nc.ssh_resource_id.clone(),
                 host: ni.ssh_host.read(cx).value().to_string(),
                 port: ni
                     .ssh_port

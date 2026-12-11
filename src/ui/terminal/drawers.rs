@@ -86,6 +86,7 @@ impl VeloDbApp {
         let target = tv.target.clone();
         let active_status = tv.active_status(cx);
         let active_cwd = tv.active_cwd(cx);
+        let cwd_for_files = active_cwd.clone();
         let telemetry = tv.active_telemetry(cx);
         let split_count = tv.pane_count();
         let can_search = true;
@@ -123,6 +124,14 @@ impl VeloDbApp {
         let term_view_search = term_view.clone();
         let term_view_reconnect = term_view.clone();
         let term_view_files = term_view.clone();
+        let term_view_log = term_view.clone();
+        let broadcast_on = self.data.terminal_broadcast_input;
+        let broadcast_panes = if broadcast_on {
+            self.total_connected_terminal_panes(cx)
+        } else {
+            0
+        };
+        let target_for_cwd_files = target.clone();
         let file_manager_entity = tv.file_manager.clone();
 
         let toolbar = div()
@@ -287,6 +296,61 @@ impl VeloDbApp {
                             }),
                         )
                     })
+                    .child(
+                        icon_action_btn(
+                            "term-tb-open-cwd-files",
+                            "folder",
+                            12.5,
+                            t.text_2,
+                            tr("在文件管理标签页中打开当前目录", "Open CWD in File Manager Tab"),
+                            false,
+                            t,
+                        )
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            match &target_for_cwd_files {
+                                TerminalTarget::Ssh { host, .. } => {
+                                    this.open_sftp_files_tab(
+                                        host.clone(),
+                                        cwd_for_files.clone(),
+                                        window,
+                                        cx,
+                                    );
+                                }
+                                TerminalTarget::Local { working_dir } => {
+                                    let dir = cwd_for_files
+                                        .as_deref()
+                                        .map(std::path::PathBuf::from)
+                                        .or_else(|| working_dir.clone());
+                                    this.open_local_files_tab(dir, window, cx);
+                                }
+                            }
+                        })),
+                    )
+                    .child(
+                        icon_action_btn(
+                            "term-tb-export-log",
+                            "download",
+                            12.5,
+                            t.text_2,
+                            tr("导出终端滚动日志", "Export Terminal Log"),
+                            false,
+                            t,
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.export_active_terminal_log(term_view_log.clone(), cx);
+                        })),
+                    )
+                    .child(
+                        toggle_chip(
+                            "term-tb-broadcast",
+                            tr("广播", "Broadcast"),
+                            broadcast_on,
+                            t,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.toggle_terminal_broadcast(cx);
+                        })),
+                    )
                     .child(div().w(px(1.0)).h(px(14.0)).bg(t.border).mx(px(2.0)))
                     .child({
                         let files_active = self.data.terminal_drawer_open
@@ -511,6 +575,43 @@ impl VeloDbApp {
             .flex()
             .flex_col()
             .child(toolbar)
+            .when(broadcast_on, |root| {
+                root.child(
+                    div()
+                        .h(px(28.0))
+                        .px(px(12.0))
+                        .bg(t.amber_soft)
+                        .border_b_1()
+                        .border_color(with_alpha(t.amber, 0.35))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.0))
+                                .child(hgi("terminal", 12.0, t.amber))
+                                .child(
+                                    div()
+                                        .text_size(t.fs_xs())
+                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                        .text_color(t.amber)
+                                        .child(crate::tf!(
+                                            "广播输入已开启：按键与粘贴将同步发送到全部 {broadcast_panes} 个已连接终端窗格",
+                                            "Broadcast input ON: keystrokes & pastes sent to all {broadcast_panes} connected terminal panes"
+                                        )),
+                                ),
+                        )
+                        .child(
+                            small_action_btn("term-broadcast-off", tr("关闭广播", "Stop Broadcast"), t)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.toggle_terminal_broadcast(cx);
+                                })),
+                        ),
+                )
+            })
             .child(div().flex_1().min_w_0().min_h_0().child(term_view.clone()))
             .when_some(drawer, |root, d| root.child(d))
             .into_any_element()

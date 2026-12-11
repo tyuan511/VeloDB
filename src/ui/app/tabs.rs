@@ -15,6 +15,7 @@ impl VeloDbApp {
         } else if let Some(fm) = self.file_manager_tabs.get(&self.data.active_tab_id) {
             fm.focus_handle(cx).focus(window, cx);
         }
+        self.persist_workspace_session(cx);
         cx.notify();
     }
 
@@ -31,6 +32,7 @@ impl VeloDbApp {
         }
         let tab = self.data.tabs.remove(from_idx);
         self.data.tabs.insert(target_idx, tab);
+        self.persist_workspace_session(cx);
         cx.notify();
     }
 
@@ -127,6 +129,7 @@ impl VeloDbApp {
         }
         self.sync_terminal_telemetry_visibility(cx);
         self.persist_sql_drafts(cx);
+        self.persist_workspace_session(cx);
         cx.notify();
     }
 
@@ -178,6 +181,7 @@ impl VeloDbApp {
             fm.focus_handle(cx).focus(window, cx);
         }
         self.persist_sql_drafts(cx);
+        self.persist_workspace_session(cx);
         cx.notify();
     }
 
@@ -235,6 +239,7 @@ impl VeloDbApp {
         }
         self.sync_terminal_telemetry_visibility(cx);
         self.persist_sql_drafts(cx);
+        self.persist_workspace_session(cx);
         cx.notify();
     }
 
@@ -613,6 +618,161 @@ impl VeloDbApp {
                 });
             })
             .detach();
+    }
+
+    pub fn persist_workspace_session(&self, cx: &gpui::App) {
+        if self.restoring_workspace_session || crate::bench::bench_config().is_some() {
+            return;
+        }
+        let mut saved_tabs = Vec::new();
+        let mut active_tab_index = None;
+        for tab in &self.data.tabs {
+            let saved = match tab.kind {
+                TabKind::LocalTerminal => {
+                    let working_dir = self
+                        .terminal_tabs
+                        .get(&tab.id)
+                        .and_then(|tv| tv.read(cx).active_cwd(cx));
+                    Some(SavedWorkspaceTab::LocalTerminal { working_dir })
+                }
+                TabKind::SshTerminal => tab
+                    .ssh_resource_id
+                    .clone()
+                    .map(|resource_id| SavedWorkspaceTab::SshTerminal { resource_id }),
+                TabKind::FileManager => {
+                    if let (Some(protocol), Some(resource_id)) =
+                        (tab.file_protocol, tab.file_resource_id.clone())
+                    {
+                        let path = self
+                            .file_manager_tabs
+                            .get(&tab.id)
+                            .map(|fm| fm.read(cx).current_path().to_owned());
+                        Some(SavedWorkspaceTab::FileManager {
+                            protocol,
+                            resource_id,
+                            path,
+                        })
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            };
+            if let Some(item) = saved {
+                if tab.id == self.data.active_tab_id {
+                    active_tab_index = Some(saved_tabs.len());
+                }
+                saved_tabs.push(item);
+            }
+        }
+        let active_db_connection_id = self.data.active_conn.as_ref().map(|c| c.id.clone());
+        let active_db_name = if self.data.current_db.trim().is_empty() {
+            None
+        } else {
+            Some(self.data.current_db.clone())
+        };
+        let session = WorkspaceSession {
+            active_db_connection_id,
+            active_db_name,
+            tabs: saved_tabs,
+            active_tab_index,
+            show_home_tab: self.data.show_home_tab,
+        };
+        save_workspace_session(&session);
+    }
+
+    pub fn restore_workspace_session(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let session = load_workspace_session();
+        if session.tabs.is_empty() && session.active_db_connection_id.is_none() {
+            return;
+        }
+        self.restoring_workspace_session = true;
+        for saved in session.tabs.into_iter().take(12) {
+            match saved {
+                SavedWorkspaceTab::LocalTerminal { working_dir } => {
+                    self.open_local_terminal_tab(
+                        working_dir.map(std::path::PathBuf::from),
+                        window,
+                        cx,
+                    );
+                }
+                SavedWorkspaceTab::SshTerminal { resource_id } => {
+                    if let Some(host) = self
+                        .data
+                        .ssh_resources
+                        .iter()
+                        .find(|h| h.id == resource_id)
+                        .cloned()
+                    {
+                        self.open_ssh_tab(host, window, cx);
+                    }
+                }
+                SavedWorkspaceTab::FileManager {
+                    protocol,
+                    resource_id,
+                    path,
+                } => match protocol {
+                    velodeck_core::storage::FileProtocol::Local => {
+                        self.open_local_files_tab(
+                            path.map(std::path::PathBuf::from),
+                            window,
+                            cx,
+                        );
+                    }
+                    velodeck_core::storage::FileProtocol::Sftp => {
+                        if let Some(host) = self
+                            .data
+                            .ssh_resources
+                            .iter()
+                            .find(|h| h.id == resource_id)
+                            .cloned()
+                        {
+                            self.open_sftp_files_tab(host, path, window, cx);
+                        }
+                    }
+                    velodeck_core::storage::FileProtocol::S3 => {
+                        if let Some(store) = self
+                            .data
+                            .object_storage_resources
+                            .iter()
+                            .find(|s| s.id == resource_id)
+                            .cloned()
+                        {
+                            self.open_s3_files_tab_at(store, path, window, cx);
+                        }
+                    }
+                },
+            }
+        }
+        if let Some(idx) = session.active_tab_index {
+            if let Some(tab_id) = self.data.tabs.get(idx).map(|t| t.id.clone()) {
+                self.data.active_tab_id = tab_id;
+                self.sync_terminal_telemetry_visibility(cx);
+            }
+        }
+        self.data.show_home_tab = session.show_home_tab && self.has_workspace_sessions();
+        if let Some(conn_id) = session.active_db_connection_id {
+            if let Some(mut cfg) = self
+                .data
+                .connections
+                .iter()
+                .find(|c| c.id == conn_id)
+                .cloned()
+            {
+                if let Some(db) = session.active_db_name {
+                    if !db.trim().is_empty() {
+                        cfg.database = db;
+                    }
+                }
+                self.connect_with_config(cfg, cx);
+            }
+        }
+        self.restoring_workspace_session = false;
+        cx.notify();
     }
 
 }

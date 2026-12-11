@@ -107,6 +107,7 @@ pub enum TerminalPaneEvent {
     Telemetry(ServerTelemetry),
     StateChanged,
     Focused,
+    UserInput(Vec<u8>),
 }
 
 pub struct TerminalPaneView {
@@ -237,10 +238,24 @@ impl TerminalPaneView {
         }
     }
 
-    pub fn write_bytes(&mut self, bytes: &[u8], cx: &mut Context<Self>) {
+    pub fn write_bytes_direct(&mut self, bytes: &[u8], cx: &mut Context<Self>) {
         if let Some(view) = &self.terminal_view {
             let _ = view.read(cx).terminal().write(bytes);
         }
+    }
+
+    pub fn write_bytes(&mut self, bytes: &[u8], cx: &mut Context<Self>) {
+        self.write_bytes_direct(bytes, cx);
+        if !bytes.is_empty() {
+            cx.emit(TerminalPaneEvent::UserInput(bytes.to_vec()));
+        }
+    }
+
+    pub fn export_log_text(&self, cx: &gpui::App) -> String {
+        self.terminal_view
+            .as_ref()
+            .map(|view| view.read(cx).terminal().with_grid(|g| g.dump_text()))
+            .unwrap_or_default()
     }
 
     pub fn set_telemetry_active(&mut self, active: bool) {
@@ -535,6 +550,9 @@ impl TerminalPaneView {
             }
             TerminalEvent::OpenUrl(uri) => {
                 cx.open_url(uri);
+            }
+            TerminalEvent::UserInput(bytes) => {
+                cx.emit(TerminalPaneEvent::UserInput(bytes.clone()));
             }
             _ => {}
         }

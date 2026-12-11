@@ -481,6 +481,49 @@ impl VeloDbApp {
             );
         }
 
+        // 4c. Saved Shell Snippets, best matches first.
+        {
+            let mut snip_items: Vec<(
+                u8,
+                String,
+                &'static str,
+                Box<dyn Fn(&mut Self, &mut gpui::Window, &mut Context<Self>)>,
+            )> = Vec::new();
+            for snip in &self.data.shell_snippets {
+                let label = tf!(
+                    "执行终端片段：{} ({})",
+                    "Run Shell Snippet: {} ({})",
+                    snip.name,
+                    snip.command,
+                );
+                let tag_match = !q_lower.is_empty()
+                    && (snip.group.to_lowercase().contains(&q_lower)
+                        || snip.tags.iter().any(|t| t.to_lowercase().contains(&q_lower)));
+                if q_lower.is_empty()
+                    || label.to_lowercase().contains(&q_lower)
+                    || matches_search_query(&snip.command, &snip.name, &q)
+                    || tag_match
+                {
+                    let rank = search_match_rank(&snip.command, &snip.name, &q);
+                    let snip_c = snip.clone();
+                    snip_items.push((
+                        rank,
+                        label,
+                        tr("片段", "Snippet"),
+                        Box::new(move |app, window, cx| {
+                            app.run_shell_snippet_in_terminal(snip_c.clone(), window, cx);
+                        }),
+                    ));
+                }
+            }
+            snip_items.sort_by_key(|entry| entry.0);
+            items.extend(
+                snip_items
+                    .into_iter()
+                    .map(|(_, label, badge, cb)| (label, badge, cb)),
+            );
+        }
+
         let mut cmd_items: Vec<(
             String,
             &'static str,
@@ -507,6 +550,11 @@ impl VeloDbApp {
             tr("新建本地终端 (⌘⌥T)", "New Local Terminal (⌘⌥T)").into(),
             tr("终端", "Terminal"),
             Box::new(|app, window, cx| app.open_local_terminal_tab(None, window, cx)),
+        ));
+        cmd_items.push((
+            tr("切换终端广播输入", "Toggle Terminal Broadcast Input").into(),
+            tr("终端", "Terminal"),
+            Box::new(|app, _, cx| app.toggle_terminal_broadcast(cx)),
         ));
         cmd_items.push((
             tr("新建 SSH 主机…", "New SSH Host…").into(),

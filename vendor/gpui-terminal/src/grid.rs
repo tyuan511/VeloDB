@@ -543,6 +543,25 @@ impl Grid {
         text
     }
 
+    /// Dumps all scrollback and live screen lines into plain text, trimming
+    /// trailing spaces per line and trailing empty lines at the bottom.
+    pub fn dump_text(&self) -> String {
+        let grid = self.term.grid();
+        let top = grid.topmost_line().0;
+        let bottom = grid.bottommost_line().0;
+        let mut lines = Vec::with_capacity((bottom - top + 1).max(0) as usize);
+        for idx in top..=bottom {
+            let line = Line(idx);
+            let mut row_str: String = grid[line].into_iter().map(|cell| cell.c).collect();
+            row_str.truncate(row_str.trim_end_matches(' ').len());
+            lines.push(row_str);
+        }
+        while lines.last().is_some_and(|l| l.is_empty()) {
+            lines.pop();
+        }
+        lines.join("\n")
+    }
+
     /// A visible row's cells, left to right. Panics like [`Self::row_text`].
     pub(crate) fn row_cells(&self, row: usize) -> impl Iterator<Item = &Cell> {
         self.term.grid()[self.point_at(0, row).line].into_iter()

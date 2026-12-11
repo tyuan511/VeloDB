@@ -62,6 +62,8 @@ impl SslMode {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct SshTunnelConfig {
     pub enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ssh_resource_id: Option<String>,
     pub host: String,
     pub port: u16,
     pub username: String,

@@ -30,6 +30,15 @@ pub enum TerminalTabEvent {
         target: FileSessionTarget,
         current_path: String,
     },
+    ImportToDatabase {
+        target: FileSessionTarget,
+        remote_path: String,
+        file_name: String,
+    },
+    UserInput {
+        source_pane_id: PaneId,
+        bytes: Vec<u8>,
+    },
 }
 
 pub struct TerminalTabView {
@@ -133,17 +142,28 @@ impl TerminalTabView {
                 cx,
             )
         });
-        cx.subscribe(&file_manager, |_, _, ev: &FileManagerEvent, cx| {
-            if let FileManagerEvent::PopOutTab {
+        cx.subscribe(&file_manager, |_, _, ev: &FileManagerEvent, cx| match ev {
+            FileManagerEvent::PopOutTab {
                 target,
                 current_path,
-            } = ev
-            {
+            } => {
                 cx.emit(TerminalTabEvent::PopOutFileManager {
                     target: target.clone(),
                     current_path: current_path.clone(),
                 });
             }
+            FileManagerEvent::ImportToDatabase {
+                target,
+                remote_path,
+                file_name,
+            } => {
+                cx.emit(TerminalTabEvent::ImportToDatabase {
+                    target: target.clone(),
+                    remote_path: remote_path.clone(),
+                    file_name: file_name.clone(),
+                });
+            }
+            FileManagerEvent::CopyToTarget { .. } | FileManagerEvent::TitleChanged(_) => {}
         })
         .detach();
 
@@ -178,6 +198,38 @@ impl TerminalTabView {
         if let Some(pane) = self.focused_pane().cloned() {
             pane.update(cx, |p, cx| p.write_bytes(data, cx));
         }
+    }
+
+    pub fn write_broadcast_bytes(
+        &mut self,
+        skip_pane_id: Option<PaneId>,
+        bytes: &[u8],
+        cx: &mut Context<Self>,
+    ) {
+        let panes: Vec<(PaneId, Entity<TerminalPaneView>)> =
+            self.panes.iter().map(|(&id, p)| (id, p.clone())).collect();
+        for (id, pane) in panes {
+            if skip_pane_id == Some(id) {
+                continue;
+            }
+            if !pane.read(cx).is_connected() {
+                continue;
+            }
+            pane.update(cx, |p, cx| p.write_bytes_direct(bytes, cx));
+        }
+    }
+
+    pub fn connected_pane_count(&self, cx: &gpui::App) -> usize {
+        self.panes
+            .values()
+            .filter(|pane| pane.read(cx).is_connected())
+            .count()
+    }
+
+    pub fn export_focused_log_text(&self, cx: &gpui::App) -> String {
+        self.focused_pane()
+            .map(|pane| pane.read(cx).export_log_text(cx))
+            .unwrap_or_default()
     }
 
     pub fn split_focused(
@@ -321,6 +373,12 @@ impl TerminalTabView {
             }
             TerminalPaneEvent::Telemetry(_) | TerminalPaneEvent::StateChanged | TerminalPaneEvent::CwdChanged(_) => {
                 cx.emit(TerminalTabEvent::StateChanged);
+            }
+            TerminalPaneEvent::UserInput(bytes) => {
+                cx.emit(TerminalTabEvent::UserInput {
+                    source_pane_id: pane_id,
+                    bytes: bytes.clone(),
+                });
             }
             _ => {}
         }

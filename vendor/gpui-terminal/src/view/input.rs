@@ -89,17 +89,26 @@ impl<T: Transport> TerminalView<T> {
             if payload.len() > 2048 {
                 let terminal = self.terminal.clone();
                 let bytes = payload.into_bytes();
+                let emit_bytes = bytes.clone();
                 cx.spawn(async move |view, cx| {
                     let result = cx
                         .background_executor()
                         .spawn(async move { terminal.write(&bytes) })
                         .await;
-                    let _ = view.update(cx, |this, cx| this.report(result, cx));
+                    let _ = view.update(cx, |this, cx| {
+                        if result.is_ok() {
+                            cx.emit(TerminalEvent::UserInput(emit_bytes));
+                        }
+                        this.report(result, cx);
+                    });
                 })
                 .detach();
             }
             else {
                 let written = self.terminal.write(payload.as_bytes());
+                if written.is_ok() {
+                    cx.emit(TerminalEvent::UserInput(payload.into_bytes()));
+                }
                 self.report(written, cx);
             }
         }
@@ -140,6 +149,9 @@ impl<T: Transport> TerminalView<T> {
         self.return_to_live_screen(cx);
         self.reset_cursor_blink(cx);
         let written = self.terminal.write(&bytes);
+        if written.is_ok() {
+            cx.emit(TerminalEvent::UserInput(bytes));
+        }
         self.report(written, cx);
         true
     }

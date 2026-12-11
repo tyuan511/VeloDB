@@ -67,7 +67,29 @@ impl VeloDbApp {
         self.open_database(cfg, false, cx);
     }
 
-    pub(in crate::ui) fn open_database(&mut self, cfg: ConnectionConfig, switching: bool, cx: &mut Context<Self>) {
+    pub(in crate::ui) fn open_database(&mut self, mut cfg: ConnectionConfig, switching: bool, cx: &mut Context<Self>) {
+        if let Some(ssh) = cfg.ssh.as_mut() {
+            if ssh.enabled {
+                if let Some(ref res_id) = ssh.ssh_resource_id {
+                    if let Some(saved) = self.data.ssh_resources.iter().find(|h| h.id == *res_id) {
+                        ssh.host = saved.address.clone();
+                        ssh.port = if saved.port == 0 { 22 } else { saved.port };
+                        ssh.username = saved.username.clone();
+                        ssh.auth_type = match saved.auth_mode {
+                            velodeck_core::resource::SshAuthMode::Key => "key",
+                            velodeck_core::resource::SshAuthMode::Password => "password",
+                            velodeck_core::resource::SshAuthMode::Agent => "agent",
+                        }
+                        .to_string();
+                        ssh.private_key_path = saved.identity_file.clone();
+                        ssh.password =
+                            (!saved.password.is_empty()).then(|| saved.password.clone());
+                        ssh.passphrase =
+                            (!saved.passphrase.is_empty()).then(|| saved.passphrase.clone());
+                    }
+                }
+            }
+        }
         crate::crash::record_driver(cfg.driver);
         if !self.data.staged_changes.is_empty() {
             self.show_toast(
@@ -329,6 +351,7 @@ impl VeloDbApp {
                         });
                     });
                 }
+                app.persist_workspace_session(cx);
                 app.show_toast(message, cx);
             },
             cx,
@@ -479,6 +502,7 @@ impl VeloDbApp {
         let _ = self
             .window_cx
             .update(|window, _| window.set_window_title("VeloDeck"));
+        self.persist_workspace_session(cx);
         self.show_toast(tr("已断开连接", "Disconnected"), cx);
     }
 

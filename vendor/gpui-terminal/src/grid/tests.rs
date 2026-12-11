@@ -450,3 +450,11 @@ fn wide_char_selection_handles_both_directions() {
     grid.update_selection_at(0, 0, SelectionSide::Left);
     assert_eq!(grid.selection_text().as_deref(), Some("你好"));
 }
+
+#[test]
+fn dump_text_captures_scrollback_and_live_screen_without_trailing_blanks() {
+    let mut grid = grid(20, 3);
+    grid.feed(b"first line  \r\nsecond line\r\nthird line\r\nfourth line");
+    let dumped = grid.dump_text();
+    assert_eq!(dumped, "first line\nsecond line\nthird line\nfourth line");
+}

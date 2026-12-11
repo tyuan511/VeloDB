@@ -13,11 +13,12 @@ use crate::config::{
     append_execution_log, append_execution_logs, clear_execution_logs, load_connections,
     load_execution_logs, load_favorites, load_port_forwards, load_recent_quick_connections,
     load_settings, load_shell_snippets, load_snippets, load_sql_drafts_for, load_ssh_resources,
-    now_execution_timestamp, save_connection_groups,
-    save_connections, save_favorites, save_object_storage_resources, save_port_forwards,
+    load_workspace_session, now_execution_timestamp, save_connection_groups, save_connections,
+    save_favorites, save_object_storage_resources, save_port_forwards,
     save_recent_quick_connections, save_settings, save_shell_snippets, save_snippets,
-    save_sql_drafts_for, save_ssh_resources, sync_recent_quick_connections_on_save,
-    upsert_recent_quick_connection, ExecutionLogEntry, ExecutionLogSource, SqlDraftTab,
+    save_sql_drafts_for, save_ssh_resources, save_workspace_session,
+    sync_recent_quick_connections_on_save, upsert_recent_quick_connection, ExecutionLogEntry,
+    ExecutionLogSource, SavedWorkspaceTab, SqlDraftTab, WorkspaceSession,
 };
 use crate::i18n::{display_env_label, tr};
 use crate::tf;
@@ -257,6 +258,11 @@ pub fn open_workspace_window(
             crate::bench::record_startup_stage("workspace_view_ready");
             if let Some(cfg) = initial_conn {
                 app.connect_with_config(cfg, cx);
+            } else if existing == 0
+                && crate::bench::bench_config().is_none()
+                && app.data.settings.restore_workspace_session
+            {
+                app.restore_workspace_session(window, cx);
             }
             app
         });
@@ -739,6 +745,7 @@ pub struct VeloDbApp {
     pub grid_search_input: Entity<InputState>,
     pub page_jump_input: Entity<InputState>,
     pub import_new_table_input: Entity<InputState>,
+    pub export_remote_path_input: Entity<InputState>,
     pub font_search_input: Entity<InputState>,
 
     // New connection form inputs (lazily created when New/Edit Connection modal opens)
@@ -755,6 +762,7 @@ pub struct VeloDbApp {
     // Cloud Sync (S3 / WebDAV) settings inputs (lazily created when Settings -> Sync opens)
     pub sync_inputs: Option<SyncSettingsInputs>,
     pub(super) last_rendered_language: crate::i18n::Language,
+    pub(in crate::ui) restoring_workspace_session: bool,
 }
 
 impl Focusable for VeloDbApp {

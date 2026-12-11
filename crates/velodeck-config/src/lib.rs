@@ -60,6 +60,10 @@ fn default_auto_check_updates() -> bool {
     true
 }
 
+fn default_true() -> bool {
+    true
+}
+
 fn default_sidebar_width() -> f32 {
     256.0
 }
@@ -154,6 +158,8 @@ pub struct AppSettings {
     pub terminal_option_as_meta: bool,
     #[serde(default)]
     pub terminal_copy_on_select: bool,
+    #[serde(default = "default_true")]
+    pub restore_workspace_session: bool,
 }
 
 impl Default for AppSettings {
@@ -196,6 +202,7 @@ impl Default for AppSettings {
             terminal_shell: String::new(),
             terminal_option_as_meta: default_terminal_option_as_meta(),
             terminal_copy_on_select: false,
+            restore_workspace_session: true,
         }
     }
 }
@@ -698,6 +705,67 @@ pub fn save_sql_drafts_for(conn_id: &str, drafts: &[SqlDraftTab]) {
     save_all_sql_drafts_in(&dir, &map);
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum SavedWorkspaceTab {
+    LocalTerminal {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        working_dir: Option<String>,
+    },
+    SshTerminal {
+        resource_id: String,
+    },
+    FileManager {
+        protocol: velodeck_core::storage::FileProtocol,
+        resource_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        path: Option<String>,
+    },
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WorkspaceSession {
+    pub active_db_connection_id: Option<String>,
+    pub active_db_name: Option<String>,
+    pub tabs: Vec<SavedWorkspaceTab>,
+    pub active_tab_index: Option<usize>,
+    pub show_home_tab: bool,
+}
+
+const WORKSPACE_SESSION_FILE: &str = "workspace_session.json";
+
+pub fn load_workspace_session() -> WorkspaceSession {
+    load_workspace_session_in(&config_dir())
+}
+
+pub fn load_workspace_session_in(dir: &std::path::Path) -> WorkspaceSession {
+    let path = dir.join(WORKSPACE_SESSION_FILE);
+    fs::read_to_string(path)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default()
+}
+
+pub fn save_workspace_session(session: &WorkspaceSession) {
+    save_workspace_session_in(&config_dir(), session);
+}
+
+pub fn save_workspace_session_in(dir: &std::path::Path, session: &WorkspaceSession) {
+    let _ = fs::create_dir_all(dir);
+    let Ok(payload) = serde_json::to_string_pretty(session) else {
+        return;
+    };
+    if let Ok(mut tmp) = tempfile::NamedTempFile::new_in(dir) {
+        use std::io::Write as _;
+        if tmp.write_all(payload.as_bytes()).is_ok()
+            && tmp.persist(dir.join(WORKSPACE_SESSION_FILE)).is_ok()
+        {
+            return;
+        }
+    }
+    let _ = fs::write(dir.join(WORKSPACE_SESSION_FILE), payload);
+}
 
 #[cfg(test)]
 mod tests;

@@ -150,6 +150,12 @@ impl VeloDbApp {
                 "Enter new table name, e.g. imported_orders",
             ))
         });
+        let export_remote_path_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(tr(
+                "远端目标路径，如 /exports/table.csv",
+                "Remote destination path, e.g. /exports/table.csv",
+            ))
+        });
         let font_search_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder(tr("搜索已安装字体…", "Search installed fonts…"))
@@ -499,6 +505,7 @@ impl VeloDbApp {
             terminal_drawer_open: false,
             terminal_drawer_height: 260.0,
             terminal_drawer_resizing: None,
+            terminal_broadcast_input: false,
             ctx_menu: ContextMenuState {
                 open: false,
                 x: 0.0,
@@ -592,6 +599,7 @@ impl VeloDbApp {
             grid_search_input,
             page_jump_input,
             import_new_table_input,
+            export_remote_path_input,
             font_search_input,
             nc_inputs: None,
             new_ssh_inputs: None,
@@ -606,6 +614,7 @@ impl VeloDbApp {
             ),
             sync_inputs: None,
             last_rendered_language: active_language,
+            restoring_workspace_session: false,
         };
         let mut app = app;
         app.focus_handle.focus(window, cx);

@@ -22,6 +22,7 @@ use gpui_component::input::Input;
 use gpui_component::scroll::ScrollableElement;
 use std::path::PathBuf;
 use std::sync::Arc;
+pub(crate) use velodeck_core::storage::FileProtocol;
 pub(crate) use velodeck_sql::transfer::{
     auto_map_columns, build_create_table_sql_for_import, csv_escape_cell,
     derive_table_name_from_source, infer_columns_from_rows, inferred_type_for_driver,

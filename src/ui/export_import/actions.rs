@@ -12,6 +12,7 @@ impl VeloDbApp {
             scope: ExportScope::CurrentRows,
             only_visible_cols: has_hidden,
             csv_utf8_bom: self.data.export_state.csv_utf8_bom,
+            remote_target_key: None,
             busy: false,
             status: None,
         };
@@ -284,29 +285,37 @@ impl VeloDbApp {
         cx.notify();
     }
 
-    pub(super) fn save_export_to_file(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn prepare_export_payload(
+        &mut self,
+        cx: &mut Context<Self>,
+    ) -> Option<(
+        Vec<String>,
+        Vec<Vec<Option<String>>>,
+        String,
+        String,
+        ExportFormat,
+        bool,
+        DbDriver,
+        Option<(Arc<dyn DatabaseAdapter>, TableDataQuery, Vec<ColumnDef>)>,
+        Option<Vec<usize>>,
+    )> {
         let Some((cols, rows, schema, table)) = self.export_snapshot_data() else {
             self.show_toast(tr("当前没有可导出的数据", "No data available to export"), cx);
-            return;
+            return None;
         };
         let fmt = self.data.export_fmt;
         let csv_utf8_bom = self.data.export_state.csv_utf8_bom;
         let driver = self.active_driver();
         let scope = self.data.export_state.scope;
         let target = self.data.export_state.target;
-        let ext = export_extension(fmt);
-        let suggested = format!("{table}.{ext}");
-        let start_dir = dirs::download_dir()
-            .or_else(dirs::home_dir)
-            .unwrap_or_else(|| PathBuf::from("."));
 
         let full_query = if target == ExportTarget::Table && scope == ExportScope::FullTable {
             let Some(adapter) = self.data.adapter.clone() else {
                 self.show_toast(tr("请先连接数据库", "Connect to a database first"), cx);
-                return;
+                return None;
             };
             let Some(ts) = self.active_tab().and_then(|t| t.table_state.as_ref()) else {
-                return;
+                return None;
             };
             Some((
                 adapter,
@@ -327,6 +336,31 @@ impl VeloDbApp {
         };
 
         let col_projection = self.export_visible_col_indices();
+        Some((
+            cols,
+            rows,
+            schema,
+            table,
+            fmt,
+            csv_utf8_bom,
+            driver,
+            full_query,
+            col_projection,
+        ))
+    }
+
+    pub(super) fn save_export_to_file(&mut self, cx: &mut Context<Self>) {
+        let Some((cols, rows, schema, table, fmt, csv_utf8_bom, driver, full_query, col_projection)) =
+            self.prepare_export_payload(cx)
+        else {
+            return;
+        };
+        let ext = export_extension(fmt);
+        let suggested = format!("{table}.{ext}");
+        let start_dir = dirs::download_dir()
+            .or_else(dirs::home_dir)
+            .unwrap_or_else(|| PathBuf::from("."));
+
         let picker = cx.prompt_for_new_path(&start_dir, Some(&suggested));
         let rt = self.rt.clone();
         let session = self.session_generation;
@@ -381,6 +415,175 @@ impl VeloDbApp {
                         app.data.active_modal = ActiveModal::None;
                         app.show_toast(
                             tf!("已流式导出 {count} 行到文件", "Exported {count} rows to file"),
+                            cx,
+                        );
+                    }
+                    Ok(Err(e)) => {
+                        app.data.export_state.status = Some(e);
+                    }
+                    Err(e) if e.is_cancelled() => {}
+                    Err(e) => {
+                        app.data.export_state.status = Some(e.to_string());
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn export_and_upload_to_remote(&mut self, cx: &mut Context<Self>) {
+        let Some((proto, target_id)) = self.data.export_state.remote_target_key.clone() else {
+            return;
+        };
+        let remote_path = self
+            .export_remote_path_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        if remote_path.is_empty() {
+            self.data.export_state.status =
+                Some(tr("请输入远端目标路径", "Enter a remote destination path").into());
+            cx.notify();
+            return;
+        }
+        let (dst_target, dst_ssh) = match proto {
+            FileProtocol::S3 => {
+                let Some(store) = self
+                    .data
+                    .object_storage_resources
+                    .iter()
+                    .find(|s| s.id == target_id)
+                    .cloned()
+                else {
+                    self.data.export_state.status =
+                        Some(tr("找不到目标 S3 存储配置", "Target S3 resource not found").into());
+                    cx.notify();
+                    return;
+                };
+                (
+                    velodeck_files::FileSessionTarget::S3 {
+                        store: Box::new(store),
+                    },
+                    None,
+                )
+            }
+            FileProtocol::Sftp => {
+                let Some(host) = self
+                    .data
+                    .ssh_resources
+                    .iter()
+                    .find(|h| h.id == target_id)
+                    .cloned()
+                else {
+                    self.data.export_state.status =
+                        Some(tr("找不到目标 SSH 主机配置", "Target SSH host not found").into());
+                    cx.notify();
+                    return;
+                };
+                let reusable = self.find_reusable_ssh_control(&host.id, cx);
+                (
+                    velodeck_files::FileSessionTarget::Sftp {
+                        host: Box::new(host),
+                        all_hosts: self.data.ssh_resources.clone(),
+                    },
+                    reusable,
+                )
+            }
+            FileProtocol::Local => return,
+        };
+        if dst_target.read_only() {
+            self.data.export_state.status = Some(
+                tr(
+                    "目标存储处于只读模式，无法上传",
+                    "Target storage is read-only",
+                )
+                .into(),
+            );
+            cx.notify();
+            return;
+        }
+
+        let Some((cols, rows, schema, table, fmt, csv_utf8_bom, driver, full_query, col_projection)) =
+            self.prepare_export_payload(cx)
+        else {
+            return;
+        };
+        let ext = export_extension(fmt);
+        let tmp_path = std::env::temp_dir().join(format!(
+            "velodeck-export-{}.{ext}",
+            uuid::Uuid::new_v4().simple()
+        ));
+
+        self.data.export_state.busy = true;
+        self.data.export_state.status = Some(
+            tr(
+                "正在导出并上传到远端存储…",
+                "Exporting and uploading to remote storage…",
+            )
+            .into(),
+        );
+        cx.notify();
+
+        let rt = self.rt.clone();
+        let session = self.session_generation;
+        let remote_for_task = remote_path.clone();
+        let task = rt.spawn(async move {
+            let exported = stream_export_to_file(
+                &tmp_path,
+                driver,
+                &cols,
+                &schema,
+                &table,
+                fmt,
+                csv_utf8_bom,
+                full_query,
+                col_projection,
+                rows,
+            )
+            .await;
+            let result = match exported {
+                Ok(count) => velodeck_files::upload_local_file_to_target(
+                    &tmp_path,
+                    dst_target,
+                    dst_ssh,
+                    &remote_for_task,
+                )
+                .await
+                .map(|_| count)
+                .map_err(|e| e.to_string()),
+                Err(err) => Err(err),
+            };
+            let _ = tokio::fs::remove_file(&tmp_path).await;
+            result
+        });
+        let abort_handle = task.abort_handle();
+        if let Some(prev) = self.export_task.replace(abort_handle) {
+            prev.abort();
+        }
+        cx.spawn(async move |this, cx| {
+            let res = task.await;
+            let _ = this.update(cx, |app, cx| {
+                if app.session_generation != session {
+                    return;
+                }
+                app.export_task = None;
+                app.data.export_state.busy = false;
+                match res {
+                    Ok(Ok(count)) => {
+                        app.data.export_state.status = None;
+                        app.data.active_modal = ActiveModal::None;
+                        for fm in app.file_manager_tabs.values() {
+                            if fm.read(cx).target_matches_id(proto, &target_id) {
+                                fm.update(cx, |view, cx| view.refresh(cx));
+                            }
+                        }
+                        app.show_toast(
+                            tf!(
+                                "已导出 {count} 行并上传至 {remote_path}",
+                                "Exported {count} rows and uploaded to {remote_path}"
+                            ),
                             cx,
                         );
                     }
@@ -489,7 +692,7 @@ impl VeloDbApp {
         }
     }
 
-    pub(super) fn load_import_from_path(
+    pub(in crate::ui) fn load_import_from_path(
         &mut self,
         path: PathBuf,
         sheet_idx: usize,

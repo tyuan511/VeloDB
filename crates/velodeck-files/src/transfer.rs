@@ -241,6 +241,39 @@ async fn copy_with_providers(
     Ok(copied_files)
 }
 
+pub async fn upload_local_file_to_target(
+    local_path: &Path,
+    dst_target: FileSessionTarget,
+    dst_ssh: Option<SshControl>,
+    remote_path: &str,
+) -> Result<u64, StorageError> {
+    if dst_target.read_only() {
+        return Err(StorageError::ReadOnly);
+    }
+    let opened = OpenedProvider::open(dst_target, dst_ssh).await?;
+    let res = opened.provider.upload_from_file(local_path, remote_path).await;
+    opened.close().await;
+    res
+}
+
+pub async fn download_remote_file_to_local(
+    src_target: FileSessionTarget,
+    src_ssh: Option<SshControl>,
+    remote_path: &str,
+    local_path: &Path,
+) -> Result<u64, StorageError> {
+    if let Some(parent) = local_path.parent() {
+        let _ = tokio::fs::create_dir_all(parent).await;
+    }
+    let opened = OpenedProvider::open(src_target, src_ssh).await?;
+    let res = opened
+        .provider
+        .download_to_file(remote_path, local_path)
+        .await;
+    opened.close().await;
+    res
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -325,5 +358,60 @@ mod tests {
             }
         }
         assert!(saw_cancelled);
+    }
+
+    #[tokio::test]
+    async fn single_file_upload_and_download_helpers_work_and_guard_read_only() {
+        let src_dir = tempfile::tempdir().unwrap();
+        let remote_dir = tempfile::tempdir().unwrap();
+        let dl_dir = tempfile::tempdir().unwrap();
+
+        let local_src = src_dir.path().join("export.csv");
+        std::fs::write(&local_src, b"id,name\n1,alice\n").unwrap();
+
+        let rw_target = FileSessionTarget::Local {
+            id: "rw".into(),
+            name: "RW".into(),
+            initial_dir: remote_dir.path().to_path_buf(),
+            read_only: false,
+        };
+        let mut ro_target = rw_target.clone();
+        if let FileSessionTarget::Local { ref mut read_only, .. } = ro_target {
+            *read_only = true;
+        }
+
+        let ro_dest = remote_dir.path().join("blocked.csv");
+        let ro_err = upload_local_file_to_target(
+            &local_src,
+            ro_target,
+            None,
+            &ro_dest.to_string_lossy(),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(ro_err, StorageError::ReadOnly));
+
+        let rw_dest = remote_dir.path().join("uploaded.csv");
+        let up_bytes = upload_local_file_to_target(
+            &local_src,
+            rw_target.clone(),
+            None,
+            &rw_dest.to_string_lossy(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(up_bytes, 16);
+
+        let local_dl = dl_dir.path().join("sub").join("fetched.csv");
+        let dl_bytes = download_remote_file_to_local(
+            rw_target,
+            None,
+            &rw_dest.to_string_lossy(),
+            &local_dl,
+        )
+        .await
+        .unwrap();
+        assert_eq!(dl_bytes, 16);
+        assert_eq!(std::fs::read(&local_dl).unwrap(), b"id,name\n1,alice\n");
     }
 }

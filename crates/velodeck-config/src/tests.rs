@@ -222,3 +222,34 @@ fn app_settings_font_resolution_and_legacy_defaults() {
         MAX_EDITOR_FONT_SIZE as f32
     );
 }
+
+#[test]
+fn workspace_session_roundtrips_and_defaults_on_missing() {
+    let dir = tempfile::tempdir().unwrap();
+    let empty = load_workspace_session_in(dir.path());
+    assert_eq!(empty, WorkspaceSession::default());
+    assert!(AppSettings::default().restore_workspace_session);
+
+    let session = WorkspaceSession {
+        active_db_connection_id: Some("conn-1".into()),
+        active_db_name: Some("analytics".into()),
+        tabs: vec![
+            SavedWorkspaceTab::LocalTerminal {
+                working_dir: Some("/tmp".into()),
+            },
+            SavedWorkspaceTab::SshTerminal {
+                resource_id: "ssh-1".into(),
+            },
+            SavedWorkspaceTab::FileManager {
+                protocol: velodeck_core::storage::FileProtocol::S3,
+                resource_id: "s3-1".into(),
+                path: Some("/logs".into()),
+            },
+        ],
+        active_tab_index: Some(2),
+        show_home_tab: false,
+    };
+    save_workspace_session_in(dir.path(), &session);
+    let loaded = load_workspace_session_in(dir.path());
+    assert_eq!(loaded, session);
+}

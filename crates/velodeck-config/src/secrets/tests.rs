@@ -145,6 +145,7 @@ use super::*;
             ConnectionConfig::from_uri("postgresql://admin:s3cr3t@db.internal:5432/app").unwrap();
         conn.ssh = Some(SshTunnelConfig {
             enabled: true,
+            ssh_resource_id: None,
             host: "bastion.internal".into(),
             port: 22,
             username: "ops".into(),
@@ -243,6 +244,7 @@ use super::*;
             if i == 1 {
                 conn.ssh = Some(SshTunnelConfig {
                     enabled: true,
+                    ssh_resource_id: None,
                     host: "bastion".into(),
                     port: 22,
                     username: "ops".into(),

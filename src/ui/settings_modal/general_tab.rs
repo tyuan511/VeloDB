@@ -167,27 +167,51 @@ impl VeloDbApp {
 
         let appearance_section = settings_section(
             tr("外观与材质", "APPEARANCE & MATERIAL"),
-            settings_card(p, t).child(theme_cards).child(settings_row(
-                tr("macOS 毛玻璃透明效果", "macOS Vibrancy"),
-                tr(
-                    "为主窗口与侧边栏启用半透明磨砂质感",
-                    "Enable translucent vibrancy for windows and sidebars",
-                ),
-                self.toggle_pill(
-                    "set-vibrancy",
-                    s.vibrancy,
+            settings_card(p, t)
+                .child(theme_cards)
+                .child(settings_row(
+                    tr("macOS 毛玻璃透明效果", "macOS Vibrancy"),
+                    tr(
+                        "为主窗口与侧边栏启用半透明磨砂质感",
+                        "Enable translucent vibrancy for windows and sidebars",
+                    ),
+                    self.toggle_pill(
+                        "set-vibrancy",
+                        s.vibrancy,
+                        t,
+                        cx.listener(|this, _, _, cx| {
+                            this.data.settings.vibrancy = !this.data.settings.vibrancy;
+                            save_settings(&this.data.settings);
+                            this.maybe_auto_push_sync(cx);
+                            cx.notify();
+                        }),
+                    ),
+                    false,
+                    p,
                     t,
-                    cx.listener(|this, _, _, cx| {
-                        this.data.settings.vibrancy = !this.data.settings.vibrancy;
-                        save_settings(&this.data.settings);
-                        this.maybe_auto_push_sync(cx);
-                        cx.notify();
-                    }),
-                ),
-                true,
-                p,
-                t,
-            )),
+                ))
+                .child(settings_row(
+                    tr("启动时恢复上次工作区标签", "Restore Workspace Tabs on Launch"),
+                    tr(
+                        "下次打开主窗口时自动恢复上次打开的数据库、终端与文件管理标签页",
+                        "Reopen your last database connection, terminal, and file manager tabs on launch",
+                    ),
+                    self.toggle_pill(
+                        "set-restore-session",
+                        s.restore_workspace_session,
+                        t,
+                        cx.listener(|this, _, _, cx| {
+                            this.data.settings.restore_workspace_session =
+                                !this.data.settings.restore_workspace_session;
+                            save_settings(&this.data.settings);
+                            this.maybe_auto_push_sync(cx);
+                            cx.notify();
+                        }),
+                    ),
+                    true,
+                    p,
+                    t,
+                )),
             t,
         );
 

@@ -6,7 +6,9 @@ use gpui::{AppContext as _, Context, Entity, Focusable as _, WeakEntity, Window}
 use velodeck_core::i18n::tr;
 use velodeck_core::resource::{ObjectStorageConfig, SshResourceConfig};
 use velodeck_core::storage::next_transfer_id;
-use velodeck_files::{copy_entries_between_targets, FileSessionTarget};
+use velodeck_files::{
+    copy_entries_between_targets, download_remote_file_to_local, FileSessionTarget,
+};
 use velodeck_ssh::ssh::SshControl;
 
 use crate::ui::app::VeloDbApp;
@@ -84,8 +86,102 @@ impl VeloDbApp {
                     cx,
                 );
             }
+            FileManagerEvent::ImportToDatabase {
+                target,
+                remote_path,
+                file_name,
+            } => {
+                this.start_import_from_file_manager(
+                    target.clone(),
+                    remote_path.clone(),
+                    file_name.clone(),
+                    cx,
+                );
+            }
             FileManagerEvent::PopOutTab { .. } => {}
         })
+    }
+
+    pub fn start_import_from_file_manager(
+        &mut self,
+        target: FileSessionTarget,
+        remote_path: String,
+        file_name: String,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.data.is_connected {
+            self.show_toast(
+                tr(
+                    "请先连接目标数据库后再导入文件",
+                    "Connect to a target database first",
+                ),
+                cx,
+            );
+            return;
+        }
+        self.open_import_modal(cx);
+        if matches!(target, FileSessionTarget::Local { .. }) {
+            self.load_import_from_path(PathBuf::from(remote_path), 0, cx);
+            return;
+        }
+
+        let src_ssh = match &target {
+            FileSessionTarget::Sftp { host, .. } => self.find_reusable_ssh_control(&host.id, cx),
+            _ => None,
+        };
+        let safe_name: String = file_name
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        let tmp_name = if safe_name.is_empty() {
+            format!("velodeck-import-{}.csv", uuid::Uuid::new_v4().simple())
+        } else {
+            format!("velodeck-import-{}-{safe_name}", uuid::Uuid::new_v4().simple())
+        };
+        let local_path = std::env::temp_dir().join(tmp_name);
+
+        self.data.import_state.busy = true;
+        self.data.import_state.source_name = file_name;
+        self.data.import_state.error = None;
+        cx.notify();
+
+        let rt = self.rt.clone();
+        let session = self.session_generation;
+        cx.spawn(async move |this, cx| {
+            let dl_res = rt
+                .spawn(async move {
+                    download_remote_file_to_local(target, src_ssh, &remote_path, &local_path)
+                        .await
+                        .map(|_| local_path)
+                        .map_err(|e| e.to_string())
+                })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                if app.session_generation != session {
+                    return;
+                }
+                match dl_res {
+                    Ok(Ok(path)) => app.load_import_from_path(path, 0, cx),
+                    Ok(Err(e)) => {
+                        app.data.import_state.busy = false;
+                        app.data.import_state.error = Some(e);
+                        cx.notify();
+                    }
+                    Err(e) => {
+                        app.data.import_state.busy = false;
+                        app.data.import_state.error = Some(e.to_string());
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
     }
 
     fn start_cross_protocol_copy(
@@ -275,6 +371,7 @@ impl VeloDbApp {
         self.data.sidebar_open = true;
         self.sync_terminal_telemetry_visibility(cx);
         fm_view.focus_handle(cx).focus(window, cx);
+        self.persist_workspace_session(cx);
         self.notify_all_views(cx);
     }
 
@@ -312,6 +409,7 @@ impl VeloDbApp {
                         tab.file_resource_id = Some(res_id);
                     }
                     self.data.show_home_tab = false;
+                    self.persist_workspace_session(cx);
                     self.notify_all_views(cx);
                     return;
                 }
@@ -387,10 +485,20 @@ impl VeloDbApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.open_s3_files_tab_at(store, None, window, cx);
+    }
+
+    pub fn open_s3_files_tab_at(
+        &mut self,
+        store: ObjectStorageConfig,
+        initial_path: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let target = FileSessionTarget::S3 {
             store: Box::new(store),
         };
-        self.open_file_manager_tab(target, None, window, cx);
+        self.open_file_manager_tab(target, initial_path, window, cx);
     }
 
     pub fn switch_or_open_s3_files(

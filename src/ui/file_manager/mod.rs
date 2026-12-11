@@ -62,7 +62,21 @@ pub enum FileManagerEvent {
         dst_target: FileSessionTarget,
         dst_dir: String,
     },
+    ImportToDatabase {
+        target: FileSessionTarget,
+        remote_path: String,
+        file_name: String,
+    },
     TitleChanged(String),
+}
+
+fn is_db_importable_file(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    [
+        ".csv", ".tsv", ".json", ".ndjson", ".jsonl", ".xlsx", ".xls", ".xlsm", ".ods",
+    ]
+    .iter()
+    .any(|ext| lower.ends_with(ext))
 }
 
 #[derive(Clone, Debug)]
@@ -3151,6 +3165,24 @@ impl FileManagerView {
                                             .on_click(cx.listener(|this, _, window, cx| {
                                                 this.open_copy_picker(window, cx);
                                             })),
+                                    )
+                                })
+                                .when(!entry.is_dir && is_db_importable_file(&entry.name), |row| {
+                                    let import_path = entry.path.clone();
+                                    let import_name = entry.name.clone();
+                                    row.child(
+                                        small_action_btn(
+                                            "fm-prev-import-db",
+                                            tr("导入数据库", "Import to DB"),
+                                            t,
+                                        )
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            cx.emit(FileManagerEvent::ImportToDatabase {
+                                                target: this.target.clone(),
+                                                remote_path: import_path.clone(),
+                                                file_name: import_name.clone(),
+                                            });
+                                        })),
                                     )
                                 })
                                 .when(!read_only && !is_editing_here, |row| {

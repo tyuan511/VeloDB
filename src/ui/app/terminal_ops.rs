@@ -72,6 +72,7 @@ impl VeloDbApp {
         self.data.show_home_tab = false;
         self.sync_terminal_telemetry_visibility(cx);
         term_view.update(cx, |v, cx| v.focus_active_pane(window, cx));
+        self.persist_workspace_session(cx);
         cx.notify();
     }
 
@@ -132,6 +133,7 @@ impl VeloDbApp {
         self.data.show_home_tab = false;
         self.sync_terminal_telemetry_visibility(cx);
         term_view.update(cx, |v, cx| v.focus_active_pane(window, cx));
+        self.persist_workspace_session(cx);
         cx.notify();
     }
 
@@ -148,6 +150,18 @@ impl VeloDbApp {
             );
             return;
         };
+        if let Some(res_id) = ssh.ssh_resource_id.as_deref() {
+            if let Some(saved) = self
+                .data
+                .ssh_resources
+                .iter()
+                .find(|h| h.id == res_id)
+                .cloned()
+            {
+                self.open_ssh_tab(saved, window, cx);
+                return;
+            }
+        }
         let auth_mode = match ssh.auth_type.as_str() {
             "password" => SshAuthMode::Password,
             "agent" => SshAuthMode::Agent,
@@ -207,6 +221,34 @@ impl VeloDbApp {
                         window,
                         cx,
                     );
+                }
+                TerminalTabEvent::ImportToDatabase {
+                    target,
+                    remote_path,
+                    file_name,
+                } => {
+                    this.start_import_from_file_manager(
+                        target.clone(),
+                        remote_path.clone(),
+                        file_name.clone(),
+                        cx,
+                    );
+                }
+                TerminalTabEvent::UserInput {
+                    source_pane_id,
+                    bytes,
+                } => {
+                    if this.data.terminal_broadcast_input && !bytes.is_empty() {
+                        let targets: Vec<(String, Entity<TerminalTabView>)> = this
+                            .terminal_tabs
+                            .iter()
+                            .map(|(k, v)| (k.clone(), v.clone()))
+                            .collect();
+                        for (other_id, tv) in targets {
+                            let skip = (other_id == tid).then_some(*source_pane_id);
+                            tv.update(cx, |view, cx| view.write_broadcast_bytes(skip, bytes, cx));
+                        }
+                    }
                 }
             },
         )
@@ -413,5 +455,137 @@ impl VeloDbApp {
                 );
             }
         }
+    }
+
+    pub fn total_connected_terminal_panes(&self, cx: &gpui::App) -> usize {
+        self.terminal_tabs
+            .values()
+            .map(|tv| tv.read(cx).connected_pane_count(cx))
+            .sum()
+    }
+
+    pub fn toggle_terminal_broadcast(&mut self, cx: &mut Context<Self>) {
+        self.data.terminal_broadcast_input = !self.data.terminal_broadcast_input;
+        let msg = if self.data.terminal_broadcast_input {
+            let count = self.total_connected_terminal_panes(cx);
+            tf!(
+                "已开启终端广播输入（将同步到 {count} 个已连接窗格）",
+                "Terminal broadcast enabled (sending input to {count} connected panes)"
+            )
+        } else {
+            tr("已关闭终端广播输入", "Terminal broadcast disabled").to_owned()
+        };
+        self.show_toast(msg, cx);
+        cx.notify();
+    }
+
+    pub fn export_active_terminal_log(
+        &mut self,
+        term_view: Entity<TerminalTabView>,
+        cx: &mut Context<Self>,
+    ) {
+        let log_text = term_view.read(cx).export_focused_log_text(cx);
+        let raw_title = term_view.read(cx).active_title(cx);
+        let clean_title: String = raw_title
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        let clean_title = clean_title.trim_matches('_');
+        let stem = if clean_title.is_empty() {
+            "session"
+        } else {
+            clean_title
+        };
+        let suggested = format!("{stem}-terminal.log");
+        let start_dir = dirs::download_dir()
+            .or_else(dirs::home_dir)
+            .unwrap_or_else(|| PathBuf::from("."));
+        let picker = cx.prompt_for_new_path(&start_dir, Some(&suggested));
+        let rt = self.rt.clone();
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(dest_path))) = picker.await else {
+                return;
+            };
+            let line_count = if log_text.is_empty() {
+                0
+            } else {
+                log_text.lines().count()
+            };
+            let write_res = rt
+                .spawn(async move { tokio::fs::write(&dest_path, log_text.as_bytes()).await })
+                .await;
+            let _ = this.update(cx, |app, cx| match write_res {
+                Ok(Ok(())) => app.show_toast(
+                    tf!(
+                        "已导出终端日志（共 {line_count} 行）",
+                        "Exported terminal log ({line_count} lines)"
+                    ),
+                    cx,
+                ),
+                Ok(Err(e)) => app.show_toast(
+                    tf!("导出终端日志失败：{e}", "Failed to export terminal log: {e}"),
+                    cx,
+                ),
+                Err(e) => app.show_toast(
+                    tf!("导出终端日志异常：{e}", "Terminal log export failed: {e}"),
+                    cx,
+                ),
+            });
+        })
+        .detach();
+    }
+
+    pub fn run_shell_snippet_in_terminal(
+        &mut self,
+        snippet: velodeck_core::resource::ShellSnippet,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let payload = snippet.payload();
+        if let Some(tv) = self.active_terminal_view().cloned() {
+            tv.update(cx, |view, cx| {
+                view.write_to_focused(&payload, cx);
+                view.focus_active_pane(window, cx);
+            });
+            self.show_toast(
+                tf!("已执行片段：{}", "Sent snippet: {}", snippet.name),
+                cx,
+            );
+            return;
+        }
+        if let Some(first_term_id) = self
+            .data
+            .tabs
+            .iter()
+            .find(|t| t.kind.is_terminal())
+            .map(|t| t.id.clone())
+        {
+            self.activate_tab(first_term_id.clone(), window, cx);
+            if let Some(tv) = self.terminal_tabs.get(&first_term_id).cloned() {
+                tv.update(cx, |view, cx| {
+                    view.write_to_focused(&payload, cx);
+                    view.focus_active_pane(window, cx);
+                });
+                self.show_toast(
+                    tf!("已执行片段：{}", "Sent snippet: {}", snippet.name),
+                    cx,
+                );
+                return;
+            }
+        }
+        self.open_local_terminal_tab(None, window, cx);
+        self.show_toast(
+            tr(
+                "已打开本地终端，请待 Shell 就绪后再次执行片段",
+                "Opened a local terminal; run the snippet again once the shell is ready",
+            ),
+            cx,
+        );
     }
 }

@@ -43,6 +43,8 @@ pub enum TerminalEvent {
     SelectionCopied(usize),
     /// The user right-clicked the terminal while mouse reporting was inactive (or bypassed).
     ContextMenuRequested(Point<Pixels>),
+    /// The user typed keys or pasted text sent to the transport.
+    UserInput(Vec<u8>),
     /// The transport reported that the far end ended. Emitted once.
     Exited(ExitReport),
     /// A write, resize or terminate the view issued failed. The view has no

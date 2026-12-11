@@ -6,6 +6,7 @@ pub struct ExportModalState {
     pub scope: ExportScope,
     pub only_visible_cols: bool,
     pub csv_utf8_bom: bool,
+    pub remote_target_key: Option<(velodeck_core::storage::FileProtocol, String)>,
     pub busy: bool,
     pub status: Option<String>,
 }
@@ -17,6 +18,7 @@ impl Default for ExportModalState {
             scope: ExportScope::CurrentRows,
             only_visible_cols: false,
             csv_utf8_bom: false,
+            remote_target_key: None,
             busy: false,
             status: None,
         }

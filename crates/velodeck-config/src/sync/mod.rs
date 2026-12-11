@@ -4,6 +4,9 @@ mod webdav;
 mod tests;
 
 use velodeck_core::ConnectionConfig;
+use velodeck_core::resource::{
+    ObjectStorageConfig, PortForwardRule, ShellSnippet, SshResourceConfig,
+};
 use crate::{AppSettings, SqlSnippet};
 use velodeck_core::config_dir;
 use velodeck_core::i18n::tr;
@@ -11,11 +14,11 @@ use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::time::Duration;
 
-pub const SYNC_SCHEMA_VERSION: u32 = 1;
+pub const SYNC_SCHEMA_VERSION: u32 = 2;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -132,6 +135,16 @@ pub struct SyncConfig {
     pub sync_snippets: bool,
     #[serde(default = "default_true")]
     pub sync_favorites: bool,
+    #[serde(default = "default_true")]
+    pub sync_ssh_resources: bool,
+    #[serde(default = "default_true")]
+    pub sync_object_storages: bool,
+    #[serde(default = "default_true")]
+    pub sync_shell_snippets: bool,
+    #[serde(default = "default_true")]
+    pub sync_port_forwards: bool,
+    #[serde(default = "default_true")]
+    pub include_secrets: bool,
     #[serde(default = "default_device_id")]
     pub device_id: String,
     #[serde(default)]
@@ -154,6 +167,11 @@ impl Default for SyncConfig {
             auto_push_on_change: false,
             sync_snippets: true,
             sync_favorites: true,
+            sync_ssh_resources: true,
+            sync_object_storages: true,
+            sync_shell_snippets: true,
+            sync_port_forwards: true,
+            include_secrets: true,
             device_id: default_device_id(),
             last_sync_at: None,
             last_sync_status: None,
@@ -191,6 +209,16 @@ pub struct SyncSnapshot {
     pub favorites: Option<Vec<String>>,
     #[serde(default)]
     pub connection_groups: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ssh_resources: Option<Vec<SshResourceConfig>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub object_storage_resources: Option<Vec<ObjectStorageConfig>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shell_snippets: Option<Vec<ShellSnippet>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub port_forwards: Option<Vec<PortForwardRule>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resource_groups: Option<Vec<String>>,
 }
 
 impl SyncSnapshot {
@@ -216,11 +244,65 @@ impl SyncSnapshot {
             snippets,
             favorites: fav_vec,
             connection_groups: None,
+            ssh_resources: None,
+            object_storage_resources: None,
+            shell_snippets: None,
+            port_forwards: None,
+            resource_groups: None,
         }
     }
 
     pub fn with_connection_groups(mut self, groups: Vec<String>) -> Self {
         self.connection_groups = Some(groups);
+        self
+    }
+
+    pub fn with_ssh_resources(mut self, items: Vec<SshResourceConfig>) -> Self {
+        self.ssh_resources = Some(items);
+        self
+    }
+
+    pub fn with_object_storage_resources(mut self, items: Vec<ObjectStorageConfig>) -> Self {
+        self.object_storage_resources = Some(items);
+        self
+    }
+
+    pub fn with_shell_snippets(mut self, items: Vec<ShellSnippet>) -> Self {
+        self.shell_snippets = Some(items);
+        self
+    }
+
+    pub fn with_port_forwards(mut self, items: Vec<PortForwardRule>) -> Self {
+        self.port_forwards = Some(items);
+        self
+    }
+
+    pub fn with_resource_groups(mut self, groups: Vec<String>) -> Self {
+        self.resource_groups = Some(groups);
+        self
+    }
+
+    pub fn strip_secrets(mut self) -> Self {
+        for conn in &mut self.connections {
+            conn.password.clear();
+            if let Some(ssh) = conn.ssh.as_mut() {
+                ssh.password = None;
+                ssh.passphrase = None;
+            }
+        }
+        if let Some(hosts) = self.ssh_resources.as_mut() {
+            for host in hosts {
+                host.password.clear();
+                host.passphrase.clear();
+                host.jump_relay_password.clear();
+            }
+        }
+        if let Some(stores) = self.object_storage_resources.as_mut() {
+            for store in stores {
+                store.secret_access_key.clear();
+                store.session_token = None;
+            }
+        }
         self
     }
 }
@@ -256,19 +338,32 @@ pub fn save_sync_config(cfg: &SyncConfig) {
     );
 }
 
-pub fn merge_connections(
-    local: &[ConnectionConfig],
-    remote: &[ConnectionConfig],
+fn merge_by_id<T: Clone>(
+    local: &[T],
+    remote: &[T],
     strategy: SyncPullStrategy,
-) -> Vec<ConnectionConfig> {
+    id_of: impl Fn(&T) -> &str,
+    mut preserve: impl FnMut(&mut T, &T),
+) -> Vec<T> {
     match strategy {
         SyncPullStrategy::Overwrite => remote.to_vec(),
         SyncPullStrategy::Merge => {
-            let remote_ids: HashSet<&str> = remote.iter().map(|c| c.id.as_str()).collect();
-            let mut merged = remote.to_vec();
-            for conn in local {
-                if !remote_ids.contains(conn.id.as_str()) {
-                    merged.push(conn.clone());
+            let local_by_id: HashMap<&str, &T> =
+                local.iter().map(|item| (id_of(item), item)).collect();
+            let remote_ids: HashSet<&str> = remote.iter().map(&id_of).collect();
+            let mut merged: Vec<T> = remote
+                .iter()
+                .cloned()
+                .map(|mut item| {
+                    if let Some(prev) = local_by_id.get(id_of(&item)) {
+                        preserve(&mut item, prev);
+                    }
+                    item
+                })
+                .collect();
+            for item in local {
+                if !remote_ids.contains(id_of(item)) {
+                    merged.push(item.clone());
                 }
             }
             merged
@@ -276,24 +371,129 @@ pub fn merge_connections(
     }
 }
 
+pub fn merge_connections(
+    local: &[ConnectionConfig],
+    remote: &[ConnectionConfig],
+    strategy: SyncPullStrategy,
+) -> Vec<ConnectionConfig> {
+    merge_by_id(
+        local,
+        remote,
+        strategy,
+        |c| c.id.as_str(),
+        |dest, prev| {
+            if dest.password.is_empty() && !prev.password.is_empty() {
+                dest.password = prev.password.clone();
+            }
+            if let (Some(dest_ssh), Some(prev_ssh)) = (dest.ssh.as_mut(), prev.ssh.as_ref()) {
+                if dest_ssh.password.as_deref().unwrap_or("").is_empty() {
+                    if let Some(pw) = &prev_ssh.password {
+                        dest_ssh.password = Some(pw.clone());
+                    }
+                }
+                if dest_ssh.passphrase.as_deref().unwrap_or("").is_empty() {
+                    if let Some(pp) = &prev_ssh.passphrase {
+                        dest_ssh.passphrase = Some(pp.clone());
+                    }
+                }
+            }
+        },
+    )
+}
+
+pub fn merge_ssh_resources(
+    local: &[SshResourceConfig],
+    remote: &[SshResourceConfig],
+    strategy: SyncPullStrategy,
+) -> Vec<SshResourceConfig> {
+    merge_by_id(
+        local,
+        remote,
+        strategy,
+        |h| h.id.as_str(),
+        |dest, prev| {
+            if dest.password.is_empty() && !prev.password.is_empty() {
+                dest.password = prev.password.clone();
+            }
+            if dest.passphrase.is_empty() && !prev.passphrase.is_empty() {
+                dest.passphrase = prev.passphrase.clone();
+            }
+            if dest.jump_relay_password.is_empty() && !prev.jump_relay_password.is_empty() {
+                dest.jump_relay_password = prev.jump_relay_password.clone();
+            }
+        },
+    )
+}
+
+pub fn merge_object_storage_resources(
+    local: &[ObjectStorageConfig],
+    remote: &[ObjectStorageConfig],
+    strategy: SyncPullStrategy,
+) -> Vec<ObjectStorageConfig> {
+    merge_by_id(
+        local,
+        remote,
+        strategy,
+        |s| s.id.as_str(),
+        |dest, prev| {
+            if dest.secret_access_key.is_empty() && !prev.secret_access_key.is_empty() {
+                dest.secret_access_key = prev.secret_access_key.clone();
+            }
+            if dest.session_token.as_deref().unwrap_or("").is_empty() {
+                if let Some(tok) = &prev.session_token {
+                    dest.session_token = Some(tok.clone());
+                }
+            }
+        },
+    )
+}
+
+pub fn merge_shell_snippets(
+    local: &[ShellSnippet],
+    remote: &[ShellSnippet],
+    strategy: SyncPullStrategy,
+) -> Vec<ShellSnippet> {
+    merge_by_id(local, remote, strategy, |s| s.id.as_str(), |_, _| {})
+}
+
+pub fn merge_port_forwards(
+    local: &[PortForwardRule],
+    remote: &[PortForwardRule],
+    strategy: SyncPullStrategy,
+) -> Vec<PortForwardRule> {
+    merge_by_id(local, remote, strategy, |r| r.id.as_str(), |_, _| {})
+}
+
+pub fn merge_groups(
+    local: &[String],
+    remote: &[String],
+    strategy: SyncPullStrategy,
+) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    let mut push_unique = |raw: &str| {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() && seen.insert(trimmed.to_owned()) {
+            out.push(trimmed.to_owned());
+        }
+    };
+    for g in remote {
+        push_unique(g);
+    }
+    if matches!(strategy, SyncPullStrategy::Merge) {
+        for g in local {
+            push_unique(g);
+        }
+    }
+    out
+}
+
 pub fn merge_snippets(
     local: &[SqlSnippet],
     remote: &[SqlSnippet],
     strategy: SyncPullStrategy,
 ) -> Vec<SqlSnippet> {
-    match strategy {
-        SyncPullStrategy::Overwrite => remote.to_vec(),
-        SyncPullStrategy::Merge => {
-            let remote_ids: HashSet<&str> = remote.iter().map(|s| s.id.as_str()).collect();
-            let mut merged = remote.to_vec();
-            for snip in local {
-                if !remote_ids.contains(snip.id.as_str()) {
-                    merged.push(snip.clone());
-                }
-            }
-            merged
-        }
-    }
+    merge_by_id(local, remote, strategy, |s| s.id.as_str(), |_, _| {})
 }
 
 pub fn merge_favorites(

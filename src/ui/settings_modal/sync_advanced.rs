@@ -10,6 +10,8 @@ impl VeloDbApp {
         let sync = &self.data.sync_config;
         let busy = self.data.sync_busy;
         let conn_count = self.data.connections.len();
+        let ssh_count = self.data.ssh_resources.len();
+        let s3_count = self.data.object_storage_resources.len();
         let Some(si) = self.sync_inputs.as_ref() else {
             return div().into_any_element();
         };
@@ -212,8 +214,8 @@ impl VeloDbApp {
             .clone()
             .unwrap_or_else(|| {
                 tf!(
-                    "当前本地共 {conn_count} 个主机连接 · 同步文件保存于远端配置快照",
-                    "{conn_count} local connections · synced to remote snapshot"
+                    "当前本地共 {conn_count} 数据库 · {ssh_count} SSH · {s3_count} S3 · 同步文件保存于远端配置快照",
+                    "{conn_count} DB · {ssh_count} SSH · {s3_count} S3 local resources · synced to remote snapshot"
                 )
             });
 
@@ -287,6 +289,75 @@ impl VeloDbApp {
                                     && this.data.sync_config.sync_favorites);
                                 this.data.sync_config.sync_snippets = next;
                                 this.data.sync_config.sync_favorites = next;
+                                save_sync_config(&this.data.sync_config);
+                                cx.notify();
+                            }),
+                        ),
+                        false,
+                        p,
+                        t,
+                    ))
+                    .child(settings_row(
+                        tr("同步 SSH 主机、片段与端口转发", "Sync SSH Hosts, Snippets & Forwards"),
+                        tr(
+                            "同步 SSH 资源配置、终端命令片段与端口转发规则",
+                            "Sync SSH hosts, terminal shell snippets, and port forwarding rules",
+                        ),
+                        self.toggle_pill(
+                            "set-sync-ssh",
+                            sync.sync_ssh_resources
+                                && sync.sync_shell_snippets
+                                && sync.sync_port_forwards,
+                            t,
+                            cx.listener(|this, _, _, cx| {
+                                let next = !(this.data.sync_config.sync_ssh_resources
+                                    && this.data.sync_config.sync_shell_snippets
+                                    && this.data.sync_config.sync_port_forwards);
+                                this.data.sync_config.sync_ssh_resources = next;
+                                this.data.sync_config.sync_shell_snippets = next;
+                                this.data.sync_config.sync_port_forwards = next;
+                                save_sync_config(&this.data.sync_config);
+                                cx.notify();
+                            }),
+                        ),
+                        false,
+                        p,
+                        t,
+                    ))
+                    .child(settings_row(
+                        tr("同步 S3 对象存储配置", "Sync S3 Object Storages"),
+                        tr(
+                            "同步已保存的 S3 / R2 / OSS / MinIO 对象存储资源配置",
+                            "Sync saved S3, R2, OSS, and MinIO object storage configurations",
+                        ),
+                        self.toggle_pill(
+                            "set-sync-s3",
+                            sync.sync_object_storages,
+                            t,
+                            cx.listener(|this, _, _, cx| {
+                                this.data.sync_config.sync_object_storages =
+                                    !this.data.sync_config.sync_object_storages;
+                                save_sync_config(&this.data.sync_config);
+                                cx.notify();
+                            }),
+                        ),
+                        false,
+                        p,
+                        t,
+                    ))
+                    .child(settings_row(
+                        tr("同步连接密码与密钥", "Include Passwords & Keys"),
+                        tr(
+                            "关闭时仅同步主机地址与元数据，上传快照前自动剥离密码与密钥",
+                            "When off, strips passwords, passphrases, and secret keys before uploading snapshots",
+                        ),
+                        self.toggle_pill(
+                            "set-sync-secrets",
+                            sync.include_secrets,
+                            t,
+                            cx.listener(|this, _, _, cx| {
+                                this.data.sync_config.include_secrets =
+                                    !this.data.sync_config.include_secrets;
                                 save_sync_config(&this.data.sync_config);
                                 cx.notify();
                             }),

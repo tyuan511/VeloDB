@@ -215,6 +215,7 @@ impl VeloDbApp {
         let _ = save_connections(&self.data.connections);
         self.refresh_resource_groups();
         self.sync_file_manager_copy_targets(cx);
+        self.maybe_auto_push_sync(cx);
         if self.data.launcher_resource_filter == LauncherResourceFilter::Database {
             self.data.launcher_resource_filter = LauncherResourceFilter::All;
         }
@@ -234,6 +235,7 @@ impl VeloDbApp {
         delete_ssh_resource_secrets(id);
         self.refresh_resource_groups();
         self.sync_file_manager_copy_targets(cx);
+        self.maybe_auto_push_sync(cx);
         self.show_toast(tr("已删除 SSH 主机", "Deleted SSH host"), cx);
         cx.notify();
     }
@@ -249,6 +251,9 @@ impl VeloDbApp {
         copy.last_connected_at = None;
         self.data.ssh_resources.push(copy);
         let _ = save_ssh_resources(&self.data.ssh_resources);
+        self.refresh_resource_groups();
+        self.sync_file_manager_copy_targets(cx);
+        self.maybe_auto_push_sync(cx);
         self.show_toast(tr("已复制 SSH 主机", "Duplicated SSH host"), cx);
         cx.notify();
     }

@@ -650,8 +650,8 @@ impl VeloDbApp {
             (
                 "list_resources",
                 tr(
-                    "统一列出数据库、SSH 主机与预留对象存储资源。",
-                    "List unified resources across databases, SSH hosts, and reserved object storage.",
+                    "统一列出数据库、SSH 主机与对象存储资源。",
+                    "List unified resources across databases, SSH hosts, and object storage.",
                 ),
             ),
             (
@@ -703,10 +703,45 @@ impl VeloDbApp {
                     "Write remote file content via SFTP (rejected in read-only mode).",
                 ),
             ),
+            (
+                "list_object_storages",
+                tr(
+                    "列出允许 MCP 访问的 S3 / R2 / OSS / MinIO 对象存储资源（不含密钥）。",
+                    "List saved S3 / R2 / OSS / MinIO object storages with MCP access enabled (excluding secrets).",
+                ),
+            ),
+            (
+                "s3_list",
+                tr(
+                    "按目录前缀与游标分页列出对象存储桶中的文件与目录。",
+                    "List objects and prefixes in an S3 bucket with optional cursor pagination.",
+                ),
+            ),
+            (
+                "s3_read",
+                tr(
+                    "读取对象存储中的对象内容（支持 utf8 / base64）。",
+                    "Read object content from S3 storage (utf8 or base64 encoding).",
+                ),
+            ),
+            (
+                "s3_write",
+                tr(
+                    "向对象存储写入或覆盖对象（只读会话或只读存储拒绝写入）。",
+                    "Write object content to S3 storage (rejected in read-only mode).",
+                ),
+            ),
+            (
+                "s3_metadata",
+                tr(
+                    "查看对象的 HEAD 元数据（Content-Type、ETag、存储类型与自定义头）。",
+                    "Inspect object HEAD metadata (content type, ETag, storage class, custom headers).",
+                ),
+            ),
         ];
         let total = tools.len();
         let catalog = settings_section(
-            tr("可用 MCP 工具（18 项）", "AVAILABLE MCP TOOLS (18)"),
+            tr("可用 MCP 工具（23 项）", "AVAILABLE MCP TOOLS (23)"),
             settings_card(p, t).children(tools.into_iter().enumerate().map(|(i, (name, desc))| {
                 let is_last = i + 1 == total;
                 div()

@@ -10107,6 +10107,7 @@ dependencies = [
  "velodeck-config",
  "velodeck-core",
  "velodeck-drivers",
+ "velodeck-files",
  "velodeck-ssh",
 ]
 

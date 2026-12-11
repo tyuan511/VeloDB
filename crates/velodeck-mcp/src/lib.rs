@@ -243,7 +243,7 @@ fn tool_catalog() -> Value {
             },
             {
                 "name": "list_resources",
-                "description": "List unified saved resources across databases, SSH hosts, and reserved object storage (secrets are never returned).",
+                "description": "List unified saved resources across databases, SSH hosts, and object storage (secrets are never returned).",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -337,6 +337,65 @@ fn tool_catalog() -> Value {
                         "timeout_secs": { "type": "integer", "description": "Timeout in seconds (1-300, default 30)" }
                     },
                     "required": ["session_id", "path", "content"]
+                }
+            },
+            {
+                "name": "list_object_storages",
+                "description": "List saved S3 / R2 / OSS / MinIO object storage resources with MCP access enabled (secrets are never returned).",
+                "inputSchema": { "type": "object", "properties": {} }
+            },
+            {
+                "name": "s3_list",
+                "description": "List objects and folders in an object storage bucket prefix with optional cursor pagination.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "storage_id": { "type": "string", "description": "ID from list_object_storages or list_resources" },
+                        "path": { "type": "string", "description": "Directory prefix path (defaults to storage root / configured prefix)" },
+                        "cursor": { "type": "string", "description": "Continuation token from a previous s3_list response" },
+                        "max_keys": { "type": "integer", "description": "Max entries per page (1-1000, default 200)" }
+                    },
+                    "required": ["storage_id"]
+                }
+            },
+            {
+                "name": "s3_read",
+                "description": "Read object contents from an object storage resource (UTF-8 or Base64).",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "storage_id": { "type": "string", "description": "ID from list_object_storages or list_resources" },
+                        "path": { "type": "string", "description": "Object path inside the bucket (e.g. /logs/app.log)" },
+                        "max_bytes": { "type": "integer", "description": "Max bytes to read (default 262144, max 2097152)" },
+                        "encoding": { "type": "string", "enum": ["utf8", "base64"], "description": "Output encoding (default utf8)" }
+                    },
+                    "required": ["storage_id", "path"]
+                }
+            },
+            {
+                "name": "s3_write",
+                "description": "Write content to an object storage object. Rejected when session or storage read-only mode is enabled.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "storage_id": { "type": "string", "description": "ID from list_object_storages or list_resources" },
+                        "path": { "type": "string", "description": "Object path inside the bucket (e.g. /exports/out.json)" },
+                        "content": { "type": "string" },
+                        "encoding": { "type": "string", "enum": ["utf8", "base64"], "description": "Input encoding (default utf8)" }
+                    },
+                    "required": ["storage_id", "path", "content"]
+                }
+            },
+            {
+                "name": "s3_metadata",
+                "description": "Inspect object headers and metadata (content type, size, ETag, storage class, custom metadata) via S3 HEAD.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "storage_id": { "type": "string", "description": "ID from list_object_storages or list_resources" },
+                        "path": { "type": "string", "description": "Object path inside the bucket" }
+                    },
+                    "required": ["storage_id", "path"]
                 }
             }
         ]

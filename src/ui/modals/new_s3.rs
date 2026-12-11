@@ -205,6 +205,7 @@ impl VeloDbApp {
         velodeck_config::save_object_storage_resources(&self.data.object_storage_resources);
         self.refresh_resource_groups();
         self.sync_file_manager_copy_targets(cx);
+        self.maybe_auto_push_sync(cx);
         self.show_toast(tr("已复制对象存储配置", "Duplicated object storage"), cx);
         cx.notify();
     }
@@ -217,6 +218,7 @@ impl VeloDbApp {
         velodeck_config::save_object_storage_resources(&self.data.object_storage_resources);
         self.refresh_resource_groups();
         self.sync_file_manager_copy_targets(cx);
+        self.maybe_auto_push_sync(cx);
         self.show_toast(tr("已删除对象存储", "Deleted object storage"), cx);
         cx.notify();
     }
@@ -513,6 +515,7 @@ impl VeloDbApp {
         velodeck_config::save_object_storage_resources(&self.data.object_storage_resources);
         self.refresh_resource_groups();
         self.sync_file_manager_copy_targets(cx);
+        self.maybe_auto_push_sync(cx);
         self.data.active_modal = ActiveModal::None;
         self.new_s3_inputs = None;
         self.data.new_s3.error = None;

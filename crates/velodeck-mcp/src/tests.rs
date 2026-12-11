@@ -80,6 +80,11 @@ use velodeck_drivers::create_adapter;
             "sftp_list",
             "sftp_read",
             "sftp_write",
+            "list_object_storages",
+            "s3_list",
+            "s3_read",
+            "s3_write",
+            "s3_metadata",
         ] {
             assert!(tools.iter().any(|tool| tool["name"] == name), "missing tool {name}");
         }
@@ -250,4 +255,221 @@ use velodeck_drivers::create_adapter;
         assert_eq!(arr[0]["id"], "s3-1");
         assert_eq!(arr[0]["kind"], "object_storage");
         assert_eq!(arr[0]["bucket"], "logs-prod");
+    }
+
+    async fn spawn_mock_s3_mcp_server() -> (
+        String,
+        Arc<std::sync::Mutex<std::collections::HashMap<String, Vec<u8>>>>,
+    ) {
+        use std::collections::HashMap;
+        use std::sync::Mutex;
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        use tokio::net::TcpListener;
+
+        let objects: Arc<Mutex<HashMap<String, Vec<u8>>>> = Arc::new(Mutex::new(HashMap::from([
+            ("app/hello.txt".to_string(), b"hello-s3-mcp".to_vec()),
+        ])));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let store = objects.clone();
+
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let store = store.clone();
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut tmp = [0u8; 4096];
+                    let header_end;
+                    loop {
+                        let n = stream.read(&mut tmp).await.unwrap_or(0);
+                        if n == 0 {
+                            return;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            header_end = pos + 4;
+                            break;
+                        }
+                    }
+                    let head = String::from_utf8_lossy(&buf[..header_end]).to_string();
+                    let content_len = head
+                        .lines()
+                        .find_map(|line| {
+                            let (k, v) = line.split_once(':')?;
+                            k.trim()
+                                .eq_ignore_ascii_case("content-length")
+                                .then(|| v.trim().parse::<usize>().ok())
+                                .flatten()
+                        })
+                        .unwrap_or(0);
+                    while buf.len() < header_end + content_len {
+                        let n = stream.read(&mut tmp).await.unwrap_or(0);
+                        if n == 0 {
+                            break;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                    }
+                    let req_body = &buf[header_end..header_end + content_len.min(buf.len() - header_end)];
+                    let first_line = head.lines().next().unwrap_or("");
+                    let mut parts = first_line.split_whitespace();
+                    let method = parts.next().unwrap_or("GET");
+                    let raw_target = parts.next().unwrap_or("/");
+                    let (path, query) = raw_target.split_once('?').unwrap_or((raw_target, ""));
+                    let key = path.trim_start_matches('/').strip_prefix("logs-prod/").unwrap_or("");
+
+                    if method == "GET" && query.contains("list-type=2") {
+                        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<ListBucketResult>
+  <IsTruncated>true</IsTruncated>
+  <NextContinuationToken>tok-2</NextContinuationToken>
+  <CommonPrefixes><Prefix>app/sub/</Prefix></CommonPrefixes>
+  <Contents>
+    <Key>app/hello.txt</Key>
+    <Size>12</Size>
+    <ETag>"etag-hello"</ETag>
+  </Contents>
+</ListBucketResult>"#;
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/xml\r\nContent-Length: {}\r\n\r\n{}",
+                            xml.len(),
+                            xml
+                        );
+                        let _ = stream.write_all(resp.as_bytes()).await;
+                    } else if method == "HEAD" {
+                        let len = store.lock().unwrap().get(key).map(|v| v.len()).unwrap_or(0);
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {len}\r\nETag: \"etag-hello\"\r\nx-amz-storage-class: STANDARD\r\nx-amz-meta-owner: qa\r\n\r\n"
+                        );
+                        let _ = stream.write_all(resp.as_bytes()).await;
+                    } else if method == "PUT" {
+                        store.lock().unwrap().insert(key.to_string(), req_body.to_vec());
+                        let _ = stream
+                            .write_all(b"HTTP/1.1 200 OK\r\nETag: \"etag-put\"\r\nContent-Length: 0\r\n\r\n")
+                            .await;
+                    } else if method == "GET" {
+                        let bytes = store.lock().unwrap().get(key).cloned().unwrap_or_default();
+                        let header = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n",
+                            bytes.len()
+                        );
+                        let _ = stream.write_all(header.as_bytes()).await;
+                        let _ = stream.write_all(&bytes).await;
+                    }
+                });
+            }
+        });
+
+        (format!("http://{addr}"), objects)
+    }
+
+    #[tokio::test]
+    async fn s3_mcp_lists_reads_writes_metadata_and_enforces_read_only_and_mcp_allowed() {
+        let (endpoint, objects) = spawn_mock_s3_mcp_server().await;
+        let s3_rw = ObjectStorageConfig {
+            id: "s3-rw".into(),
+            name: "prod-logs".into(),
+            provider: ObjectStorageProvider::Minio,
+            endpoint: endpoint.clone(),
+            region: "us-east-1".into(),
+            bucket: "logs-prod".into(),
+            prefix: "app".into(),
+            access_key_id: "AKIA_TEST_KEY".into(),
+            secret_access_key: "SECRET_TEST_KEY".into(),
+            session_token: Some("TOKEN_TEST".into()),
+            force_path_style: true,
+            mcp_allowed: true,
+            read_only: false,
+            ..ObjectStorageConfig::default()
+        };
+        let mut s3_ro = s3_rw.clone();
+        s3_ro.id = "s3-ro".into();
+        s3_ro.name = "ro-logs".into();
+        s3_ro.read_only = true;
+
+        let mut s3_blocked = s3_rw.clone();
+        s3_blocked.id = "s3-blocked".into();
+        s3_blocked.mcp_allowed = false;
+
+        let mut session = McpSession::new(None, false, false);
+        session.object_storage_override = Some(vec![s3_rw.clone(), s3_ro.clone(), s3_blocked]);
+
+        let listed = session.call(Tool::ListObjectStorages, &json!({})).await.unwrap();
+        let raw = serde_json::to_string(&listed).unwrap();
+        assert!(!raw.contains("AKIA_TEST_KEY"));
+        assert!(!raw.contains("SECRET_TEST_KEY"));
+        assert!(!raw.contains("TOKEN_TEST"));
+        assert_eq!(listed.as_array().unwrap().len(), 2);
+
+        let page = session
+            .call(Tool::S3List, &json!({ "storage_id": "s3-rw" }))
+            .await
+            .unwrap();
+        assert_eq!(page["path"], "/app");
+        assert_eq!(page["next_cursor"], "tok-2");
+        assert_eq!(page["entries"].as_array().unwrap().len(), 2);
+
+        let meta = session
+            .call(Tool::S3Metadata, &json!({ "storage_id": "s3-rw", "path": "/app/hello.txt" }))
+            .await
+            .unwrap();
+        assert_eq!(meta["metadata"]["content_type"], "text/plain");
+        assert_eq!(meta["metadata"]["storage_class"], "STANDARD");
+        assert_eq!(meta["metadata"]["custom"][0][0], "owner");
+
+        let read_utf8 = session
+            .call(Tool::S3Read, &json!({ "storage_id": "s3-rw", "path": "/app/hello.txt" }))
+            .await
+            .unwrap();
+        assert_eq!(read_utf8["encoding"], "utf8");
+        assert_eq!(read_utf8["content"], "hello-s3-mcp");
+
+        session
+            .call(
+                Tool::S3Write,
+                &json!({
+                    "storage_id": "s3-rw",
+                    "path": "/app/out.txt",
+                    "content": "saved-from-mcp"
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            objects.lock().unwrap().get("app/out.txt").unwrap(),
+            b"saved-from-mcp"
+        );
+
+        let ro_err = session
+            .call(
+                Tool::S3Write,
+                &json!({
+                    "storage_id": "s3-ro",
+                    "path": "/app/denied.txt",
+                    "content": "nope"
+                }),
+            )
+            .await
+            .unwrap_err();
+        assert!(ro_err.to_string().contains("read-only"));
+
+        let blocked_err = session
+            .call(Tool::S3List, &json!({ "storage_id": "s3-blocked" }))
+            .await
+            .unwrap_err();
+        assert!(blocked_err.to_string().contains("MCP access is disabled"));
+
+        let mut ro_session = McpSession::new(None, false, true);
+        ro_session.object_storage_override = Some(vec![s3_rw]);
+        let session_ro_err = ro_session
+            .call(
+                Tool::S3Write,
+                &json!({
+                    "storage_id": "s3-rw",
+                    "path": "/app/denied.txt",
+                    "content": "nope"
+                }),
+            )
+            .await
+            .unwrap_err();
+        assert!(session_ro_err.to_string().contains("--read-only"));
     }

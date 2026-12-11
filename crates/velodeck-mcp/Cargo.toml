@@ -9,6 +9,7 @@ description = "Local stdio JSON-RPC MCP server for VeloDeck"
 velodeck-core = { path = "../velodeck-core" }
 velodeck-drivers = { path = "../velodeck-drivers" }
 velodeck-config = { path = "../velodeck-config" }
+velodeck-files = { path = "../velodeck-files" }
 velodeck-ssh = { path = "../velodeck-ssh" }
 anyhow = "1"
 base64 = "0.22"

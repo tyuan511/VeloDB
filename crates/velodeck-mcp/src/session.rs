@@ -12,10 +12,12 @@ use velodeck_config::{
     now_execution_timestamp, ExecutionLogEntry, ExecutionLogSource,
 };
 use velodeck_core::resource::ObjectStorageConfig;
+use velodeck_core::storage::FileResourceProvider;
 use velodeck_core::{
     ConnectionConfig, DatabaseAdapter, DbDriver, ResourceRecord, SshResourceConfig, TableDataQuery,
 };
 use velodeck_drivers::create_adapter_async;
+use velodeck_files::S3FileProvider;
 use velodeck_ssh::ssh::{connect_mcp_target, McpSshSession};
 
 #[derive(Deserialize)]
@@ -39,6 +41,11 @@ pub(crate) enum Tool {
     SftpList,
     SftpRead,
     SftpWrite,
+    ListObjectStorages,
+    S3List,
+    S3Read,
+    S3Write,
+    S3Metadata,
 }
 
 fn is_sensitive_col_name(col: &str) -> Option<&'static str> {
@@ -146,9 +153,10 @@ pub(crate) fn filter_mcp_object_storage(
     stores.into_iter().filter(|s| s.mcp_allowed).collect()
 }
 
-pub(crate) fn check_ssh_write_allowed(
+fn check_write_allowed(
     session_read_only: bool,
-    host_read_only: bool,
+    resource_read_only: bool,
+    resource_label: &str,
     op: &str,
 ) -> anyhow::Result<()> {
     ensure!(
@@ -156,10 +164,70 @@ pub(crate) fn check_ssh_write_allowed(
         "MCP session is running in --read-only mode; {op} is disabled"
     );
     ensure!(
-        !host_read_only,
-        "SSH host is configured as read-only; {op} is disabled"
+        !resource_read_only,
+        "{resource_label} is configured as read-only; {op} is disabled"
     );
     Ok(())
+}
+
+pub(crate) fn check_ssh_write_allowed(
+    session_read_only: bool,
+    host_read_only: bool,
+    op: &str,
+) -> anyhow::Result<()> {
+    check_write_allowed(session_read_only, host_read_only, "SSH host", op)
+}
+
+pub(crate) fn check_storage_write_allowed(
+    session_read_only: bool,
+    storage_read_only: bool,
+    op: &str,
+) -> anyhow::Result<()> {
+    check_write_allowed(
+        session_read_only,
+        storage_read_only,
+        "Object storage",
+        op,
+    )
+}
+
+fn encode_bytes_for_mcp(
+    bytes: Vec<u8>,
+    requested_encoding: &str,
+) -> anyhow::Result<(usize, String, &'static str)> {
+    ensure!(
+        matches!(requested_encoding, "utf8" | "base64"),
+        "Unsupported encoding '{requested_encoding}'. Expected 'utf8' or 'base64'."
+    );
+    let len = bytes.len();
+    let (content, actual_enc) = if requested_encoding == "base64" {
+        (BASE64.encode(&bytes), "base64")
+    } else {
+        match String::from_utf8(bytes) {
+            Ok(text) => (text, "utf8"),
+            Err(err) => (BASE64.encode(err.as_bytes()), "base64"),
+        }
+    };
+    Ok((len, content, actual_enc))
+}
+
+fn decode_mcp_write_payload(content: &str, encoding: &str) -> anyhow::Result<Vec<u8>> {
+    match encoding {
+        "utf8" => Ok(content.as_bytes().to_vec()),
+        "base64" => BASE64
+            .decode(content.trim().as_bytes())
+            .context("Invalid base64 content"),
+        other => bail!("Unsupported encoding '{other}'. Expected 'utf8' or 'base64'."),
+    }
+}
+
+fn normalize_storage_path(path: &str) -> String {
+    let trimmed = path.trim();
+    if trimmed.starts_with('/') {
+        trimmed.to_owned()
+    } else {
+        format!("/{trimmed}")
+    }
 }
 
 impl McpSession {
@@ -203,15 +271,37 @@ impl McpSession {
         filter_mcp_ssh_hosts(self.all_ssh_hosts())
     }
 
-    fn object_storage_resources(&self) -> Vec<ObjectStorageConfig> {
+    fn all_object_storage_resources(&self) -> Vec<ObjectStorageConfig> {
         if self.pinned {
             return Vec::new();
         }
-        let raw = self
-            .object_storage_override
+        self.object_storage_override
             .clone()
-            .unwrap_or_else(load_object_storage_resources);
-        filter_mcp_object_storage(raw)
+            .unwrap_or_else(load_object_storage_resources)
+    }
+
+    fn object_storage_resources(&self) -> Vec<ObjectStorageConfig> {
+        filter_mcp_object_storage(self.all_object_storage_resources())
+    }
+
+    fn resolve_mcp_object_storage(&self, storage_id: &str) -> anyhow::Result<ObjectStorageConfig> {
+        ensure!(
+            !self.pinned,
+            "This MCP session is pinned to a single database connection"
+        );
+        let store = self
+            .all_object_storage_resources()
+            .into_iter()
+            .find(|s| s.id == storage_id)
+            .context(
+                "Unknown storage_id. Call list_object_storages or list_resources first.",
+            )?;
+        ensure!(
+            store.mcp_allowed,
+            "MCP access is disabled for object storage '{}'",
+            store.display_title()
+        );
+        Ok(store)
     }
 
     fn connection(&self, args: &Value) -> anyhow::Result<ConnectionConfig> {
@@ -737,15 +827,7 @@ impl McpSession {
                     .sftp_read(path, max_bytes, Duration::from_secs(timeout_secs))
                     .await
                     .map_err(anyhow::Error::msg)?;
-                let len = bytes.len();
-                let (content, actual_enc) = if encoding == "base64" {
-                    (BASE64.encode(&bytes), "base64")
-                } else {
-                    match String::from_utf8(bytes) {
-                        Ok(text) => (text, "utf8"),
-                        Err(err) => (BASE64.encode(err.as_bytes()), "base64"),
-                    }
-                };
+                let (len, content, actual_enc) = encode_bytes_for_mcp(bytes, encoding)?;
                 Ok(json!({
                     "path": path,
                     "bytes": len,
@@ -769,13 +851,7 @@ impl McpSession {
                     .get(sid)
                     .context("Unknown session_id. Call open_host_session first.")?;
                 check_ssh_write_allowed(self.read_only, entry.read_only, "sftp_write")?;
-                let payload = match encoding {
-                    "utf8" => content.as_bytes().to_vec(),
-                    "base64" => BASE64
-                        .decode(content.trim().as_bytes())
-                        .context("Invalid base64 content")?,
-                    other => bail!("Unsupported encoding '{other}'. Expected 'utf8' or 'base64'."),
-                };
+                let payload = decode_mcp_write_payload(content, encoding)?;
                 let timeout_secs = args
                     .get("timeout_secs")
                     .and_then(Value::as_u64)
@@ -808,6 +884,159 @@ impl McpSession {
                 Ok(json!({
                     "path": path,
                     "bytes_written": payload.len(),
+                }))
+            }
+            Tool::ListObjectStorages => {
+                let stores = self
+                    .object_storage_resources()
+                    .into_iter()
+                    .map(|s| {
+                        json!({
+                            "storage_id": s.id,
+                            "name": s.display_title(),
+                            "provider": s.provider,
+                            "endpoint": s.endpoint,
+                            "region": s.region,
+                            "bucket": s.bucket,
+                            "prefix": s.prefix,
+                            "group": s.group,
+                            "force_path_style": s.force_path_style,
+                            "read_only": s.read_only || self.read_only,
+                        })
+                    })
+                    .collect::<Vec<_>>();
+                Ok(json!(stores))
+            }
+            Tool::S3List => {
+                let storage_id = required_string(args, "storage_id")?;
+                let store = self.resolve_mcp_object_storage(storage_id)?;
+                let bucket = store.bucket.clone();
+                let provider = S3FileProvider::new(store).map_err(anyhow::Error::msg)?;
+                let path = args
+                    .get("path")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(normalize_storage_path)
+                    .unwrap_or_else(|| provider.initial_path());
+                let cursor = args
+                    .get("cursor")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let max_keys = args
+                    .get("max_keys")
+                    .and_then(Value::as_u64)
+                    .map(|n| n.clamp(1, 1000) as usize)
+                    .unwrap_or(200);
+                let page = provider
+                    .list_page(&path, cursor, max_keys)
+                    .await
+                    .map_err(anyhow::Error::msg)?;
+                Ok(json!({
+                    "storage_id": storage_id,
+                    "bucket": bucket,
+                    "path": path,
+                    "entries": page.entries,
+                    "next_cursor": page.next_cursor,
+                }))
+            }
+            Tool::S3Read => {
+                let storage_id = required_string(args, "storage_id")?;
+                let path = normalize_storage_path(required_string(args, "path")?);
+                let max_bytes = args
+                    .get("max_bytes")
+                    .and_then(Value::as_u64)
+                    .map(|n| n.clamp(1, 2_097_152) as usize)
+                    .unwrap_or(262_144);
+                let encoding = args
+                    .get("encoding")
+                    .and_then(Value::as_str)
+                    .unwrap_or("utf8");
+                ensure!(
+                    matches!(encoding, "utf8" | "base64"),
+                    "Unsupported encoding '{encoding}'. Expected 'utf8' or 'base64'."
+                );
+                let store = self.resolve_mcp_object_storage(storage_id)?;
+                let bucket = store.bucket.clone();
+                let provider = S3FileProvider::new(store).map_err(anyhow::Error::msg)?;
+                let bytes = provider
+                    .read_bytes(&path, max_bytes)
+                    .await
+                    .map_err(anyhow::Error::msg)?;
+                let (len, content, actual_enc) = encode_bytes_for_mcp(bytes, encoding)?;
+                Ok(json!({
+                    "storage_id": storage_id,
+                    "bucket": bucket,
+                    "path": path,
+                    "bytes": len,
+                    "encoding": actual_enc,
+                    "content": content,
+                }))
+            }
+            Tool::S3Write => {
+                let storage_id = required_string(args, "storage_id")?;
+                let path = normalize_storage_path(required_string(args, "path")?);
+                let content = args
+                    .get("content")
+                    .and_then(Value::as_str)
+                    .context("Expected a string for content")?;
+                let encoding = args
+                    .get("encoding")
+                    .and_then(Value::as_str)
+                    .unwrap_or("utf8");
+                let store = self.resolve_mcp_object_storage(storage_id)?;
+                check_storage_write_allowed(self.read_only, store.read_only, "s3_write")?;
+                let payload = decode_mcp_write_payload(content, encoding)?;
+                let store_id = store.id.clone();
+                let store_name = store.display_title().to_owned();
+                let bucket = store.bucket.clone();
+                let provider = S3FileProvider::new(store).map_err(anyhow::Error::msg)?;
+                let started = std::time::Instant::now();
+                let res = provider.write_bytes(&path, &payload).await;
+                let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
+                let err_msg = res.as_ref().err().map(ToString::to_string);
+                let entry_log = ExecutionLogEntry {
+                    timestamp: now_execution_timestamp(),
+                    elapsed_ms: format!("{elapsed_ms:.1} ms"),
+                    sql: Arc::from(format!(
+                        "[s3:{store_name}] write s3://{bucket}{path} ({} bytes)",
+                        payload.len()
+                    )),
+                    source: ExecutionLogSource::Mcp,
+                    conn_id: Some(store_id),
+                    conn_name: Some(store_name),
+                    driver: Some("S3".to_string()),
+                    database: Some(bucket.clone()),
+                    affected_rows: None,
+                    row_count: None,
+                    is_error: res.is_err(),
+                    error_message: err_msg,
+                };
+                let _ = append_execution_log(entry_log);
+                res.map_err(anyhow::Error::msg)?;
+                Ok(json!({
+                    "storage_id": storage_id,
+                    "bucket": bucket,
+                    "path": path,
+                    "bytes_written": payload.len(),
+                }))
+            }
+            Tool::S3Metadata => {
+                let storage_id = required_string(args, "storage_id")?;
+                let path = normalize_storage_path(required_string(args, "path")?);
+                let store = self.resolve_mcp_object_storage(storage_id)?;
+                let bucket = store.bucket.clone();
+                let provider = S3FileProvider::new(store).map_err(anyhow::Error::msg)?;
+                let metadata = provider
+                    .head_metadata(&path)
+                    .await
+                    .map_err(anyhow::Error::msg)?;
+                Ok(json!({
+                    "storage_id": storage_id,
+                    "bucket": bucket,
+                    "path": path,
+                    "metadata": metadata,
                 }))
             }
         }

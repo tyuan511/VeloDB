@@ -290,3 +290,137 @@ use reqwest::Method;
 
         handle.abort();
     }
+
+    #[test]
+    fn sync_v2_roundtrips_all_resources_and_deserializes_v1_payloads() {
+        let v1_json = serde_json::json!({
+            "schema_version": 1,
+            "updated_at": "2026-12-01T00:00:00Z",
+            "device_id": "dev-old",
+            "device_name": "Legacy",
+            "settings": AppSettings::default(),
+            "connections": [sample_conn("c1", "legacy_db", "localhost")],
+            "snippets": null,
+            "favorites": null,
+            "connection_groups": ["Prod"]
+        });
+        let parsed_v1: SyncSnapshot = serde_json::from_value(v1_json).unwrap();
+        assert_eq!(parsed_v1.schema_version, 1);
+        assert!(parsed_v1.ssh_resources.is_none());
+        assert!(parsed_v1.object_storage_resources.is_none());
+
+        let ssh = SshResourceConfig {
+            id: "ssh-1".into(),
+            name: "bastion".into(),
+            address: "10.0.0.5".into(),
+            password: "ssh-secret".into(),
+            ..SshResourceConfig::default()
+        };
+        let s3 = ObjectStorageConfig {
+            id: "s3-1".into(),
+            name: "logs".into(),
+            bucket: "prod-logs".into(),
+            access_key_id: "AKIA".into(),
+            secret_access_key: "s3-secret".into(),
+            session_token: Some("tok".into()),
+            ..ObjectStorageConfig::default()
+        };
+        let snip = ShellSnippet {
+            id: "sh-1".into(),
+            name: "disk".into(),
+            command: "df -h".into(),
+            group: String::new(),
+            tags: Vec::new(),
+            auto_enter: true,
+        };
+        let tun = PortForwardRule {
+            id: "tun-1".into(),
+            name: "pg".into(),
+            resource_id: "ssh-1".into(),
+            kind: velodeck_core::resource::TunnelKind::Local,
+            bind_address: "127.0.0.1".into(),
+            bind_port: 15432,
+            target_host: "127.0.0.1".into(),
+            target_port: 5432,
+        };
+
+        let snap = SyncSnapshot::build(
+            "dev-2".into(),
+            AppSettings::default(),
+            vec![sample_conn("c1", "db", "db.internal")],
+            None,
+            None,
+        )
+        .with_ssh_resources(vec![ssh])
+        .with_object_storage_resources(vec![s3])
+        .with_shell_snippets(vec![snip])
+        .with_port_forwards(vec![tun])
+        .with_resource_groups(vec!["Prod".into()]);
+
+        let serialized = serde_json::to_string(&snap).unwrap();
+        let roundtrip: SyncSnapshot = serde_json::from_str(&serialized).unwrap();
+        assert_eq!(roundtrip.schema_version, SYNC_SCHEMA_VERSION);
+        assert_eq!(roundtrip.ssh_resources.unwrap().len(), 1);
+        assert_eq!(roundtrip.object_storage_resources.unwrap().len(), 1);
+        assert_eq!(roundtrip.shell_snippets.unwrap().len(), 1);
+        assert_eq!(roundtrip.port_forwards.unwrap().len(), 1);
+        assert_eq!(roundtrip.resource_groups.unwrap(), vec!["Prod".to_string()]);
+    }
+
+    #[test]
+    fn strip_secrets_and_merge_preserves_local_credentials() {
+        let local_conn = sample_conn("c1", "prod_local", "db.prod");
+        let local_ssh = SshResourceConfig {
+            id: "ssh-1".into(),
+            name: "bastion".into(),
+            password: "ssh-local-pw".into(),
+            passphrase: "ssh-local-pp".into(),
+            jump_relay_password: "relay-local-pw".into(),
+            ..SshResourceConfig::default()
+        };
+        let local_s3 = ObjectStorageConfig {
+            id: "s3-1".into(),
+            name: "bucket".into(),
+            secret_access_key: "local-sk".into(),
+            session_token: Some("local-tok".into()),
+            ..ObjectStorageConfig::default()
+        };
+
+        let stripped = SyncSnapshot::build(
+            "dev-2".into(),
+            AppSettings::default(),
+            vec![local_conn.clone()],
+            None,
+            None,
+        )
+        .with_ssh_resources(vec![local_ssh.clone()])
+        .with_object_storage_resources(vec![local_s3.clone()])
+        .strip_secrets();
+
+        assert!(stripped.connections[0].password.is_empty());
+        assert!(stripped.ssh_resources.as_ref().unwrap()[0].password.is_empty());
+        assert!(stripped.object_storage_resources.as_ref().unwrap()[0]
+            .secret_access_key
+            .is_empty());
+
+        let merged_conns =
+            merge_connections(&[local_conn], &stripped.connections, SyncPullStrategy::Merge);
+        assert_eq!(merged_conns[0].password, "secret");
+
+        let merged_ssh = merge_ssh_resources(
+            &[local_ssh],
+            stripped.ssh_resources.as_ref().unwrap(),
+            SyncPullStrategy::Merge,
+        );
+        assert_eq!(merged_ssh[0].password, "ssh-local-pw");
+        assert_eq!(merged_ssh[0].passphrase, "ssh-local-pp");
+        assert_eq!(merged_ssh[0].jump_relay_password, "relay-local-pw");
+
+        let merged_s3 = merge_object_storage_resources(
+            &[local_s3],
+            stripped.object_storage_resources.as_ref().unwrap(),
+            SyncPullStrategy::Merge,
+        );
+        assert_eq!(merged_s3[0].secret_access_key, "local-sk");
+        assert_eq!(merged_s3[0].session_token.as_deref(), Some("local-tok"));
+    }

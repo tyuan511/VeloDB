@@ -4,16 +4,19 @@ use crate::adapter::{
     TableStructure,
 };
 use crate::config::sync::{
-    load_sync_config, merge_connections, merge_favorites, merge_snippets, pull_snapshot,
-    push_snapshot, save_sync_config, test_sync_connection, SyncConfig, SyncSnapshot,
+    load_sync_config, merge_connections, merge_favorites, merge_groups,
+    merge_object_storage_resources, merge_port_forwards, merge_shell_snippets, merge_snippets,
+    merge_ssh_resources, pull_snapshot, push_snapshot, save_sync_config, test_sync_connection,
+    SyncConfig, SyncSnapshot,
 };
 use crate::config::{
     append_execution_log, append_execution_logs, clear_execution_logs, load_connections,
     load_execution_logs, load_favorites, load_port_forwards, load_recent_quick_connections,
-    load_settings, load_shell_snippets, load_snippets, load_sql_drafts_for,
-    load_ssh_resources, normalize_connection_groups, now_execution_timestamp,
-    save_connection_groups, save_connections, save_favorites, save_recent_quick_connections,
-    save_settings, save_snippets, save_sql_drafts_for, sync_recent_quick_connections_on_save,
+    load_settings, load_shell_snippets, load_snippets, load_sql_drafts_for, load_ssh_resources,
+    now_execution_timestamp, save_connection_groups,
+    save_connections, save_favorites, save_object_storage_resources, save_port_forwards,
+    save_recent_quick_connections, save_settings, save_shell_snippets, save_snippets,
+    save_sql_drafts_for, save_ssh_resources, sync_recent_quick_connections_on_save,
     upsert_recent_quick_connection, ExecutionLogEntry, ExecutionLogSource, SqlDraftTab,
 };
 use crate::i18n::{display_env_label, tr};

@@ -213,20 +213,48 @@ impl VeloDbApp {
         } else {
             None
         };
-        let conn_count = self.data.connections.len();
-        let snapshot = SyncSnapshot::build(
+        let db_count = self.data.connections.len();
+        let ssh_count = if cfg.sync_ssh_resources {
+            self.data.ssh_resources.len()
+        } else {
+            0
+        };
+        let s3_count = if cfg.sync_object_storages {
+            self.data.object_storage_resources.len()
+        } else {
+            0
+        };
+        let mut snapshot = SyncSnapshot::build(
             cfg.device_id.clone(),
             self.data.settings.clone(),
             self.data.connections.clone(),
             snippets,
             favorites,
         )
-        .with_connection_groups(self.data.connection_groups.clone());
+        .with_connection_groups(self.data.connection_groups.clone())
+        .with_resource_groups(self.data.connection_groups.clone());
+
+        if cfg.sync_ssh_resources {
+            snapshot = snapshot.with_ssh_resources(self.data.ssh_resources.clone());
+        }
+        if cfg.sync_object_storages {
+            snapshot = snapshot
+                .with_object_storage_resources(self.data.object_storage_resources.clone());
+        }
+        if cfg.sync_shell_snippets {
+            snapshot = snapshot.with_shell_snippets(self.data.shell_snippets.clone());
+        }
+        if cfg.sync_port_forwards {
+            snapshot = snapshot.with_port_forwards(self.data.port_forwards.clone());
+        }
+        if !cfg.include_secrets {
+            snapshot = snapshot.strip_secrets();
+        }
 
         self.data.sync_busy = true;
         if !silent {
             self.data.sync_status_msg = Some(
-                tr("正在上传全部主机配置与设置…", "Uploading all connections and settings…")
+                tr("正在上传全部资源配置与设置…", "Uploading all resources and settings…")
                     .to_string(),
             );
         }
@@ -249,8 +277,8 @@ impl VeloDbApp {
                                 .format("%Y-%m-%d %H:%M:%S")
                                 .to_string();
                             let msg = tf!(
-                                "✓ 已上传 {conn_count} 个主机连接与全部设置 ({local_str})",
-                                "✓ Uploaded {conn_count} connections and settings ({local_str})"
+                                "✓ 已上传 {db_count} 数据库 · {ssh_count} SSH · {s3_count} S3 与全部设置 ({local_str})",
+                                "✓ Uploaded {db_count} DB · {ssh_count} SSH · {s3_count} S3 & settings ({local_str})"
                             );
                             app.data.sync_config.last_sync_at = Some(now);
                             app.data.sync_config.last_sync_status = Some(msg.clone());
@@ -326,8 +354,8 @@ impl VeloDbApp {
                                 .format("%Y-%m-%d %H:%M:%S")
                                 .to_string();
                             let msg = tf!(
-                                "✓ 已同步 {count} 个主机连接与全部设置 ({local_str})",
-                                "✓ Synced {count} connections and settings ({local_str})"
+                                "✓ 已同步 {count} 个资源与全部设置 ({local_str})",
+                                "✓ Synced {count} resources and settings ({local_str})"
                             );
                             app.data.sync_config.last_sync_at = Some(now);
                             app.data.sync_config.last_sync_status = Some(msg.clone());
@@ -381,23 +409,15 @@ impl VeloDbApp {
 
         // 1. Connections & Groups
         let merged_conns = merge_connections(&self.data.connections, &snapshot.connections, strategy);
-        let conn_count = merged_conns.len();
         self.data.connections = merged_conns;
         save_connections(&self.data.connections);
 
-        let remote_groups = snapshot.connection_groups.unwrap_or_default();
-        let merged_groups = match strategy {
-            crate::config::sync::SyncPullStrategy::Overwrite => {
-                normalize_connection_groups(&remote_groups, &self.data.connections)
-            }
-            crate::config::sync::SyncPullStrategy::Merge => {
-                let mut combined = remote_groups;
-                combined.extend(self.data.connection_groups.iter().cloned());
-                normalize_connection_groups(&combined, &self.data.connections)
-            }
-        };
-        self.data.connection_groups = merged_groups;
-        save_connection_groups(&self.data.connection_groups);
+        let mut remote_groups = snapshot.resource_groups.unwrap_or_default();
+        if let Some(conn_groups) = snapshot.connection_groups {
+            remote_groups.extend(conn_groups);
+        }
+        self.data.connection_groups =
+            merge_groups(&self.data.connection_groups, &remote_groups, strategy);
 
         // Refresh active connection display metadata if still present
         if let Some(active) = self.data.active_conn.as_mut() {
@@ -442,7 +462,56 @@ impl VeloDbApp {
             }
         }
 
-        conn_count
+        // 5. SSH Resources
+        if self.data.sync_config.sync_ssh_resources {
+            if let Some(remote_ssh) = snapshot.ssh_resources {
+                self.data.ssh_resources =
+                    merge_ssh_resources(&self.data.ssh_resources, &remote_ssh, strategy);
+                save_ssh_resources(&self.data.ssh_resources);
+            }
+        }
+
+        // 6. Object Storage Resources (S3)
+        if self.data.sync_config.sync_object_storages {
+            if let Some(remote_s3) = snapshot.object_storage_resources {
+                self.data.object_storage_resources = merge_object_storage_resources(
+                    &self.data.object_storage_resources,
+                    &remote_s3,
+                    strategy,
+                );
+                save_object_storage_resources(&self.data.object_storage_resources);
+            }
+        }
+
+        // 7. Shell Snippets
+        if self.data.sync_config.sync_shell_snippets {
+            if let Some(remote_shell_snips) = snapshot.shell_snippets {
+                self.data.shell_snippets = merge_shell_snippets(
+                    &self.data.shell_snippets,
+                    &remote_shell_snips,
+                    strategy,
+                );
+                save_shell_snippets(&self.data.shell_snippets);
+            }
+        }
+
+        // 8. Port Forwards
+        if self.data.sync_config.sync_port_forwards {
+            if let Some(remote_forwards) = snapshot.port_forwards {
+                self.data.port_forwards =
+                    merge_port_forwards(&self.data.port_forwards, &remote_forwards, strategy);
+                save_port_forwards(&self.data.port_forwards);
+            }
+        }
+
+        // 9. Recompute resource groups & file manager copy targets
+        self.refresh_resource_groups();
+        save_connection_groups(&self.data.connection_groups);
+        self.sync_file_manager_copy_targets(cx);
+
+        self.data.connections.len()
+            + self.data.ssh_resources.len()
+            + self.data.object_storage_resources.len()
     }
 
     pub fn maybe_auto_push_sync(&mut self, cx: &mut Context<Self>) {

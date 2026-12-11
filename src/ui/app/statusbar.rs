@@ -2,7 +2,111 @@ use super::*;
 
 impl VeloDbApp {
     pub fn render_statusbar(&self, t: &VeloTheme, cx: &mut Context<Self>) -> AnyElement {
-        if !self.data.is_connected {
+        if let Some(tab) = self.active_tab() {
+            if tab.kind.is_file_manager() && !self.data.show_home_tab {
+                if let Some(fm) = self.file_manager_tabs.get(&tab.id) {
+                    let fm_ref = fm.read(cx);
+                    let proto = fm_ref.protocol();
+                    let cur_path = fm_ref.current_path().to_owned();
+                    let count = fm_ref.entry_count();
+                    let subtitle = fm_ref.target().subtitle();
+                    let shared_ssh = fm_ref.shared_ssh();
+                    let read_only = fm_ref.read_only();
+                    let proto_color = match proto {
+                        velodeck_core::storage::FileProtocol::Local => t.green,
+                        velodeck_core::storage::FileProtocol::Sftp => t.cyan,
+                        velodeck_core::storage::FileProtocol::S3 => t.amber,
+                    };
+                    return div()
+                        .h(px(26.0))
+                        .px(px(14.0))
+                        .bg(t.panel_bg)
+                        .border_t_1()
+                        .border_color(t.border)
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .text_size(t.fs_xs())
+                        .text_color(t.text_3)
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(10.0))
+                                .min_w_0()
+                                .child(
+                                    div()
+                                        .w(px(6.0))
+                                        .h(px(6.0))
+                                        .rounded_full()
+                                        .flex_shrink_0()
+                                        .bg(proto_color),
+                                )
+                                .child(div().text_color(t.text_1).child(proto.display_name()))
+                                .child(div().text_color(t.text_2).truncate().child(subtitle))
+                                .child(div().truncate().child(cur_path))
+                                .when(shared_ssh, |row| {
+                                    row.child(div().text_color(t.green).child(tr("复用 SSH", "Shared SSH")))
+                                })
+                                .when(read_only, |row| {
+                                    row.child(div().text_color(t.amber).child(tr("只读", "Read-only")))
+                                }),
+                        )
+                        .child(div().child(format!(
+                            "{count} {}",
+                            tr("项", "items")
+                        )))
+                        .into_any_element();
+                }
+            }
+            if tab.kind.is_terminal() && !self.data.show_home_tab {
+                if let Some(tv) = self.terminal_tabs.get(&tab.id) {
+                    let tv_ref = tv.read(cx);
+                    let tele = tv_ref.active_telemetry(cx);
+                    let cwd = tv_ref.active_cwd(cx);
+                    let endpoint = tv_ref
+                        .target
+                        .ssh_host()
+                        .map(|h| h.endpoint())
+                        .unwrap_or_else(|| tr("本地终端", "Local PTY").to_owned());
+                    let tunnels = self.data.active_tunnel_ids.len();
+                    let right_text = if let Some(tele) = tele {
+                        format!(
+                            "CPU {}% · RAM {}/{}M · Disk {}% · {}ms",
+                            tele.cpu_pct, tele.mem_used_mb, tele.mem_total_mb, tele.disk_pct, tele.latency_ms
+                        )
+                    } else {
+                        cwd.unwrap_or_else(|| tr("就绪", "Ready").to_owned())
+                    };
+                    return div()
+                        .h(px(24.0))
+                        .w_full()
+                        .flex_shrink_0()
+                        .px(px(12.0))
+                        .bg(t.titlebar_bg)
+                        .border_t_1()
+                        .border_color(t.border)
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .text_size(t.fs_xs())
+                        .text_color(t.text_3)
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(8.0))
+                                .child(endpoint)
+                                .when(tunnels > 0, |row| {
+                                    row.child(format!("· {tunnels} tunnel(s)"))
+                                }),
+                        )
+                        .child(right_text)
+                        .into_any_element();
+                }
+            }
+        }
+        if !self.data.is_connected || self.data.show_home_tab {
             return div().into_any_element();
         }
         let is_ssh = self
@@ -247,6 +351,22 @@ impl VeloDbApp {
             Some(TabKind::Sql) => self.render_sql_workbench(t, cx),
             Some(TabKind::Monitor) => self.render_monitor_view(t, cx),
             Some(TabKind::ErDiagram) => self.render_er_diagram_view(t, cx),
+            Some(TabKind::SshTerminal | TabKind::LocalTerminal) => {
+                let active_id = self.data.active_tab_id.clone();
+                if let Some(term_view) = self.terminal_tabs.get(&active_id) {
+                    self.render_terminal_workspace(&active_id, term_view, t, cx)
+                } else {
+                    div().into_any_element()
+                }
+            }
+            Some(TabKind::FileManager) => {
+                let active_id = self.data.active_tab_id.clone();
+                if let Some(fm_view) = self.file_manager_tabs.get(&active_id) {
+                    fm_view.clone().into_any_element()
+                } else {
+                    div().into_any_element()
+                }
+            }
             None if matches!(self.active_driver(), DbDriver::Redis | DbDriver::Valkey) => {
                 let is_ro = self.data.active_conn.as_ref().is_some_and(|c| c.read_only);
                 self.render_redis_detail_pane(self.redis_browser.keys.len(), is_ro, t, cx)

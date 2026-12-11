@@ -8,22 +8,22 @@ use crate::config::sync::{
     push_snapshot, save_sync_config, test_sync_connection, SyncConfig, SyncSnapshot,
 };
 use crate::config::{
-    append_execution_log, append_execution_logs, clear_execution_logs, load_connection_groups,
-    load_connections, load_execution_logs, load_favorites, load_recent_quick_connections,
-    load_settings, load_snippets, load_sql_drafts_for, normalize_connection_groups,
-    now_execution_timestamp, save_connection_groups, save_connections, save_favorites,
-    save_recent_quick_connections, save_settings, save_snippets, save_sql_drafts_for,
-    sync_recent_quick_connections_on_save, upsert_recent_quick_connection, ExecutionLogEntry,
-    ExecutionLogSource, SqlDraftTab,
+    append_execution_log, append_execution_logs, clear_execution_logs, load_connections,
+    load_execution_logs, load_favorites, load_port_forwards, load_recent_quick_connections,
+    load_settings, load_shell_snippets, load_snippets, load_sql_drafts_for,
+    load_ssh_resources, normalize_connection_groups, now_execution_timestamp,
+    save_connection_groups, save_connections, save_favorites, save_recent_quick_connections,
+    save_settings, save_snippets, save_sql_drafts_for, sync_recent_quick_connections_on_save,
+    upsert_recent_quick_connection, ExecutionLogEntry, ExecutionLogSource, SqlDraftTab,
 };
 use crate::i18n::{display_env_label, tr};
 use crate::tf;
 use crate::ui::state::{
     ActiveModal, AppData, ContextMenuState, DrawerTab, ExecutionLogConnFilter,
     ExecutionLogSourceFilter, HeaderContextMenu, InspectorViewMode, LauncherGroupFilter,
-    LauncherViewMode, NewConnForm, SettingsCategory, SidebarContextMenu, SqlResultTab, SqlTabState,
-    StructTab, TabContextMenu, TabItem, TabKind, TableDangerAction, TableRead, TableSubview,
-    TableTabState,
+    LauncherResourceFilter, LauncherViewMode, NewConnForm, NewSshForm, SettingsCategory,
+    SidebarContextMenu, SqlResultTab, SqlTabState, StructTab, TabContextMenu, TabItem, TabKind,
+    TableDangerAction, TableRead, TableSubview, TableTabState, TerminalDrawerTab,
 };
 use crate::ui::code_editor::{build_code_editor_state, new_code_editor_state, CodeEditorOptions};
 use crate::ui::icons::hgi;
@@ -229,8 +229,8 @@ pub fn open_workspace_window(
     bounds.origin.y += offset;
     let title = initial_conn
         .as_ref()
-        .map(|c| format!("VeloDB — {}", c.name))
-        .unwrap_or_else(|| "VeloDB".to_string());
+        .map(|c| format!("VeloDeck — {}", c.name))
+        .unwrap_or_else(|| "VeloDeck".to_string());
     let options = gpui::WindowOptions {
         window_bounds: Some(gpui::WindowBounds::Windowed(bounds)),
         window_min_size: Some(gpui::size(px(900.0), px(620.0))),
@@ -587,10 +587,23 @@ impl Render for SidebarView {
         self.app
             .update(cx, |app, app_cx| {
                 let t = app.theme(window);
+                let is_file_manager = !app.data.show_home_tab
+                    && app
+                        .active_tab()
+                        .is_some_and(|tab| tab.kind.is_file_manager());
+                let is_terminal = !is_file_manager
+                    && (!app.data.is_connected
+                        || app.active_tab().is_some_and(|tab| tab.kind.is_terminal()));
                 div()
                     .size_full()
                     .flex()
-                    .child(app.render_sidebar(&t, app_cx))
+                    .child(if is_file_manager {
+                        app.render_file_manager_sidebar(&t, app_cx)
+                    } else if is_terminal {
+                        app.render_terminal_sidebar(&t, app_cx)
+                    } else {
+                        app.render_sidebar(&t, app_cx)
+                    })
                     .into_any_element()
             })
             .unwrap_or_else(|_| div().into_any_element())
@@ -701,6 +714,7 @@ pub struct VeloDbApp {
     pub launcher_search_input: Entity<InputState>,
     pub group_name_input: Entity<InputState>,
     pub sidebar_filter_input: Entity<InputState>,
+    pub fm_sidebar_filter_input: Entity<InputState>,
     pub where_input: Entity<InputState>,
     pub(super) where_autocomplete: super::where_autocomplete::WhereAutocompleteState,
     pub inspector_editor_input: Option<Entity<EditorState>>,
@@ -726,6 +740,14 @@ pub struct VeloDbApp {
 
     // New connection form inputs (lazily created when New/Edit Connection modal opens)
     pub nc_inputs: Option<NewConnInputs>,
+    pub new_ssh_inputs: Option<super::state::NewSshInputs>,
+    pub new_s3_inputs: Option<super::state::NewS3Inputs>,
+    pub terminal_tabs: std::collections::HashMap<String, Entity<super::terminal::TerminalTabView>>,
+    pub terminal_tab_subs: std::collections::HashMap<String, gpui::Subscription>,
+    pub file_manager_tabs: std::collections::HashMap<String, Entity<super::file_manager::FileManagerView>>,
+    pub file_manager_tab_subs: std::collections::HashMap<String, gpui::Subscription>,
+    pub active_tunnels: std::collections::HashMap<String, velodeck_ssh::tunnel::TunnelHandle>,
+    pub terminal_drawer_inputs: super::terminal::drawers::TerminalDrawerInputs,
 
     // Cloud Sync (S3 / WebDAV) settings inputs (lazily created when Settings -> Sync opens)
     pub sync_inputs: Option<SyncSettingsInputs>,
@@ -749,6 +771,7 @@ pub struct IncomingForeignKey {
 
 mod statusbar;
 mod titlebar;
+mod file_ops;
 mod conn_modals;
 mod conn_save;
 mod connections;
@@ -764,6 +787,7 @@ mod sync_hooks;
 mod table_load;
 mod table_ops;
 mod tabs;
+mod terminal_ops;
 #[cfg(test)]
 mod tests;
 

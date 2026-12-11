@@ -246,11 +246,21 @@ impl VeloDbApp {
         cx.notify();
     }
 
-    pub fn connect_quick_uri(&mut self, cx: &mut Context<Self>) {
+    pub fn connect_quick_uri(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let uri = self.quick_uri_input.read(cx).value().to_string();
         let target = uri.trim();
         if target.is_empty() {
-            self.show_toast(tr("请输入数据库连接 URI", "Please enter a database connection URI"), cx);
+            self.show_toast(
+                tr("请输入 DB URI 或 SSH 地址", "Please enter a DB URI or SSH target"),
+                cx,
+            );
+            return;
+        }
+        if let Some(ssh_host) = parse_quick_ssh_uri(target) {
+            if self.data.active_modal == ActiveModal::QuickUriConnect {
+                self.data.active_modal = ActiveModal::None;
+            }
+            self.open_ssh_tab(ssh_host, window, cx);
             return;
         }
         match ConnectionConfig::from_connection_uri(target, None) {
@@ -560,9 +570,91 @@ impl VeloDbApp {
     pub fn clear_launcher_filters(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.data.launcher_search.clear();
         self.data.launcher_driver_filter = None;
+        self.data.launcher_resource_filter = LauncherResourceFilter::All;
         self.launcher_search_input
             .update(cx, |s, cx| s.set_value("", window, cx));
         cx.notify();
     }
+}
 
+pub fn parse_quick_ssh_uri(raw: &str) -> Option<velodeck_core::resource::SshResourceConfig> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.starts_with('-') {
+        return None;
+    }
+
+    let (explicit_scheme, body) = if let Some(rest) = trimmed
+        .strip_prefix("ssh://")
+        .or_else(|| trimmed.strip_prefix("SSH://"))
+    {
+        (true, rest)
+    } else if !trimmed.contains("://") && trimmed.contains('@') && !trimmed.contains('/') {
+        (false, trimmed)
+    } else {
+        return None;
+    };
+
+    let without_path = body.split('/').next().unwrap_or(body).trim();
+    if without_path.is_empty() {
+        return None;
+    }
+
+    let (username, host_port) = match without_path.rsplit_once('@') {
+        Some((user, hp)) if !user.trim().is_empty() => (user.trim().to_owned(), hp.trim()),
+        Some((_, hp)) => ("root".to_owned(), hp.trim()),
+        None if explicit_scheme => ("root".to_owned(), without_path),
+        None => return None,
+    };
+
+    let (address, port) = if let Some(rest) = host_port.strip_prefix('[') {
+        let (addr, after) = rest.split_once(']')?;
+        let port = after
+            .strip_prefix(':')
+            .and_then(|p| p.trim().parse::<u16>().ok())
+            .unwrap_or(22);
+        (addr.trim().to_owned(), port)
+    } else if let Some((addr, port_str)) = host_port.rsplit_once(':') {
+        let port = port_str.trim().parse::<u16>().ok()?;
+        (addr.trim().to_owned(), port)
+    } else {
+        (host_port.to_owned(), 22)
+    };
+
+    if address.is_empty() || address.contains(' ') {
+        return None;
+    }
+
+    Some(velodeck_core::resource::SshResourceConfig {
+        id: format!("quick-ssh-{}", uuid::Uuid::new_v4().simple()),
+        name: format!("{username}@{address}"),
+        address,
+        port: if port == 0 { 22 } else { port },
+        username,
+        ..velodeck_core::resource::SshResourceConfig::default()
+    })
+}
+
+#[cfg(test)]
+mod quick_ssh_tests {
+    use super::*;
+
+    #[test]
+    fn parses_ssh_uris_and_shorthand_without_matching_db_uris() {
+        let cfg = parse_quick_ssh_uri("ssh://deploy@10.0.0.5:2222").expect("ssh scheme");
+        assert_eq!(cfg.username, "deploy");
+        assert_eq!(cfg.address, "10.0.0.5");
+        assert_eq!(cfg.port, 2222);
+
+        let bare = parse_quick_ssh_uri("ops@bastion.internal:2200").expect("bare user@host:port");
+        assert_eq!(bare.username, "ops");
+        assert_eq!(bare.address, "bastion.internal");
+        assert_eq!(bare.port, 2200);
+
+        let v6 = parse_quick_ssh_uri("ssh://root@[::1]:2222").expect("ipv6");
+        assert_eq!(v6.address, "::1");
+        assert_eq!(v6.port, 2222);
+
+        assert!(parse_quick_ssh_uri("postgres://user@localhost:5432/app").is_none());
+        assert!(parse_quick_ssh_uri("sqlite:///tmp/test.db").is_none());
+    }
 }

@@ -6,9 +6,9 @@ use gpui_base::input::{
 use ropey::Rope;
 use std::ops::Range;
 use std::rc::Rc;
-use velodb_sql::lexer::{tokenize_json, tokenize_sql, Token};
+use velodeck_sql::lexer::{tokenize_json, tokenize_sql, Token};
 #[cfg(test)]
-use velodb_sql::lexer::TokenKind;
+use velodeck_sql::lexer::TokenKind;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum LexerLang {

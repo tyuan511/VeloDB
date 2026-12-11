@@ -341,6 +341,7 @@ fn category_meta(cat: SettingsCategory, t: &VeloTheme) -> (&'static str, Hsla) {
         SettingsCategory::General => ("paint", t.accent),
         SettingsCategory::Grid => ("table", t.purple),
         SettingsCategory::Editor => ("code", t.cyan),
+        SettingsCategory::Terminal => ("terminal", t.green),
         SettingsCategory::Safety => ("shield-check", t.green),
         SettingsCategory::Keys => ("keyboard", t.amber),
         SettingsCategory::Mcp => ("plug", t.cyan),
@@ -503,3 +504,4 @@ mod font_picker;
 mod general_tab;
 mod layout_shell;
 mod sync_advanced;
+mod terminal_tab;

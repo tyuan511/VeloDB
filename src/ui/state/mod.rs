@@ -337,6 +337,9 @@ pub struct TabItem {
     pub kind: TabKind,
     pub table_state: Option<TableTabState>,
     pub sql_state: Option<SqlTabState>,
+    pub ssh_resource_id: Option<String>,
+    pub file_protocol: Option<velodeck_core::storage::FileProtocol>,
+    pub file_resource_id: Option<String>,
 }
 
 impl TabItem {
@@ -344,7 +347,11 @@ impl TabItem {
         let rows = match self.kind {
             TabKind::Table => &self.table_state.as_ref()?.rows,
             TabKind::Sql => &self.sql_state.as_ref()?.active_result()?.rows,
-            TabKind::Monitor | TabKind::ErDiagram => return None,
+            TabKind::Monitor
+            | TabKind::ErDiagram
+            | TabKind::SshTerminal
+            | TabKind::LocalTerminal
+            | TabKind::FileManager => return None,
         };
         rows.cell(row, column)
     }
@@ -489,9 +496,14 @@ pub struct TabContextMenu {
 pub struct AppData {
     pub is_connected: bool,
     pub connections: Vec<ConnectionConfig>,
+    pub ssh_resources: Vec<velodeck_core::resource::SshResourceConfig>,
+    pub object_storage_resources: Vec<velodeck_core::resource::ObjectStorageConfig>,
+    pub port_forwards: Vec<velodeck_core::resource::PortForwardRule>,
+    pub shell_snippets: Vec<velodeck_core::resource::ShellSnippet>,
     pub recent_quick_connections: Vec<RecentQuickConnection>,
     pub connection_groups: Vec<String>,
     pub launcher_filter: LauncherGroupFilter,
+    pub launcher_resource_filter: LauncherResourceFilter,
     pub launcher_driver_filter: Option<DbDriver>,
     pub launcher_search: String,
     pub launcher_view: LauncherViewMode,
@@ -517,6 +529,7 @@ pub struct AppData {
     pub favorites: HashSet<String>,
     pub sidebar_filter: String,
     pub sidebar_favorites_only: bool,
+    pub fm_sidebar_filter: String,
 
     pub tabs: Vec<TabItem>,
     pub active_tab_id: String,
@@ -557,6 +570,15 @@ pub struct AppData {
     pub export_state: ExportModalState,
     pub import_state: ImportModalState,
     pub new_conn: NewConnForm,
+    pub new_ssh: NewSshForm,
+    pub new_s3: NewS3Form,
+    pub show_home_tab: bool,
+    pub active_tunnel_ids: HashSet<String>,
+    pub tunnel_errors: std::collections::HashMap<String, String>,
+    pub terminal_drawer_tab: TerminalDrawerTab,
+    pub terminal_drawer_open: bool,
+    pub terminal_drawer_height: f32,
+    pub terminal_drawer_resizing: Option<(f32, f32)>,
     pub ctx_menu: ContextMenuState,
     pub header_ctx_menu: HeaderContextMenu,
     pub sidebar_ctx_menu: SidebarContextMenu,

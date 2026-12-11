@@ -15,6 +15,12 @@ impl VeloDbApp {
         if matches!(self.data.active_modal, ActiveModal::NewConnection { .. }) {
             let _ = self.ensure_nc_inputs(window, cx);
         }
+        if matches!(self.data.active_modal, ActiveModal::NewSshHost) {
+            self.ensure_new_ssh_inputs(window, cx);
+        }
+        if matches!(self.data.active_modal, ActiveModal::NewObjectStorage) {
+            self.ensure_new_s3_inputs(window, cx);
+        }
         let content: AnyElement = match &self.data.active_modal {
             ActiveModal::None => return div().into_any_element(),
             ActiveModal::CommandPalette => self.modal_cmd_palette(t, cx),
@@ -25,6 +31,8 @@ impl VeloDbApp {
             }
             ActiveModal::ConnectionManager => self.modal_conn_manager(t, cx),
             ActiveModal::NewConnection { step } => self.modal_new_conn(*step, t, cx),
+            ActiveModal::NewSshHost => self.modal_new_ssh_host(t, cx),
+            ActiveModal::NewObjectStorage => self.modal_new_s3(t, cx),
             ActiveModal::ColumnsPicker => self.modal_columns_picker(t, cx),
             ActiveModal::PreviewSql => self.modal_preview_sql(t, cx),
             ActiveModal::ExportImport { is_import } => self.modal_export_import(*is_import, t, cx),
@@ -390,11 +398,126 @@ impl VeloDbApp {
             );
         }
 
+        // 4b. Saved SSH hosts switcher, best matches first.
+        {
+            let mut ssh_items: Vec<(
+                u8,
+                String,
+                &'static str,
+                Box<dyn Fn(&mut Self, &mut gpui::Window, &mut Context<Self>)>,
+            )> = Vec::new();
+            for host in &self.data.ssh_resources {
+                let target_disp = format!("{}@{}:{}", host.username, host.address, host.port);
+                let label = tf!(
+                    "打开 SSH 终端：{} ({})",
+                    "Open SSH Terminal: {} ({})",
+                    host.display_title(),
+                    target_disp,
+                );
+                let tag_match = !q_lower.is_empty()
+                    && host.tags.iter().any(|t| t.to_lowercase().contains(&q_lower));
+                if q_lower.is_empty()
+                    || label.to_lowercase().contains(&q_lower)
+                    || matches_search_query(&target_disp, &host.name, &q)
+                    || tag_match
+                {
+                    let rank = search_match_rank(&target_disp, &host.name, &q);
+                    let host_c = host.clone();
+                    ssh_items.push((
+                        rank,
+                        label,
+                        tr("SSH", "SSH"),
+                        Box::new(move |app, window, cx| app.open_ssh_tab(host_c.clone(), window, cx)),
+                    ));
+                    let host_files = host.clone();
+                    let sftp_label = tf!(
+                        "浏览 SFTP 文件：{} ({})",
+                        "Browse SFTP Files: {} ({})",
+                        host.display_title(),
+                        target_disp,
+                    );
+                    ssh_items.push((
+                        rank.saturating_add(1),
+                        sftp_label,
+                        tr("SFTP", "SFTP"),
+                        Box::new(move |app, window, cx| {
+                            app.open_sftp_files_tab(host_files.clone(), None, window, cx)
+                        }),
+                    ));
+                }
+            }
+            for store in &self.data.object_storage_resources {
+                let summary = store.endpoint_summary();
+                let label = tf!(
+                    "浏览 S3 对象存储：{} ({})",
+                    "Browse S3 Bucket: {} ({})",
+                    store.display_title(),
+                    summary,
+                );
+                let tag_match = !q_lower.is_empty()
+                    && store.tags.iter().any(|t| t.to_lowercase().contains(&q_lower));
+                if q_lower.is_empty()
+                    || label.to_lowercase().contains(&q_lower)
+                    || matches_search_query(&summary, &store.name, &q)
+                    || tag_match
+                {
+                    let rank = search_match_rank(&summary, &store.name, &q);
+                    let store_c = store.clone();
+                    ssh_items.push((
+                        rank,
+                        label,
+                        tr("S3", "S3"),
+                        Box::new(move |app, window, cx| {
+                            app.open_s3_files_tab(store_c.clone(), window, cx)
+                        }),
+                    ));
+                }
+            }
+            ssh_items.sort_by_key(|entry| entry.0);
+            items.extend(
+                ssh_items
+                    .into_iter()
+                    .map(|(_, label, badge, cb)| (label, badge, cb)),
+            );
+        }
+
         let mut cmd_items: Vec<(
             String,
             &'static str,
             Box<dyn Fn(&mut Self, &mut gpui::Window, &mut Context<Self>)>,
         )> = Vec::new();
+        if self.has_workspace_sessions() {
+            cmd_items.push((
+                tr("主页 / 资源工作台 (⌘0)", "Home / Resources (⌘0)").into(),
+                tr("工作台", "Home"),
+                Box::new(|app, window, cx| app.toggle_home_tab(window, cx)),
+            ));
+        }
+        cmd_items.push((
+            tr("打开文件管理 (⌘⌥F)", "Open File Manager (⌘⌥F)").into(),
+            tr("文件", "Files"),
+            Box::new(|app, window, cx| app.open_local_files_tab(None, window, cx)),
+        ));
+        cmd_items.push((
+            tr("新建 S3 / 对象存储…", "New Object Storage (S3)…").into(),
+            tr("S3", "S3"),
+            Box::new(|app, window, cx| app.open_new_s3_modal(window, cx)),
+        ));
+        cmd_items.push((
+            tr("新建本地终端 (⌘⌥T)", "New Local Terminal (⌘⌥T)").into(),
+            tr("终端", "Terminal"),
+            Box::new(|app, window, cx| app.open_local_terminal_tab(None, window, cx)),
+        ));
+        cmd_items.push((
+            tr("新建 SSH 主机…", "New SSH Host…").into(),
+            tr("SSH", "SSH"),
+            Box::new(|app, window, cx| app.open_new_ssh_host_modal(window, cx)),
+        ));
+        cmd_items.push((
+            tr("导入 ~/.ssh/config 主机", "Import Hosts from ~/.ssh/config").into(),
+            tr("导入", "Import"),
+            Box::new(|app, _, cx| app.import_ssh_config_action(cx)),
+        ));
         if self.data.is_connected {
             cmd_items.push((
                 tr("新建 SQL 查询标签页 (⌘T)", "New SQL Query Tab (⌘T)").into(),

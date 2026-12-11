@@ -1,0 +1,22 @@
+[package]
+name = "velodeck-mcp"
+version = "0.9.2"
+edition = "2021"
+license = "MIT"
+description = "Local stdio JSON-RPC MCP server for VeloDeck"
+
+[dependencies]
+velodeck-core = { path = "../velodeck-core" }
+velodeck-drivers = { path = "../velodeck-drivers" }
+velodeck-config = { path = "../velodeck-config" }
+velodeck-ssh = { path = "../velodeck-ssh" }
+anyhow = "1"
+base64 = "0.22"
+serde = { version = "1", features = ["derive", "rc"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "io-std", "time", "sync", "process", "fs"] }
+uuid = { version = "1", features = ["v4"] }
+
+[dev-dependencies]
+rusqlite = { version = "0.41.1", features = ["bundled"] }
+tempfile = "3"

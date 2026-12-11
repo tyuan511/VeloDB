@@ -58,7 +58,7 @@ impl VeloDbApp {
         let rt = self.rt.clone();
         cx.defer(move |cx| {
             if let Err(err) = open_workspace_window(cx, rt, initial_conn) {
-                eprintln!("Failed to open new VeloDB window: {err}");
+                eprintln!("Failed to open new VeloDeck window: {err}");
             }
         });
     }
@@ -212,7 +212,7 @@ impl VeloDbApp {
                     }
                 } else {
                     app.persist_sql_drafts(cx);
-                    app.data.tabs.clear();
+                    app.data.tabs.retain(|tab| tab.kind.is_non_db_workspace());
                     app.recently_closed_tabs.clear();
                     app.sql_param_state = None;
                     app.er_diagram_state = None;
@@ -243,6 +243,23 @@ impl VeloDbApp {
                 app.data.tab_ctx_menu.open = false;
                 app.close_inspector();
                 app.data.is_connected = true;
+                app.data.show_home_tab = false;
+                if app
+                    .active_tab()
+                    .is_some_and(|tab| tab.kind.is_non_db_workspace())
+                {
+                    if let Some(first_db) = app
+                        .data
+                        .tabs
+                        .iter()
+                        .find(|tab| !tab.kind.is_non_db_workspace())
+                    {
+                        app.data.active_tab_id = first_db.id.clone();
+                    } else {
+                        app.data.active_tab_id.clear();
+                    }
+                    app.sync_terminal_telemetry_visibility(cx);
+                }
                 app.data.active_conn = Some(cfg.clone());
                 app.data.active_modal = ActiveModal::None;
                 app.nc_inputs = None;
@@ -284,9 +301,9 @@ impl VeloDbApp {
                     app.refresh_er_diagram(cx);
                 }
                 let win_title = if app.data.current_db.is_empty() {
-                    format!("VeloDB — {}", cfg_name_for_title)
+                    format!("VeloDeck — {}", cfg_name_for_title)
                 } else {
-                    format!("VeloDB — {} ({})", cfg_name_for_title, app.data.current_db)
+                    format!("VeloDeck — {} ({})", cfg_name_for_title, app.data.current_db)
                 };
                 if !switching {
                     let conn_id_restore = app
@@ -414,8 +431,17 @@ impl VeloDbApp {
         self.data.is_connected = false;
         self.data.active_conn = None;
         self.data.adapter = None;
-        self.data.tabs.clear();
-        self.data.active_tab_id.clear();
+        self.data.tabs.retain(|tab| tab.kind.is_non_db_workspace());
+        if !self.data.tabs.iter().any(|t| t.id == self.data.active_tab_id) {
+            self.data.active_tab_id = self
+                .data
+                .tabs
+                .first()
+                .map(|t| t.id.clone())
+                .unwrap_or_default();
+        }
+        self.data.show_home_tab = false;
+        self.sync_terminal_telemetry_visibility(cx);
         self.data.staged_changes.clear();
         self.recently_closed_tabs.clear();
         self.sql_param_state = None;
@@ -452,7 +478,7 @@ impl VeloDbApp {
         }
         let _ = self
             .window_cx
-            .update(|window, _| window.set_window_title("VeloDB"));
+            .update(|window, _| window.set_window_title("VeloDeck"));
         self.show_toast(tr("已断开连接", "Disconnected"), cx);
     }
 

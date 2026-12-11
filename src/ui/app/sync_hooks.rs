@@ -792,7 +792,11 @@ impl VeloDbApp {
                                         .map(str::to_owned);
                                     Some((r, c, cur, col.nullable))
                                 }),
-                            TabKind::Monitor | TabKind::ErDiagram => None,
+                            TabKind::Monitor
+                            | TabKind::ErDiagram
+                            | TabKind::SshTerminal
+                            | TabKind::LocalTerminal
+                            | TabKind::FileManager => None,
                         })
                     } else {
                         None

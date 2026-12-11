@@ -652,6 +652,10 @@ impl VeloDbApp {
         let app = cx.weak_entity();
         let conn_id = conn.id.clone();
         let is_pinned = conn.pinned;
+        let has_ssh_tunnel = conn
+            .ssh
+            .as_ref()
+            .is_some_and(|s| s.enabled && !s.host.trim().is_empty());
         let current_group = conn.normalized_group().map(str::to_string);
         let all_groups = self.data.connection_groups.clone();
 
@@ -668,6 +672,8 @@ impl VeloDbApp {
                 let id_connect = conn_id.clone();
                 let app_nw = app.clone();
                 let id_nw = conn_id.clone();
+                let app_ssh = app.clone();
+                let id_ssh = conn_id.clone();
                 let app_pin = app.clone();
                 let id_pin = conn_id.clone();
                 let app_dsn = app.clone();
@@ -683,7 +689,8 @@ impl VeloDbApp {
                 let current_group_sub = current_group.clone();
                 let groups_sub = all_groups.clone();
 
-                menu.min_w(px(176.0))
+                let mut built = menu
+                    .min_w(px(176.0))
                     .item(PopupMenuItem::new(tr("连接数据库", "Connect")).on_click(move |_, _, cx| {
                         let _ = app_connect.update(cx, |app, cx| {
                             if let Some(cfg) = app.data.connections.iter().find(|c| c.id == id_connect).cloned() {
@@ -697,7 +704,23 @@ impl VeloDbApp {
                                 app.open_new_window(Some(cfg), cx);
                             }
                         });
-                    }))
+                    }));
+                if has_ssh_tunnel {
+                    built = built.item(
+                        PopupMenuItem::new(tr("打开 SSH 终端", "Open SSH Terminal")).on_click(
+                            move |_, window, cx| {
+                                let _ = app_ssh.update(cx, |app, cx| {
+                                    if let Some(cfg) =
+                                        app.data.connections.iter().find(|c| c.id == id_ssh).cloned()
+                                    {
+                                        app.open_ssh_for_db_connection(&cfg, window, cx);
+                                    }
+                                });
+                            },
+                        ),
+                    );
+                }
+                built
                     .item(
                         PopupMenuItem::new(if is_pinned { tr("取消星标置顶", "Unpin") } else { tr("星标置顶", "Pin") })
                             .on_click(move |_, _, cx| {
@@ -851,5 +874,873 @@ impl VeloDbApp {
             t,
             cx,
         )
+    }
+
+    pub(super) fn ssh_action_menu(
+        &self,
+        menu_id: SharedString,
+        host: &SshResourceConfig,
+        t: &VeloTheme,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let app = cx.weak_entity();
+        let host_id = host.id.clone();
+        let is_pinned = host.pinned;
+
+        Button::new(menu_id)
+            .ghost()
+            .compact()
+            .w(px(24.0))
+            .h(px(24.0))
+            .p_0()
+            .rounded(px(6.0))
+            .child(hgi("more-horizontal", 13.0, t.text_2))
+            .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _, _| {
+                let app_conn = app.clone();
+                let id_conn = host_id.clone();
+                let app_files = app.clone();
+                let id_files = host_id.clone();
+                let app_pin = app.clone();
+                let id_pin = host_id.clone();
+                let app_edit = app.clone();
+                let id_edit = host_id.clone();
+                let app_dup = app.clone();
+                let id_dup = host_id.clone();
+                let app_del = app.clone();
+                let id_del = host_id.clone();
+
+                menu.min_w(px(172.0))
+                    .item(
+                        PopupMenuItem::new(tr("打开 SSH 终端", "Open SSH Terminal")).on_click(
+                            move |_, window, cx| {
+                                let _ = app_conn.update(cx, |app, cx| {
+                                    if let Some(h) =
+                                        app.data.ssh_resources.iter().find(|h| h.id == id_conn).cloned()
+                                    {
+                                        app.open_ssh_tab(h, window, cx);
+                                    }
+                                });
+                            },
+                        ),
+                    )
+                    .item(
+                        PopupMenuItem::new(tr("浏览 SFTP 文件", "Browse Files (SFTP)")).on_click(
+                            move |_, window, cx| {
+                                let _ = app_files.update(cx, |app, cx| {
+                                    if let Some(h) =
+                                        app.data.ssh_resources.iter().find(|h| h.id == id_files).cloned()
+                                    {
+                                        app.open_sftp_files_tab(h, None, window, cx);
+                                    }
+                                });
+                            },
+                        ),
+                    )
+                    .item(
+                        PopupMenuItem::new(if is_pinned {
+                            tr("取消星标置顶", "Unpin")
+                        } else {
+                            tr("星标置顶", "Pin")
+                        })
+                        .on_click(move |_, _, cx| {
+                            let _ = app_pin.update(cx, |app, cx| app.toggle_pin_ssh_host(&id_pin, cx));
+                        }),
+                    )
+                    .separator()
+                    .item(PopupMenuItem::new(tr("编辑主机", "Edit Host")).on_click(
+                        move |_, window, cx| {
+                            let _ = app_edit.update(cx, |app, cx| {
+                                if let Some(h) =
+                                    app.data.ssh_resources.iter().find(|h| h.id == id_edit).cloned()
+                                {
+                                    app.open_edit_ssh_host_modal(&h, window, cx);
+                                }
+                            });
+                        },
+                    ))
+                    .item(PopupMenuItem::new(tr("复制主机", "Duplicate Host")).on_click(
+                        move |_, _, cx| {
+                            let _ = app_dup.update(cx, |app, cx| app.duplicate_ssh_host(&id_dup, cx));
+                        },
+                    ))
+                    .separator()
+                    .item(PopupMenuItem::new(tr("删除主机", "Delete Host")).on_click(
+                        move |_, _, cx| {
+                            let _ = app_del.update(cx, |app, cx| app.delete_ssh_host(&id_del, cx));
+                        },
+                    ))
+            })
+            .into_any_element()
+    }
+
+    fn ssh_badges(
+        host: &SshResourceConfig,
+        c_color: Hsla,
+        is_live: bool,
+        t: &VeloTheme,
+    ) -> Vec<AnyElement> {
+        let mut badges = Vec::new();
+        if is_live {
+            badges.push(
+                div()
+                    .px(px(6.0))
+                    .py(px(1.5))
+                    .rounded(px(999.0))
+                    .bg(with_alpha(t.green, 0.15))
+                    .flex()
+                    .items_center()
+                    .gap(px(4.0))
+                    .text_size(t.fs_xs())
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_color(t.green)
+                    .child(div().w(px(5.0)).h(px(5.0)).rounded(px(999.0)).bg(t.green))
+                    .child("Live")
+                    .into_any_element(),
+            );
+        }
+        badges.push(badge_pill("SSH", t.surface_2, t.text_2, t).into_any_element());
+        if !host.label.is_empty() {
+            let env_label = display_env_label(&host.label);
+            badges.push(
+                badge_pill(env_label, with_alpha(c_color, 0.14), c_color, t).into_any_element(),
+            );
+        }
+        if host.has_jump() {
+            badges.push(badge_pill("Jump", t.surface_2, t.cyan, t).into_any_element());
+        }
+        if host.read_only {
+            badges.push(badge_pill("RO", t.amber_soft, t.amber, t).into_any_element());
+        }
+        if !host.mcp_allowed {
+            badges.push(
+                badge_pill("MCP Off", t.surface_2, t.text_3, t).into_any_element(),
+            );
+        }
+        badges
+    }
+
+    pub(super) fn render_ssh_card(
+        &self,
+        host_idx: usize,
+        t: &VeloTheme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let host = &self.data.ssh_resources[host_idx];
+        let host_open = host.clone();
+        let host_files = host.clone();
+        let pin_id = host.id.clone();
+        let c_color = parse_hex(&host.color).unwrap_or(t.cyan);
+        let group_badge = host.normalized_group().map(str::to_string);
+        let card_group = SharedString::from(format!("ssh-card-grp-{host_idx}"));
+        let menu_id = SharedString::from(format!("ssh-card-menu-{host_idx}"));
+        let addr_display = format!("{}@{}:{}", host.username, host.address, host.port);
+        let is_live = self.has_live_ssh_control(&host.id, cx);
+        let badges = Self::ssh_badges(host, c_color, is_live, t);
+        let pin_tip = if host.pinned {
+            tr("取消星标置顶", "Unpin")
+        } else {
+            tr("星标置顶", "Pin")
+        }
+        .to_string();
+
+        let actions = vec![
+            Self::launcher_icon_btn(
+                ("ssh-card-files", host_idx),
+                "folder",
+                12.5,
+                t.amber,
+                tr("浏览 SFTP 文件", "Browse SFTP Files").to_string(),
+                Some(card_group.clone()),
+                t,
+            )
+            .on_click(cx.listener(move |this, _, window, cx| {
+                cx.stop_propagation();
+                this.open_sftp_files_tab(host_files.clone(), None, window, cx);
+            }))
+            .into_any_element(),
+            Self::launcher_icon_btn(
+                ("ssh-card-pin", host_idx),
+                if host.pinned { "star-filled" } else { "star" },
+                12.5,
+                if host.pinned { t.amber } else { t.text_3 },
+                pin_tip,
+                (!host.pinned).then(|| card_group.clone()),
+                t,
+            )
+            .on_click(cx.listener(move |this, _, _, cx| {
+                cx.stop_propagation();
+                this.toggle_pin_ssh_host(&pin_id, cx);
+            }))
+            .into_any_element(),
+            self.ssh_action_menu(menu_id, host, t, cx),
+        ];
+
+        div()
+            .id(("ssh-card", host_idx))
+            .group(card_group)
+            .min_w_0()
+            .rounded(px(10.0))
+            .bg(t.panel_bg)
+            .border_1()
+            .border_color(t.border)
+            .overflow_hidden()
+            .flex()
+            .flex_row()
+            .cursor_pointer()
+            .hover(move |s| s.border_color(t.cyan).bg(t.surface_1).shadow_sm())
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.open_ssh_tab(host_open.clone(), window, cx);
+            }))
+            .child(div().w(px(3.5)).flex_shrink_0().bg(with_alpha(c_color, 0.85)))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .px(px(12.0))
+                    .py(px(11.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(9.0))
+                    .child(
+                        div()
+                            .flex()
+                            .items_start()
+                            .gap(px(10.0))
+                            .child(
+                                div()
+                                    .w(px(32.0))
+                                    .h(px(32.0))
+                                    .rounded(px(8.0))
+                                    .bg(with_alpha(c_color, 0.12))
+                                    .border_1()
+                                    .border_color(with_alpha(c_color, 0.25))
+                                    .flex_shrink_0()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .child(hgi("server", 15.0, c_color)),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(4.0))
+                                    .child(
+                                        div()
+                                            .truncate()
+                                            .text_size(t.fs_md())
+                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                            .text_color(t.text_1)
+                                            .child(host.display_title().to_owned()),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_wrap()
+                                            .items_center()
+                                            .gap(px(5.0))
+                                            .children(badges),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .id(("ssh-card-acts", host_idx))
+                                    .flex_shrink_0()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(3.0))
+                                    .on_click(|_, _, cx| cx.stop_propagation())
+                                    .children(actions),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .pt(px(7.0))
+                            .border_t_1()
+                            .border_color(t.border)
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(t.fs_sm())
+                                    .text_color(t.text_3)
+                                    .child(addr_display),
+                            )
+                            .when_some(group_badge, |row, grp| {
+                                row.child(Self::launcher_group_pill(grp, 100.0, t))
+                            }),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    pub(super) fn render_ssh_list_row(
+        &self,
+        host_idx: usize,
+        has_bottom_border: bool,
+        t: &VeloTheme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let host = &self.data.ssh_resources[host_idx];
+        let host_open = host.clone();
+        let host_files = host.clone();
+        let host_edit = host.clone();
+        let pin_id = host.id.clone();
+        let dup_id = host.id.clone();
+        let c_color = parse_hex(&host.color).unwrap_or(t.cyan);
+        let group_badge = host.normalized_group().map(str::to_string);
+        let row_group = SharedString::from(format!("ssh-list-grp-{host_idx}"));
+        let menu_id = SharedString::from(format!("ssh-list-menu-{host_idx}"));
+        let addr_display = format!("{}@{}:{}", host.username, host.address, host.port);
+        let is_live = self.has_live_ssh_control(&host.id, cx);
+        let badges = Self::ssh_badges(host, c_color, is_live, t);
+        let pin_tip = if host.pinned {
+            tr("取消星标置顶", "Unpin")
+        } else {
+            tr("星标置顶", "Pin")
+        }
+        .to_string();
+
+        div()
+            .id(("ssh-row", host_idx))
+            .group(row_group.clone())
+            .h(px(46.0))
+            .px(px(12.0))
+            .when(has_bottom_border, |d| d.border_b_1().border_color(t.border))
+            .flex()
+            .items_center()
+            .gap(px(10.0))
+            .cursor_pointer()
+            .hover(|s| s.bg(t.row_hover))
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.open_ssh_tab(host_open.clone(), window, cx);
+            }))
+            .child(
+                Self::launcher_icon_btn(
+                    ("ssh-row-pin", host_idx),
+                    if host.pinned { "star-filled" } else { "star" },
+                    12.0,
+                    if host.pinned { t.amber } else { t.text_3 },
+                    pin_tip,
+                    None,
+                    t,
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.toggle_pin_ssh_host(&pin_id, cx);
+                })),
+            )
+            .child(div().w(px(6.0)).h(px(6.0)).rounded_full().flex_shrink_0().bg(c_color))
+            .child(
+                div()
+                    .w(px(28.0))
+                    .h(px(28.0))
+                    .rounded(px(7.0))
+                    .bg(with_alpha(c_color, 0.12))
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(hgi("server", 14.0, c_color)),
+            )
+            .child(
+                div()
+                    .w(px(220.0))
+                    .flex_shrink_0()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(t.fs_md())
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_color(t.text_1)
+                    .child(host.display_title().to_owned()),
+            )
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .gap(px(5.0))
+                    .children(badges),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(t.fs_sm())
+                    .text_color(t.text_3)
+                    .child(addr_display),
+            )
+            .when_some(group_badge, |row, grp| {
+                row.child(Self::launcher_group_pill(grp, 120.0, t))
+            })
+            .child(
+                div()
+                    .id(("ssh-row-acts", host_idx))
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .gap(px(3.0))
+                    .on_click(|_, _, cx| cx.stop_propagation())
+                    .child(
+                        Self::launcher_icon_btn(
+                            ("ssh-row-files", host_idx),
+                            "folder",
+                            12.0,
+                            t.amber,
+                            tr("浏览 SFTP 文件", "Browse SFTP Files").to_string(),
+                            Some(row_group.clone()),
+                            t,
+                        )
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            cx.stop_propagation();
+                            this.open_sftp_files_tab(host_files.clone(), None, window, cx);
+                        })),
+                    )
+                    .child(
+                        Self::launcher_icon_btn(
+                            ("ssh-row-clone", host_idx),
+                            "copy",
+                            12.0,
+                            t.text_2,
+                            tr("复制主机", "Duplicate Host").to_string(),
+                            Some(row_group.clone()),
+                            t,
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.duplicate_ssh_host(&dup_id, cx);
+                        })),
+                    )
+                    .child(
+                        Self::launcher_icon_btn(
+                            ("ssh-row-edit", host_idx),
+                            "edit",
+                            12.5,
+                            t.text_2,
+                            tr("编辑主机", "Edit Host").to_string(),
+                            Some(row_group),
+                            t,
+                        )
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            cx.stop_propagation();
+                            this.open_edit_ssh_host_modal(&host_edit, window, cx);
+                        })),
+                    )
+                    .child(self.ssh_action_menu(menu_id, host, t, cx)),
+            )
+            .into_any_element()
+    }
+
+    pub(super) fn s3_action_menu(
+        &self,
+        menu_id: SharedString,
+        store: &ObjectStorageConfig,
+        t: &VeloTheme,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let app = cx.weak_entity();
+        let store_id = store.id.clone();
+        let is_pinned = store.pinned;
+
+        Button::new(menu_id)
+            .ghost()
+            .compact()
+            .w(px(24.0))
+            .h(px(24.0))
+            .p_0()
+            .rounded(px(6.0))
+            .child(hgi("more-horizontal", 13.0, t.text_2))
+            .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _, _| {
+                let app_open = app.clone();
+                let id_open = store_id.clone();
+                let app_pin = app.clone();
+                let id_pin = store_id.clone();
+                let app_edit = app.clone();
+                let id_edit = store_id.clone();
+                let app_dup = app.clone();
+                let id_dup = store_id.clone();
+                let app_del = app.clone();
+                let id_del = store_id.clone();
+
+                menu.min_w(px(176.0))
+                    .item(
+                        PopupMenuItem::new(tr("浏览存储桶文件", "Browse Bucket")).on_click(
+                            move |_, window, cx| {
+                                let _ = app_open.update(cx, |app, cx| {
+                                    if let Some(s) = app
+                                        .data
+                                        .object_storage_resources
+                                        .iter()
+                                        .find(|s| s.id == id_open)
+                                        .cloned()
+                                    {
+                                        app.open_s3_files_tab(s, window, cx);
+                                    }
+                                });
+                            },
+                        ),
+                    )
+                    .item(
+                        PopupMenuItem::new(if is_pinned {
+                            tr("取消星标置顶", "Unpin")
+                        } else {
+                            tr("星标置顶", "Pin")
+                        })
+                        .on_click(move |_, _, cx| {
+                            let _ =
+                                app_pin.update(cx, |app, cx| app.toggle_pin_s3_resource(&id_pin, cx));
+                        }),
+                    )
+                    .separator()
+                    .item(PopupMenuItem::new(tr("编辑配置", "Edit Storage")).on_click(
+                        move |_, window, cx| {
+                            let _ = app_edit.update(cx, |app, cx| {
+                                if let Some(s) = app
+                                    .data
+                                    .object_storage_resources
+                                    .iter()
+                                    .find(|s| s.id == id_edit)
+                                    .cloned()
+                                {
+                                    app.open_edit_s3_modal(&s, window, cx);
+                                }
+                            });
+                        },
+                    ))
+                    .item(PopupMenuItem::new(tr("复制配置", "Duplicate Storage")).on_click(
+                        move |_, _, cx| {
+                            let _ = app_dup
+                                .update(cx, |app, cx| app.duplicate_s3_resource(&id_dup, cx));
+                        },
+                    ))
+                    .separator()
+                    .item(PopupMenuItem::new(tr("删除配置", "Delete Storage")).on_click(
+                        move |_, _, cx| {
+                            let _ = app_del
+                                .update(cx, |app, cx| app.delete_s3_resource(&id_del, cx));
+                        },
+                    ))
+            })
+            .into_any_element()
+    }
+
+    fn s3_badges(store: &ObjectStorageConfig, c_color: Hsla, t: &VeloTheme) -> Vec<AnyElement> {
+        let mut badges = vec![badge_pill(
+            store.provider.display_name(),
+            t.surface_2,
+            t.text_2,
+            t,
+        )
+        .into_any_element()];
+        if !store.label.is_empty() {
+            let env_label = display_env_label(&store.label);
+            badges.push(
+                badge_pill(env_label, with_alpha(c_color, 0.14), c_color, t).into_any_element(),
+            );
+        }
+        if store.read_only {
+            badges.push(badge_pill("RO", t.amber_soft, t.amber, t).into_any_element());
+        }
+        if !store.mcp_allowed {
+            badges.push(
+                badge_pill("MCP Off", t.surface_2, t.text_3, t).into_any_element(),
+            );
+        }
+        badges
+    }
+
+    pub(super) fn render_s3_card(
+        &self,
+        store_idx: usize,
+        t: &VeloTheme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let store = &self.data.object_storage_resources[store_idx];
+        let store_open = store.clone();
+        let pin_id = store.id.clone();
+        let c_color = parse_hex(&store.color).unwrap_or(t.amber);
+        let group_badge = store.normalized_group().map(str::to_string);
+        let card_group = SharedString::from(format!("s3-card-grp-{store_idx}"));
+        let menu_id = SharedString::from(format!("s3-card-menu-{store_idx}"));
+        let summary = store.endpoint_summary();
+        let badges = Self::s3_badges(store, c_color, t);
+        let pin_tip = if store.pinned {
+            tr("取消星标置顶", "Unpin")
+        } else {
+            tr("星标置顶", "Pin")
+        }
+        .to_string();
+
+        let actions = vec![
+            Self::launcher_icon_btn(
+                ("s3-card-pin", store_idx),
+                if store.pinned { "star-filled" } else { "star" },
+                12.5,
+                if store.pinned { t.amber } else { t.text_3 },
+                pin_tip,
+                (!store.pinned).then(|| card_group.clone()),
+                t,
+            )
+            .on_click(cx.listener(move |this, _, _, cx| {
+                cx.stop_propagation();
+                this.toggle_pin_s3_resource(&pin_id, cx);
+            }))
+            .into_any_element(),
+            self.s3_action_menu(menu_id, store, t, cx),
+        ];
+
+        div()
+            .id(("s3-card", store_idx))
+            .group(card_group)
+            .min_w_0()
+            .rounded(px(10.0))
+            .bg(t.panel_bg)
+            .border_1()
+            .border_color(t.border)
+            .overflow_hidden()
+            .flex()
+            .flex_row()
+            .cursor_pointer()
+            .hover(move |s| s.border_color(t.amber).bg(t.surface_1).shadow_sm())
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.open_s3_files_tab(store_open.clone(), window, cx);
+            }))
+            .child(div().w(px(3.5)).flex_shrink_0().bg(with_alpha(c_color, 0.85)))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .px(px(12.0))
+                    .py(px(11.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(9.0))
+                    .child(
+                        div()
+                            .flex()
+                            .items_start()
+                            .gap(px(10.0))
+                            .child(
+                                div()
+                                    .w(px(32.0))
+                                    .h(px(32.0))
+                                    .rounded(px(8.0))
+                                    .bg(with_alpha(c_color, 0.12))
+                                    .border_1()
+                                    .border_color(with_alpha(c_color, 0.25))
+                                    .flex_shrink_0()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .child(hgi("bucket", 15.0, c_color)),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(4.0))
+                                    .child(
+                                        div()
+                                            .truncate()
+                                            .text_size(t.fs_md())
+                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                            .text_color(t.text_1)
+                                            .child(store.display_title().to_owned()),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_wrap()
+                                            .items_center()
+                                            .gap(px(5.0))
+                                            .children(badges),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .id(("s3-card-acts", store_idx))
+                                    .flex_shrink_0()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(3.0))
+                                    .on_click(|_, _, cx| cx.stop_propagation())
+                                    .children(actions),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .pt(px(7.0))
+                            .border_t_1()
+                            .border_color(t.border)
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(t.fs_sm())
+                                    .text_color(t.text_3)
+                                    .child(summary),
+                            )
+                            .when_some(group_badge, |row, grp| {
+                                row.child(Self::launcher_group_pill(grp, 100.0, t))
+                            }),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    pub(super) fn render_s3_list_row(
+        &self,
+        store_idx: usize,
+        has_bottom_border: bool,
+        t: &VeloTheme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let store = &self.data.object_storage_resources[store_idx];
+        let store_open = store.clone();
+        let store_edit = store.clone();
+        let pin_id = store.id.clone();
+        let dup_id = store.id.clone();
+        let c_color = parse_hex(&store.color).unwrap_or(t.amber);
+        let group_badge = store.normalized_group().map(str::to_string);
+        let row_group = SharedString::from(format!("s3-list-grp-{store_idx}"));
+        let menu_id = SharedString::from(format!("s3-list-menu-{store_idx}"));
+        let summary = store.endpoint_summary();
+        let badges = Self::s3_badges(store, c_color, t);
+        let pin_tip = if store.pinned {
+            tr("取消星标置顶", "Unpin")
+        } else {
+            tr("星标置顶", "Pin")
+        }
+        .to_string();
+
+        div()
+            .id(("s3-row", store_idx))
+            .group(row_group.clone())
+            .h(px(46.0))
+            .px(px(12.0))
+            .when(has_bottom_border, |d| d.border_b_1().border_color(t.border))
+            .flex()
+            .items_center()
+            .gap(px(10.0))
+            .cursor_pointer()
+            .hover(|s| s.bg(t.row_hover))
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.open_s3_files_tab(store_open.clone(), window, cx);
+            }))
+            .child(
+                Self::launcher_icon_btn(
+                    ("s3-row-pin", store_idx),
+                    if store.pinned { "star-filled" } else { "star" },
+                    12.0,
+                    if store.pinned { t.amber } else { t.text_3 },
+                    pin_tip,
+                    None,
+                    t,
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    this.toggle_pin_s3_resource(&pin_id, cx);
+                })),
+            )
+            .child(div().w(px(6.0)).h(px(6.0)).rounded_full().flex_shrink_0().bg(c_color))
+            .child(
+                div()
+                    .w(px(28.0))
+                    .h(px(28.0))
+                    .rounded(px(7.0))
+                    .bg(with_alpha(c_color, 0.12))
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(hgi("bucket", 14.0, c_color)),
+            )
+            .child(
+                div()
+                    .w(px(220.0))
+                    .flex_shrink_0()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(t.fs_md())
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_color(t.text_1)
+                    .child(store.display_title().to_owned()),
+            )
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .gap(px(5.0))
+                    .children(badges),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(t.fs_sm())
+                    .text_color(t.text_3)
+                    .child(summary),
+            )
+            .when_some(group_badge, |row, grp| {
+                row.child(Self::launcher_group_pill(grp, 120.0, t))
+            })
+            .child(
+                div()
+                    .id(("s3-row-acts", store_idx))
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .gap(px(3.0))
+                    .on_click(|_, _, cx| cx.stop_propagation())
+                    .child(
+                        Self::launcher_icon_btn(
+                            ("s3-row-clone", store_idx),
+                            "copy",
+                            12.0,
+                            t.text_2,
+                            tr("复制配置", "Duplicate Storage").to_string(),
+                            Some(row_group.clone()),
+                            t,
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.duplicate_s3_resource(&dup_id, cx);
+                        })),
+                    )
+                    .child(
+                        Self::launcher_icon_btn(
+                            ("s3-row-edit", store_idx),
+                            "edit",
+                            12.5,
+                            t.text_2,
+                            tr("编辑配置", "Edit Storage").to_string(),
+                            Some(row_group),
+                            t,
+                        )
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            cx.stop_propagation();
+                            this.open_edit_s3_modal(&store_edit, window, cx);
+                        })),
+                    )
+                    .child(self.s3_action_menu(menu_id, store, t, cx)),
+            )
+            .into_any_element()
     }
 }

@@ -7,7 +7,9 @@ use crate::ui::kit::badge_pill;
 use crate::ui::sidebar::{
     build_sidebar_tooltip, matches_search_query, search_match_rank, SIDEBAR_TOOLTIP_DELAY,
 };
-use crate::ui::state::{ActiveModal, LauncherGroupFilter, LauncherViewMode, SettingsCategory};
+use crate::ui::state::{
+    ActiveModal, LauncherGroupFilter, LauncherResourceFilter, LauncherViewMode, SettingsCategory,
+};
 use crate::ui::theme::{parse_hex, with_alpha, VeloTheme};
 use gpui::{
     div, img, prelude::*, px, Anchor, AnyElement, Context, ElementId, Hsla, InteractiveElement,
@@ -17,6 +19,7 @@ use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::input::Input;
 use gpui_component::menu::{DropdownMenu, PopupMenu, PopupMenuItem};
 use gpui_component::scroll::ScrollableElement;
+use velodeck_core::resource::{ObjectStorageConfig, SshResourceConfig};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct LauncherSection {
@@ -53,6 +56,121 @@ pub(crate) fn matches_connection_query(conn: &ConnectionConfig, query: &str) -> 
             .iter()
             .any(|field| !field.is_empty() && matches_search_query("", field, tok))
     })
+}
+
+pub(crate) fn matches_ssh_query(host: &SshResourceConfig, query: &str) -> bool {
+    let q = query.trim();
+    if q.is_empty() {
+        return true;
+    }
+    let addr_port = format!("{}@{}:{}", host.username, host.address, host.port);
+    let group_name = host.normalized_group().unwrap_or("");
+    let fields = [
+        host.name.as_str(),
+        host.address.as_str(),
+        host.username.as_str(),
+        addr_port.as_str(),
+        host.label.as_str(),
+        display_env_label(&host.label),
+        group_name,
+        "ssh",
+    ];
+    q.split_whitespace().all(|tok| {
+        fields
+            .iter()
+            .any(|field| !field.is_empty() && matches_search_query("", field, tok))
+            || host
+                .tags
+                .iter()
+                .any(|tag| !tag.is_empty() && matches_search_query("", tag, tok))
+    })
+}
+
+pub(crate) fn filter_ssh_indices(
+    hosts: &[SshResourceConfig],
+    filter: &LauncherGroupFilter,
+    query: &str,
+) -> Vec<usize> {
+    let mut indices: Vec<usize> = hosts
+        .iter()
+        .enumerate()
+        .filter(|(_, h)| {
+            let in_scope = match filter {
+                LauncherGroupFilter::RecentQuick => false,
+                LauncherGroupFilter::All => true,
+                LauncherGroupFilter::Pinned => h.pinned,
+                LauncherGroupFilter::Ungrouped => h.normalized_group().is_none(),
+                LauncherGroupFilter::Group(g) => h.normalized_group() == Some(g.as_str()),
+            };
+            in_scope && matches_ssh_query(h, query)
+        })
+        .map(|(i, _)| i)
+        .collect();
+    indices.sort_by_key(|&idx| {
+        (
+            !hosts[idx].pinned,
+            search_match_rank("", hosts[idx].display_title(), query),
+            idx,
+        )
+    });
+    indices
+}
+
+pub(crate) fn matches_s3_query(store: &ObjectStorageConfig, query: &str) -> bool {
+    let q = query.trim();
+    if q.is_empty() {
+        return true;
+    }
+    let prov = store.provider.display_name();
+    let grp = store.normalized_group().unwrap_or("");
+    let env_lbl = display_env_label(&store.env);
+    let summary = store.endpoint_summary();
+    q.split_whitespace().all(|tok| {
+        matches_search_query("", store.display_title(), tok)
+            || matches_search_query("", &store.bucket, tok)
+            || matches_search_query("", &store.endpoint, tok)
+            || matches_search_query("", &store.region, tok)
+            || matches_search_query("", &store.prefix, tok)
+            || matches_search_query("", &summary, tok)
+            || matches_search_query("", prov, tok)
+            || (!grp.is_empty() && matches_search_query("", grp, tok))
+            || (!env_lbl.is_empty() && matches_search_query("", env_lbl, tok))
+            || store
+                .tags
+                .iter()
+                .any(|tag| !tag.is_empty() && matches_search_query("", tag, tok))
+    })
+}
+
+pub(crate) fn filter_s3_indices(
+    stores: &[ObjectStorageConfig],
+    filter: &LauncherGroupFilter,
+    query: &str,
+) -> Vec<usize> {
+    let mut indices: Vec<usize> = stores
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| {
+            let in_scope = match filter {
+                LauncherGroupFilter::RecentQuick => false,
+                LauncherGroupFilter::All => true,
+                LauncherGroupFilter::Pinned => s.pinned,
+                LauncherGroupFilter::Ungrouped => s.normalized_group().is_none(),
+                LauncherGroupFilter::Group(g) => s.normalized_group() == Some(g.as_str()),
+            };
+            in_scope && matches_s3_query(s, query)
+        })
+        .map(|(i, _)| i)
+        .collect();
+    indices.sort_by_key(|&idx| {
+        (
+            !stores[idx].pinned,
+            std::cmp::Reverse(stores[idx].last_connected_at.unwrap_or(0)),
+            search_match_rank("", stores[idx].display_title(), query),
+            idx,
+        )
+    });
+    indices
 }
 
 fn sort_pinned_first(indices: &mut [usize], connections: &[ConnectionConfig], query: &str) {

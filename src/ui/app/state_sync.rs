@@ -33,6 +33,7 @@ impl VeloDbApp {
         self.data.sidebar_resizing
             || self.data.inspector_resizing
             || self.data.sql_split_resizing.is_some()
+            || self.data.terminal_drawer_resizing.is_some()
             || self.data.col_resizing.is_some()
     }
 
@@ -58,6 +59,10 @@ impl VeloDbApp {
         if self.data.sql_split_resizing.is_some() {
             self.data.sql_split_resizing = None;
             persist = true;
+            workspace_changed = true;
+        }
+        if self.data.terminal_drawer_resizing.is_some() {
+            self.data.terminal_drawer_resizing = None;
             workspace_changed = true;
         }
         if self.data.col_resizing.is_some() {
@@ -86,11 +91,12 @@ impl VeloDbApp {
 
     pub fn refresh_localized_placeholders(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         use crate::i18n::tr;
-        let entries: [(&Entity<InputState>, &'static str); 21] = [
+        let entries: [(&Entity<InputState>, &'static str); 22] = [
             (&self.quick_uri_input, tr("粘贴数据库连接 URI，如 postgresql://user:pass@host:5432/db", "Paste database URI, e.g. postgresql://user:pass@host:5432/db")),
             (&self.launcher_search_input, tr("搜索连接名称、地址、标签或数据库类型...", "Search connections by name, host, tag, or driver...")),
             (&self.group_name_input, tr("输入分组名称（例如：生产业务、数据仓库、本地开发）", "Enter group name (e.g. Production, Analytics, Local Dev)")),
             (&self.sidebar_filter_input, tr("搜索表、集合或键名...", "Search tables, collections, or keys...")),
+            (&self.fm_sidebar_filter_input, tr("筛选 SSH / S3 资源…", "Filter SSH / S3…")),
             (&self.where_input, tr("输入筛选条件…", "Enter filter condition…")),
             (&self.cmd_search_input, tr("搜索表名、打开监控、切换连接或执行命令...", "Search tables, open monitor, switch connections, or run commands...")),
             (&self.snippet_name_input, tr("输入片段名称（例如：月活用户统计）", "Enter snippet name (e.g. Monthly Active Users)")),
@@ -247,6 +253,7 @@ impl VeloDbApp {
         let fixed_inputs = [
             &self.quick_uri_input,
             &self.sidebar_filter_input,
+            &self.fm_sidebar_filter_input,
             &self.where_input,
             &self.cmd_search_input,
             &self.snippet_name_input,

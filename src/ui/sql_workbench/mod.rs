@@ -24,7 +24,7 @@ use gpui_component::scroll::ScrollableElement;
 use std::rc::Rc;
 use std::sync::Arc;
 
-pub use velodb_sql::workbench::{
+pub use velodeck_sql::workbench::{
     analyze_single_table_select, compute_sql_result_row_order, delete_lines, detect_dangerous_sql,
     duplicate_line_or_selection, extract_sql_parameters, format_markdown_table, move_lines_down,
     move_lines_up, select_line_range, select_sql_to_run, split_sql_statements,

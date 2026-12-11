@@ -71,6 +71,101 @@ impl VeloDbApp {
 
         let no_saved_conns = self.data.connections.is_empty();
 
+        if self.data.launcher_resource_filter == LauncherResourceFilter::Ssh {
+            return div()
+                .flex_1()
+                .min_h(px(320.0))
+                .w_full()
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .gap(px(10.0))
+                .child(
+                    div()
+                        .w(px(48.0))
+                        .h(px(48.0))
+                        .rounded(px(13.0))
+                        .bg(t.surface_1)
+                        .border_1()
+                        .border_color(t.border)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(hgi("server", 22.0, t.cyan)),
+                )
+                .child(
+                    div()
+                        .text_size(t.fs_lg())
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(t.text_1)
+                        .child(tr("还没有 SSH 主机", "No SSH Hosts Yet")),
+                )
+                .child(
+                    div()
+                        .max_w(px(420.0))
+                        .text_center()
+                        .text_size(t.fs_sm())
+                        .text_color(t.text_3)
+                        .child(tr(
+                            "新增 SSH 主机（支持跳板机 / Relay 与 SFTP 文件管理），或从 ~/.ssh/config 与 Portus 一键导入。",
+                            "Add an SSH host with optional Jump/Relay & SFTP file browser, or import from ~/.ssh/config or Portus.",
+                        )),
+                )
+                .child(
+                    div()
+                        .mt(px(4.0))
+                        .flex()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .id("launcher-empty-new-ssh-btn")
+                                .h(px(32.0))
+                                .px(px(14.0))
+                                .rounded(px(8.0))
+                                .bg(t.accent)
+                                .text_color(gpui::white())
+                                .text_size(t.fs_md())
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .flex()
+                                .items_center()
+                                .gap(px(6.0))
+                                .cursor_pointer()
+                                .hover(|s| s.opacity(0.92))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.open_new_ssh_host_modal(window, cx);
+                                }))
+                                .child(hgi("plus", 13.0, gpui::white()))
+                                .child(tr("新建 SSH 主机", "New SSH Host")),
+                        )
+                        .child(
+                            div()
+                                .id("launcher-empty-import-ssh-btn")
+                                .h(px(32.0))
+                                .px(px(14.0))
+                                .rounded(px(8.0))
+                                .bg(t.panel_bg)
+                                .border_1()
+                                .border_color(t.border_strong)
+                                .text_color(t.text_1)
+                                .text_size(t.fs_md())
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .flex()
+                                .items_center()
+                                .gap(px(6.0))
+                                .cursor_pointer()
+                                .hover(|s| s.bg(t.surface_2))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.import_ssh_config_action(cx);
+                                }))
+                                .child(hgi("server", 13.0, t.text_2))
+                                .child(tr("导入 ~/.ssh/config", "Import ~/.ssh/config")),
+                        ),
+                )
+                .into_any_element();
+        }
+
         match &self.data.launcher_filter {
             LauncherGroupFilter::All => div()
                 .flex_1()
@@ -711,4 +806,399 @@ impl VeloDbApp {
         }
     }
 
+    pub(super) fn render_ssh_section(
+        &self,
+        indices: &[usize],
+        is_filtering: bool,
+        grid_cols: u16,
+        t: &VeloTheme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let collapse_key = "__ssh_hosts__".to_owned();
+        let is_collapsed =
+            !is_filtering && self.data.launcher_collapsed_groups.contains(&collapse_key);
+
+        let content: Option<AnyElement> = if is_collapsed {
+            None
+        } else if self.data.launcher_view == LauncherViewMode::Grid {
+            Some(
+                div()
+                    .w_full()
+                    .grid()
+                    .grid_cols(grid_cols)
+                    .gap(px(10.0))
+                    .children(
+                        indices
+                            .iter()
+                            .copied()
+                            .map(|idx| self.render_ssh_card(idx, t, cx)),
+                    )
+                    .into_any_element(),
+            )
+        } else {
+            let len = indices.len();
+            Some(
+                div()
+                    .w_full()
+                    .rounded(px(10.0))
+                    .bg(t.panel_bg)
+                    .border_1()
+                    .border_color(t.border)
+                    .overflow_hidden()
+                    .flex()
+                    .flex_col()
+                    .children(indices.iter().copied().enumerate().map(|(row_i, idx)| {
+                        self.render_ssh_list_row(idx, row_i + 1 < len, t, cx)
+                    }))
+                    .into_any_element(),
+            )
+        };
+
+        div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(px(8.0))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .id("launcher-ssh-sec-hdr")
+                            .px(px(4.0))
+                            .py(px(3.0))
+                            .rounded(px(6.0))
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(t.surface_1))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if !this.data.launcher_collapsed_groups.remove(&collapse_key) {
+                                    this.data
+                                        .launcher_collapsed_groups
+                                        .insert(collapse_key.clone());
+                                }
+                                cx.notify();
+                            }))
+                            .child(hgi(
+                                if is_collapsed {
+                                    "arrow-right"
+                                } else {
+                                    "arrow-down"
+                                },
+                                12.0,
+                                t.text_3,
+                            ))
+                            .child(hgi("server", 13.0, t.cyan))
+                            .child(
+                                div()
+                                    .text_size(t.fs_sm())
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(t.text_2)
+                                    .child(tr("SSH 主机", "SSH Hosts")),
+                            )
+                            .child(
+                                div()
+                                    .px(px(6.0))
+                                    .py(px(1.0))
+                                    .rounded(px(999.0))
+                                    .bg(t.surface_2)
+                                    .text_size(t.fs_xs())
+                                    .text_color(t.text_3)
+                                    .child(indices.len().to_string()),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("launcher-ssh-sec-add")
+                            .px(px(7.0))
+                            .py(px(2.0))
+                            .rounded(px(5.0))
+                            .flex()
+                            .items_center()
+                            .gap(px(4.0))
+                            .cursor_pointer()
+                            .text_size(t.fs_xs())
+                            .text_color(t.text_3)
+                            .hover(|s| s.bg(t.surface_2).text_color(t.text_1))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.open_new_ssh_host_modal(window, cx);
+                            }))
+                            .child(hgi("plus", 11.0, t.text_3))
+                            .child(tr("添加", "Add")),
+                    ),
+            )
+            .when_some(content, |d, el| d.child(el))
+            .into_any_element()
+    }
+
+    pub(super) fn render_s3_section(
+        &self,
+        indices: &[usize],
+        is_filtering: bool,
+        grid_cols: u16,
+        t: &VeloTheme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let collapse_key = "__object_storage__".to_owned();
+        let is_collapsed =
+            !is_filtering && self.data.launcher_collapsed_groups.contains(&collapse_key);
+
+        let content: Option<AnyElement> = if is_collapsed {
+            None
+        } else if self.data.launcher_view == LauncherViewMode::Grid {
+            Some(
+                div()
+                    .w_full()
+                    .grid()
+                    .grid_cols(grid_cols)
+                    .gap(px(10.0))
+                    .children(
+                        indices
+                            .iter()
+                            .copied()
+                            .map(|idx| self.render_s3_card(idx, t, cx)),
+                    )
+                    .into_any_element(),
+            )
+        } else {
+            let len = indices.len();
+            Some(
+                div()
+                    .w_full()
+                    .rounded(px(10.0))
+                    .bg(t.panel_bg)
+                    .border_1()
+                    .border_color(t.border)
+                    .overflow_hidden()
+                    .flex()
+                    .flex_col()
+                    .children(indices.iter().copied().enumerate().map(|(row_i, idx)| {
+                        self.render_s3_list_row(idx, row_i + 1 < len, t, cx)
+                    }))
+                    .into_any_element(),
+            )
+        };
+
+        div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(px(8.0))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .id("launcher-s3-sec-hdr")
+                            .px(px(4.0))
+                            .py(px(3.0))
+                            .rounded(px(6.0))
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(t.surface_1))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if !this.data.launcher_collapsed_groups.remove(&collapse_key) {
+                                    this.data
+                                        .launcher_collapsed_groups
+                                        .insert(collapse_key.clone());
+                                }
+                                cx.notify();
+                            }))
+                            .child(hgi(
+                                if is_collapsed {
+                                    "arrow-right"
+                                } else {
+                                    "arrow-down"
+                                },
+                                12.0,
+                                t.text_3,
+                            ))
+                            .child(hgi("bucket", 13.0, t.amber))
+                            .child(
+                                div()
+                                    .text_size(t.fs_sm())
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(t.text_2)
+                                    .child(tr("对象存储 (S3)", "Object Storage (S3)")),
+                            )
+                            .child(
+                                div()
+                                    .px(px(6.0))
+                                    .py(px(1.0))
+                                    .rounded(px(999.0))
+                                    .bg(t.surface_2)
+                                    .text_size(t.fs_xs())
+                                    .text_color(t.text_3)
+                                    .child(indices.len().to_string()),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("launcher-s3-sec-add")
+                            .px(px(7.0))
+                            .py(px(2.0))
+                            .rounded(px(5.0))
+                            .flex()
+                            .items_center()
+                            .gap(px(4.0))
+                            .cursor_pointer()
+                            .text_size(t.fs_xs())
+                            .text_color(t.text_3)
+                            .hover(|s| s.bg(t.surface_2).text_color(t.text_1))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.open_new_s3_modal(window, cx);
+                            }))
+                            .child(hgi("plus", 11.0, t.text_3))
+                            .child(tr("添加", "Add")),
+                    ),
+            )
+            .when_some(content, |d, el| d.child(el))
+            .into_any_element()
+    }
+
+    pub(super) fn render_s3_empty_state(
+        &self,
+        is_filtering: bool,
+        t: &VeloTheme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        div()
+            .flex_1()
+            .min_h(px(320.0))
+            .w_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .p(px(24.0))
+            .child(
+                div()
+                    .w(px(520.0))
+                    .p(px(24.0))
+                    .rounded(px(12.0))
+                    .bg(t.panel_bg)
+                    .border_1()
+                    .border_color(t.border)
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .gap(px(12.0))
+                    .child(
+                        div()
+                            .w(px(52.0))
+                            .h(px(52.0))
+                            .rounded(px(14.0))
+                            .bg(t.amber_soft)
+                            .border_1()
+                            .border_color(with_alpha(t.amber, 0.28))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(hgi("bucket", 24.0, t.amber)),
+                    )
+                    .child(badge_pill("AWS S3 · R2 · MinIO · OSS", t.surface_2, t.amber, t))
+                    .child(
+                        div()
+                            .text_size(t.fs_lg())
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(t.text_1)
+                            .child(if is_filtering {
+                                tr("没有匹配的对象存储资源", "No Matching Object Storage")
+                            } else {
+                                tr("添加 S3 / 对象存储资源", "Add Object Storage (S3 / R2 / MinIO)")
+                            }),
+                    )
+                    .child(
+                        div()
+                            .text_center()
+                            .text_size(t.fs_sm())
+                            .text_color(t.text_3)
+                            .child(tr(
+                                "在统一文件管理视图中直接浏览 Bucket、预览对象文本、上传下载与管理目录。",
+                                "Browse buckets, preview files, upload, download, and manage objects in VeloDeck's unified File Manager.",
+                            )),
+                    )
+                    .child(
+                        div()
+                            .mt(px(4.0))
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .id("launcher-s3-add-btn")
+                                    .h(px(30.0))
+                                    .px(px(12.0))
+                                    .rounded(px(7.0))
+                                    .bg(t.accent)
+                                    .text_color(gpui::white())
+                                    .text_size(t.fs_sm())
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(5.0))
+                                    .cursor_pointer()
+                                    .hover(|s| s.opacity(0.92))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.open_new_s3_modal(window, cx);
+                                    }))
+                                    .child(hgi("plus", 12.0, gpui::white()))
+                                    .child(tr("新建 S3 / 对象存储", "New Object Storage")),
+                            )
+                            .child(
+                                div()
+                                    .id("launcher-s3-local-btn")
+                                    .h(px(30.0))
+                                    .px(px(12.0))
+                                    .rounded(px(7.0))
+                                    .bg(t.surface_1)
+                                    .border_1()
+                                    .border_color(t.border)
+                                    .text_color(t.text_2)
+                                    .text_size(t.fs_sm())
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(5.0))
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(t.surface_2).text_color(t.text_1))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.open_local_files_tab(None, window, cx);
+                                    }))
+                                    .child(hgi("folder", 12.0, t.amber))
+                                    .child(tr("打开文件管理", "Open File Manager")),
+                            )
+                            .child(
+                                div()
+                                    .id("launcher-s3-back-btn")
+                                    .h(px(30.0))
+                                    .px(px(12.0))
+                                    .rounded(px(7.0))
+                                    .bg(t.surface_1)
+                                    .border_1()
+                                    .border_color(t.border)
+                                    .text_color(t.text_2)
+                                    .text_size(t.fs_sm())
+                                    .flex()
+                                    .items_center()
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(t.surface_2).text_color(t.text_1))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.data.launcher_resource_filter = LauncherResourceFilter::All;
+                                        cx.notify();
+                                    }))
+                                    .child(tr("全部资源", "All Resources")),
+                            ),
+                    ),
+            )
+            .into_any_element()
+    }
 }

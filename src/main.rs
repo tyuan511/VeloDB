@@ -1,18 +1,18 @@
-use velodb::ui::{app::open_workspace_window, icons::VeloAssetSource, menus};
+use velodeck::ui::{app::open_workspace_window, icons::VeloAssetSource, menus};
 
 fn main() -> anyhow::Result<()> {
-    velodb::bench::record_process_start();
+    velodeck::bench::record_process_start();
     if let Some(arg1) = std::env::args_os().nth(1) {
         #[cfg(target_os = "macos")]
         if arg1 == "--keychain-helper" {
-            return velodb::config::secrets::keychain_helper_main();
+            return velodeck::config::secrets::keychain_helper_main();
         }
         if arg1 == "--mcp-stdio" {
-            velodb::crash::install_panic_hook(false);
-            return velodb::mcp::stdio_main();
+            velodeck::crash::install_panic_hook(false);
+            return velodeck::mcp::stdio_main();
         }
     }
-    velodb::crash::install_panic_hook(true);
+    velodeck::crash::install_panic_hook(true);
 
     // Core Text and Metal discovery can overlap desktop platform startup.
     #[cfg(target_os = "macos")]
@@ -30,25 +30,27 @@ fn main() -> anyhow::Result<()> {
         .build()
         .expect("Failed to create Tokio runtime");
 
-    velodb::bench::record_startup_stage("tokio_ready");
+    velodeck_ssh::init_runtime(rt.handle().clone());
+    velodeck_files::init_runtime(rt.handle().clone());
+    velodeck::bench::record_startup_stage("tokio_ready");
     let application = gpui_platform::application().with_assets(VeloAssetSource);
     let reopen_rt = rt.handle().clone();
     application.on_reopen(move |cx| {
         if cx.windows().is_empty() {
             if let Err(err) = open_workspace_window(cx, reopen_rt.clone(), None) {
-                eprintln!("Failed to reopen VeloDB main window: {err}");
+                eprintln!("Failed to reopen VeloDeck main window: {err}");
             }
         }
     });
 
     let rt_handle = rt.handle().clone();
-    velodb::bench::record_runtime_init();
+    velodeck::bench::record_runtime_init();
     application.run(move |cx| {
-        velodb::bench::record_startup_stage("platform_launched");
-        let initial_settings = velodb::config::load_settings();
-        velodb::i18n::init(&initial_settings.language);
+        velodeck::bench::record_startup_stage("platform_launched");
+        let initial_settings = velodeck::config::load_settings();
+        velodeck::i18n::init(&initial_settings.language);
         gpui_component::init(cx);
-        velodb::bench::record_startup_stage("components_ready");
+        velodeck::bench::record_startup_stage("components_ready");
         let menu_rt = rt_handle.clone();
         let new_win_rt = rt_handle.clone();
         menus::register_actions(
@@ -57,20 +59,20 @@ fn main() -> anyhow::Result<()> {
                 if let Some(window) = cx.windows().first() {
                     let _ = window.update(cx, |_, window, _| window.activate_window());
                 } else if let Err(err) = open_workspace_window(cx, menu_rt.clone(), None) {
-                    eprintln!("Failed to open VeloDB main window: {err}");
+                    eprintln!("Failed to open VeloDeck main window: {err}");
                 }
             },
             move |cx| {
                 if let Err(err) = open_workspace_window(cx, new_win_rt.clone(), None) {
-                    eprintln!("Failed to open new VeloDB window: {err}");
+                    eprintln!("Failed to open new VeloDeck window: {err}");
                 }
             },
         );
         #[cfg(not(target_os = "macos"))]
         menus::refresh_menus(cx);
-        let initial_conn = velodb::bench::initial_bench_connection();
+        let initial_conn = velodeck::bench::initial_bench_connection();
         let _window = open_workspace_window(cx, rt_handle, initial_conn)
-            .expect("Failed to open VeloDB main window");
+            .expect("Failed to open VeloDeck main window");
         #[cfg(target_os = "macos")]
         _window
             .update(cx, |_, window, _| {
@@ -83,7 +85,7 @@ fn main() -> anyhow::Result<()> {
                     .detach();
                 });
             })
-            .expect("VeloDB main window must be open");
+            .expect("VeloDeck main window must be open");
     });
     Ok(())
 }

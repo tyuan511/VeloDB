@@ -218,8 +218,13 @@ fn newer_release_from_parts(
         return Ok(None);
     }
     let asset = platform_asset.and_then(|suffix| {
-        let name = format!("VeloDB-v{version}-{suffix}.dmg");
-        assets.into_iter().find(|asset| asset.name == name)
+        let deck_name = format!("VeloDeck-v{version}-{suffix}.dmg");
+        let legacy_name = format!("VeloDB-v{version}-{suffix}.dmg");
+        let list = assets;
+        list.iter()
+            .position(|a| a.name == deck_name)
+            .or_else(|| list.iter().position(|a| a.name == legacy_name))
+            .map(|idx| list.into_iter().nth(idx).unwrap())
     });
     Ok(Some(Release {
         version,
@@ -664,9 +669,10 @@ fn macos_asset() -> Option<&'static str> {
 pub(crate) fn installed_bundle() -> Option<PathBuf> {
     let exe = std::env::current_exe().ok()?.canonicalize().ok()?;
     let bundle = exe.ancestors().nth(3)?;
+    let rel = exe.strip_prefix(bundle).ok()?;
     (bundle.extension()? == "app"
-        && exe.strip_prefix(bundle).ok()? == Path::new("Contents/MacOS/velodb"))
-    .then(|| bundle.to_owned())
+        && (rel == Path::new("Contents/MacOS/velodeck") || rel == Path::new("Contents/MacOS/velodb")))
+        .then(|| bundle.to_owned())
 }
 
 pub(crate) struct PreparedUpdate {
@@ -722,7 +728,7 @@ pub(crate) async fn prepare(
         .parent()
         .context(tr("无法定位应用目录", "Failed to locate application directory"))?;
     let mut staging = tempfile::Builder::new();
-    staging.prefix(".velodb-update-");
+    staging.prefix(".velodeck-update-");
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;

@@ -121,3 +121,98 @@
         assert_eq!(sections.len(), 1);
         assert_eq!(sections[0].indices, vec![2, 1, 0]);
     }
+
+    #[test]
+    fn launcher_ssh_filter_matches_search_tags_and_groups() {
+        let hosts = vec![
+            SshResourceConfig {
+                id: "s1".into(),
+                name: "bastion-prod".into(),
+                address: "10.0.1.5".into(),
+                username: "ops".into(),
+                group: Some("生产环境".into()),
+                tags: vec!["k8s".into(), "gateway".into()],
+                pinned: false,
+                ..SshResourceConfig::default()
+            },
+            SshResourceConfig {
+                id: "s2".into(),
+                name: "worker-staging".into(),
+                address: "10.0.2.8".into(),
+                username: "deploy".into(),
+                group: None,
+                pinned: true,
+                ..SshResourceConfig::default()
+            },
+        ];
+
+        assert_eq!(
+            filter_ssh_indices(&hosts, &LauncherGroupFilter::All, ""),
+            vec![1, 0]
+        );
+        assert_eq!(
+            filter_ssh_indices(&hosts, &LauncherGroupFilter::Pinned, ""),
+            vec![1]
+        );
+        assert_eq!(
+            filter_ssh_indices(&hosts, &LauncherGroupFilter::Ungrouped, ""),
+            vec![1]
+        );
+        assert_eq!(
+            filter_ssh_indices(&hosts, &LauncherGroupFilter::Group("生产环境".into()), ""),
+            vec![0]
+        );
+        assert_eq!(
+            filter_ssh_indices(&hosts, &LauncherGroupFilter::All, "k8s ops"),
+            vec![0]
+        );
+    }
+
+    #[test]
+    fn launcher_s3_filter_matches_search_groups_and_pins() {
+        use velodeck_core::resource::{ObjectStorageConfig, ObjectStorageProvider};
+        let mut s1 = ObjectStorageConfig {
+            id: "s3-1".into(),
+            name: "prod-logs".into(),
+            provider: ObjectStorageProvider::AwsS3,
+            bucket: "app-logs-prod".into(),
+            region: "us-east-1".into(),
+            group: Some("生产环境".into()),
+            tags: vec!["audit".into()],
+            ..ObjectStorageConfig::default()
+        };
+        let mut s2 = ObjectStorageConfig {
+            id: "s3-2".into(),
+            name: "r2-assets".into(),
+            provider: ObjectStorageProvider::CloudflareR2,
+            endpoint: "https://acct.r2.cloudflarestorage.com".into(),
+            bucket: "cdn-static".into(),
+            region: "auto".into(),
+            pinned: true,
+            ..ObjectStorageConfig::default()
+        };
+        s1.last_connected_at = Some(10);
+        s2.last_connected_at = Some(20);
+        let stores = vec![s1, s2];
+
+        assert_eq!(
+            filter_s3_indices(&stores, &LauncherGroupFilter::All, ""),
+            vec![1, 0]
+        );
+        assert_eq!(
+            filter_s3_indices(&stores, &LauncherGroupFilter::Pinned, ""),
+            vec![1]
+        );
+        assert_eq!(
+            filter_s3_indices(&stores, &LauncherGroupFilter::Ungrouped, ""),
+            vec![1]
+        );
+        assert_eq!(
+            filter_s3_indices(&stores, &LauncherGroupFilter::Group("生产环境".into()), ""),
+            vec![0]
+        );
+        assert_eq!(
+            filter_s3_indices(&stores, &LauncherGroupFilter::All, "cloudflare cdn"),
+            vec![1]
+        );
+    }

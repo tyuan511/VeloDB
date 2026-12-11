@@ -312,7 +312,7 @@ impl VeloDbApp {
                                                     .text_size(t.fs_xl())
                                                     .font_weight(FontWeight::SEMIBOLD)
                                                     .text_color(t.text_1)
-                                                    .child("VeloDB"),
+                                                    .child("VeloDeck"),
                                             )
                                             .child(settings_pill_badge(
                                                 format!("v{}", updater::CURRENT),

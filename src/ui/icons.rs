@@ -93,6 +93,17 @@ pub fn hgi_bytes(name: &str) -> &'static [u8] {
         "clock" => hgi_svg!(r#"<circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/>"#),
         "bookmark" => hgi_svg!(r#"<path d="M6 4.5A2.5 2.5 0 0 1 8.5 2h7A2.5 2.5 0 0 1 18 4.5V21l-6-3.8L6 21V4.5z"/>"#),
         "new-window" => hgi_svg!(r#"<rect x="3" y="4" width="18" height="16" rx="2.5"/><path d="M3 9h18M12 12v5M9.5 14.5h5"/>"#),
+        "home" => hgi_svg!(r#"<path d="M3 10.5L12 3l9 7.5V20a1 1 0 0 1-1 1h-5.5v-6h-5v6H4a1 1 0 0 1-1-1z"/>"#),
+        "terminal" => hgi_svg!(r#"<rect x="3" y="4" width="18" height="16" rx="2.5"/><path d="M7 9l4 3-4 3m5 0h5"/>"#),
+        "server" => hgi_svg!(r#"<rect x="3" y="4" width="18" height="7" rx="2"/><rect x="3" y="13" width="18" height="7" rx="2"/><circle cx="7" cy="7.5" r=".8"/><circle cx="7" cy="16.5" r=".8"/><path d="M11 7.5h6M11 16.5h6"/>"#),
+        "hard-drive" => hgi_svg!(r#"<path d="M4 14l2-8a2 2 0 0 1 2-1.5h8a2 2 0 0 1 2 1.5l2 8"/><rect x="3" y="14" width="18" height="6" rx="2"/><circle cx="16.5" cy="17" r=".8"/>"#),
+        "split-horizontal" => hgi_svg!(r#"<rect x="3" y="4" width="18" height="16" rx="2.5"/><path d="M12 4v16"/>"#),
+        "split-vertical" => hgi_svg!(r#"<rect x="3" y="4" width="18" height="16" rx="2.5"/><path d="M3 12h18"/>"#),
+        "file" => hgi_svg!(r#"<path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6"/>"#),
+        "network" => hgi_svg!(r#"<circle cx="12" cy="5" r="2.5"/><circle cx="6" cy="18" r="2.5"/><circle cx="18" cy="18" r="2.5"/><path d="M12 7.5v4.5m0 0l-4.5 3.8M12 12l4.5 3.8"/>"#),
+        "bucket" => hgi_svg!(r#"<path d="M5 7h14l-1.5 11.5a2 2 0 0 1-2 1.5h-7a2 2 0 0 1-2-1.5L5 7z"/><path d="M4 7h16M9 7V5a3 3 0 0 1 6 0v2"/>"#),
+        "chevron-up" => hgi_svg!(r#"<path d="M18 15l-6-6-6 6"/>"#),
+        "chevron-down" => hgi_svg!(r#"<path d="M6 9l6 6 6-6"/>"#),
         _ => hgi_svg!(r#"<rect x="3" y="4" width="18" height="16" rx="2.5"/><path d="M3 10h18M9 10v10"/>"#),
     }
 }
@@ -169,6 +180,17 @@ fn hgi_asset_path(name: &str) -> &'static str {
         "clock" => "hgi/clock.svg",
         "bookmark" => "hgi/bookmark.svg",
         "new-window" => "hgi/new-window.svg",
+        "home" => "hgi/home.svg",
+        "terminal" => "hgi/terminal.svg",
+        "server" => "hgi/server.svg",
+        "hard-drive" => "hgi/hard-drive.svg",
+        "split-horizontal" => "hgi/split-horizontal.svg",
+        "split-vertical" => "hgi/split-vertical.svg",
+        "file" => "hgi/file.svg",
+        "network" => "hgi/network.svg",
+        "bucket" => "hgi/bucket.svg",
+        "chevron-up" => "hgi/chevron-up.svg",
+        "chevron-down" => "hgi/chevron-down.svg",
         _ => "hgi/table.svg",
     }
 }
@@ -202,7 +224,7 @@ pub fn macos_icon(top_hex: u32, bottom_hex: u32, icon_name: &str) -> AnyElement 
         .into_any_element()
 }
 
-/// Returns the cached VeloDB application icon (256x256 PNG).
+/// Returns the cached VeloDeck application icon (256x256 PNG).
 pub fn app_icon() -> Arc<Image> {
     static ICON: OnceLock<Arc<Image>> = OnceLock::new();
     ICON.get_or_init(|| {

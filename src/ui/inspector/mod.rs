@@ -51,7 +51,11 @@ impl VeloDbApp {
             TabKind::Sql => tab.sql_state.as_ref().and_then(|ss| {
                 ss.active_result_col_type(ss.selected_col_idx?)
             }),
-            TabKind::Monitor | TabKind::ErDiagram => None,
+            TabKind::Monitor
+            | TabKind::ErDiagram
+            | TabKind::SshTerminal
+            | TabKind::LocalTerminal
+            | TabKind::FileManager => None,
         }
         .unwrap_or("text")
     }
@@ -106,7 +110,11 @@ impl VeloDbApp {
                     let ss = tab.sql_state.as_ref()?;
                     (ss.selected_row?, ss.selected_col_idx?)
                 }
-                TabKind::Monitor | TabKind::ErDiagram => return None,
+                TabKind::Monitor
+                | TabKind::ErDiagram
+                | TabKind::SshTerminal
+                | TabKind::LocalTerminal
+                | TabKind::FileManager => return None,
             };
             tab.cell_value(row, column)
         });

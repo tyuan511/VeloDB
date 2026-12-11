@@ -3,7 +3,7 @@ use serde::Serialize;
 use std::hint::black_box;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
-use velodb::adapter::{ConnectionConfig, DbDriver, RowStore, SslMode};
+use velodeck::adapter::{ConnectionConfig, DbDriver, RowStore, SslMode};
 
 #[derive(Clone, Copy)]
 pub(crate) struct Rng(u64);

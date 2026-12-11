@@ -517,8 +517,8 @@ impl VeloDbApp {
                     .text_size(t.fs_sm())
                     .text_color(t.text_3)
                     .child(tr(
-                        "支持 postgresql://、mysql://、sqlite:///path/to.db、redis://、mongodb://、clickhouse:// 等协议",
-                        "Supports postgresql://, mysql://, sqlite:///path/to.db, redis://, mongodb://, clickhouse://, and more",
+                        "支持 postgresql://、mysql://、sqlite:///、redis://、mongodb://、clickhouse:// 与 ssh://user@host:22 / user@host",
+                        "Supports postgresql://, mysql://, sqlite:///, redis://, mongodb://, clickhouse://, and ssh://user@host:22 or user@host",
                     )),
             )
             .when(has_recent, |d| {
@@ -581,8 +581,8 @@ impl VeloDbApp {
             )
             .child(
                 dialog_button("quick-uri-submit", tr("立即连接", "Connect"), true, t).on_click(cx.listener(
-                    |this, _, _, cx| {
-                        this.connect_quick_uri(cx);
+                    |this, _, window, cx| {
+                        this.connect_quick_uri(window, cx);
                     },
                 )),
             )

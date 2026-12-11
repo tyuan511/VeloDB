@@ -113,6 +113,26 @@ impl VeloDbApp {
                         }),
                     );
                 }
+                let app_ssh = app.clone();
+                let app_portus = app.clone();
+                menu = menu
+                    .separator()
+                    .item(
+                        PopupMenuItem::new(tr("导入 ~/.ssh/config 主机", "Import ~/.ssh/config"))
+                            .on_click(move |_, _, cx| {
+                                let _ = app_ssh.update(cx, |app, cx| {
+                                    app.import_ssh_config_action(cx);
+                                });
+                            }),
+                    )
+                    .item(
+                        PopupMenuItem::new(tr("从 Portus 导入主机/片段/隧道", "Import from Portus"))
+                            .on_click(move |_, _, cx| {
+                                let _ = app_portus.update(cx, |app, cx| {
+                                    app.import_portus_action(cx);
+                                });
+                            }),
+                    );
                 menu
             })
             .into_any_element()

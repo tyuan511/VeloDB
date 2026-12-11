@@ -1,5 +1,7 @@
 use super::app::VeloDbApp;
-use super::state::{ActiveModal, TabKind};
+use super::state::{ActiveModal, TabKind, TerminalDrawerTab};
+use super::terminal::pane_tree::SplitAxis;
+use super::terminal::session::TerminalStatus;
 use crate::i18n::tr;
 use gpui::{
     actions, prelude::*, App, Context, Div, KeyBinding, Menu, MenuItem, OsAction, Stateful,
@@ -7,8 +9,7 @@ use gpui::{
 };
 use gpui_component::input::{Copy, Cut, Paste, Redo, SelectAll, ShowCompletions, Undo};
 
-actions!(
-    velodb,
+actions!(velodeck,
     [
         Preferences,
         CheckForUpdates,
@@ -50,6 +51,12 @@ actions!(
         CloseTab,
         ReopenClosedTab,
         CloseWindow,
+        ToggleHomeTab,
+        NewLocalTerminal,
+        OpenFileManager,
+        SplitTerminalRight,
+        SplitTerminalDown,
+        TerminalFind,
     ]
 );
 
@@ -92,6 +99,12 @@ pub(crate) fn default_key_bindings() -> Vec<KeyBinding> {
         KeyBinding::new("cmd-w", CloseTab, None),
         KeyBinding::new("cmd-shift-t", ReopenClosedTab, None),
         KeyBinding::new("cmd-shift-w", CloseWindow, None),
+        KeyBinding::new("cmd-0", ToggleHomeTab, None),
+        KeyBinding::new("cmd-alt-t", NewLocalTerminal, None),
+        KeyBinding::new(platform_key("cmd-alt-f", "ctrl-alt-f"), OpenFileManager, None),
+        KeyBinding::new("cmd-d", SplitTerminalRight, Some("TerminalPane")),
+        KeyBinding::new("cmd-shift-d", SplitTerminalDown, Some("TerminalPane")),
+        KeyBinding::new("cmd-f", TerminalFind, Some("TerminalPane")),
         KeyBinding::new(
             platform_key("cmd-/", "ctrl-/"),
             ToggleLineComment,
@@ -145,20 +158,22 @@ pub fn register_actions(
 
 pub fn refresh_menus(cx: &mut App) {
     cx.set_menus([
-        Menu::new("VeloDB").items([
+        Menu::new("VeloDeck").items([
             MenuItem::action(tr("偏好设置…", "Preferences…"), Preferences),
             MenuItem::action(tr("检查更新…", "Check for Updates…"), CheckForUpdates),
             MenuItem::separator(),
             MenuItem::os_submenu(tr("服务", "Services"), SystemMenuType::Services),
             MenuItem::separator(),
-            MenuItem::action(tr("隐藏 VeloDB", "Hide VeloDB"), Hide),
+            MenuItem::action(tr("隐藏 VeloDeck", "Hide VeloDeck"), Hide),
             MenuItem::action(tr("隐藏其他应用", "Hide Others"), HideOthers),
             MenuItem::action(tr("全部显示", "Show All"), ShowAll),
             MenuItem::separator(),
-            MenuItem::action(tr("退出 VeloDB", "Quit VeloDB"), Quit),
+            MenuItem::action(tr("退出 VeloDeck", "Quit VeloDeck"), Quit),
         ]),
         Menu::new(tr("连接", "Connection")).items([
             MenuItem::action(tr("新建数据库连接…", "New Connection…"), NewConnection),
+            MenuItem::action(tr("新建本地终端", "New Local Terminal"), NewLocalTerminal),
+            MenuItem::action(tr("打开文件管理", "Open File Manager"), OpenFileManager),
             MenuItem::action(tr("管理连接…", "Manage Connections…"), ManageConnections),
             MenuItem::separator(),
             MenuItem::action(tr("断开当前连接", "Disconnect"), Disconnect),
@@ -196,6 +211,7 @@ pub fn refresh_menus(cx: &mut App) {
             MenuItem::action(tr("SQL 片段…", "SQL Snippets…"), SqlSnippets),
         ]),
         Menu::new(tr("显示", "View")).items([
+            MenuItem::action(tr("主页 / 资源工作台", "Home / Resources"), ToggleHomeTab),
             MenuItem::action(tr("命令面板…", "Command Palette…"), CommandPalette),
             MenuItem::action(tr("全局跨表搜索…", "Global Cross-Table Search…"), GlobalSearch),
             MenuItem::action(tr("全局执行日志…", "Global Execution Log…"), ExecutionLog),
@@ -258,7 +274,91 @@ impl VeloDbApp {
             }))
             .on_action(cx.listener(|this, _: &ExecutionLog, window, cx| {
                 this.open_execution_log_modal(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &NewLocalTerminal, window, cx| {
+                this.open_local_terminal_tab(None, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &OpenFileManager, window, cx| {
+                this.open_local_files_tab(None, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &NewQuery, window, cx| {
+                let open_term = !this.data.is_connected
+                    || this.data.show_home_tab
+                    || this.active_tab().is_some_and(|t| t.kind.is_non_db_workspace());
+                if open_term {
+                    this.open_local_terminal_tab(None, window, cx);
+                } else {
+                    this.add_sql_tab(window, cx);
+                }
             }));
+
+        let has_workspace = self.has_workspace_sessions();
+        let tab = self.active_tab();
+        let kind = tab.map(|t| t.kind);
+        let in_active_tab = !self.data.show_home_tab && tab.is_some();
+        let in_terminal_tab = !self.data.show_home_tab && kind.is_some_and(|k| k.is_terminal());
+        let in_db_tab = self.data.is_connected && !self.data.show_home_tab;
+
+        let root = root
+            .when(has_workspace, |el| {
+                el.on_action(cx.listener(|this, _: &ToggleHomeTab, window, cx| {
+                    this.toggle_home_tab(window, cx);
+                }))
+                .on_action(cx.listener(|this, _: &ToggleSidebar, _, cx| {
+                    this.toggle_sidebar(cx);
+                }))
+            })
+            .when(in_active_tab, |el| {
+                el.on_action(cx.listener(|this, _: &CloseTab, window, cx| {
+                    if let Some(tv) = this.active_terminal_view().cloned() {
+                        if tv.update(cx, |v, cx| v.close_focused_pane(window, cx)) {
+                            return;
+                        }
+                    }
+                    let id = this.data.active_tab_id.clone();
+                    this.close_tab(&id, window, cx);
+                }))
+            })
+            .when(in_terminal_tab, |el| {
+                el.on_action(cx.listener(|this, _: &SplitTerminalRight, window, cx| {
+                    let is_dark = this.theme(window).is_dark;
+                    let settings = this.data.settings.clone();
+                    if let Some(tv) = this.active_terminal_view().cloned() {
+                        tv.update(cx, |v, cx| {
+                            v.split_focused(SplitAxis::Horizontal, &settings, is_dark, window, cx);
+                        });
+                    }
+                }))
+                .on_action(cx.listener(|this, _: &SplitTerminalDown, window, cx| {
+                    let is_dark = this.theme(window).is_dark;
+                    let settings = this.data.settings.clone();
+                    if let Some(tv) = this.active_terminal_view().cloned() {
+                        tv.update(cx, |v, cx| {
+                            v.split_focused(SplitAxis::Vertical, &settings, is_dark, window, cx);
+                        });
+                    }
+                }))
+                .on_action(cx.listener(|this, _: &TerminalFind, window, cx| {
+                    if let Some(tv) = this.active_terminal_view().cloned() {
+                        tv.update(cx, |v, cx| v.toggle_search_focused(window, cx));
+                    }
+                }))
+                .on_action(cx.listener(|this, _: &ExplainQuery, _, cx| {
+                    this.toggle_terminal_drawer(TerminalDrawerTab::Files, None, cx);
+                }))
+                .on_action(cx.listener(|this, _: &Refresh, window, cx| {
+                    if let Some(tv) = this.active_terminal_view().cloned() {
+                        let status = tv.read(cx).active_status(cx);
+                        if matches!(
+                            status,
+                            Some(TerminalStatus::Exited(_) | TerminalStatus::Error(_))
+                        ) {
+                            tv.update(cx, |v, cx| v.reconnect_focused(window, cx));
+                        }
+                    }
+                }))
+            });
+
         if !self.data.is_connected {
             return root;
         }
@@ -266,86 +366,89 @@ impl VeloDbApp {
         let tab = self.active_tab();
         let kind = tab.map(|t| t.kind);
         root.on_action(cx.listener(|this, _: &Disconnect, _, cx| this.disconnect(cx)))
-            .on_action(cx.listener(|this, _: &NewQuery, window, cx| this.add_sql_tab(window, cx)))
-            .on_action(cx.listener(|this, _: &OpenSqlFile, _, cx| this.open_sql_file(cx)))
-            .when(self.active_driver().supports_monitor(), |el| {
-                el.on_action(cx.listener(|this, _: &Monitor, _, cx| this.open_monitor_tab(cx)))
-            })
-            .when(!self.active_driver().uses_json(), |el| {
-                el.on_action(
-                    cx.listener(|this, _: &ErDiagram, window, cx| {
-                        this.open_er_diagram_tab(window, cx)
-                    }),
-                )
-            })
-            .on_action(cx.listener(|this, _: &ToggleSidebar, _, cx| this.toggle_sidebar(cx)))
-            .when(!self.active_driver().uses_json(), |el| {
-                el.on_action(cx.listener(|this, _: &GlobalSearch, window, cx| {
-                    this.open_global_search_modal(window, cx);
-                }))
-            })
-            .when(!self.recently_closed_tabs.is_empty(), |el| {
-                el.on_action(cx.listener(|this, _: &ReopenClosedTab, window, cx| {
-                    this.reopen_last_closed_tab(window, cx);
-                }))
-            })
-            .when(tab.is_some(), |el| {
-                el.on_action(cx.listener(|this, _: &CloseTab, window, cx| {
-                    let id = this.data.active_tab_id.clone();
-                    this.close_tab(&id, window, cx);
-                }))
-            })
-            .when(
-                matches!(kind, Some(TabKind::Table | TabKind::Monitor | TabKind::ErDiagram)),
-                |el| {
-                    el.on_action(cx.listener(|this, _: &Refresh, _, cx| {
-                        match this.active_tab().map(|tab| tab.kind) {
-                            Some(TabKind::Table) => this.reload_active_table(cx),
-                            Some(TabKind::Monitor) => this.refresh_monitor(cx),
-                            Some(TabKind::ErDiagram) => this.refresh_er_diagram(cx),
-                            _ => {}
-                        }
-                    }))
-                },
-            )
-            .when(matches!(kind, Some(TabKind::Table | TabKind::Sql)), |el| {
-                el.on_action(cx.listener(|this, _: &ToggleInspector, window, cx| {
-                    this.toggle_inspector(window, cx);
-                }))
-                .on_action(cx.listener(|this, _: &Copy, window, cx| {
-                    if this.is_any_text_input_focused(window, cx) {
-                        cx.propagate();
-                    } else {
-                        this.copy_active_cell(cx);
-                    }
-                }))
-            })
-            .when_some(tab.and_then(|t| t.sql_state.as_ref()), |el, sql| {
-                el.on_action(cx.listener(|this, _: &SaveSqlFile, _, cx| {
-                    this.save_sql_file(cx);
-                }))
-                .on_action(cx.listener(|this, _: &FormatQuery, window, cx| {
-                    this.format_active_sql(window, cx);
-                }))
-                .on_action(cx.listener(|this, _: &SqlSnippets, window, cx| {
-                    this.open_snippets_modal(window, cx);
-                }))
-                .when(sql.is_loading, |el| {
-                    el.on_action(cx.listener(|this, _: &CancelQuery, _, cx| {
-                        this.cancel_active_sql(cx);
-                    }))
-                })
-                .when(!sql.is_loading, |el| {
-                    let can_explain = self.active_driver().supports_explain();
-                    el.on_action(cx.listener(|this, _: &RunQuery, window, cx| {
-                        this.run_active_sql(window, cx)
-                    }))
-                    .when(can_explain, |el| {
-                        el.on_action(cx.listener(|this, _: &ExplainQuery, window, cx| {
-                            this.explain_active_sql(window, cx)
+            .when(in_db_tab, |el| {
+                el.on_action(cx.listener(|this, _: &OpenSqlFile, _, cx| this.open_sql_file(cx)))
+                    .when(self.active_driver().supports_monitor(), |el| {
+                        el.on_action(
+                            cx.listener(|this, _: &Monitor, _, cx| this.open_monitor_tab(cx)),
+                        )
+                    })
+                    .when(!self.active_driver().uses_json(), |el| {
+                        el.on_action(cx.listener(|this, _: &ErDiagram, window, cx| {
+                            this.open_er_diagram_tab(window, cx)
+                        }))
+                        .on_action(cx.listener(|this, _: &GlobalSearch, window, cx| {
+                            this.open_global_search_modal(window, cx);
                         }))
                     })
-                })
+                    .when(!self.recently_closed_tabs.is_empty(), |el| {
+                        el.on_action(cx.listener(|this, _: &ReopenClosedTab, window, cx| {
+                            this.reopen_last_closed_tab(window, cx);
+                        }))
+                    })
+                    .when(
+                        matches!(
+                            kind,
+                            Some(
+                                TabKind::Table
+                                    | TabKind::Monitor
+                                    | TabKind::ErDiagram
+                                    | TabKind::FileManager
+                            )
+                        ),
+                        |el| {
+                            el.on_action(cx.listener(|this, _: &Refresh, _, cx| {
+                                match this.active_tab().map(|tab| tab.kind) {
+                                    Some(TabKind::Table) => this.reload_active_table(cx),
+                                    Some(TabKind::Monitor) => this.refresh_monitor(cx),
+                                    Some(TabKind::ErDiagram) => this.refresh_er_diagram(cx),
+                                    Some(TabKind::FileManager) => {
+                                        this.refresh_active_file_manager(cx)
+                                    }
+                                    _ => {}
+                                }
+                            }))
+                        },
+                    )
+                    .when(matches!(kind, Some(TabKind::Table | TabKind::Sql)), |el| {
+                        el.on_action(cx.listener(|this, _: &ToggleInspector, window, cx| {
+                            this.toggle_inspector(window, cx);
+                        }))
+                        .on_action(cx.listener(|this, _: &Copy, window, cx| {
+                            if this.is_any_text_input_focused(window, cx) {
+                                cx.propagate();
+                            } else {
+                                this.copy_active_cell(cx);
+                            }
+                        }))
+                    })
+                    .when_some(tab.and_then(|t| t.sql_state.as_ref()), |el, sql| {
+                        el.on_action(cx.listener(|this, _: &SaveSqlFile, _, cx| {
+                            this.save_sql_file(cx);
+                        }))
+                        .on_action(cx.listener(|this, _: &FormatQuery, window, cx| {
+                            this.format_active_sql(window, cx);
+                        }))
+                        .on_action(cx.listener(|this, _: &SqlSnippets, window, cx| {
+                            this.open_snippets_modal(window, cx);
+                        }))
+                        .when(sql.is_loading, |el| {
+                            el.on_action(cx.listener(|this, _: &CancelQuery, _, cx| {
+                                this.cancel_active_sql(cx);
+                            }))
+                        })
+                        .when(!sql.is_loading, |el| {
+                            let can_explain = self.active_driver().supports_explain();
+                            el.on_action(cx.listener(|this, _: &RunQuery, window, cx| {
+                                this.run_active_sql(window, cx)
+                            }))
+                            .when(can_explain, |el| {
+                                el.on_action(cx.listener(|this, _: &ExplainQuery, window, cx| {
+                                    this.explain_active_sql(window, cx)
+                                }))
+                            })
+                        })
+                    })
             })
     }
 }
@@ -374,6 +477,12 @@ mod tests {
             "cmd-shift-u",
             "ctrl-shift-u",
             "ctrl-space",
+            "cmd-0",
+            "cmd-alt-t",
+            "cmd-alt-f",
+            "ctrl-alt-f",
+            "cmd-shift-d",
+            "cmd-f",
         ] {
             assert!(
                 gpui::Keystroke::parse(spec).is_ok(),

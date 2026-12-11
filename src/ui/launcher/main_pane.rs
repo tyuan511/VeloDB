@@ -1,10 +1,13 @@
 use super::*;
+use gpui_component::Sizable as _;
 
 impl VeloDbApp {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn render_launcher_main(
         &self,
         sections: &[LauncherSection],
+        ssh_indices: &[usize],
+        s3_indices: &[usize],
         recent_quick_indices: &[usize],
         scope_total: usize,
         matched_count: usize,
@@ -16,7 +19,7 @@ impl VeloDbApp {
         let (heading, heading_icon, heading_icon_color, current_group) =
             match &self.data.launcher_filter {
                 LauncherGroupFilter::All => (
-                    tr("全部连接", "All Connections").to_string(),
+                    tr("全部资源", "All Resources").to_string(),
                     "layers",
                     t.accent,
                     None,
@@ -42,8 +45,11 @@ impl VeloDbApp {
                 LauncherGroupFilter::Group(g) => (g.clone(), "folder", t.accent, Some(g.clone())),
             };
 
+        let res_filter = self.data.launcher_resource_filter;
+        let show_db_filters =
+            matches!(res_filter, LauncherResourceFilter::All | LauncherResourceFilter::Database);
         let is_filtering = !self.data.launcher_search.trim().is_empty()
-            || self.data.launcher_driver_filter.is_some();
+            || (show_db_filters && self.data.launcher_driver_filter.is_some());
         let count_text = if is_filtering {
             tf!(
                 "筛选出 {matched_count} / {scope_total}",
@@ -52,14 +58,26 @@ impl VeloDbApp {
         } else if self.data.launcher_filter == LauncherGroupFilter::RecentQuick {
             tf!("{scope_total} 条记录", "{scope_total} entries")
         } else {
-            tf!("{scope_total} 个连接", "{scope_total} connections")
+            tf!("{scope_total} 项资源", "{scope_total} resources")
         };
 
         let grid_tip_theme = *t;
         let list_tip_theme = *t;
         let view_mode = self.data.launcher_view;
         let is_recent_view = self.data.launcher_filter == LauncherGroupFilter::RecentQuick;
-        let show_empty = sections.is_empty() && recent_quick_indices.is_empty();
+        let show_s3_empty =
+            res_filter == LauncherResourceFilter::ObjectStorage && s3_indices.is_empty();
+        let show_empty = !show_s3_empty
+            && sections.is_empty()
+            && ssh_indices.is_empty()
+            && s3_indices.is_empty()
+            && recent_quick_indices.is_empty();
+        let all_res_count = self.data.connections.len()
+            + self.data.ssh_resources.len()
+            + self.data.object_storage_resources.len();
+        let db_res_count = self.data.connections.len();
+        let ssh_res_count = self.data.ssh_resources.len();
+        let s3_res_count = self.data.object_storage_resources.len();
 
         div()
             .flex_1()
@@ -171,7 +189,30 @@ impl VeloDbApp {
                                     .flex_shrink_0()
                                     .flex()
                                     .items_center()
-                                    .gap(px(8.0))
+                                    .gap(px(6.0))
+                                    .child(
+                                        div()
+                                            .id("launcher-new-local-term-btn")
+                                            .h(px(30.0))
+                                            .px(px(10.0))
+                                            .rounded(px(7.0))
+                                            .bg(t.panel_bg)
+                                            .border_1()
+                                            .border_color(t.border_strong)
+                                            .text_size(t.fs_md())
+                                            .font_weight(gpui::FontWeight::MEDIUM)
+                                            .text_color(t.text_1)
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(5.0))
+                                            .cursor_pointer()
+                                            .hover(|s| s.bg(t.surface_2))
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.open_local_terminal_tab(None, window, cx);
+                                            }))
+                                            .child(hgi("terminal", 13.0, t.text_2))
+                                            .child(tr("本地终端", "Terminal")),
+                                    )
                                     .child(
                                         div()
                                             .id("launcher-quick-uri-btn")
@@ -203,6 +244,29 @@ impl VeloDbApp {
                                     ))
                                     .child(
                                         div()
+                                            .id("launcher-open-files-btn")
+                                            .h(px(30.0))
+                                            .px(px(10.0))
+                                            .rounded(px(7.0))
+                                            .bg(t.panel_bg)
+                                            .border_1()
+                                            .border_color(t.border)
+                                            .text_size(t.fs_md())
+                                            .font_weight(gpui::FontWeight::MEDIUM)
+                                            .text_color(t.text_1)
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(5.0))
+                                            .cursor_pointer()
+                                            .hover(|s| s.bg(t.surface_2))
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.open_local_files_tab(None, window, cx);
+                                            }))
+                                            .child(hgi("folder", 13.0, t.amber))
+                                            .child(tr("文件", "Files")),
+                                    )
+                                    .child(match res_filter {
+                                        LauncherResourceFilter::Database => div()
                                             .id("launcher-new-conn-btn")
                                             .h(px(30.0))
                                             .px(px(12.0))
@@ -219,9 +283,151 @@ impl VeloDbApp {
                                             .on_click(cx.listener(|this, _, window, cx| {
                                                 this.open_new_connection_modal(window, cx);
                                             }))
-                                            .child(hgi("plus", 13.0, gpui::white()))
-                                            .child(tr("新建连接", "New Connection")),
-                                    ),
+                                            .child(hgi("database", 13.0, gpui::white()))
+                                            .child(tr("新建数据库", "New Database"))
+                                            .into_any_element(),
+                                        LauncherResourceFilter::Ssh => div()
+                                            .id("launcher-new-ssh-btn")
+                                            .h(px(30.0))
+                                            .px(px(12.0))
+                                            .rounded(px(7.0))
+                                            .bg(t.accent)
+                                            .text_color(gpui::white())
+                                            .text_size(t.fs_md())
+                                            .font_weight(gpui::FontWeight::MEDIUM)
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(5.0))
+                                            .cursor_pointer()
+                                            .hover(|s| s.opacity(0.92))
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.open_new_ssh_host_modal(window, cx);
+                                            }))
+                                            .child(hgi("server", 13.0, gpui::white()))
+                                            .child(tr("新建 SSH", "New SSH"))
+                                            .into_any_element(),
+                                        LauncherResourceFilter::ObjectStorage => div()
+                                            .id("launcher-new-s3-btn")
+                                            .h(px(30.0))
+                                            .px(px(12.0))
+                                            .rounded(px(7.0))
+                                            .bg(t.accent)
+                                            .text_color(gpui::white())
+                                            .text_size(t.fs_md())
+                                            .font_weight(gpui::FontWeight::MEDIUM)
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(5.0))
+                                            .cursor_pointer()
+                                            .hover(|s| s.opacity(0.92))
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.open_new_s3_modal(window, cx);
+                                            }))
+                                            .child(hgi("bucket", 13.0, gpui::white()))
+                                            .child(tr("新建 S3", "New S3"))
+                                            .into_any_element(),
+                                        LauncherResourceFilter::All => {
+                                            let app = cx.entity().clone();
+                                            let item_fs = t.fs_md();
+                                            let item_text = t.text_1;
+                                            let db_col = t.accent;
+                                            let ssh_col = t.cyan;
+                                            let s3_col = t.amber;
+                                            Button::new("launcher-new-resource-menu")
+                                                .accessibility_id("launcher-new-resource-menu")
+                                                .accessibility_label(tr("新建资源", "New Resource"))
+                                                .small()
+                                                .primary()
+                                                .h(px(30.0))
+                                                .px(px(12.0))
+                                                .rounded(px(7.0))
+                                                .child(
+                                                    div()
+                                                        .flex()
+                                                        .items_center()
+                                                        .gap(px(5.0))
+                                                        .text_size(t.fs_md())
+                                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                                        .text_color(gpui::white())
+                                                        .child(hgi("plus", 13.0, gpui::white()))
+                                                        .child(tr("新建资源", "New Resource"))
+                                                        .child(hgi("arrow-down", 11.0, gpui::white())),
+                                                )
+                                                .dropdown_menu_with_anchor(
+                                                    Anchor::TopRight,
+                                                    move |menu, _, _| {
+                                                        let app_db = app.clone();
+                                                        let app_ssh = app.clone();
+                                                        let app_s3 = app.clone();
+                                                        menu.min_w(px(176.0))
+                                                            .item(
+                                                                PopupMenuItem::element(move |_, _| {
+                                                                    div()
+                                                                        .id("launcher-menu-new-db")
+                                                                        .role(gpui::Role::Label)
+                                                                        .aria_label(tr("新建数据库", "New Database"))
+                                                                        .h(px(28.0))
+                                                                        .flex()
+                                                                        .items_center()
+                                                                        .gap(px(8.0))
+                                                                        .text_size(item_fs)
+                                                                        .text_color(item_text)
+                                                                        .child(hgi("database", 13.0, db_col))
+                                                                        .child(tr("新建数据库", "New Database"))
+                                                                })
+                                                                .on_click(move |_, window, cx| {
+                                                                    let _ = app_db.update(cx, |app, cx| {
+                                                                        app.open_new_connection_modal(window, cx);
+                                                                    });
+                                                                }),
+                                                            )
+                                                            .item(
+                                                                PopupMenuItem::element(move |_, _| {
+                                                                    div()
+                                                                        .id("launcher-menu-new-ssh")
+                                                                        .role(gpui::Role::Label)
+                                                                        .aria_label(tr("新建 SSH 主机", "New SSH Host"))
+                                                                        .h(px(28.0))
+                                                                        .flex()
+                                                                        .items_center()
+                                                                        .gap(px(8.0))
+                                                                        .text_size(item_fs)
+                                                                        .text_color(item_text)
+                                                                        .child(hgi("server", 13.0, ssh_col))
+                                                                        .child(tr("新建 SSH 主机", "New SSH Host"))
+                                                                })
+                                                                .on_click(move |_, window, cx| {
+                                                                    let _ = app_ssh.update(cx, |app, cx| {
+                                                                        app.open_new_ssh_host_modal(window, cx);
+                                                                    });
+                                                                }),
+                                                            )
+                                                            .item(
+                                                                PopupMenuItem::element(move |_, _| {
+                                                                    div()
+                                                                        .id("launcher-menu-new-s3")
+                                                                        .role(gpui::Role::Label)
+                                                                        .aria_label(tr("新建 S3 存储", "New Object Storage"))
+                                                                        .h(px(28.0))
+                                                                        .flex()
+                                                                        .items_center()
+                                                                        .gap(px(8.0))
+                                                                        .text_size(item_fs)
+                                                                        .text_color(item_text)
+                                                                        .child(hgi("bucket", 13.0, s3_col))
+                                                                        .child(tr("新建 S3 存储", "New Object Storage"))
+                                                                })
+                                                                .on_click(move |_, window, cx| {
+                                                                    let _ = app_s3.update(cx, |app, cx| {
+                                                                        app.open_new_s3_modal(window, cx);
+                                                                    });
+                                                                }),
+                                                            )
+                                                    },
+                                                )
+                                                .into_any_element()
+                                        }
+                                    }),
                             ),
                     )
                     // Row 2: Search input + view switcher
@@ -382,8 +588,123 @@ impl VeloDbApp {
                                     ),
                             ),
                     )
+                    // Row 2b: Resource type segmented bar (All | Database | SSH | Object Storage)
+                    .child(
+                        div().flex().items_center().child(
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .items_center()
+                                .gap(px(2.0))
+                                .p(px(3.0))
+                                .rounded(px(9.0))
+                                .bg(t.surface_1)
+                                .border_1()
+                                .border_color(t.border)
+                                .children(
+                                    [
+                                        (
+                                            "res-all",
+                                            "layers",
+                                            tr("全部资源", "All"),
+                                            all_res_count.to_string(),
+                                            LauncherResourceFilter::All,
+                                            t.accent,
+                                        ),
+                                        (
+                                            "res-db",
+                                            "database",
+                                            tr("数据库", "Databases"),
+                                            db_res_count.to_string(),
+                                            LauncherResourceFilter::Database,
+                                            t.accent,
+                                        ),
+                                        (
+                                            "res-ssh",
+                                            "server",
+                                            tr("SSH 主机", "SSH Hosts"),
+                                            ssh_res_count.to_string(),
+                                            LauncherResourceFilter::Ssh,
+                                            t.cyan,
+                                        ),
+                                        (
+                                            "res-s3",
+                                            "bucket",
+                                            tr("对象存储 (S3)", "Object Storage (S3)"),
+                                            s3_res_count.to_string(),
+                                            LauncherResourceFilter::ObjectStorage,
+                                            t.amber,
+                                        ),
+                                    ]
+                                    .into_iter()
+                                    .map(|(id, icon, label, badge_text, target, seg_accent)| {
+                                        let active = res_filter == target;
+                                        div()
+                                            .id(id)
+                                            .px(px(9.0))
+                                            .py(px(4.0))
+                                            .rounded(px(6.5))
+                                            .border_1()
+                                            .border_color(if active {
+                                                t.border_strong
+                                            } else {
+                                                gpui::transparent_black()
+                                            })
+                                            .when(active, |d| d.bg(t.panel_bg).shadow_sm())
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(5.0))
+                                            .text_size(t.fs_xs())
+                                            .font_weight(if active {
+                                                gpui::FontWeight::SEMIBOLD
+                                            } else {
+                                                gpui::FontWeight::MEDIUM
+                                            })
+                                            .text_color(if active { t.text_1 } else { t.text_2 })
+                                            .cursor_pointer()
+                                            .when(!active, |d| {
+                                                d.hover(|s| s.bg(t.row_hover).text_color(t.text_1))
+                                            })
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.data.launcher_resource_filter = target;
+                                                if !matches!(
+                                                    target,
+                                                    LauncherResourceFilter::All
+                                                        | LauncherResourceFilter::Database
+                                                ) {
+                                                    this.data.launcher_driver_filter = None;
+                                                }
+                                                cx.notify();
+                                            }))
+                                            .child(hgi(
+                                                icon,
+                                                12.0,
+                                                if active { seg_accent } else { t.text_3 },
+                                            ))
+                                            .child(label)
+                                            .child(
+                                                div()
+                                                    .px(px(5.0))
+                                                    .py(px(0.5))
+                                                    .rounded(px(999.0))
+                                                    .bg(if active {
+                                                        with_alpha(seg_accent, 0.16)
+                                                    } else {
+                                                        t.surface_2
+                                                    })
+                                                    .text_color(if active {
+                                                        seg_accent
+                                                    } else {
+                                                        t.text_3
+                                                    })
+                                                    .child(badge_text),
+                                            )
+                                    }),
+                                ),
+                        ),
+                    )
                     // Row 3 (optional): Driver filter pills when 2+ drivers exist in scope
-                    .when(distinct_drivers.len() >= 2, |d| {
+                    .when(show_db_filters && distinct_drivers.len() >= 2, |d| {
                         let active_drv = self.data.launcher_driver_filter;
                         d.child(
                             div()
@@ -465,6 +786,9 @@ impl VeloDbApp {
                     .flex()
                     .flex_col()
                     .gap(px(18.0))
+                    .when(show_s3_empty, |d| {
+                        d.child(self.render_s3_empty_state(is_filtering, t, cx))
+                    })
                     .when(show_empty, |d| {
                         d.child(self.render_launcher_empty_state(is_filtering, t, cx))
                     })
@@ -478,6 +802,24 @@ impl VeloDbApp {
                             cx,
                         )
                     }))
+                    .when(!ssh_indices.is_empty(), |d| {
+                        d.child(self.render_ssh_section(
+                            ssh_indices,
+                            is_filtering,
+                            grid_cols,
+                            t,
+                            cx,
+                        ))
+                    })
+                    .when(!s3_indices.is_empty(), |d| {
+                        d.child(self.render_s3_section(
+                            s3_indices,
+                            is_filtering,
+                            grid_cols,
+                            t,
+                            cx,
+                        ))
+                    })
                     .when(!recent_quick_indices.is_empty(), |d| {
                         d.child(self.render_recent_quick_section(
                             recent_quick_indices,

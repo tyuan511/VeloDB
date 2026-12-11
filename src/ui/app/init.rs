@@ -5,8 +5,16 @@ impl VeloDbApp {
         let settings = load_settings();
         let active_language = crate::i18n::init(&settings.language);
         let connections = load_connections();
+        let ssh_resources = load_ssh_resources();
+        let object_storage_resources = velodeck_config::load_object_storage_resources();
+        let port_forwards = load_port_forwards();
+        let shell_snippets = load_shell_snippets();
         let recent_quick_connections = load_recent_quick_connections();
-        let connection_groups = load_connection_groups(&connections);
+        let connection_groups = velodeck_config::load_all_resource_groups(
+            &connections,
+            &ssh_resources,
+            &object_storage_resources,
+        );
         let launcher_view = LauncherViewMode::from_setting(&settings.launcher_view_mode);
         let snippets = load_snippets();
         let favorites = load_favorites();
@@ -15,8 +23,8 @@ impl VeloDbApp {
 
         let quick_uri_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder(tr(
-                "粘贴数据库连接 URI，如 postgresql://user:pass@host:5432/db",
-                "Paste database URI, e.g. postgresql://user:pass@host:5432/db",
+                "粘贴 DB URI 或 ssh://user@host:22 直连",
+                "Paste DB URI or ssh://user@host:22 to connect",
             ))
         });
         let launcher_search_input = cx.new(|cx| {
@@ -35,6 +43,17 @@ impl VeloDbApp {
             InputState::new(window, cx)
                 .placeholder(tr("搜索表、集合或键名...", "Search tables, collections, or keys..."))
         });
+        let fm_sidebar_filter_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(tr("筛选 SSH / S3 资源…", "Filter SSH / S3…"))
+        });
+        cx.subscribe(&fm_sidebar_filter_input, |this, input, ev: &InputEvent, cx| {
+            if matches!(ev, InputEvent::Change) {
+                this.data.fm_sidebar_filter = input.read(cx).value().to_string();
+                this.notify_sidebar(cx);
+            }
+        })
+        .detach();
         let where_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder(tr("输入筛选条件…", "Enter filter condition…"))
         });
@@ -270,12 +289,13 @@ impl VeloDbApp {
         cx.subscribe_in(
             &quick_uri_input,
             window,
-            |this, _, ev: &InputEvent, _, cx| {
+            |this, _, ev: &InputEvent, window, cx| {
                 if matches!(ev, InputEvent::PressEnter { .. })
                     && (this.data.active_modal == ActiveModal::QuickUriConnect
-                        || !this.data.is_connected)
+                        || !this.data.is_connected
+                        || this.data.show_home_tab)
                 {
-                    this.connect_quick_uri(cx);
+                    this.connect_quick_uri(window, cx);
                 }
             },
         )
@@ -399,9 +419,14 @@ impl VeloDbApp {
         let data = AppData {
             is_connected: false,
             connections,
+            ssh_resources,
+            object_storage_resources,
+            port_forwards,
+            shell_snippets,
             recent_quick_connections,
             connection_groups,
             launcher_filter: LauncherGroupFilter::All,
+            launcher_resource_filter: LauncherResourceFilter::All,
             launcher_driver_filter: None,
             launcher_search: String::new(),
             launcher_view,
@@ -426,6 +451,7 @@ impl VeloDbApp {
             favorites,
             sidebar_filter: String::new(),
             sidebar_favorites_only: false,
+            fm_sidebar_filter: String::new(),
             tabs: Vec::new(),
             active_tab_id: String::new(),
             staged_changes: Vec::new(),
@@ -464,6 +490,15 @@ impl VeloDbApp {
             export_state: Default::default(),
             import_state: Default::default(),
             new_conn: NewConnForm::default(),
+            new_ssh: NewSshForm::default(),
+            new_s3: crate::ui::state::NewS3Form::default(),
+            show_home_tab: false,
+            active_tunnel_ids: HashSet::new(),
+            tunnel_errors: std::collections::HashMap::new(),
+            terminal_drawer_tab: TerminalDrawerTab::Files,
+            terminal_drawer_open: false,
+            terminal_drawer_height: 260.0,
+            terminal_drawer_resizing: None,
             ctx_menu: ContextMenuState {
                 open: false,
                 x: 0.0,
@@ -535,6 +570,7 @@ impl VeloDbApp {
             launcher_search_input,
             group_name_input,
             sidebar_filter_input,
+            fm_sidebar_filter_input,
             where_input,
             where_autocomplete: Default::default(),
             inspector_editor_input: None,
@@ -558,6 +594,16 @@ impl VeloDbApp {
             import_new_table_input,
             font_search_input,
             nc_inputs: None,
+            new_ssh_inputs: None,
+            new_s3_inputs: None,
+            terminal_tabs: std::collections::HashMap::new(),
+            terminal_tab_subs: std::collections::HashMap::new(),
+            file_manager_tabs: std::collections::HashMap::new(),
+            file_manager_tab_subs: std::collections::HashMap::new(),
+            active_tunnels: std::collections::HashMap::new(),
+            terminal_drawer_inputs: crate::ui::terminal::drawers::TerminalDrawerInputs::new(
+                window, cx,
+            ),
             sync_inputs: None,
             last_rendered_language: active_language,
         };

@@ -8,6 +8,8 @@ impl VeloDbApp {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         if self.data.connections.is_empty()
+            && self.data.ssh_resources.is_empty()
+            && self.data.object_storage_resources.is_empty()
             && self.data.connection_groups.is_empty()
             && self.data.recent_quick_connections.is_empty()
         {
@@ -109,8 +111,8 @@ impl VeloDbApp {
                                             .items_center()
                                             .cursor_pointer()
                                             .hover(|s| s.opacity(0.9))
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.connect_quick_uri(cx);
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.connect_quick_uri(window, cx);
                                             }))
                                             .child(tr("直连", "Connect")),
                                     ),
@@ -145,6 +147,110 @@ impl VeloDbApp {
                                             .child(tr("新建数据库连接", "New Connection")),
                                     )
                                     .child(self.import_menu("launcher-import-conn-btn", t, cx)),
+                            )
+                            // Secondary Terminal & SSH Row
+                            .child(
+                                div()
+                                    .w_full()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(10.0))
+                                    .child(
+                                        div()
+                                            .id("launcher-empty-new-ssh-host-btn")
+                                            .flex_1()
+                                            .h(px(34.0))
+                                            .rounded(px(8.0))
+                                            .bg(t.panel_bg)
+                                            .border_1()
+                                            .border_color(t.border_strong)
+                                            .text_color(t.text_1)
+                                            .text_size(t.fs_md())
+                                            .font_weight(gpui::FontWeight::MEDIUM)
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .gap(px(6.0))
+                                            .cursor_pointer()
+                                            .hover(|s| s.bg(t.surface_2))
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.open_new_ssh_host_modal(window, cx);
+                                            }))
+                                            .child(hgi("server", 14.0, t.cyan))
+                                            .child(tr("新建 SSH 主机", "New SSH Host")),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("launcher-empty-new-term-btn")
+                                            .flex_1()
+                                            .h(px(34.0))
+                                            .rounded(px(8.0))
+                                            .bg(t.panel_bg)
+                                            .border_1()
+                                            .border_color(t.border_strong)
+                                            .text_color(t.text_1)
+                                            .text_size(t.fs_md())
+                                            .font_weight(gpui::FontWeight::MEDIUM)
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .gap(px(6.0))
+                                            .cursor_pointer()
+                                            .hover(|s| s.bg(t.surface_2))
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.open_local_terminal_tab(None, window, cx);
+                                            }))
+                                            .child(hgi("terminal", 14.0, t.text_2))
+                                            .child(tr("新建本地终端", "New Local Terminal")),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("launcher-empty-new-s3")
+                                            .h(px(36.0))
+                                            .px(px(14.0))
+                                            .rounded(px(8.0))
+                                            .bg(t.panel_bg)
+                                            .border_1()
+                                            .border_color(t.border_strong)
+                                            .text_color(t.text_1)
+                                            .text_size(t.fs_md())
+                                            .font_weight(gpui::FontWeight::MEDIUM)
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .gap(px(6.0))
+                                            .cursor_pointer()
+                                            .hover(|s| s.bg(t.surface_2))
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.open_new_s3_modal(window, cx);
+                                            }))
+                                            .child(hgi("bucket", 14.0, t.amber))
+                                            .child(tr("新建 S3 存储", "New S3")),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("launcher-empty-open-files")
+                                            .h(px(36.0))
+                                            .px(px(14.0))
+                                            .rounded(px(8.0))
+                                            .bg(t.panel_bg)
+                                            .border_1()
+                                            .border_color(t.border_strong)
+                                            .text_color(t.text_1)
+                                            .text_size(t.fs_md())
+                                            .font_weight(gpui::FontWeight::MEDIUM)
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .gap(px(6.0))
+                                            .cursor_pointer()
+                                            .hover(|s| s.bg(t.surface_2))
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.open_local_files_tab(None, window, cx);
+                                            }))
+                                            .child(hgi("folder", 14.0, t.amber))
+                                            .child(tr("文件管理", "Files")),
+                                    ),
                             )
                             // Shortcut feature cards
                             .child(
@@ -243,63 +349,125 @@ impl VeloDbApp {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let total_count = self.data.connections.len();
-        let pinned_count = self.data.connections.iter().filter(|c| c.pinned).count();
+        let total_count = self.data.connections.len()
+            + self.data.ssh_resources.len()
+            + self.data.object_storage_resources.len();
+        let pinned_count = self.data.connections.iter().filter(|c| c.pinned).count()
+            + self.data.ssh_resources.iter().filter(|h| h.pinned).count()
+            + self
+                .data
+                .object_storage_resources
+                .iter()
+                .filter(|s| s.pinned)
+                .count();
         let recent_quick_count = self.data.recent_quick_connections.len();
         let ungrouped_count = self
             .data
             .connections
             .iter()
             .filter(|c| c.normalized_group().is_none())
-            .count();
+            .count()
+            + self
+                .data
+                .ssh_resources
+                .iter()
+                .filter(|h| h.normalized_group().is_none())
+                .count()
+            + self
+                .data
+                .object_storage_resources
+                .iter()
+                .filter(|s| s.normalized_group().is_none())
+                .count();
 
-        let sections = build_launcher_sections(
-            &self.data.connections,
-            &self.data.connection_groups,
-            &self.data.launcher_filter,
-            self.data.launcher_driver_filter,
-            &self.data.launcher_search,
+        let res_filter = self.data.launcher_resource_filter;
+        let show_db =
+            matches!(res_filter, LauncherResourceFilter::All | LauncherResourceFilter::Database);
+        let show_ssh =
+            matches!(res_filter, LauncherResourceFilter::All | LauncherResourceFilter::Ssh);
+        let show_s3 = matches!(
+            res_filter,
+            LauncherResourceFilter::All | LauncherResourceFilter::ObjectStorage
         );
 
-        let recent_quick_indices: Vec<usize> = match &self.data.launcher_filter {
-            LauncherGroupFilter::RecentQuick => self
-                .data
-                .recent_quick_connections
-                .iter()
-                .enumerate()
-                .filter(|(i, _)| {
-                    let (cfg, _, _) = self.resolve_recent_entry(*i);
-                    self.data
-                        .launcher_driver_filter
-                        .is_none_or(|d| cfg.driver == d)
-                        && matches_connection_query(cfg, &self.data.launcher_search)
-                })
-                .map(|(i, _)| i)
-                .collect(),
-            LauncherGroupFilter::All => self
-                .data
-                .recent_quick_connections
-                .iter()
-                .enumerate()
-                .filter(|(i, _)| {
-                    let (cfg, is_saved, _) = self.resolve_recent_entry(*i);
-                    !is_saved
-                        && self
-                            .data
-                            .launcher_driver_filter
-                            .is_none_or(|d| cfg.driver == d)
-                        && matches_connection_query(cfg, &self.data.launcher_search)
-                })
-                .map(|(i, _)| i)
-                .collect(),
-            _ => Vec::new(),
+        let sections = if show_db {
+            build_launcher_sections(
+                &self.data.connections,
+                &self.data.connection_groups,
+                &self.data.launcher_filter,
+                self.data.launcher_driver_filter,
+                &self.data.launcher_search,
+            )
+        } else {
+            Vec::new()
+        };
+        let ssh_indices = if show_ssh {
+            filter_ssh_indices(
+                &self.data.ssh_resources,
+                &self.data.launcher_filter,
+                &self.data.launcher_search,
+            )
+        } else {
+            Vec::new()
+        };
+        let s3_indices = if show_s3 {
+            filter_s3_indices(
+                &self.data.object_storage_resources,
+                &self.data.launcher_filter,
+                &self.data.launcher_search,
+            )
+        } else {
+            Vec::new()
         };
 
-        let scope_total = match &self.data.launcher_filter {
-            LauncherGroupFilter::All => total_count,
-            LauncherGroupFilter::Pinned => pinned_count,
+        let recent_quick_indices: Vec<usize> = if !show_db {
+            Vec::new()
+        } else {
+            match &self.data.launcher_filter {
+                LauncherGroupFilter::RecentQuick => self
+                    .data
+                    .recent_quick_connections
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, _)| {
+                        let (cfg, _, _) = self.resolve_recent_entry(*i);
+                        self.data
+                            .launcher_driver_filter
+                            .is_none_or(|d| cfg.driver == d)
+                            && matches_connection_query(cfg, &self.data.launcher_search)
+                    })
+                    .map(|(i, _)| i)
+                    .collect(),
+                LauncherGroupFilter::All => self
+                    .data
+                    .recent_quick_connections
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, _)| {
+                        let (cfg, is_saved, _) = self.resolve_recent_entry(*i);
+                        !is_saved
+                            && self
+                                .data
+                                .launcher_driver_filter
+                                .is_none_or(|d| cfg.driver == d)
+                            && matches_connection_query(cfg, &self.data.launcher_search)
+                    })
+                    .map(|(i, _)| i)
+                    .collect(),
+                _ => Vec::new(),
+            }
+        };
+
+        let db_scope_total = match &self.data.launcher_filter {
+            LauncherGroupFilter::All => self.data.connections.len(),
+            LauncherGroupFilter::Pinned => self.data.connections.iter().filter(|c| c.pinned).count(),
             LauncherGroupFilter::RecentQuick => recent_quick_count,
-            LauncherGroupFilter::Ungrouped => ungrouped_count,
+            LauncherGroupFilter::Ungrouped => self
+                .data
+                .connections
+                .iter()
+                .filter(|c| c.normalized_group().is_none())
+                .count(),
             LauncherGroupFilter::Group(g) => self
                 .data
                 .connections
@@ -307,9 +475,60 @@ impl VeloDbApp {
                 .filter(|c| c.normalized_group() == Some(g.as_str()))
                 .count(),
         };
+        let ssh_scope_total = match &self.data.launcher_filter {
+            LauncherGroupFilter::All => self.data.ssh_resources.len(),
+            LauncherGroupFilter::Pinned => self.data.ssh_resources.iter().filter(|h| h.pinned).count(),
+            LauncherGroupFilter::RecentQuick => 0,
+            LauncherGroupFilter::Ungrouped => self
+                .data
+                .ssh_resources
+                .iter()
+                .filter(|h| h.normalized_group().is_none())
+                .count(),
+            LauncherGroupFilter::Group(g) => self
+                .data
+                .ssh_resources
+                .iter()
+                .filter(|h| h.normalized_group() == Some(g.as_str()))
+                .count(),
+        };
+        let s3_scope_total = match &self.data.launcher_filter {
+            LauncherGroupFilter::All => self.data.object_storage_resources.len(),
+            LauncherGroupFilter::Pinned => self
+                .data
+                .object_storage_resources
+                .iter()
+                .filter(|s| s.pinned)
+                .count(),
+            LauncherGroupFilter::RecentQuick => 0,
+            LauncherGroupFilter::Ungrouped => self
+                .data
+                .object_storage_resources
+                .iter()
+                .filter(|s| s.normalized_group().is_none())
+                .count(),
+            LauncherGroupFilter::Group(g) => self
+                .data
+                .object_storage_resources
+                .iter()
+                .filter(|s| s.normalized_group() == Some(g.as_str()))
+                .count(),
+        };
+        let scope_total = match res_filter {
+            LauncherResourceFilter::All => {
+                if self.data.launcher_filter == LauncherGroupFilter::RecentQuick {
+                    db_scope_total
+                } else {
+                    db_scope_total + ssh_scope_total + s3_scope_total
+                }
+            }
+            LauncherResourceFilter::Database => db_scope_total,
+            LauncherResourceFilter::Ssh => ssh_scope_total,
+            LauncherResourceFilter::ObjectStorage => s3_scope_total,
+        };
 
-        // Count unique matching connections across sections
-        let matched_count = match &self.data.launcher_filter {
+        // Count unique matching resources across sections
+        let db_matched = match &self.data.launcher_filter {
             LauncherGroupFilter::RecentQuick => recent_quick_indices.len(),
             _ => self
                 .data
@@ -331,6 +550,12 @@ impl VeloDbApp {
                         && matches_connection_query(c, &self.data.launcher_search)
                 })
                 .count(),
+        };
+        let matched_count = match res_filter {
+            LauncherResourceFilter::All => db_matched + ssh_indices.len() + s3_indices.len(),
+            LauncherResourceFilter::Database => db_matched,
+            LauncherResourceFilter::Ssh => ssh_indices.len(),
+            LauncherResourceFilter::ObjectStorage => s3_indices.len(),
         };
 
         // Collect distinct drivers present in the current scope (in stable appearance order)
@@ -388,6 +613,8 @@ impl VeloDbApp {
             ))
             .child(self.render_launcher_main(
                 &sections,
+                &ssh_indices,
+                &s3_indices,
                 &recent_quick_indices,
                 scope_total,
                 matched_count,
@@ -487,7 +714,19 @@ impl VeloDbApp {
                     .connections
                     .iter()
                     .filter(|c| c.normalized_group() == Some(grp.as_str()))
-                    .count();
+                    .count()
+                    + self
+                        .data
+                        .ssh_resources
+                        .iter()
+                        .filter(|h| h.normalized_group() == Some(grp.as_str()))
+                        .count()
+                    + self
+                        .data
+                        .object_storage_resources
+                        .iter()
+                        .filter(|s| s.normalized_group() == Some(grp.as_str()))
+                        .count();
                 let grp_select = grp.clone();
                 let grp_rename = grp.clone();
                 let grp_delete = grp.clone();
@@ -652,7 +891,7 @@ impl VeloDbApp {
                                     .text_size(t.fs_lg())
                                     .font_weight(gpui::FontWeight::SEMIBOLD)
                                     .text_color(t.text_1)
-                                    .child("VeloDB"),
+                                    .child("VeloDeck"),
                             ),
                     )
                     .child(
@@ -679,7 +918,7 @@ impl VeloDbApp {
                         "launcher-nav-all",
                         "layers",
                         t.text_2,
-                        tr("全部连接", "All Connections"),
+                        tr("全部资源", "All Resources"),
                         total_count,
                         *active_filter == LauncherGroupFilter::All,
                         LauncherGroupFilter::All,
@@ -798,6 +1037,128 @@ impl VeloDbApp {
                         )
                     }),
             )
+            .child({
+                let term_count = self.terminal_tabs.len();
+                let fm_count = self.file_manager_tabs.len();
+                div()
+                    .flex_shrink_0()
+                    .border_t_1()
+                    .border_color(t.border)
+                    .px(px(8.0))
+                    .py(px(8.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(3.0))
+                    .child(
+                        div()
+                            .px(px(6.0))
+                            .pb(px(2.0))
+                            .text_size(t.fs_xs())
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(t.text_3)
+                            .child(tr("工作台快捷入口", "Workspace")),
+                    )
+                    .child(
+                        div()
+                            .id("launcher-sb-terminal")
+                            .h(px(28.0))
+                            .px(px(8.0))
+                            .rounded(px(7.0))
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(6.0))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(t.row_hover))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.open_local_terminal_tab(None, window, cx);
+                            }))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(7.0))
+                                    .min_w_0()
+                                    .child(hgi("terminal", 13.0, t.green))
+                                    .child(
+                                        div()
+                                            .truncate()
+                                            .text_size(t.fs_sm())
+                                            .font_weight(gpui::FontWeight::MEDIUM)
+                                            .text_color(t.text_1)
+                                            .child(tr("本地终端", "Terminal")),
+                                    ),
+                            )
+                            .child(if term_count > 0 {
+                                div()
+                                    .px(px(6.0))
+                                    .py(px(1.0))
+                                    .rounded(px(999.0))
+                                    .bg(t.green_soft)
+                                    .text_size(t.fs_xs())
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(t.green)
+                                    .child(term_count.to_string())
+                                    .into_any_element()
+                            } else {
+                                div()
+                                    .text_size(t.fs_xs())
+                                    .text_color(t.text_3)
+                                    .child("⌘⌥T")
+                                    .into_any_element()
+                            }),
+                    )
+                    .child(
+                        div()
+                            .id("launcher-sb-files")
+                            .h(px(28.0))
+                            .px(px(8.0))
+                            .rounded(px(7.0))
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(6.0))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(t.row_hover))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.open_local_files_tab(None, window, cx);
+                            }))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(7.0))
+                                    .min_w_0()
+                                    .child(hgi("folder", 13.0, t.amber))
+                                    .child(
+                                        div()
+                                            .truncate()
+                                            .text_size(t.fs_sm())
+                                            .font_weight(gpui::FontWeight::MEDIUM)
+                                            .text_color(t.text_1)
+                                            .child(tr("文件管理", "Files")),
+                                    ),
+                            )
+                            .child(if fm_count > 0 {
+                                div()
+                                    .px(px(6.0))
+                                    .py(px(1.0))
+                                    .rounded(px(999.0))
+                                    .bg(t.amber_soft)
+                                    .text_size(t.fs_xs())
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(t.amber)
+                                    .child(fm_count.to_string())
+                                    .into_any_element()
+                            } else {
+                                div()
+                                    .text_size(t.fs_xs())
+                                    .text_color(t.text_3)
+                                    .child("⌘⌥F")
+                                    .into_any_element()
+                            }),
+                    )
+            })
             .into_any_element()
     }
 }

@@ -2,9 +2,9 @@ use rusqlite::{Connection, OpenFlags};
 use std::hint::black_box;
 use std::path::Path;
 use std::sync::Arc;
-use velodb::adapter::sqlite::SqliteAdapter;
-use velodb::adapter::{ColumnDef, DatabaseAdapter, DbDriver, TableDataQuery};
-use velodb::bench::{
+use velodeck::adapter::sqlite::SqliteAdapter;
+use velodeck::adapter::{ColumnDef, DatabaseAdapter, DbDriver, TableDataQuery};
+use velodeck::bench::{
     grid_format_csv, grid_format_insert_sql, grid_format_json, import_parse_and_infer_csv,
     import_parse_xlsx, import_write_xlsx,
 };

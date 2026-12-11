@@ -523,7 +523,7 @@ impl VeloDbApp {
     ) -> AnyElement {
         let font_family = cx.theme().mono_font_family.to_string();
 
-        let groups: [(&'static str, &[(&'static str, &'static str)]); 4] = [
+        let groups: [(&'static str, &[(&'static str, &'static str)]); 5] = [
             (
                 tr("导航与搜索", "NAVIGATION & SEARCH"),
                 &[
@@ -652,6 +652,35 @@ impl VeloDbApp {
                     (
                         tr("上下添加多光标", "Add Cursor Above / Below"),
                         "⌘ ⌥ ↑ / ⌘ ⌥ ↓",
+                    ),
+                ],
+            ),
+            (
+                tr("终端与 SSH", "TERMINAL & SSH"),
+                &[
+                    (
+                        tr("切换主页 / 资源工作台", "Toggle Home / Resources"),
+                        "⌘ 0",
+                    ),
+                    (
+                        tr("新建本地终端", "New Local Terminal"),
+                        "⌘ ⌥ T",
+                    ),
+                    (
+                        tr("向右 / 向下分屏终端", "Split Terminal Right / Down"),
+                        "⌘ D / ⌘ ⇧ D",
+                    ),
+                    (
+                        tr("终端内容查找", "Find in Terminal"),
+                        "⌘ F",
+                    ),
+                    (
+                        tr("打开文件抽屉 (SFTP / 本地)", "Toggle Files Drawer"),
+                        "⌘ ⇧ E",
+                    ),
+                    (
+                        tr("打开文件管理", "Open File Manager"),
+                        "⌘ ⌥ F",
                     ),
                 ],
             ),

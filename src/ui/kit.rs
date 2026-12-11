@@ -254,3 +254,82 @@ pub(super) fn icon_tooltip_btn(
         .tooltip(move |window, cx| build_sidebar_tooltip(tip_str.clone(), tip_theme, window, cx))
         .child(hgi(icon, icon_size, icon_color))
 }
+
+pub(super) fn icon_action_btn(
+    id: impl Into<ElementId>,
+    icon: &'static str,
+    icon_size: f32,
+    color: Hsla,
+    tip: impl Into<String>,
+    active: bool,
+    t: &VeloTheme,
+) -> Stateful<Div> {
+    let tip_str = tip.into();
+    let tip_theme = *t;
+    div()
+        .id(id)
+        .w(px(26.0))
+        .h(px(26.0))
+        .rounded(px(6.0))
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .justify_center()
+        .cursor_pointer()
+        .bg(if active { t.accent_soft } else { t.panel_bg })
+        .border_1()
+        .border_color(if active { t.accent } else { t.border })
+        .hover(move |s| {
+            if active {
+                s
+            } else {
+                s.bg(t.surface_2).border_color(t.border_strong)
+            }
+        })
+        .tooltip_show_delay(SIDEBAR_TOOLTIP_DELAY)
+        .tooltip(move |window, cx| build_sidebar_tooltip(tip_str.clone(), tip_theme, window, cx))
+        .child(hgi(icon, icon_size, color))
+}
+
+pub(super) fn form_section(title: impl Into<SharedString>, t: &VeloTheme) -> Div {
+    div()
+        .rounded(px(10.0))
+        .bg(t.surface_1)
+        .border_1()
+        .border_color(t.border)
+        .p(px(12.0))
+        .flex()
+        .flex_col()
+        .gap(px(10.0))
+        .child(
+            div()
+                .text_size(t.fs_xs())
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(t.text_3)
+                .child(title.into()),
+        )
+}
+
+pub(super) fn mini_progress_bar(pct: f32, t: &VeloTheme) -> Div {
+    let clamped = pct.clamp(0.0, 100.0);
+    let fill = if clamped >= 85.0 {
+        t.red
+    } else if clamped >= 70.0 {
+        t.amber
+    } else {
+        t.green
+    };
+    div()
+        .w_full()
+        .h(px(4.0))
+        .rounded_full()
+        .bg(t.surface_2)
+        .overflow_hidden()
+        .child(
+            div()
+                .h_full()
+                .rounded_full()
+                .bg(fill)
+                .w(gpui::relative(clamped / 100.0)),
+        )
+}

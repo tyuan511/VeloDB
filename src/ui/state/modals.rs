@@ -23,7 +23,7 @@ impl Default for ExportModalState {
     }
 }
 
-pub use velodb_sql::{
+pub use velodeck_sql::{
     DatabaseDiffTableEntry, DbTableDiffStatus, ImportColumnMapping, ImportDataFormat,
     InferredImportColumn, SchemaDiffItem, SchemaDiffKind,
 };
@@ -346,7 +346,7 @@ impl RedisBrowserState {
     }
 }
 
-pub use velodb_sql::{ErEdge, ErNode, ErRoutedEdge};
+pub use velodeck_sql::{ErEdge, ErNode, ErRoutedEdge};
 
 #[derive(Clone, Copy, Debug)]
 pub enum ErDragMode {
@@ -465,6 +465,8 @@ pub enum ActiveModal {
     QuickUriConnect,
     ManageGroup { renaming: Option<String> },
     NewConnection { step: u8 },
+    NewSshHost,
+    NewObjectStorage,
     ColumnsPicker,
     PreviewSql,
     ExportImport { is_import: bool },
@@ -491,4 +493,194 @@ pub enum ActiveModal {
     },
     DatabaseDump,
     ExecutionLog,
+}
+
+#[derive(Clone, Debug)]
+pub struct NewSshForm {
+    pub editing_id: Option<String>,
+    pub name: String,
+    pub address: String,
+    pub port: u16,
+    pub username: String,
+    pub auth_mode: velodeck_core::resource::SshAuthMode,
+    pub identity_file: String,
+    pub password: String,
+    pub passphrase: String,
+    pub jump_host: String,
+    pub jump_host_id: Option<String>,
+    pub jump_relay_command: String,
+    pub jump_relay_password: String,
+    pub default_dir: String,
+    pub env: String,
+    pub group: String,
+    pub color: String,
+    pub read_only: bool,
+    pub mcp_allowed: bool,
+    pub show_advanced: bool,
+    pub error: Option<String>,
+}
+
+impl Default for NewSshForm {
+    fn default() -> Self {
+        Self {
+            editing_id: None,
+            name: String::new(),
+            address: String::new(),
+            port: 22,
+            username: String::from("root"),
+            auth_mode: velodeck_core::resource::SshAuthMode::Key,
+            identity_file: String::new(),
+            password: String::new(),
+            passphrase: String::new(),
+            jump_host: String::new(),
+            jump_host_id: None,
+            jump_relay_command: String::new(),
+            jump_relay_password: String::new(),
+            default_dir: String::new(),
+            env: String::from("custom"),
+            group: String::new(),
+            color: String::from("#06b6d4"),
+            read_only: false,
+            mcp_allowed: true,
+            show_advanced: false,
+            error: None,
+        }
+    }
+}
+
+impl NewSshForm {
+    pub fn from_resource(host: &velodeck_core::resource::SshResourceConfig) -> Self {
+        Self {
+            editing_id: Some(host.id.clone()),
+            name: host.name.clone(),
+            address: host.address.clone(),
+            port: if host.port == 0 { 22 } else { host.port },
+            username: host.username.clone(),
+            auth_mode: host.auth_mode,
+            identity_file: host.identity_file.clone(),
+            password: host.password.clone(),
+            passphrase: host.passphrase.clone(),
+            jump_host: host.jump_host.clone(),
+            jump_host_id: host.jump_host_id.clone(),
+            jump_relay_command: host.jump_relay_command.clone(),
+            jump_relay_password: host.jump_relay_password.clone(),
+            default_dir: host.default_dir.clone().unwrap_or_default(),
+            env: host.env.clone(),
+            group: host.group.clone().unwrap_or_default(),
+            color: host.color.clone(),
+            read_only: host.read_only,
+            mcp_allowed: host.mcp_allowed,
+            show_advanced: !host.jump_host.trim().is_empty()
+                || host.jump_host_id.is_some()
+                || !host.jump_relay_command.trim().is_empty()
+                || host.default_dir.as_deref().is_some_and(|s| !s.trim().is_empty()),
+            error: None,
+        }
+    }
+}
+
+pub struct NewSshInputs {
+    pub name: gpui::Entity<gpui_component::input::InputState>,
+    pub address: gpui::Entity<gpui_component::input::InputState>,
+    pub port: gpui::Entity<gpui_component::input::InputState>,
+    pub username: gpui::Entity<gpui_component::input::InputState>,
+    pub identity_file: gpui::Entity<gpui_component::input::InputState>,
+    pub password: gpui::Entity<gpui_component::input::InputState>,
+    pub passphrase: gpui::Entity<gpui_component::input::InputState>,
+    pub jump_host: gpui::Entity<gpui_component::input::InputState>,
+    pub jump_relay_command: gpui::Entity<gpui_component::input::InputState>,
+    pub jump_relay_password: gpui::Entity<gpui_component::input::InputState>,
+    pub default_dir: gpui::Entity<gpui_component::input::InputState>,
+    pub group: gpui::Entity<gpui_component::input::InputState>,
+}
+
+#[derive(Clone, Debug)]
+pub struct NewS3Form {
+    pub editing_id: Option<String>,
+    pub name: String,
+    pub provider: velodeck_core::resource::ObjectStorageProvider,
+    pub endpoint: String,
+    pub region: String,
+    pub bucket: String,
+    pub prefix: String,
+    pub access_key_id: String,
+    pub secret_access_key: String,
+    pub session_token: String,
+    pub force_path_style: bool,
+    pub env: String,
+    pub group: String,
+    pub color: String,
+    pub read_only: bool,
+    pub mcp_allowed: bool,
+    pub testing: bool,
+    pub test_status: Option<Result<String, String>>,
+    pub error: Option<String>,
+    pub show_secrets: bool,
+}
+
+impl Default for NewS3Form {
+    fn default() -> Self {
+        Self {
+            editing_id: None,
+            name: String::new(),
+            provider: velodeck_core::resource::ObjectStorageProvider::AwsS3,
+            endpoint: String::new(),
+            region: String::from("us-east-1"),
+            bucket: String::new(),
+            prefix: String::new(),
+            access_key_id: String::new(),
+            secret_access_key: String::new(),
+            session_token: String::new(),
+            force_path_style: false,
+            env: String::from("custom"),
+            group: String::new(),
+            color: String::from("#f59e0b"),
+            read_only: false,
+            mcp_allowed: true,
+            testing: false,
+            test_status: None,
+            error: None,
+            show_secrets: false,
+        }
+    }
+}
+
+impl NewS3Form {
+    pub fn from_resource(store: &velodeck_core::resource::ObjectStorageConfig) -> Self {
+        Self {
+            editing_id: Some(store.id.clone()),
+            name: store.name.clone(),
+            provider: store.provider,
+            endpoint: store.endpoint.clone(),
+            region: store.region.clone(),
+            bucket: store.bucket.clone(),
+            prefix: store.prefix.clone(),
+            access_key_id: store.access_key_id.clone(),
+            secret_access_key: store.secret_access_key.clone(),
+            session_token: store.session_token.clone().unwrap_or_default(),
+            force_path_style: store.force_path_style,
+            env: store.env.clone(),
+            group: store.group.clone().unwrap_or_default(),
+            color: store.color.clone(),
+            read_only: store.read_only,
+            mcp_allowed: store.mcp_allowed,
+            testing: false,
+            test_status: None,
+            error: None,
+            show_secrets: false,
+        }
+    }
+}
+
+pub struct NewS3Inputs {
+    pub name: gpui::Entity<gpui_component::input::InputState>,
+    pub endpoint: gpui::Entity<gpui_component::input::InputState>,
+    pub region: gpui::Entity<gpui_component::input::InputState>,
+    pub bucket: gpui::Entity<gpui_component::input::InputState>,
+    pub prefix: gpui::Entity<gpui_component::input::InputState>,
+    pub access_key_id: gpui::Entity<gpui_component::input::InputState>,
+    pub secret_access_key: gpui::Entity<gpui_component::input::InputState>,
+    pub session_token: gpui::Entity<gpui_component::input::InputState>,
+    pub group: gpui::Entity<gpui_component::input::InputState>,
+    pub _subs: Vec<gpui::Subscription>,
 }

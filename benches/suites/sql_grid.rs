@@ -1,8 +1,8 @@
 use rusqlite::Connection;
 use std::path::Path;
-use velodb::adapter::sqlite::SqliteAdapter;
-use velodb::adapter::{DatabaseAdapter, DbDriver, RowStore};
-use velodb::bench::{
+use velodeck::adapter::sqlite::SqliteAdapter;
+use velodeck::adapter::{DatabaseAdapter, DbDriver, RowStore};
+use velodeck::bench::{
     grid_auto_fit_width, grid_build_displayed_rows, grid_search_matches, grid_visible_cols_bench,
     sql_extract_and_sub_params, sql_highlight_count, sql_order_rows, sql_split_statements,
     sql_summarize_col, BenchLspHarness,

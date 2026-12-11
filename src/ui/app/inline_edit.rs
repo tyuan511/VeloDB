@@ -303,7 +303,7 @@ impl VeloDbApp {
                     is_complex,
                 })
             }),
-            TabKind::Monitor | TabKind::ErDiagram => None,
+            TabKind::Monitor | TabKind::ErDiagram | TabKind::SshTerminal | TabKind::LocalTerminal | TabKind::FileManager => None,
         });
         let Some(prep) = prep else {
             return;
@@ -429,7 +429,7 @@ impl VeloDbApp {
                 let col_name = meta.col_def(c)?.name.clone();
                 Some((r, c, cur, meta.schema.clone(), meta.table.clone(), col_name, false))
             }),
-            TabKind::Monitor | TabKind::ErDiagram => None,
+            TabKind::Monitor | TabKind::ErDiagram | TabKind::SshTerminal | TabKind::LocalTerminal | TabKind::FileManager => None,
         });
         let Some((row_idx, col_idx, cur_val, schema, table, col_name, is_added)) = target else {
             return;
@@ -462,7 +462,7 @@ impl VeloDbApp {
         let current = self.active_tab().and_then(|t| match t.kind {
             TabKind::Table => t.table_state.as_ref().and_then(|ts| ts.editing_cell),
             TabKind::Sql => t.sql_state.as_ref().and_then(|ss| ss.editing_cell),
-            TabKind::Monitor | TabKind::ErDiagram => None,
+            TabKind::Monitor | TabKind::ErDiagram | TabKind::SshTerminal | TabKind::LocalTerminal | TabKind::FileManager => None,
         });
         let Some((row_idx, col_idx)) = current else {
             return;
@@ -504,7 +504,7 @@ impl VeloDbApp {
                 });
                 Some((true, nc, can_edit))
             }),
-            TabKind::Monitor | TabKind::ErDiagram => None,
+            TabKind::Monitor | TabKind::ErDiagram | TabKind::SshTerminal | TabKind::LocalTerminal | TabKind::FileManager => None,
         });
         if let Some((is_sql, next_c, can_edit)) = next_col {
             if is_sql {
@@ -543,7 +543,7 @@ impl VeloDbApp {
             .and_then(|t| match t.kind {
                 TabKind::Table => t.table_state.as_mut().and_then(|ts| ts.editing_cell.take()),
                 TabKind::Sql => t.sql_state.as_mut().and_then(|ss| ss.editing_cell.take()),
-                TabKind::Monitor | TabKind::ErDiagram => None,
+                TabKind::Monitor | TabKind::ErDiagram | TabKind::SshTerminal | TabKind::LocalTerminal | TabKind::FileManager => None,
             })
             .is_some();
         if had_edit {
@@ -665,7 +665,7 @@ impl VeloDbApp {
                     .cell(row_idx, p_idx)
                     .map(str::to_owned)
             }),
-            TabKind::Monitor | TabKind::ErDiagram => None,
+            TabKind::Monitor | TabKind::ErDiagram | TabKind::SshTerminal | TabKind::LocalTerminal | TabKind::FileManager => None,
         });
         let Some(val) = parent_val else {
             self.show_toast(

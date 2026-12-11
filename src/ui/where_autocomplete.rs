@@ -15,7 +15,7 @@ const POPUP_MAX_HEIGHT: f32 = 252.0;
 const POPUP_ROW_HEIGHT: f32 = 28.0;
 const POPUP_WIDTH: f32 = 400.0;
 
-pub use velodb_sql::where_ac::{
+pub use velodeck_sql::where_ac::{
     build_where_completions_with_json, extract_json_fields_for_columns, JsonFieldHint,
     WhereCompletionItem, WhereCompletionKind,
 };

@@ -125,6 +125,8 @@ impl VeloDbApp {
                 .map(|t| t.id.clone())
             {
                 self.data.active_tab_id = existing_id;
+                self.data.show_home_tab = false;
+                self.sync_terminal_telemetry_visibility(cx);
                 if let Some(ts) = self.active_tab_mut().and_then(|t| t.table_state.as_mut()) {
                     if subview == TableSubview::Structure {
                         ts.struct_tab = struct_tab;
@@ -198,9 +200,14 @@ impl VeloDbApp {
                 render_cache: Default::default(),
             }),
             sql_state: None,
+            ssh_resource_id: None,
+            file_protocol: None,
+            file_resource_id: None,
         };
         self.data.tabs.push(tab);
         self.data.active_tab_id = tab_id;
+        self.data.show_home_tab = false;
+        self.sync_terminal_telemetry_visibility(cx);
         self.sync_inputs_for_active_tab(window, cx);
         self.query_active_table(cx);
     }
@@ -501,6 +508,8 @@ impl VeloDbApp {
         }
         if let Some(id) = first_id {
             self.data.active_tab_id = id;
+            self.data.show_home_tab = false;
+            self.sync_terminal_telemetry_visibility(cx);
             self.sync_inputs_for_active_tab(window, cx);
             cx.notify();
         }

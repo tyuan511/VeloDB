@@ -1,37 +1,41 @@
 [workspace]
 members = [
     ".",
-    "crates/velodb-core",
-    "crates/velodb-drivers",
-    "crates/velodb-config",
-    "crates/velodb-mcp",
-    "crates/velodb-sql",
+    "crates/velodeck-core",
+    "crates/velodeck-drivers",
+    "crates/velodeck-config",
+    "crates/velodeck-mcp",
+    "crates/velodeck-sql",
+    "crates/velodeck-ssh",
+    "crates/velodeck-files",
+    "vendor/gpui-terminal",
 ]
 
 [package]
-name = "velodb"
+name = "velodeck"
 version = "0.9.5"
 edition = "2021"
-default-run = "velodb"
-description = "Native cross-platform database GUI & SQL client built with Rust and GPUI — 15 pure-Rust drivers & built-in MCP server"
+default-run = "velodeck"
+description = "Native cross-platform developer workbench for Databases, SSH & Terminals built with Rust and GPUI"
 license = "MIT"
 homepage = "https://velodb.fastvibe.dev"
 repository = "https://github.com/tyuan511/VeloDB"
 
 [lib]
-name = "velodb"
+name = "velodeck"
 path = "src/lib.rs"
 
 [[bin]]
-name = "velodb"
+name = "velodeck"
 path = "src/main.rs"
 
 [[bin]]
-name = "velodb-mcp"
-path = "src/bin/velodb_mcp.rs"
+name = "velodeck-mcp"
+path = "src/bin/velodeck_mcp.rs"
 
 [[bench]]
-name = "velodb_bench"
+name = "velodeck_bench"
+path = "benches/velodb_bench.rs"
 harness = false
 
 [features]
@@ -39,11 +43,14 @@ harness = false
 runtime-shaders = ["gpui_platform/runtime_shaders"]
 
 [dependencies]
-velodb-core = { path = "crates/velodb-core" }
-velodb-drivers = { path = "crates/velodb-drivers" }
-velodb-config = { path = "crates/velodb-config" }
-velodb-mcp = { path = "crates/velodb-mcp" }
-velodb-sql = { path = "crates/velodb-sql" }
+velodeck-core = { path = "crates/velodeck-core" }
+velodeck-drivers = { path = "crates/velodeck-drivers" }
+velodeck-config = { path = "crates/velodeck-config" }
+velodeck-mcp = { path = "crates/velodeck-mcp" }
+velodeck-sql = { path = "crates/velodeck-sql" }
+velodeck-ssh = { path = "crates/velodeck-ssh" }
+velodeck-files = { path = "crates/velodeck-files" }
+gpui-terminal = { path = "vendor/gpui-terminal" }
 gpui = { package = "gpui-fast", version = "0.1.19" }
 gpui_platform = { package = "gpui-fast-platform", version = "0.1.19", features = ["font-kit"] }
 gpui-base = { version = "0.11.0", features = ["gpui-fast"] }
@@ -52,6 +59,7 @@ ropey = { version = "=2.0.0-beta.1", default-features = false }
 anyhow = "1"
 lsp-types = "0.97"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "io-std", "time", "sync", "process", "fs"] }
+async-channel = "2"
 rusqlite = { version = "0.41.1", features = ["bundled", "column_decltype", "hooks"] }
 serde = { version = "1", features = ["derive", "rc"] }
 serde_json = "1"
@@ -68,6 +76,8 @@ hex = "0.4"
 gpui_apple = { package = "gpui-fast-apple", version = "0.1.19", features = ["font-kit"] }
 
 [patch.crates-io]
+# Keep Portus progressive scrollback slab patch without promoting into workspace tests.
+alacritty_terminal = { path = "vendor/alacritty_terminal" }
 # Use Core Text's family-name API instead of enumerating every font descriptor on launch.
 gpui-fast-apple = { path = "vendor/gpui-fast-apple" }
 # Backport AccessKit #835 to GPUI's 0.26 adapter so AppKit can remove its
@@ -87,6 +97,21 @@ lto = "thin"
 codegen-units = 8
 strip = true
 panic = "abort"
+
+[profile.release.package.alacritty_terminal]
+opt-level = 3
+
+[profile.release.package.gpui-terminal]
+opt-level = 3
+
+[profile.release.package.vte]
+opt-level = 3
+
+[profile.release.package.ring]
+opt-level = 3
+
+[profile.release.package.flate2]
+opt-level = 3
 
 [profile.bench]
 opt-level = 3

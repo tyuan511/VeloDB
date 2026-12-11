@@ -9,7 +9,7 @@ fn main() {
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos")
         && std::env::var("PROFILE").as_deref() == Ok("release")
     {
-        for bin in ["velodb", "velodb-mcp"] {
+        for bin in ["velodeck", "velodeck-mcp"] {
             println!("cargo:rustc-link-arg-bin={bin}=-Wl,-exported_symbol,_main");
             println!("cargo:rustc-link-arg-bin={bin}=-Wl,-dead_strip");
             println!("cargo:rustc-link-arg-bin={bin}=-Wl,-x");

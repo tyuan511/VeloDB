@@ -317,7 +317,7 @@ pub fn compute_auto_fit_col_width(
     ((max_chars as f32) * 7.6 + 34.0).clamp(90.0, 460.0)
 }
 
-pub use velodb_core::GridSearchNeedle;
+pub use velodeck_core::GridSearchNeedle;
 
 pub fn collect_grid_search_matches(
     rows: &crate::adapter::RowStore,
@@ -460,7 +460,7 @@ pub fn format_rows_as_csv(
     columns: &[String],
     rows: &[&Vec<Option<String>>],
 ) -> String {
-    format_rows_delimited(columns, rows, ',', velodb_core::csv_escape_cell)
+    format_rows_delimited(columns, rows, ',', velodeck_core::csv_escape_cell)
 }
 
 pub fn sanitize_tsv_cell(s: &str) -> String {
@@ -529,7 +529,7 @@ pub fn format_rows_as_insert_sql(
     if columns.is_empty() || rows.is_empty() {
         return String::new();
     }
-    let q_tbl = velodb_core::sql_dialect::format_qualified_table(driver, schema, table);
+    let q_tbl = velodeck_core::sql_dialect::format_qualified_table(driver, schema, table);
     let cols_sql = columns
         .iter()
         .map(|c| driver.quote_ident(c))
@@ -562,7 +562,7 @@ pub fn format_rows_as_update_sql(
     if columns.is_empty() || rows.is_empty() {
         return String::new();
     }
-    let q_tbl = velodb_core::sql_dialect::format_qualified_table(driver, schema, table);
+    let q_tbl = velodeck_core::sql_dialect::format_qualified_table(driver, schema, table);
     let pk_indices: Vec<usize> = columns
         .iter()
         .enumerate()

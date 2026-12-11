@@ -21,6 +21,7 @@ impl VeloDbApp {
             SettingsCategory::General => self.render_settings_general(&p, t, cx),
             SettingsCategory::Grid => self.render_settings_grid(&p, t, cx),
             SettingsCategory::Editor => self.render_settings_editor(&p, t, cx),
+            SettingsCategory::Terminal => self.render_settings_terminal(&p, t, window, cx),
             SettingsCategory::Safety => self.render_settings_safety(&p, t, cx),
             SettingsCategory::Keys => self.render_settings_keys(&p, t, cx),
             SettingsCategory::Mcp => self.render_mcp_settings(t, cx),
@@ -81,6 +82,11 @@ impl VeloDbApp {
                         SettingsCategory::Editor,
                         "code",
                         tr("SQL 编辑器", "SQL Editor"),
+                    ),
+                    (
+                        SettingsCategory::Terminal,
+                        "terminal",
+                        tr("终端与 SSH", "Terminal & SSH"),
                     ),
                     (SettingsCategory::Keys, "keyboard", tr("快捷键", "Shortcuts")),
                 ],
@@ -332,7 +338,7 @@ impl VeloDbApp {
                             .text_size(t.fs_xs())
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(t.text_3)
-                            .child(format!("VeloDB v{}", updater::CURRENT)),
+                            .child(format!("VeloDeck v{}", updater::CURRENT)),
                     )
                     .child(
                         div()

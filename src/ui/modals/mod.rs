@@ -69,5 +69,7 @@ mod conn_modals;
 mod exec_log;
 mod new_conn;
 mod new_conn_ssh;
+mod new_s3;
+mod new_ssh;
 mod snippets_controls;
 mod sql_modals;

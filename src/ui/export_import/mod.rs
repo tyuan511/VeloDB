@@ -22,12 +22,12 @@ use gpui_component::input::Input;
 use gpui_component::scroll::ScrollableElement;
 use std::path::PathBuf;
 use std::sync::Arc;
-pub(crate) use velodb_sql::transfer::{
+pub(crate) use velodeck_sql::transfer::{
     auto_map_columns, build_create_table_sql_for_import, csv_escape_cell,
     derive_table_name_from_source, infer_columns_from_rows, inferred_type_for_driver,
     parse_import_text, parse_xlsx_file, push_csv_escaped, push_json_escaped, write_xlsx_file,
 };
-pub(crate) use velodb_sql::ParsedImportData;
+pub(crate) use velodeck_sql::ParsedImportData;
 
 pub(crate) fn build_import_insert_batches(
     driver: DbDriver,
@@ -36,7 +36,7 @@ pub(crate) fn build_import_insert_batches(
     state: &ImportModalState,
     chunk_size: usize,
 ) -> Result<Vec<String>, String> {
-    velodb_sql::transfer::build_import_insert_batches(
+    velodeck_sql::transfer::build_import_insert_batches(
         driver,
         schema,
         table,

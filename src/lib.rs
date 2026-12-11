@@ -1,35 +1,37 @@
 pub mod adapter {
-    pub use velodb_core::catalog::*;
-    pub use velodb_core::row_store::*;
-    pub use velodb_core::sql_dialect::*;
-    pub use velodb_core::types::*;
-    pub use velodb_core::{config_dir, escape_markdown_cell, is_bench_mode};
-    pub use velodb_drivers::{create_adapter, create_adapter_async, sqlite, ssh_tunnel};
+    pub use velodeck_core::catalog::*;
+    pub use velodeck_core::row_store::*;
+    pub use velodeck_core::sql_dialect::*;
+    pub use velodeck_core::types::*;
+    pub use velodeck_core::{config_dir, escape_markdown_cell, is_bench_mode};
+    pub use velodeck_drivers::{create_adapter, create_adapter_async, sqlite, ssh_tunnel};
 
     pub mod postgres {
-        pub use velodb_core::sql_dialect::{
+        pub use velodeck_core::sql_dialect::{
             format_sql, generate_staged_sql, is_explainable_read_only_sql,
         };
-        pub use velodb_core::{export_rows, export_rows_for_driver};
-        pub use velodb_drivers::postgres::*;
+        pub use velodeck_core::{export_rows, export_rows_for_driver};
+        pub use velodeck_drivers::postgres::*;
     }
 
     pub mod mysql {
-        pub use velodb_core::sql_dialect::generate_mysql_staged_sql;
-        pub use velodb_drivers::mysql::*;
+        pub use velodeck_core::sql_dialect::generate_mysql_staged_sql;
+        pub use velodeck_drivers::mysql::*;
     }
 
     pub mod redis {
-        pub use velodb_core::sql_dialect::parse_redis_cli_commands;
-        pub use velodb_drivers::redis::*;
+        pub use velodeck_core::sql_dialect::parse_redis_cli_commands;
+        pub use velodeck_drivers::redis::*;
     }
 }
 
-pub use velodb_config as config;
-pub use velodb_core::crash;
-pub use velodb_core::i18n;
-pub use velodb_core::tf;
-pub use velodb_mcp as mcp;
+pub use velodeck_config as config;
+pub use velodeck_core::crash;
+pub use velodeck_core::i18n;
+pub use velodeck_core::tf;
+pub use velodeck_mcp as mcp;
+pub use velodeck_ssh as ssh;
+pub use velodeck_files as files;
 
 pub mod bench;
 pub mod ui;

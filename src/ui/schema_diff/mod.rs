@@ -38,7 +38,7 @@ pub(super) enum SchemaDiffPickerKind {
     Table { is_source: bool },
 }
 
-pub(super) use velodb_sql::schema_diff::*;
+pub(super) use velodeck_sql::schema_diff::*;
 
 pub(super) fn filter_diff_connections(
     connections: &[ConnectionConfig],

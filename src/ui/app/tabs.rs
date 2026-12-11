@@ -2,12 +2,19 @@ use super::*;
 
 impl VeloDbApp {
     pub fn activate_tab(&mut self, tab_id: String, window: &mut Window, cx: &mut Context<Self>) {
-        if self.data.active_tab_id == tab_id {
+        if self.data.active_tab_id == tab_id && !self.data.show_home_tab {
             return;
         }
         self.save_active_tab_inputs(cx);
         self.data.active_tab_id = tab_id;
+        self.data.show_home_tab = false;
         self.sync_inputs_for_active_tab(window, cx);
+        self.sync_terminal_telemetry_visibility(cx);
+        if let Some(tv) = self.terminal_tabs.get(&self.data.active_tab_id).cloned() {
+            tv.update(cx, |v, cx| v.focus_active_pane(window, cx));
+        } else if let Some(fm) = self.file_manager_tabs.get(&self.data.active_tab_id) {
+            fm.focus_handle(cx).focus(window, cx);
+        }
         cx.notify();
     }
 
@@ -38,6 +45,16 @@ impl VeloDbApp {
             self.monitor_refresh_in_flight = false;
             self.data.monitor_refresh_secs = None;
             self.data.monitor_armed_terminate_pid = None;
+        }
+        let orphan_term_ids: Vec<String> = self
+            .terminal_tabs
+            .keys()
+            .filter(|id| !live_ids.contains(id.as_str()))
+            .cloned()
+            .collect();
+        for id in orphan_term_ids {
+            self.terminal_tab_subs.remove(&id);
+            self.terminal_tabs.remove(&id);
         }
     }
 
@@ -73,11 +90,23 @@ impl VeloDbApp {
             self.save_active_tab_inputs(cx);
         }
         let removed = self.data.tabs.remove(pos);
-        if record_history {
+        if record_history && !removed.kind.is_non_db_workspace() {
             self.record_closed_tab(&removed, cx);
         }
         if removed.kind == TabKind::ErDiagram {
             self.er_diagram_state = None;
+        }
+        if removed.kind.is_terminal() {
+            self.terminal_tab_subs.remove(&removed.id);
+            if let Some(tv) = self.terminal_tabs.remove(&removed.id) {
+                tv.update(cx, |v, cx| v.terminate_all(cx));
+            }
+        }
+        if removed.kind.is_file_manager() {
+            self.file_manager_tab_subs.remove(&removed.id);
+            if let Some(fm) = self.file_manager_tabs.remove(&removed.id) {
+                fm.update(cx, |v, _| v.close_session());
+            }
         }
         self.sync_after_tab_close();
         if was_active {
@@ -89,13 +118,46 @@ impl VeloDbApp {
             };
             self.data.active_tab_id = next_id;
             self.sync_inputs_for_active_tab(window, cx);
+            if let Some(tv) = self.terminal_tabs.get(&self.data.active_tab_id).cloned() {
+                tv.update(cx, |v, cx| v.focus_active_pane(window, cx));
+            }
         }
+        if !self.has_workspace_sessions() {
+            self.data.show_home_tab = false;
+        }
+        self.sync_terminal_telemetry_visibility(cx);
         self.persist_sql_drafts(cx);
         cx.notify();
     }
 
     pub fn close_other_tabs(&mut self, keep_id: &str, window: &mut Window, cx: &mut Context<Self>) {
         self.save_active_tab_inputs(cx);
+        let removed_term_ids: Vec<String> = self
+            .data
+            .tabs
+            .iter()
+            .filter(|t| t.id != keep_id && t.kind.is_terminal())
+            .map(|t| t.id.clone())
+            .collect();
+        for id in removed_term_ids {
+            self.terminal_tab_subs.remove(&id);
+            if let Some(tv) = self.terminal_tabs.remove(&id) {
+                tv.update(cx, |v, cx| v.terminate_all(cx));
+            }
+        }
+        let removed_fm_ids: Vec<String> = self
+            .data
+            .tabs
+            .iter()
+            .filter(|t| t.id != keep_id && t.kind.is_file_manager())
+            .map(|t| t.id.clone())
+            .collect();
+        for id in removed_fm_ids {
+            self.file_manager_tab_subs.remove(&id);
+            if let Some(fm) = self.file_manager_tabs.remove(&id) {
+                fm.update(cx, |v, _| v.close_session());
+            }
+        }
         self.data.tabs.retain(|t| t.id == keep_id);
         if !self.data.tabs.iter().any(|t| t.kind == TabKind::ErDiagram) {
             self.er_diagram_state = None;
@@ -107,7 +169,14 @@ impl VeloDbApp {
             .first()
             .map(|t| t.id.clone())
             .unwrap_or_default();
+        self.data.show_home_tab = false;
+        self.sync_terminal_telemetry_visibility(cx);
         self.sync_inputs_for_active_tab(window, cx);
+        if let Some(tv) = self.terminal_tabs.get(&self.data.active_tab_id).cloned() {
+            tv.update(cx, |v, cx| v.focus_active_pane(window, cx));
+        } else if let Some(fm) = self.file_manager_tabs.get(&self.data.active_tab_id) {
+            fm.focus_handle(cx).focus(window, cx);
+        }
         self.persist_sql_drafts(cx);
         cx.notify();
     }
@@ -122,6 +191,34 @@ impl VeloDbApp {
             return;
         };
         self.save_active_tab_inputs(cx);
+        let removed_term_ids: Vec<String> = self
+            .data
+            .tabs
+            .iter()
+            .skip(pos + 1)
+            .filter(|t| t.kind.is_terminal())
+            .map(|t| t.id.clone())
+            .collect();
+        for id in removed_term_ids {
+            self.terminal_tab_subs.remove(&id);
+            if let Some(tv) = self.terminal_tabs.remove(&id) {
+                tv.update(cx, |v, cx| v.terminate_all(cx));
+            }
+        }
+        let removed_fm_ids: Vec<String> = self
+            .data
+            .tabs
+            .iter()
+            .skip(pos + 1)
+            .filter(|t| t.kind.is_file_manager())
+            .map(|t| t.id.clone())
+            .collect();
+        for id in removed_fm_ids {
+            self.file_manager_tab_subs.remove(&id);
+            if let Some(fm) = self.file_manager_tabs.remove(&id) {
+                fm.update(cx, |v, _| v.close_session());
+            }
+        }
         self.data.tabs.truncate(pos + 1);
         if !self.data.tabs.iter().any(|t| t.kind == TabKind::ErDiagram) {
             self.er_diagram_state = None;
@@ -136,6 +233,7 @@ impl VeloDbApp {
                 .unwrap_or_default();
             self.sync_inputs_for_active_tab(window, cx);
         }
+        self.sync_terminal_telemetry_visibility(cx);
         self.persist_sql_drafts(cx);
         cx.notify();
     }
@@ -159,6 +257,7 @@ impl VeloDbApp {
             }),
             TabKind::Monitor => Some(crate::ui::state::ClosedTabSnapshot::Monitor),
             TabKind::ErDiagram => Some(crate::ui::state::ClosedTabSnapshot::ErDiagram),
+            TabKind::SshTerminal | TabKind::LocalTerminal | TabKind::FileManager => None,
         };
         if let Some(s) = snap {
             self.recently_closed_tabs.push(s);
@@ -240,6 +339,16 @@ impl VeloDbApp {
     }
 
     pub fn close_all_tabs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.terminal_tab_subs.clear();
+        let term_views: Vec<_> = self.terminal_tabs.drain().map(|(_, v)| v).collect();
+        for tv in term_views {
+            tv.update(cx, |v, cx| v.terminate_all(cx));
+        }
+        self.file_manager_tab_subs.clear();
+        let fm_views: Vec<_> = self.file_manager_tabs.drain().map(|(_, v)| v).collect();
+        for fm in fm_views {
+            fm.update(cx, |v, _| v.close_session());
+        }
         self.data.tabs.clear();
         self.data.active_tab_id.clear();
         self.er_diagram_state = None;

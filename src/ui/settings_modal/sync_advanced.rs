@@ -298,7 +298,7 @@ impl VeloDbApp {
                     .child(settings_row(
                         tr("启动时自动拉取配置", "Auto-Pull on Launch"),
                         tr(
-                            "打开 VeloDB 时自动从云端同步最新连接与设置",
+                            "打开 VeloDeck 时自动从云端同步最新连接与设置",
                             "Automatically pull latest connections and settings on launch",
                         ),
                         self.toggle_pill(
@@ -516,7 +516,7 @@ impl VeloDbApp {
                                     .text_size(t.fs_sm())
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(t.text_2)
-                                    .child("~/.config/velodb/settings.toml"),
+                                    .child("~/.config/velodeck/settings.toml"),
                             )
                             .child(settings_pill_badge("TOML", t.surface_2, t.text_3, t)),
                     )

@@ -91,8 +91,13 @@ impl VeloDbApp {
                 horizontal_scroll: gpui::ScrollHandle::new(),
                 row_order_cache: Default::default(),
             }),
+            ssh_resource_id: None,
+            file_protocol: None,
+            file_resource_id: None,
         });
         self.data.active_tab_id = id.clone();
+        self.data.show_home_tab = false;
+        self.sync_terminal_telemetry_visibility(cx);
         self.sync_inputs_for_active_tab(window, cx);
         cx.notify();
         id
@@ -153,6 +158,8 @@ impl VeloDbApp {
         }
         if let Some(existing) = self.data.tabs.iter().find(|t| t.kind == TabKind::Monitor) {
             self.data.active_tab_id = existing.id.clone();
+            self.data.show_home_tab = false;
+            self.sync_terminal_telemetry_visibility(cx);
             self.refresh_monitor(cx);
             return;
         }
@@ -163,8 +170,13 @@ impl VeloDbApp {
             kind: TabKind::Monitor,
             table_state: None,
             sql_state: None,
+            ssh_resource_id: None,
+            file_protocol: None,
+            file_resource_id: None,
         });
         self.data.active_tab_id = id;
+        self.data.show_home_tab = false;
+        self.sync_terminal_telemetry_visibility(cx);
         self.refresh_monitor(cx);
     }
 

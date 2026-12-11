@@ -64,8 +64,16 @@ impl VeloDbApp {
     pub(in crate::ui) fn render_titlebar_tools_menu(&self, t: &VeloTheme, cx: &mut Context<Self>) -> AnyElement {
         const TOOLS_DROPDOWN_ID: &str = "titlebar-tools";
         let is_open = self.data.open_dropdown == Some(TOOLS_DROPDOWN_ID);
-        let supports_monitor = self.active_driver().supports_monitor();
-        let supports_sql_tools = !self.active_driver().uses_json();
+        let supports_monitor =
+            self.data.is_connected && self.active_driver().supports_monitor();
+        let supports_sql_tools =
+            self.data.is_connected && !self.active_driver().uses_json();
+        let has_ssh_tunnel = self
+            .data
+            .active_conn
+            .as_ref()
+            .and_then(|c| c.ssh.as_ref())
+            .is_some_and(|s| s.enabled && !s.host.trim().is_empty());
         let tools_tip_theme = *t;
 
         div()
@@ -192,6 +200,40 @@ impl VeloDbApp {
                                 menu.child(div().h(px(1.0)).bg(t.border).my(px(3.0)).mx(px(4.0)))
                             })
                             .child(self.render_titlebar_tool_item(
+                                "tools-menu-local-term",
+                                "terminal",
+                                tr("新建本地终端", "New Local Terminal"),
+                                Some("⌘⌥T"),
+                                t,
+                                |this, window, cx| this.open_local_terminal_tab(None, window, cx),
+                                cx,
+                            ))
+                            .child(self.render_titlebar_tool_item(
+                                "tools-menu-file-manager",
+                                "folder",
+                                tr("打开文件管理", "Open File Manager"),
+                                Some("⌘⌥F"),
+                                t,
+                                |this, window, cx| this.open_local_files_tab(None, window, cx),
+                                cx,
+                            ))
+                            .when(has_ssh_tunnel, |menu| {
+                                menu.child(self.render_titlebar_tool_item(
+                                    "tools-menu-open-db-ssh",
+                                    "server",
+                                    tr("打开跳板机 SSH 终端", "Open SSH Terminal (Tunnel)"),
+                                    None,
+                                    t,
+                                    |this, window, cx| {
+                                        if let Some(conn) = this.data.active_conn.clone() {
+                                            this.open_ssh_for_db_connection(&conn, window, cx);
+                                        }
+                                    },
+                                    cx,
+                                ))
+                            })
+                            .child(div().h(px(1.0)).bg(t.border).my(px(3.0)).mx(px(4.0)))
+                            .child(self.render_titlebar_tool_item(
                                 "tools-menu-new-window",
                                 "new-window",
                                 tr("新建独立窗口", "New Window"),
@@ -215,7 +257,7 @@ impl VeloDbApp {
             .unwrap_or(t.accent);
         let conn_name = conn
             .map(|c| c.name.clone())
-            .unwrap_or_else(|| "velodb".into());
+            .unwrap_or_else(|| "velodeck".into());
         let conn_tip = conn
             .map(|c| format!("{} · {}", c.name, c.display_host()))
             .unwrap_or_else(|| tr("切换或管理连接", "Switch or Manage Connections").to_string());
@@ -241,7 +283,7 @@ impl VeloDbApp {
                             .flex()
                             .items_center()
                             .gap(px(8.0))
-                            .when(self.data.is_connected, |d| {
+                            .when(self.has_workspace_sessions(), |d| {
                                 let sidebar_icon_color = if self.data.sidebar_open {
                                     t.accent
                                 } else {
@@ -286,78 +328,277 @@ impl VeloDbApp {
                                         }))
                                         .child(hgi("sidebar-left", 15.0, sidebar_icon_color)),
                                 )
-                                .child(
-                                    div()
-                                        .id("conn-pill-btn")
-                                        .min_w_0()
-                                        .max_w_full()
-                                        .h(px(28.0))
-                                        .px(px(9.0))
-                                        .rounded(px(6.0))
-                                        .bg(t.surface_1)
-                                        .border_1()
-                                        .border_color(t.border)
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(7.0))
-                                        .cursor_pointer()
-                                        .hover(|s| s.bg(t.surface_2).border_color(t.border_strong))
-                                        .tooltip_show_delay(SIDEBAR_TOOLTIP_DELAY)
-                                        .tooltip(move |window, cx| {
-                                            build_sidebar_tooltip(
-                                                conn_tip.clone(),
-                                                conn_tip_theme,
-                                                window,
-                                                cx,
-                                            )
-                                        })
-                                        .on_mouse_down(MouseButton::Left, |_, window, _| {
-                                            window.prevent_default();
-                                        })
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            cx.stop_propagation();
-                                            this.data.open_dropdown = None;
-                                            this.data.active_modal = ActiveModal::ConnectionManager;
-                                            cx.notify();
-                                        }))
-                                        .child(
+                                .when(self.has_workspace_sessions(), |d| {
+                                    let active_fm = if !self.data.show_home_tab
+                                        && self
+                                            .active_tab()
+                                            .is_some_and(|tab| tab.kind.is_file_manager())
+                                    {
+                                        self.active_file_manager_view()
+                                    } else {
+                                        None
+                                    };
+                                    let active_term = if !self.data.show_home_tab
+                                        && self
+                                            .active_tab()
+                                            .is_some_and(|tab| tab.kind.is_terminal())
+                                    {
+                                        self.active_terminal_view()
+                                    } else {
+                                        None
+                                    };
+
+                                    if let Some(fm) = active_fm {
+                                        let fm_ref = fm.read(cx);
+                                        let proto = fm_ref.protocol();
+                                        let pill_color = match proto {
+                                            velodeck_core::storage::FileProtocol::Local => t.green,
+                                            velodeck_core::storage::FileProtocol::Sftp => t.cyan,
+                                            velodeck_core::storage::FileProtocol::S3 => t.amber,
+                                        };
+                                        let pill_title = fm_ref.target().title();
+                                        let badge_lbl = proto.short_badge();
+                                        let fm_tip = format!(
+                                            "{} · {}",
+                                            fm_ref.target().subtitle(),
+                                            fm_ref.current_path()
+                                        );
+                                        let fm_tip_theme = *t;
+                                        d.child(
                                             div()
-                                                .flex_shrink_0()
-                                                .w(px(7.0))
-                                                .h(px(7.0))
-                                                .rounded_full()
-                                                .bg(conn_color),
-                                        )
-                                        .child(
-                                            div()
-                                                .flex_initial()
+                                                .id("fm-pill-btn")
                                                 .min_w_0()
-                                                .truncate()
-                                                .text_size(t.fs_md())
-                                                .font_weight(gpui::FontWeight::MEDIUM)
-                                                .text_color(t.text_1)
-                                                .child(conn_name),
+                                                .max_w_full()
+                                                .h(px(28.0))
+                                                .px(px(9.0))
+                                                .rounded(px(6.0))
+                                                .bg(t.surface_1)
+                                                .border_1()
+                                                .border_color(t.border)
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(7.0))
+                                                .cursor_pointer()
+                                                .hover(|s| {
+                                                    s.bg(t.surface_2).border_color(t.border_strong)
+                                                })
+                                                .tooltip_show_delay(SIDEBAR_TOOLTIP_DELAY)
+                                                .tooltip(move |window, cx| {
+                                                    build_sidebar_tooltip(
+                                                        fm_tip.clone(),
+                                                        fm_tip_theme,
+                                                        window,
+                                                        cx,
+                                                    )
+                                                })
+                                                .on_mouse_down(MouseButton::Left, |_, window, _| {
+                                                    window.prevent_default();
+                                                })
+                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                    cx.stop_propagation();
+                                                    this.data.open_dropdown = None;
+                                                    this.toggle_home_tab(window, cx);
+                                                }))
+                                                .child(
+                                                    div()
+                                                        .flex_shrink_0()
+                                                        .w(px(7.0))
+                                                        .h(px(7.0))
+                                                        .rounded_full()
+                                                        .bg(pill_color),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .flex_initial()
+                                                        .min_w_0()
+                                                        .truncate()
+                                                        .text_size(t.fs_md())
+                                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                                        .text_color(t.text_1)
+                                                        .child(pill_title),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .flex_shrink_0()
+                                                        .px(px(5.0))
+                                                        .py(px(1.0))
+                                                        .rounded(px(4.0))
+                                                        .bg(with_alpha(pill_color, 0.14))
+                                                        .text_color(pill_color)
+                                                        .text_size(t.fs_xs())
+                                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                        .child(badge_lbl),
+                                                ),
                                         )
-                                        .when_some(conn_label, |row, label| {
-                                            row.child(
+                                    } else if let Some(tv) = active_term {
+                                        let tv_ref = tv.read(cx);
+                                        let is_ssh = tv_ref.target.is_ssh();
+                                        let dot_color = match tv_ref.active_status(cx) {
+                                            Some(crate::ui::terminal::session::TerminalStatus::Connected) => t.green,
+                                            Some(crate::ui::terminal::session::TerminalStatus::Connecting(_)) => t.amber,
+                                            Some(crate::ui::terminal::session::TerminalStatus::Error(_)) => t.red,
+                                            _ => t.text_3,
+                                        };
+                                        let badge_color = if is_ssh { t.cyan } else { t.green };
+                                        let badge_lbl = if is_ssh { "SSH" } else { "LOCAL" };
+                                        let pill_title = tv_ref.target.default_title();
+                                        let term_tip = match &tv_ref.target {
+                                            crate::ui::terminal::session::TerminalTarget::Ssh { host, .. } => {
+                                                host.endpoint()
+                                            }
+                                            crate::ui::terminal::session::TerminalTarget::Local { .. } => {
+                                                tv_ref.active_cwd(cx).unwrap_or_else(|| {
+                                                    tr("本地终端", "Local Terminal").to_owned()
+                                                })
+                                            }
+                                        };
+                                        let term_tip_theme = *t;
+                                        d.child(
+                                            div()
+                                                .id("term-pill-btn")
+                                                .min_w_0()
+                                                .max_w_full()
+                                                .h(px(28.0))
+                                                .px(px(9.0))
+                                                .rounded(px(6.0))
+                                                .bg(t.surface_1)
+                                                .border_1()
+                                                .border_color(t.border)
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(7.0))
+                                                .cursor_pointer()
+                                                .hover(|s| {
+                                                    s.bg(t.surface_2).border_color(t.border_strong)
+                                                })
+                                                .tooltip_show_delay(SIDEBAR_TOOLTIP_DELAY)
+                                                .tooltip(move |window, cx| {
+                                                    build_sidebar_tooltip(
+                                                        term_tip.clone(),
+                                                        term_tip_theme,
+                                                        window,
+                                                        cx,
+                                                    )
+                                                })
+                                                .on_mouse_down(MouseButton::Left, |_, window, _| {
+                                                    window.prevent_default();
+                                                })
+                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                    cx.stop_propagation();
+                                                    this.data.open_dropdown = None;
+                                                    this.toggle_home_tab(window, cx);
+                                                }))
+                                                .child(
+                                                    div()
+                                                        .flex_shrink_0()
+                                                        .w(px(7.0))
+                                                        .h(px(7.0))
+                                                        .rounded_full()
+                                                        .bg(dot_color),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .flex_initial()
+                                                        .min_w_0()
+                                                        .truncate()
+                                                        .text_size(t.fs_md())
+                                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                                        .text_color(t.text_1)
+                                                        .child(pill_title),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .flex_shrink_0()
+                                                        .px(px(5.0))
+                                                        .py(px(1.0))
+                                                        .rounded(px(4.0))
+                                                        .bg(with_alpha(badge_color, 0.14))
+                                                        .text_color(badge_color)
+                                                        .text_size(t.fs_xs())
+                                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                        .child(badge_lbl),
+                                                ),
+                                        )
+                                    } else {
+                                        d.when(self.data.is_connected, |d| {
+                                            d.child(
                                                 div()
-                                                    .flex_shrink_0()
-                                                    .px(px(5.0))
-                                                    .py(px(1.0))
-                                                    .rounded(px(4.0))
-                                                    .bg(with_alpha(conn_color, 0.14))
-                                                    .text_color(conn_color)
-                                                    .text_size(t.fs_xs())
-                                                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                                                    .child(display_env_label(label).to_owned()),
+                                                    .id("conn-pill-btn")
+                                                    .min_w_0()
+                                                    .max_w_full()
+                                                    .h(px(28.0))
+                                                    .px(px(9.0))
+                                                    .rounded(px(6.0))
+                                                    .bg(t.surface_1)
+                                                    .border_1()
+                                                    .border_color(t.border)
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap(px(7.0))
+                                                    .cursor_pointer()
+                                                    .hover(|s| {
+                                                        s.bg(t.surface_2).border_color(t.border_strong)
+                                                    })
+                                                    .tooltip_show_delay(SIDEBAR_TOOLTIP_DELAY)
+                                                    .tooltip(move |window, cx| {
+                                                        build_sidebar_tooltip(
+                                                            conn_tip.clone(),
+                                                            conn_tip_theme,
+                                                            window,
+                                                            cx,
+                                                        )
+                                                    })
+                                                    .on_mouse_down(MouseButton::Left, |_, window, _| {
+                                                        window.prevent_default();
+                                                    })
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        cx.stop_propagation();
+                                                        this.data.open_dropdown = None;
+                                                        this.data.active_modal =
+                                                            ActiveModal::ConnectionManager;
+                                                        cx.notify();
+                                                    }))
+                                                    .child(
+                                                        div()
+                                                            .flex_shrink_0()
+                                                            .w(px(7.0))
+                                                            .h(px(7.0))
+                                                            .rounded_full()
+                                                            .bg(conn_color),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .flex_initial()
+                                                            .min_w_0()
+                                                            .truncate()
+                                                            .text_size(t.fs_md())
+                                                            .font_weight(gpui::FontWeight::MEDIUM)
+                                                            .text_color(t.text_1)
+                                                            .child(conn_name),
+                                                    )
+                                                    .when_some(conn_label, |row, label| {
+                                                        row.child(
+                                                            div()
+                                                                .flex_shrink_0()
+                                                                .px(px(5.0))
+                                                                .py(px(1.0))
+                                                                .rounded(px(4.0))
+                                                                .bg(with_alpha(conn_color, 0.14))
+                                                                .text_color(conn_color)
+                                                                .text_size(t.fs_xs())
+                                                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                                .child(display_env_label(label).to_owned()),
+                                                        )
+                                                    })
+                                                    .child(
+                                                        div()
+                                                            .flex_shrink_0()
+                                                            .child(hgi("arrow-down", 12.0, t.text_3)),
+                                                    ),
                                             )
                                         })
-                                        .child(
-                                            div()
-                                                .flex_shrink_0()
-                                                .child(hgi("arrow-down", 12.0, t.text_3)),
-                                        ),
-                                )
+                                    }
+                                })
                             }),
                     )
                     .child(
@@ -406,8 +647,8 @@ impl VeloDbApp {
                                             .min_w_0()
                                             .truncate()
                                             .child(tr(
-                                                "搜索表、命令或切换连接...",
-                                                "Search tables, commands, or connections...",
+                                                "搜索数据库、SSH、S3、文件或命令...",
+                                                "Search DB, SSH, S3, files, or commands...",
                                             )),
                                     ),
                             )
@@ -433,17 +674,21 @@ impl VeloDbApp {
                             .items_center()
                             .justify_end()
                             .gap(px(4.0))
-                            .when(self.data.is_connected, |d| {
+                            .when(self.has_workspace_sessions(), |d| {
                                 let inspector_icon_color = if self.data.drawer_open {
                                     t.accent
                                 } else {
                                     t.text_2
                                 };
                                 let inspector_tip_theme = *t;
+                                let is_non_db_tab = self
+                                    .active_tab()
+                                    .is_some_and(|tab| tab.kind.is_non_db_workspace());
                                 d.child(self.render_titlebar_tools_menu(t, cx))
-                                    .child(
-                                        div()
-                                            .id("toggle-inspector-btn")
+                                    .when(self.data.is_connected && !is_non_db_tab, |row| {
+                                        row.child(
+                                            div()
+                                                .id("toggle-inspector-btn")
                                             .flex_shrink_0()
                                             .h(px(28.0))
                                             .w(px(28.0))
@@ -484,7 +729,8 @@ impl VeloDbApp {
                                                 15.0,
                                                 inspector_icon_color,
                                             )),
-                                    )
+                                        )
+                                    })
                                     .child(
                                         div()
                                             .flex_shrink_0()

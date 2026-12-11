@@ -14,6 +14,8 @@ impl VeloDbApp {
         }
         if let Some(existing) = self.data.tabs.iter().find(|t| t.kind == TabKind::ErDiagram) {
             self.data.active_tab_id = existing.id.clone();
+            self.data.show_home_tab = false;
+            self.sync_terminal_telemetry_visibility(cx);
             cx.notify();
             return;
         }
@@ -67,8 +69,13 @@ impl VeloDbApp {
             kind: TabKind::ErDiagram,
             table_state: None,
             sql_state: None,
+            ssh_resource_id: None,
+            file_protocol: None,
+            file_resource_id: None,
         });
         self.data.active_tab_id = id;
+        self.data.show_home_tab = false;
+        self.sync_terminal_telemetry_visibility(cx);
         self.refresh_er_diagram(cx);
     }
 

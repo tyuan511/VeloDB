@@ -15,8 +15,27 @@ impl Render for VeloDbApp {
         }
         let t = self.theme(window);
 
-        let main_content = if !self.data.is_connected {
+        let has_workspace_sessions = self.has_workspace_sessions();
+        let main_content = if !has_workspace_sessions {
             self.render_launcher(&t, window, cx)
+        } else if self.data.show_home_tab {
+            div()
+                .flex_1()
+                .flex()
+                .flex_col()
+                .min_w_0()
+                .min_h_0()
+                .relative()
+                .child(self.render_tabbar(&t, cx))
+                .child(
+                    div()
+                        .flex_1()
+                        .flex()
+                        .min_w_0()
+                        .min_h_0()
+                        .child(self.render_launcher(&t, window, cx)),
+                )
+                .into_any_element()
         } else {
             let active_kind = self.active_tab().map(|tab| tab.kind);
             let sidebar_w = self.data.settings.sidebar_width.clamp(180.0, 520.0);
@@ -86,7 +105,7 @@ impl Render for VeloDbApp {
         };
 
         div()
-            .id("velodb-root")
+            .id("velodeck-root")
             .track_focus(&self.focus_handle)
             .map(|root| self.menu_actions(root, cx))
             .on_key_down(cx.listener(Self::on_key_down))
@@ -170,6 +189,12 @@ impl Render for VeloDbApp {
                     let new_h = (start_h + (f32::from(ev.position.y) - start_y)).clamp(120.0, 560.0);
                     if (new_h - this.data.settings.sql_editor_height).abs() > 0.5 {
                         this.data.settings.sql_editor_height = new_h;
+                        this.notify_workspace(cx);
+                    }
+                } else if let Some((start_y, start_h)) = this.data.terminal_drawer_resizing {
+                    let new_h = (start_h + (start_y - f32::from(ev.position.y))).clamp(160.0, 520.0);
+                    if (new_h - this.data.terminal_drawer_height).abs() > 0.5 {
+                        this.data.terminal_drawer_height = new_h;
                         this.notify_workspace(cx);
                     }
                 } else if let Some(rs) = this.data.col_resizing.clone() {

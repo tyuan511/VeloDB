@@ -1,6 +1,6 @@
 use std::time::Instant;
-use velodb::adapter::sqlite::SqliteAdapter;
-use velodb::adapter::{ConnectionConfig, RowStore};
+use velodeck::adapter::sqlite::SqliteAdapter;
+use velodeck::adapter::{ConnectionConfig, RowStore};
 
 mod suites;
 use suites::common::*;
@@ -32,7 +32,7 @@ fn main() -> anyhow::Result<()> {
     println!("\n[1/5] Startup & Config Subsystem");
     let cfg_dir = tmp_dir.path().join("cfg");
     std::fs::create_dir_all(&cfg_dir)?;
-    let settings = velodb::config::AppSettings::default();
+    let settings = velodeck::config::AppSettings::default();
     std::fs::write(
         cfg_dir.join("settings.json"),
         serde_json::to_string_pretty(&settings)?,
@@ -58,7 +58,7 @@ fn main() -> anyhow::Result<()> {
         Some((1.0, "ops/s")),
         None,
         None,
-        || serde_json::from_str::<velodb::config::AppSettings>(&settings_json).unwrap(),
+        || serde_json::from_str::<velodeck::config::AppSettings>(&settings_json).unwrap(),
     );
 
     run_sync_bench(

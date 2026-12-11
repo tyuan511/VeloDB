@@ -20,7 +20,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 pub(super) const ER_TABLE_PICKER_ID: &str = "er-table-picker";
-pub(super) use velodb_sql::er_graph::*;
+pub(super) use velodeck_sql::er_graph::*;
 
 
 mod actions;

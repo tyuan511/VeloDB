@@ -97,25 +97,25 @@ impl Client {
                     .map(quote)
                     .collect::<Vec<_>>();
                 format!(
-                    "claude mcp add --transport stdio velodb -- {}",
+                    "claude mcp add --transport stdio velodeck -- {}",
                     words.join(" ")
                 )
             }
             Self::Codex => format!(
-                "[mcp_servers.velodb]\ncommand = {}\nargs = {}",
+                "[mcp_servers.velodeck]\ncommand = {}\nargs = {}",
                 json!(command),
                 json!(args)
             )
             .replace('\u{7f}', "\\u007F"),
             Self::ClaudeDesktop | Self::Cursor | Self::Windsurf | Self::Cline | Self::GeminiCli => {
                 serde_json::to_string_pretty(&json!({
-                    "mcpServers": {"velodb": {"command": command, "args": args}}
+                    "mcpServers": {"velodeck": {"command": command, "args": args}}
                 }))
                 .expect("serializable MCP configuration")
             }
             Self::Zed => serde_json::to_string_pretty(&json!({
                 "context_servers": {
-                    "velodb": {
+                    "velodeck": {
                         "source": "custom",
                         "command": command,
                         "args": args
@@ -126,7 +126,7 @@ impl Client {
             Self::OpenCode => {
                 let command: Vec<_> = std::iter::once(command).chain(args).collect();
                 serde_json::to_string_pretty(&json!({
-                    "mcp": {"servers": {"velodb": {"type": "local", "command": command}}}
+                    "mcp": {"servers": {"velodeck": {"type": "local", "command": command}}}
                 }))
                 .expect("serializable MCP configuration")
             }
@@ -308,15 +308,15 @@ impl VeloDbApp {
                     card(p, t)
                         .child(label(
                             tr(
-                                "无法读取 VeloDB 可执行文件的路径",
-                                "Unable to Read VeloDB Executable Path",
+                                "无法读取 VeloDeck 可执行文件的路径",
+                                "Unable to Read VeloDeck Executable Path",
                             ),
                             t,
                         ))
                         .child(note(
                             tr(
-                                "请从应用程序目录重新打开 VeloDB，再生成客户端配置。",
-                                "Reopen VeloDB from the Applications folder and try again.",
+                                "请从应用程序目录重新打开 VeloDeck，再生成客户端配置。",
+                                "Reopen VeloDeck from the Applications folder and try again.",
                             ),
                             t,
                         )),
@@ -394,16 +394,16 @@ impl VeloDbApp {
                             .text_size(t.fs_sm())
                             .text_color(t.text_2)
                             .child(tr(
-                                "AI 客户端会自动将 VeloDB 作为 MCP 服务启动，无需保持 VeloDB 窗口打开即可查询已保存的连接。",
-                                "AI clients launch VeloDB on demand as an MCP server — VeloDB does not need to stay open.",
+                                "AI 客户端会自动将 VeloDeck 作为 MCP 服务启动，无需保持 VeloDeck 窗口打开即可查询已保存的连接。",
+                                "AI clients launch VeloDeck on demand as an MCP server — VeloDeck does not need to stay open.",
                             )),
                     ),
             );
 
         let config = client.config(&command, read_only);
         let prompt = tf!(
-            "请使用以下配置接入 VeloDB 的 stdio MCP 服务。\n\n{config}\n\n接入后调用 list_connections 列出已保存的连接。根据我指定的连接调用 list_databases，然后用 connect_database 连接目标数据库。",
-            "Use the following configuration to connect to VeloDB's stdio MCP server.\n\n{config}\n\nAfter connecting, call list_connections to list saved connections, call list_databases for the connection I specify, then use connect_database to connect to the target database."
+            "请使用以下配置接入 VeloDeck 的 stdio MCP 服务。\n\n{config}\n\n接入后调用 list_connections 列出已保存的连接。根据我指定的连接调用 list_databases，然后用 connect_database 连接目标数据库。",
+            "Use the following configuration to connect to VeloDeck's stdio MCP server.\n\n{config}\n\nAfter connecting, call list_connections to list saved connections, call list_databases for the connection I specify, then use connect_database to connect to the target database."
         );
 
         let code_box = div()
@@ -580,8 +580,8 @@ impl VeloDbApp {
             (
                 "list_connections",
                 tr(
-                    "列出 VeloDB 中已保存的数据库连接。",
-                    "List saved database connections in VeloDB.",
+                    "列出 VeloDeck 中已保存的数据库连接。",
+                    "List saved database connections in VeloDeck.",
                 ),
             ),
             (
@@ -647,10 +647,66 @@ impl VeloDbApp {
                     "Inspect the database execution plan. PostgreSQL runs EXPLAIN ANALYZE.",
                 ),
             ),
+            (
+                "list_resources",
+                tr(
+                    "统一列出数据库、SSH 主机与预留对象存储资源。",
+                    "List unified resources across databases, SSH hosts, and reserved object storage.",
+                ),
+            ),
+            (
+                "list_hosts",
+                tr(
+                    "列出允许 MCP 访问的已保存 SSH 主机（不含密钥与密码）。",
+                    "List saved SSH hosts with MCP access enabled (excluding secrets).",
+                ),
+            ),
+            (
+                "open_host_session",
+                tr(
+                    "打开到指定 SSH 主机的可复用会话，返回 session_id。",
+                    "Open a reusable SSH session to a saved host and return session_id.",
+                ),
+            ),
+            (
+                "execute_command",
+                tr(
+                    "在已打开的 SSH 会话上执行命令（只读会话或只读主机拒绝执行）。",
+                    "Execute a shell command on an open SSH session (rejected in read-only mode).",
+                ),
+            ),
+            (
+                "close_host_session",
+                tr(
+                    "关闭并断开指定 SSH 会话。",
+                    "Disconnect and close an open SSH host session.",
+                ),
+            ),
+            (
+                "sftp_list",
+                tr(
+                    "通过 SFTP 列出远程目录内容。",
+                    "List remote directory entries on an open SSH host via SFTP.",
+                ),
+            ),
+            (
+                "sftp_read",
+                tr(
+                    "通过 SFTP 读取远程文件内容（支持 utf8 / base64）。",
+                    "Read remote file content via SFTP (utf8 or base64 encoding).",
+                ),
+            ),
+            (
+                "sftp_write",
+                tr(
+                    "通过 SFTP 写入远程文件（只读会话或只读主机拒绝写入）。",
+                    "Write remote file content via SFTP (rejected in read-only mode).",
+                ),
+            ),
         ];
         let total = tools.len();
         let catalog = settings_section(
-            tr("可用 MCP 工具（10 项）", "AVAILABLE MCP TOOLS (10)"),
+            tr("可用 MCP 工具（18 项）", "AVAILABLE MCP TOOLS (18)"),
             settings_card(p, t).children(tools.into_iter().enumerate().map(|(i, (name, desc))| {
                 let is_last = i + 1 == total;
                 div()
@@ -703,18 +759,18 @@ mod tests {
         let cursor: serde_json::Value =
             serde_json::from_str(&Client::Cursor.config(command, true)).unwrap();
         assert_eq!(
-            cursor["mcpServers"]["velodb"],
+            cursor["mcpServers"]["velodeck"],
             json!({"command":command, "args":["--mcp-stdio", "--read-only"]})
         );
         let open: serde_json::Value =
             serde_json::from_str(&Client::OpenCode.config(command, false)).unwrap();
         assert_eq!(
-            open["mcp"]["servers"]["velodb"]["command"],
+            open["mcp"]["servers"]["velodeck"]["command"],
             json!([command, "--mcp-stdio"])
         );
         let zed: serde_json::Value =
             serde_json::from_str(&Client::Zed.config(command, true)).unwrap();
-        assert_eq!(zed["context_servers"]["velodb"]["command"], command);
+        assert_eq!(zed["context_servers"]["velodeck"]["command"], command);
         for c in [
             Client::ClaudeDesktop,
             Client::Windsurf,
@@ -722,9 +778,9 @@ mod tests {
             Client::GeminiCli,
         ] {
             let parsed: serde_json::Value = serde_json::from_str(&c.config(command, true)).unwrap();
-            assert_eq!(parsed["mcpServers"]["velodb"]["command"], command);
+            assert_eq!(parsed["mcpServers"]["velodeck"]["command"], command);
         }
-        assert_eq!(Client::Codex.config(command, true), "[mcp_servers.velodb]\ncommand = \"/Applications/Dev Tools/velo'db\"\nargs = [\"--mcp-stdio\",\"--read-only\"]");
+        assert_eq!(Client::Codex.config(command, true), "[mcp_servers.velodeck]\ncommand = \"/Applications/Dev Tools/velo'db\"\nargs = [\"--mcp-stdio\",\"--read-only\"]");
         // Let the shell parse the arguments the same way a pasted Claude Code command does.
         let script = format!(
             "claude() {{ printf '%s\\n' \"$@\"; }}\n{}",
@@ -745,7 +801,7 @@ mod tests {
                 "add",
                 "--transport",
                 "stdio",
-                "velodb",
+                "velodeck",
                 "--",
                 command,
                 "--mcp-stdio",

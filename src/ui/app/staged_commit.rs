@@ -175,7 +175,11 @@ impl VeloDbApp {
                         pk_info,
                     )
                 }
-                TabKind::Monitor | TabKind::ErDiagram => return,
+                TabKind::Monitor
+                | TabKind::ErDiagram
+                | TabKind::SshTerminal
+                | TabKind::LocalTerminal
+                | TabKind::FileManager => return,
             }
         };
         if !is_insert && old_val == new_val {

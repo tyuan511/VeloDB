@@ -25,6 +25,7 @@ use crate::config::AppSettings;
 use crate::ui::code_editor::{
     new_code_editor_state, render_code_editor_box, CodeEditorBoxOptions, CodeEditorOptions,
 };
+use crate::ui::file_icons::{material_file_icon, material_folder_open_icon};
 use crate::ui::icons::hgi;
 use crate::ui::kit::{
     badge_pill, icon_action_btn, mini_progress_bar, small_action_btn, toggle_chip,
@@ -2520,7 +2521,7 @@ impl FileManagerView {
                         this.focus_handle.focus(window, cx);
                         this.go_up(cx);
                     }))
-                    .child(hgi("folder", 14.0, t.amber))
+                    .child(material_folder_open_icon(16.0))
                     .child(div().text_size(t.fs_sm()).text_color(t.text_1).child("..")),
             );
         }
@@ -2546,7 +2547,7 @@ impl FileManagerView {
                             .flex()
                             .items_center()
                             .justify_center()
-                            .child(hgi("folder", 18.0, t.text_3)),
+                            .child(material_folder_open_icon(22.0)),
                     )
                     .child(
                         div()
@@ -2629,7 +2630,6 @@ impl FileManagerView {
             let is_selected = self.selected_paths.contains(&entry.path)
                 || self.selected_path.as_deref() == Some(entry.path.as_str());
             let is_armed = self.armed_delete_path.as_deref() == Some(entry.path.as_str());
-            let (icon_name, icon_color) = file_icon_and_color(&entry.name, entry.is_dir, t);
             let row_group = SharedString::from(format!("fm-row-grp-{idx}"));
             let row_bg = if is_selected {
                 t.row_selected
@@ -2697,7 +2697,7 @@ impl FileManagerView {
                             .flex()
                             .items_center()
                             .gap(px(7.5))
-                            .child(hgi(icon_name, 14.0, icon_color))
+                            .child(material_file_icon(&entry.name, entry.is_dir, 16.0))
                             .child(
                                 div()
                                     .truncate()
@@ -2914,7 +2914,6 @@ impl FileManagerView {
             let is_s3 = proto == FileProtocol::S3;
             let is_text_preview = matches!(&preview.body, Some(PreviewBody::Text(_)));
             let is_json = entry.name.to_ascii_lowercase().ends_with(".json");
-            let (icon_name, icon_color) = file_icon_and_color(&entry.name, entry.is_dir, t);
             let copy_body_text = match &preview.body {
                 Some(PreviewBody::Text(raw)) => Some(if is_json && self.pretty_json {
                     format_pretty_json_preview(raw).unwrap_or_else(|| raw.clone())
@@ -2979,7 +2978,7 @@ impl FileManagerView {
                                 .flex()
                                 .items_center()
                                 .gap(px(8.0))
-                                .child(hgi(icon_name, 16.0, icon_color))
+                                .child(material_file_icon(&entry.name, entry.is_dir, 18.0))
                                 .child(
                                     div()
                                         .flex_1()
@@ -3477,7 +3476,7 @@ impl FileManagerView {
                         .flex()
                         .items_center()
                         .gap(px(8.0))
-                        .child(hgi("folder", 18.0, t.amber))
+                        .child(material_file_icon(&dir_entry.name, true, 18.0))
                         .child(
                             div()
                                 .flex_1()
@@ -4069,27 +4068,6 @@ fn sort_and_filter_entries(
     out
 }
 
-fn file_icon_and_color(name: &str, is_dir: bool, t: &VeloTheme) -> (&'static str, Hsla) {
-    if is_dir {
-        return ("folder", t.amber);
-    }
-    let lower = name.to_ascii_lowercase();
-    if lower == ".env" || lower.starts_with(".env.") {
-        return ("key", t.red);
-    }
-    let ext = lower.rsplit('.').next().unwrap_or("");
-    match ext {
-        "json" | "yaml" | "yml" | "toml" | "xml" | "ini" | "conf" => ("file-code", t.cyan),
-        "rs" | "ts" | "tsx" | "js" | "jsx" | "py" | "go" | "sql" | "sh" | "zsh" | "bash" => {
-            ("file-code", t.purple)
-        }
-        "png" | "jpg" | "jpeg" | "gif" | "svg" | "webp" | "ico" => ("view", t.green),
-        "zip" | "tar" | "gz" | "tgz" | "bz2" | "xz" | "7z" | "rar" => ("inbox", t.amber),
-        "pem" | "key" | "crt" | "pub" | "p12" => ("key", t.red),
-        _ => ("file", t.text_2),
-    }
-}
-
 fn editor_language_for_name(name: &str) -> &'static str {
     let lower = name.to_ascii_lowercase();
     if lower.ends_with(".json") {
@@ -4238,15 +4216,15 @@ mod tests {
 
     #[test]
     fn maps_file_extensions_to_semantic_icons() {
-        let t = VeloTheme::from_mode(true, false, None, 12.0);
-        assert_eq!(file_icon_and_color("src", true, &t).0, "folder");
-        assert_eq!(file_icon_and_color("config.json", false, &t).0, "file-code");
-        assert_eq!(file_icon_and_color("main.rs", false, &t).0, "file-code");
-        assert_eq!(file_icon_and_color("logo.png", false, &t).0, "view");
-        assert_eq!(file_icon_and_color("bundle.tar.gz", false, &t).0, "inbox");
-        assert_eq!(file_icon_and_color("id_ed25519.pem", false, &t).0, "key");
-        assert_eq!(file_icon_and_color(".env.local", false, &t).0, "key");
-        assert_eq!(file_icon_and_color("notes.txt", false, &t).0, "file");
+        use crate::ui::file_icons::material_icon_key;
+        assert_eq!(material_icon_key("src", true), "folder-src");
+        assert_eq!(material_icon_key("config.json", false), "json");
+        assert_eq!(material_icon_key("main.rs", false), "rust");
+        assert_eq!(material_icon_key("logo.png", false), "image");
+        assert_eq!(material_icon_key("bundle.tar.gz", false), "zip");
+        assert_eq!(material_icon_key("id_ed25519.pem", false), "key");
+        assert_eq!(material_icon_key(".env.local", false), "tune");
+        assert_eq!(material_icon_key("notes.txt", false), "document");
     }
 
     #[test]

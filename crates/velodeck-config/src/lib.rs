@@ -12,11 +12,12 @@ pub use execution_log::{
     ExecutionLogSource, MAX_EXECUTION_LOGS,
 };
 pub use resources::{
-    default_shell_snippets, detect_portus_config_dir, import_portus_settings,
-    import_ssh_config_resources, load_all_resource_groups, load_all_resources,
-    load_object_storage_resources, load_port_forwards, load_resource_groups, load_shell_snippets,
-    load_ssh_resources, parse_ssh_config_resources, save_object_storage_resources,
-    save_port_forwards, save_shell_snippets, save_ssh_resources, PortusImportBundle,
+    default_shell_snippets, detect_portus_config_dir, ensure_portus_migrated,
+    import_portus_settings, import_ssh_config_resources, load_all_resource_groups,
+    load_all_resources, load_object_storage_resources, load_port_forwards, load_resource_groups,
+    load_shell_snippets, load_ssh_resources, migrate_portus_into_dir_with,
+    parse_ssh_config_resources, save_object_storage_resources, save_port_forwards,
+    save_shell_snippets, save_ssh_resources, PortusImportBundle, PortusMigrationReport,
 };
 pub use velodeck_core::config_dir;
 
@@ -438,8 +439,8 @@ pub fn normalize_connection_groups(
     out
 }
 
-pub fn load_connection_groups(conns: &[ConnectionConfig]) -> Vec<String> {
-    let path = config_dir().join("connection_groups.json");
+pub fn load_connection_groups_in(dir: &std::path::Path, conns: &[ConnectionConfig]) -> Vec<String> {
+    let path = dir.join("connection_groups.json");
     let saved = fs::read_to_string(&path)
         .ok()
         .and_then(|s| serde_json::from_str::<Vec<String>>(&s).ok())
@@ -447,13 +448,21 @@ pub fn load_connection_groups(conns: &[ConnectionConfig]) -> Vec<String> {
     normalize_connection_groups(&saved, conns)
 }
 
-pub fn save_connection_groups(groups: &[String]) {
-    let dir = config_dir();
-    if let Ok(mut file) = tempfile::NamedTempFile::new_in(&dir) {
+pub fn load_connection_groups(conns: &[ConnectionConfig]) -> Vec<String> {
+    load_connection_groups_in(&config_dir(), conns)
+}
+
+pub fn save_connection_groups_in(dir: &std::path::Path, groups: &[String]) {
+    let _ = fs::create_dir_all(dir);
+    if let Ok(mut file) = tempfile::NamedTempFile::new_in(dir) {
         if serde_json::to_writer_pretty(file.as_file_mut(), groups).is_ok() {
             let _ = file.persist(dir.join("connection_groups.json"));
         }
     }
+}
+
+pub fn save_connection_groups(groups: &[String]) {
+    save_connection_groups_in(&config_dir(), groups);
 }
 
 pub const MAX_RECENT_QUICK_CONNECTIONS: usize = 12;

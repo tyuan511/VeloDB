@@ -471,6 +471,20 @@ impl VeloDbApp {
                         conn.group = Some(new_name.clone());
                     }
                 }
+                let mut ssh_changed = false;
+                for host in &mut self.data.ssh_resources {
+                    if host.normalized_group() == Some(old_name.as_str()) {
+                        host.group = Some(new_name.clone());
+                        ssh_changed = true;
+                    }
+                }
+                let mut s3_changed = false;
+                for store in &mut self.data.object_storage_resources {
+                    if store.normalized_group() == Some(old_name.as_str()) {
+                        store.group = Some(new_name.clone());
+                        s3_changed = true;
+                    }
+                }
                 if let Some(active) = self.data.active_conn.as_mut() {
                     if active.normalized_group() == Some(old_name.as_str()) {
                         active.group = Some(new_name.clone());
@@ -483,6 +497,14 @@ impl VeloDbApp {
                     self.data.launcher_collapsed_groups.insert(new_name.clone());
                 }
                 save_connections(&self.data.connections);
+                if ssh_changed {
+                    velodeck_config::save_ssh_resources(&self.data.ssh_resources);
+                }
+                if s3_changed {
+                    velodeck_config::save_object_storage_resources(
+                        &self.data.object_storage_resources,
+                    );
+                }
                 save_connection_groups(&self.data.connection_groups);
                 self.data.active_modal = ActiveModal::None;
                 self.maybe_auto_push_sync(cx);
@@ -500,6 +522,22 @@ impl VeloDbApp {
                 moved += 1;
             }
         }
+        let mut ssh_changed = false;
+        for host in &mut self.data.ssh_resources {
+            if host.normalized_group() == Some(name) {
+                host.group = None;
+                ssh_changed = true;
+                moved += 1;
+            }
+        }
+        let mut s3_changed = false;
+        for store in &mut self.data.object_storage_resources {
+            if store.normalized_group() == Some(name) {
+                store.group = None;
+                s3_changed = true;
+                moved += 1;
+            }
+        }
         if let Some(active) = self.data.active_conn.as_mut() {
             if active.normalized_group() == Some(name) {
                 active.group = None;
@@ -510,15 +548,43 @@ impl VeloDbApp {
         }
         self.data.launcher_collapsed_groups.remove(name);
         save_connections(&self.data.connections);
+        if ssh_changed {
+            velodeck_config::save_ssh_resources(&self.data.ssh_resources);
+        }
+        if s3_changed {
+            velodeck_config::save_object_storage_resources(&self.data.object_storage_resources);
+        }
         save_connection_groups(&self.data.connection_groups);
         self.maybe_auto_push_sync(cx);
         let msg = if moved > 0 {
             tf!(
-                "已删除分组「{name}」，{moved} 个连接已移至未分组",
-                "Deleted group \"{name}\"; moved {moved} connections to Ungrouped"
+                "已删除分组「{name}」，{moved} 项资源已移至未分组",
+                "Deleted group \"{name}\"; moved {moved} resources to Ungrouped"
             )
         } else {
             tf!("已删除分组「{name}」", "Deleted group \"{name}\"")
+        };
+        self.show_toast(msg, cx);
+    }
+
+    fn normalize_and_register_group(&mut self, group: Option<String>) -> Option<String> {
+        let clean_group = group
+            .map(|g| g.trim().to_string())
+            .filter(|g| !g.is_empty());
+        if let Some(g) = clean_group.as_ref() {
+            if !self.data.connection_groups.iter().any(|x| x == g) {
+                self.data.connection_groups.push(g.clone());
+                save_connection_groups(&self.data.connection_groups);
+            }
+        }
+        clean_group
+    }
+
+    fn finish_move_group(&mut self, clean_group: Option<String>, cx: &mut Context<Self>) {
+        self.maybe_auto_push_sync(cx);
+        let msg = match clean_group {
+            Some(g) => tf!("已移至分组「{g}」", "Moved to group \"{g}\""),
+            None => tr("已移至未分组", "Moved to Ungrouped").to_string(),
         };
         self.show_toast(msg, cx);
     }
@@ -529,15 +595,7 @@ impl VeloDbApp {
         group: Option<String>,
         cx: &mut Context<Self>,
     ) {
-        let clean_group = group
-            .map(|g| g.trim().to_string())
-            .filter(|g| !g.is_empty());
-        if let Some(g) = clean_group.as_ref() {
-            if !self.data.connection_groups.iter().any(|x| x == g) {
-                self.data.connection_groups.push(g.clone());
-                save_connection_groups(&self.data.connection_groups);
-            }
-        }
+        let clean_group = self.normalize_and_register_group(group);
         if let Some(conn) = self.data.connections.iter_mut().find(|c| c.id == conn_id) {
             conn.group = clean_group.clone();
         }
@@ -547,12 +605,40 @@ impl VeloDbApp {
             }
         }
         save_connections(&self.data.connections);
-        self.maybe_auto_push_sync(cx);
-        let msg = match clean_group {
-            Some(g) => tf!("已移至分组「{g}」", "Moved to group \"{g}\""),
-            None => tr("已移至未分组", "Moved to Ungrouped").to_string(),
-        };
-        self.show_toast(msg, cx);
+        self.finish_move_group(clean_group, cx);
+    }
+
+    pub fn set_ssh_resource_group(
+        &mut self,
+        host_id: &str,
+        group: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let clean_group = self.normalize_and_register_group(group);
+        if let Some(host) = self.data.ssh_resources.iter_mut().find(|h| h.id == host_id) {
+            host.group = clean_group.clone();
+        }
+        velodeck_config::save_ssh_resources(&self.data.ssh_resources);
+        self.finish_move_group(clean_group, cx);
+    }
+
+    pub fn set_s3_resource_group(
+        &mut self,
+        store_id: &str,
+        group: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let clean_group = self.normalize_and_register_group(group);
+        if let Some(store) = self
+            .data
+            .object_storage_resources
+            .iter_mut()
+            .find(|s| s.id == store_id)
+        {
+            store.group = clean_group.clone();
+        }
+        velodeck_config::save_object_storage_resources(&self.data.object_storage_resources);
+        self.finish_move_group(clean_group, cx);
     }
 
     pub fn toggle_connection_pinned(&mut self, conn_id: &str, cx: &mut Context<Self>) {

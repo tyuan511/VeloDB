@@ -1,21 +1,36 @@
 use super::*;
 
+#[derive(Clone)]
+pub(super) enum MoveGroupTarget {
+    Database(String),
+    Ssh(String),
+    ObjectStorage(String),
+}
+
 impl VeloDbApp {
     pub(super) fn populate_move_group_submenu(
         mut sub: PopupMenu,
         app: gpui::WeakEntity<Self>,
-        conn_id: String,
+        target: MoveGroupTarget,
         current_group: Option<String>,
         groups: Vec<String>,
     ) -> PopupMenu {
+        let apply_group = |app: &mut VeloDbApp, target: &MoveGroupTarget, grp: Option<String>, cx: &mut Context<VeloDbApp>| {
+            match target {
+                MoveGroupTarget::Database(id) => app.set_connection_group(id, grp, cx),
+                MoveGroupTarget::Ssh(id) => app.set_ssh_resource_group(id, grp, cx),
+                MoveGroupTarget::ObjectStorage(id) => app.set_s3_resource_group(id, grp, cx),
+            }
+        };
+
         let app_none = app.clone();
-        let id_none = conn_id.clone();
+        let target_none = target.clone();
         sub = sub.min_w(px(164.0)).item(
             PopupMenuItem::new(tr("未分组", "Ungrouped"))
                 .checked(current_group.is_none())
                 .on_click(move |_, _, cx| {
                     let _ = app_none.update(cx, |app, cx| {
-                        app.set_connection_group(&id_none, None, cx);
+                        apply_group(app, &target_none, None, cx);
                     });
                 }),
         );
@@ -24,7 +39,7 @@ impl VeloDbApp {
         }
         for g in &groups {
             let app_g = app.clone();
-            let id_g = conn_id.clone();
+            let target_g = target.clone();
             let g_name = g.clone();
             let checked = current_group.as_deref() == Some(g.as_str());
             sub = sub.item(
@@ -32,7 +47,7 @@ impl VeloDbApp {
                     .checked(checked)
                     .on_click(move |_, _, cx| {
                         let _ = app_g.update(cx, |app, cx| {
-                            app.set_connection_group(&id_g, Some(g_name.clone()), cx);
+                            apply_group(app, &target_g, Some(g_name.clone()), cx);
                         });
                     }),
             );
@@ -504,7 +519,7 @@ impl VeloDbApp {
                             Self::populate_move_group_submenu(
                                 sub,
                                 app_move.clone(),
-                                id_move.clone(),
+                                MoveGroupTarget::Database(id_move.clone()),
                                 current_group.clone(),
                                 groups_sub.clone(),
                             )
@@ -731,7 +746,7 @@ impl VeloDbApp {
                         Self::populate_move_group_submenu(
                             sub,
                             app_move.clone(),
-                            id_move.clone(),
+                            MoveGroupTarget::Database(id_move.clone()),
                             current_group_sub.clone(),
                             groups_sub.clone(),
                         )
@@ -886,6 +901,8 @@ impl VeloDbApp {
         let app = cx.weak_entity();
         let host_id = host.id.clone();
         let is_pinned = host.pinned;
+        let current_group = host.normalized_group().map(str::to_string);
+        let all_groups = self.data.connection_groups.clone();
 
         Button::new(menu_id)
             .ghost()
@@ -895,13 +912,17 @@ impl VeloDbApp {
             .p_0()
             .rounded(px(6.0))
             .child(hgi("more-horizontal", 13.0, t.text_2))
-            .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _, _| {
+            .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, window, cx| {
                 let app_conn = app.clone();
                 let id_conn = host_id.clone();
                 let app_files = app.clone();
                 let id_files = host_id.clone();
                 let app_pin = app.clone();
                 let id_pin = host_id.clone();
+                let app_move = app.clone();
+                let id_move = host_id.clone();
+                let current_group_sub = current_group.clone();
+                let groups_sub = all_groups.clone();
                 let app_edit = app.clone();
                 let id_edit = host_id.clone();
                 let app_dup = app.clone();
@@ -946,6 +967,15 @@ impl VeloDbApp {
                             let _ = app_pin.update(cx, |app, cx| app.toggle_pin_ssh_host(&id_pin, cx));
                         }),
                     )
+                    .submenu(tr("移动到分组", "Move to Group"), window, cx, move |sub, _, _| {
+                        Self::populate_move_group_submenu(
+                            sub,
+                            app_move.clone(),
+                            MoveGroupTarget::Ssh(id_move.clone()),
+                            current_group_sub.clone(),
+                            groups_sub.clone(),
+                        )
+                    })
                     .separator()
                     .item(PopupMenuItem::new(tr("编辑主机", "Edit Host")).on_click(
                         move |_, window, cx| {
@@ -1021,7 +1051,9 @@ impl VeloDbApp {
 
     pub(super) fn render_ssh_card(
         &self,
+        section_idx: usize,
         host_idx: usize,
+        show_group_badge: bool,
         t: &VeloTheme,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -1030,9 +1062,12 @@ impl VeloDbApp {
         let host_files = host.clone();
         let pin_id = host.id.clone();
         let c_color = parse_hex(&host.color).unwrap_or(t.cyan);
-        let group_badge = host.normalized_group().map(str::to_string);
-        let card_group = SharedString::from(format!("ssh-card-grp-{host_idx}"));
-        let menu_id = SharedString::from(format!("ssh-card-menu-{host_idx}"));
+        let group_badge = show_group_badge
+            .then(|| host.normalized_group().map(str::to_string))
+            .flatten();
+        let key = section_idx * 10_000 + host_idx;
+        let card_group = SharedString::from(format!("ssh-card-grp-{section_idx}-{host_idx}"));
+        let menu_id = SharedString::from(format!("ssh-card-menu-{section_idx}-{host_idx}"));
         let addr_display = format!("{}@{}:{}", host.username, host.address, host.port);
         let is_live = self.has_live_ssh_control(&host.id, cx);
         let badges = Self::ssh_badges(host, c_color, is_live, t);
@@ -1045,7 +1080,7 @@ impl VeloDbApp {
 
         let actions = vec![
             Self::launcher_icon_btn(
-                ("ssh-card-files", host_idx),
+                ("ssh-card-files", key),
                 "folder",
                 12.5,
                 t.amber,
@@ -1059,7 +1094,7 @@ impl VeloDbApp {
             }))
             .into_any_element(),
             Self::launcher_icon_btn(
-                ("ssh-card-pin", host_idx),
+                ("ssh-card-pin", key),
                 if host.pinned { "star-filled" } else { "star" },
                 12.5,
                 if host.pinned { t.amber } else { t.text_3 },
@@ -1076,7 +1111,7 @@ impl VeloDbApp {
         ];
 
         div()
-            .id(("ssh-card", host_idx))
+            .id(("ssh-card", key))
             .group(card_group)
             .min_w_0()
             .rounded(px(10.0))
@@ -1146,7 +1181,7 @@ impl VeloDbApp {
                             )
                             .child(
                                 div()
-                                    .id(("ssh-card-acts", host_idx))
+                                    .id(("ssh-card-acts", key))
                                     .flex_shrink_0()
                                     .flex()
                                     .items_center()
@@ -1183,8 +1218,10 @@ impl VeloDbApp {
 
     pub(super) fn render_ssh_list_row(
         &self,
+        section_idx: usize,
         host_idx: usize,
         has_bottom_border: bool,
+        show_group_badge: bool,
         t: &VeloTheme,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -1195,9 +1232,12 @@ impl VeloDbApp {
         let pin_id = host.id.clone();
         let dup_id = host.id.clone();
         let c_color = parse_hex(&host.color).unwrap_or(t.cyan);
-        let group_badge = host.normalized_group().map(str::to_string);
-        let row_group = SharedString::from(format!("ssh-list-grp-{host_idx}"));
-        let menu_id = SharedString::from(format!("ssh-list-menu-{host_idx}"));
+        let group_badge = show_group_badge
+            .then(|| host.normalized_group().map(str::to_string))
+            .flatten();
+        let key = section_idx * 10_000 + host_idx;
+        let row_group = SharedString::from(format!("ssh-list-grp-{section_idx}-{host_idx}"));
+        let menu_id = SharedString::from(format!("ssh-list-menu-{section_idx}-{host_idx}"));
         let addr_display = format!("{}@{}:{}", host.username, host.address, host.port);
         let is_live = self.has_live_ssh_control(&host.id, cx);
         let badges = Self::ssh_badges(host, c_color, is_live, t);
@@ -1209,7 +1249,7 @@ impl VeloDbApp {
         .to_string();
 
         div()
-            .id(("ssh-row", host_idx))
+            .id(("ssh-row", key))
             .group(row_group.clone())
             .h(px(46.0))
             .px(px(12.0))
@@ -1224,7 +1264,7 @@ impl VeloDbApp {
             }))
             .child(
                 Self::launcher_icon_btn(
-                    ("ssh-row-pin", host_idx),
+                    ("ssh-row-pin", key),
                     if host.pinned { "star-filled" } else { "star" },
                     12.0,
                     if host.pinned { t.amber } else { t.text_3 },
@@ -1283,7 +1323,7 @@ impl VeloDbApp {
             })
             .child(
                 div()
-                    .id(("ssh-row-acts", host_idx))
+                    .id(("ssh-row-acts", key))
                     .flex_shrink_0()
                     .flex()
                     .items_center()
@@ -1291,7 +1331,7 @@ impl VeloDbApp {
                     .on_click(|_, _, cx| cx.stop_propagation())
                     .child(
                         Self::launcher_icon_btn(
-                            ("ssh-row-files", host_idx),
+                            ("ssh-row-files", key),
                             "folder",
                             12.0,
                             t.amber,
@@ -1306,7 +1346,7 @@ impl VeloDbApp {
                     )
                     .child(
                         Self::launcher_icon_btn(
-                            ("ssh-row-clone", host_idx),
+                            ("ssh-row-clone", key),
                             "copy",
                             12.0,
                             t.text_2,
@@ -1321,7 +1361,7 @@ impl VeloDbApp {
                     )
                     .child(
                         Self::launcher_icon_btn(
-                            ("ssh-row-edit", host_idx),
+                            ("ssh-row-edit", key),
                             "edit",
                             12.5,
                             t.text_2,
@@ -1349,6 +1389,8 @@ impl VeloDbApp {
         let app = cx.weak_entity();
         let store_id = store.id.clone();
         let is_pinned = store.pinned;
+        let current_group = store.normalized_group().map(str::to_string);
+        let all_groups = self.data.connection_groups.clone();
 
         Button::new(menu_id)
             .ghost()
@@ -1358,11 +1400,15 @@ impl VeloDbApp {
             .p_0()
             .rounded(px(6.0))
             .child(hgi("more-horizontal", 13.0, t.text_2))
-            .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _, _| {
+            .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, window, cx| {
                 let app_open = app.clone();
                 let id_open = store_id.clone();
                 let app_pin = app.clone();
                 let id_pin = store_id.clone();
+                let app_move = app.clone();
+                let id_move = store_id.clone();
+                let current_group_sub = current_group.clone();
+                let groups_sub = all_groups.clone();
                 let app_edit = app.clone();
                 let id_edit = store_id.clone();
                 let app_dup = app.clone();
@@ -1399,6 +1445,15 @@ impl VeloDbApp {
                                 app_pin.update(cx, |app, cx| app.toggle_pin_s3_resource(&id_pin, cx));
                         }),
                     )
+                    .submenu(tr("移动到分组", "Move to Group"), window, cx, move |sub, _, _| {
+                        Self::populate_move_group_submenu(
+                            sub,
+                            app_move.clone(),
+                            MoveGroupTarget::ObjectStorage(id_move.clone()),
+                            current_group_sub.clone(),
+                            groups_sub.clone(),
+                        )
+                    })
                     .separator()
                     .item(PopupMenuItem::new(tr("编辑配置", "Edit Storage")).on_click(
                         move |_, window, cx| {
@@ -1459,7 +1514,9 @@ impl VeloDbApp {
 
     pub(super) fn render_s3_card(
         &self,
+        section_idx: usize,
         store_idx: usize,
+        show_group_badge: bool,
         t: &VeloTheme,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -1467,9 +1524,12 @@ impl VeloDbApp {
         let store_open = store.clone();
         let pin_id = store.id.clone();
         let c_color = parse_hex(&store.color).unwrap_or(t.amber);
-        let group_badge = store.normalized_group().map(str::to_string);
-        let card_group = SharedString::from(format!("s3-card-grp-{store_idx}"));
-        let menu_id = SharedString::from(format!("s3-card-menu-{store_idx}"));
+        let group_badge = show_group_badge
+            .then(|| store.normalized_group().map(str::to_string))
+            .flatten();
+        let key = section_idx * 10_000 + store_idx;
+        let card_group = SharedString::from(format!("s3-card-grp-{section_idx}-{store_idx}"));
+        let menu_id = SharedString::from(format!("s3-card-menu-{section_idx}-{store_idx}"));
         let summary = store.endpoint_summary();
         let badges = Self::s3_badges(store, c_color, t);
         let pin_tip = if store.pinned {
@@ -1481,7 +1541,7 @@ impl VeloDbApp {
 
         let actions = vec![
             Self::launcher_icon_btn(
-                ("s3-card-pin", store_idx),
+                ("s3-card-pin", key),
                 if store.pinned { "star-filled" } else { "star" },
                 12.5,
                 if store.pinned { t.amber } else { t.text_3 },
@@ -1498,7 +1558,7 @@ impl VeloDbApp {
         ];
 
         div()
-            .id(("s3-card", store_idx))
+            .id(("s3-card", key))
             .group(card_group)
             .min_w_0()
             .rounded(px(10.0))
@@ -1568,7 +1628,7 @@ impl VeloDbApp {
                             )
                             .child(
                                 div()
-                                    .id(("s3-card-acts", store_idx))
+                                    .id(("s3-card-acts", key))
                                     .flex_shrink_0()
                                     .flex()
                                     .items_center()
@@ -1605,8 +1665,10 @@ impl VeloDbApp {
 
     pub(super) fn render_s3_list_row(
         &self,
+        section_idx: usize,
         store_idx: usize,
         has_bottom_border: bool,
+        show_group_badge: bool,
         t: &VeloTheme,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -1616,9 +1678,12 @@ impl VeloDbApp {
         let pin_id = store.id.clone();
         let dup_id = store.id.clone();
         let c_color = parse_hex(&store.color).unwrap_or(t.amber);
-        let group_badge = store.normalized_group().map(str::to_string);
-        let row_group = SharedString::from(format!("s3-list-grp-{store_idx}"));
-        let menu_id = SharedString::from(format!("s3-list-menu-{store_idx}"));
+        let group_badge = show_group_badge
+            .then(|| store.normalized_group().map(str::to_string))
+            .flatten();
+        let key = section_idx * 10_000 + store_idx;
+        let row_group = SharedString::from(format!("s3-list-grp-{section_idx}-{store_idx}"));
+        let menu_id = SharedString::from(format!("s3-list-menu-{section_idx}-{store_idx}"));
         let summary = store.endpoint_summary();
         let badges = Self::s3_badges(store, c_color, t);
         let pin_tip = if store.pinned {
@@ -1629,7 +1694,7 @@ impl VeloDbApp {
         .to_string();
 
         div()
-            .id(("s3-row", store_idx))
+            .id(("s3-row", key))
             .group(row_group.clone())
             .h(px(46.0))
             .px(px(12.0))
@@ -1644,7 +1709,7 @@ impl VeloDbApp {
             }))
             .child(
                 Self::launcher_icon_btn(
-                    ("s3-row-pin", store_idx),
+                    ("s3-row-pin", key),
                     if store.pinned { "star-filled" } else { "star" },
                     12.0,
                     if store.pinned { t.amber } else { t.text_3 },
@@ -1703,7 +1768,7 @@ impl VeloDbApp {
             })
             .child(
                 div()
-                    .id(("s3-row-acts", store_idx))
+                    .id(("s3-row-acts", key))
                     .flex_shrink_0()
                     .flex()
                     .items_center()
@@ -1711,7 +1776,7 @@ impl VeloDbApp {
                     .on_click(|_, _, cx| cx.stop_propagation())
                     .child(
                         Self::launcher_icon_btn(
-                            ("s3-row-clone", store_idx),
+                            ("s3-row-clone", key),
                             "copy",
                             12.0,
                             t.text_2,
@@ -1726,7 +1791,7 @@ impl VeloDbApp {
                     )
                     .child(
                         Self::launcher_icon_btn(
-                            ("s3-row-edit", store_idx),
+                            ("s3-row-edit", key),
                             "edit",
                             12.5,
                             t.text_2,

@@ -1,13 +1,17 @@
 use crate::secrets;
-use crate::{load_connection_groups, load_connections, normalize_connection_groups};
+use crate::{
+    load_connection_groups, load_connection_groups_in, load_connections,
+    normalize_connection_groups, save_connection_groups_in,
+};
 use anyhow::Context as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine as _;
 use ring::aead::{Aad, LessSafeKey, Nonce, UnboundKey, AES_256_GCM};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use velodeck_core::{
     config_dir, ConnectionConfig, ObjectStorageConfig, PortForwardRule, ResourceRecord,
     ShellSnippet, SshAuthMode, SshResourceConfig, TunnelKind,
@@ -18,6 +22,7 @@ const OBJECT_STORAGE_RESOURCES_FILE: &str = "object_storage_resources.json";
 const PORT_FORWARDS_FILE: &str = "port_forwards.json";
 const SHELL_SNIPPETS_FILE: &str = "shell_snippets.json";
 const PORTUS_SECRET_PREFIX: &str = "enc:v1:";
+const PORTUS_MIGRATED_MARKER: &str = ".portus_migrated";
 
 fn write_json_atomic<T: serde::Serialize + ?Sized>(dir: &Path, filename: &str, value: &T) {
     let _ = fs::create_dir_all(dir);
@@ -178,6 +183,7 @@ pub fn save_shell_snippets_in(dir: &Path, snippets: &[ShellSnippet]) {
 }
 
 pub fn load_all_resources() -> Vec<ResourceRecord> {
+    let _ = ensure_portus_migrated();
     let mut out: Vec<ResourceRecord> = load_connections()
         .into_iter()
         .map(ResourceRecord::from_db_connection)
@@ -410,6 +416,8 @@ struct PortusSettingsFile {
 struct PortusKeychainEntry {
     id: u64,
     #[serde(default)]
+    kind: String,
+    #[serde(default)]
     key_path: String,
     #[serde(default)]
     secret: String,
@@ -564,7 +572,11 @@ pub fn import_portus_settings(dir: &Path) -> anyhow::Result<PortusImportBundle> 
             }
             let kc_secret = decrypt_portus_secret(&kc.secret, key.as_ref());
             if !kc_secret.is_empty() {
-                if !identity_file.trim().is_empty() {
+                if kc.kind.eq_ignore_ascii_case("password") {
+                    if password.is_empty() {
+                        password = kc_secret;
+                    }
+                } else if !identity_file.trim().is_empty() {
                     passphrase = kc_secret;
                 } else if password.is_empty() {
                     password = kc_secret;
@@ -608,7 +620,7 @@ pub fn import_portus_settings(dir: &Path) -> anyhow::Result<PortusImportBundle> 
             jump_relay_password,
             default_dir: None,
             env: "custom".to_string(),
-            label: "Portus".to_string(),
+            label: String::new(),
             color: "#06b6d4".to_string(),
             group,
             tags: host.tags.clone(),
@@ -651,6 +663,138 @@ pub fn import_portus_settings(dir: &Path) -> anyhow::Result<PortusImportBundle> 
     }
 
     Ok(bundle)
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PortusMigrationReport {
+    pub version: u32,
+    pub migrated_at: u64,
+    pub hosts_added: usize,
+    pub tunnels_added: usize,
+    pub snippets_added: usize,
+    pub groups_added: usize,
+}
+
+static PORTUS_MIGRATION_CHECKED: AtomicBool = AtomicBool::new(false);
+
+/// Automatically migrates Portus SSH hosts, keychain secrets, tunnels, snippets,
+/// and groups into `target_dir` once, writing `.portus_migrated` so user deletions
+/// are respected on subsequent launches.
+pub fn migrate_portus_into_dir_with<F>(
+    target_dir: &Path,
+    portus_dir: &Path,
+    redact_ssh: F,
+) -> anyhow::Result<Option<PortusMigrationReport>>
+where
+    F: FnOnce(&[SshResourceConfig]) -> Vec<SshResourceConfig>,
+{
+    if target_dir.join(PORTUS_MIGRATED_MARKER).exists()
+        || !portus_dir.join("settings.json").is_file()
+    {
+        return Ok(None);
+    }
+
+    let bundle = import_portus_settings(portus_dir)?;
+    let _ = fs::create_dir_all(target_dir);
+
+    let mut ssh_resources = load_ssh_resources_in(target_dir);
+    let mut port_forwards = load_port_forwards_in(target_dir);
+    let mut snippets = load_shell_snippets_in(target_dir);
+    let mut groups = load_connection_groups_in(target_dir, &[]);
+
+    let mut hosts_added = 0usize;
+    let mut groups_added = 0usize;
+    for host in bundle.ssh_hosts {
+        let dup = ssh_resources.iter().any(|existing| {
+            existing.id == host.id
+                || (existing.address.eq_ignore_ascii_case(&host.address)
+                    && existing.port == host.port
+                    && existing.username == host.username)
+        });
+        if dup {
+            continue;
+        }
+        if let Some(grp) = host.normalized_group() {
+            if !groups.iter().any(|g| g == grp) {
+                groups.push(grp.to_string());
+                groups_added += 1;
+            }
+        }
+        ssh_resources.push(host);
+        hosts_added += 1;
+    }
+
+    let mut tunnels_added = 0usize;
+    for rule in bundle.port_forwards {
+        if !port_forwards.iter().any(|r| r.id == rule.id) {
+            port_forwards.push(rule);
+            tunnels_added += 1;
+        }
+    }
+
+    let mut snippets_added = 0usize;
+    for snip in bundle.snippets {
+        let dup = snippets
+            .iter()
+            .any(|s| s.id == snip.id || (s.name == snip.name && s.command == snip.command));
+        if !dup {
+            snippets.push(snip);
+            snippets_added += 1;
+        }
+    }
+
+    if hosts_added > 0 {
+        let redacted = redact_ssh(&ssh_resources);
+        save_ssh_resources_in(target_dir, &redacted);
+    }
+    if tunnels_added > 0 {
+        save_port_forwards_in(target_dir, &port_forwards);
+    }
+    if snippets_added > 0 {
+        save_shell_snippets_in(target_dir, &snippets);
+    }
+    if groups_added > 0 {
+        save_connection_groups_in(target_dir, &groups);
+    }
+
+    let migrated_at = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let report = PortusMigrationReport {
+        version: 1,
+        migrated_at,
+        hosts_added,
+        tunnels_added,
+        snippets_added,
+        groups_added,
+    };
+    write_json_atomic(target_dir, PORTUS_MIGRATED_MARKER, &report);
+    Ok(Some(report))
+}
+
+/// Runs one-time automatic Portus migration into VeloDeck's config directory on startup.
+/// Skipped in isolated test/benchmark environments (`VELODECK_CONFIG_DIR` / `VELODB_CONFIG_DIR`
+/// or `is_bench_mode()`).
+pub fn ensure_portus_migrated() -> Option<PortusMigrationReport> {
+    if std::env::var_os("VELODECK_CONFIG_DIR").is_some_and(|v| !v.is_empty())
+        || std::env::var_os("VELODB_CONFIG_DIR").is_some_and(|v| !v.is_empty())
+        || velodeck_core::is_bench_mode()
+    {
+        return None;
+    }
+    if PORTUS_MIGRATION_CHECKED.swap(true, Ordering::AcqRel) {
+        return None;
+    }
+    let portus_dir = detect_portus_config_dir()?;
+    let target_dir = config_dir();
+    migrate_portus_into_dir_with(
+        &target_dir,
+        &portus_dir,
+        secrets::redact_ssh_resources_for_disk,
+    )
+    .ok()
+    .flatten()
 }
 
 #[cfg(test)]
@@ -907,5 +1051,213 @@ Host web-1 web-2
         assert_eq!(load_shell_snippets_in(dir.path()), snips);
 
         let _unused = BTreeMap::<String, String>::new();
+    }
+
+    #[test]
+    fn auto_migrates_portus_once_and_respects_marker_on_relaunch() {
+        let portus_dir = tempfile::tempdir().unwrap();
+        let target_dir = tempfile::tempdir().unwrap();
+        let key = [0x24u8; 32];
+        fs::write(portus_dir.path().join(".host_key"), key).unwrap();
+
+        let seal = |nonce_byte: u8, plain: &[u8]| {
+            let nonce = [nonce_byte; 12];
+            let unbound = UnboundKey::new(&AES_256_GCM, &key).unwrap();
+            let sealing = LessSafeKey::new(unbound);
+            let mut buf = plain.to_vec();
+            sealing
+                .seal_in_place_append_tag(
+                    Nonce::assume_unique_for_key(nonce),
+                    Aad::empty(),
+                    &mut buf,
+                )
+                .unwrap();
+            let mut combined = nonce.to_vec();
+            combined.extend_from_slice(&buf);
+            format!("{PORTUS_SECRET_PREFIX}{}", BASE64.encode(&combined))
+        };
+
+        let settings_json = serde_json::json!({
+            "keychain": [
+                {
+                    "id": 1,
+                    "kind": "ssh_key",
+                    "key_path": "~/.ssh/id_ed25519",
+                    "secret": seal(0x01, b"key-passphrase")
+                },
+                {
+                    "id": 2,
+                    "kind": "password",
+                    "key_path": "",
+                    "secret": seal(0x02, b"pw-secret")
+                }
+            ],
+            "hosts": [
+                {
+                    "id": 100,
+                    "name": "Bastion",
+                    "protocol": "ssh",
+                    "address": "bastion.example.com",
+                    "username": "ops",
+                    "port": 22,
+                    "keychain_id": 1,
+                    "group": "Production"
+                },
+                {
+                    "id": 101,
+                    "name": "App Box",
+                    "protocol": "ssh",
+                    "address": "10.0.1.20",
+                    "username": "deploy",
+                    "port": 2222,
+                    "identity_file": "~/.ssh/custom",
+                    "keychain_id": 2,
+                    "jump_host_id": 100,
+                    "group": "Staging"
+                }
+            ],
+            "tunnels": [
+                {
+                    "id": 9,
+                    "name": "Metrics",
+                    "kind": "local",
+                    "host_id": 101,
+                    "bind_address": "127.0.0.1",
+                    "bind_port": 19090,
+                    "target_host": "127.0.0.1",
+                    "target_port": 9090
+                }
+            ],
+            "snippets": [
+                {
+                    "id": 5,
+                    "name": "Tail Nginx",
+                    "command": "tail -n 50 /var/log/nginx/error.log",
+                    "group": "Logs",
+                    "add_newline": true
+                }
+            ]
+        });
+        fs::write(
+            portus_dir.path().join("settings.json"),
+            serde_json::to_string_pretty(&settings_json).unwrap(),
+        )
+        .unwrap();
+
+        let backend = MemSecrets::default();
+        let report = migrate_portus_into_dir_with(target_dir.path(), portus_dir.path(), |hosts| {
+            secrets::redact_and_store_ssh_resources_with(&backend, hosts)
+        })
+        .unwrap()
+        .expect("first migration should run");
+
+        assert_eq!(report.hosts_added, 2);
+        assert_eq!(report.tunnels_added, 1);
+        assert_eq!(report.snippets_added, 1);
+        assert_eq!(report.groups_added, 2);
+        assert!(target_dir.path().join(PORTUS_MIGRATED_MARKER).is_file());
+
+        let mut loaded_hosts = load_ssh_resources_in(target_dir.path());
+        assert_eq!(loaded_hosts.len(), 2);
+        secrets::hydrate_ssh_resources_with(&backend, &mut loaded_hosts);
+        assert_eq!(loaded_hosts[0].passphrase, "key-passphrase");
+        assert_eq!(loaded_hosts[0].identity_file, "~/.ssh/id_ed25519");
+        assert_eq!(loaded_hosts[1].password, "pw-secret");
+        assert!(loaded_hosts[1].passphrase.is_empty());
+        assert_eq!(
+            loaded_hosts[1].jump_host_id.as_deref(),
+            Some("portus-ssh-100")
+        );
+        assert_eq!(load_port_forwards_in(target_dir.path()).len(), 1);
+        assert!(load_shell_snippets_in(target_dir.path())
+            .iter()
+            .any(|s| s.id == "portus-snip-5"));
+        let groups = load_connection_groups_in(target_dir.path(), &[]);
+        assert_eq!(groups, vec!["Production", "Staging"]);
+
+        // Simulate user deleting one migrated host and relaunching: should NOT re-import.
+        save_ssh_resources_in(target_dir.path(), &loaded_hosts[..1]);
+        let second = migrate_portus_into_dir_with(target_dir.path(), portus_dir.path(), |hosts| {
+            secrets::redact_and_store_ssh_resources_with(&backend, hosts)
+        })
+        .unwrap();
+        assert!(second.is_none());
+        assert_eq!(load_ssh_resources_in(target_dir.path()).len(), 1);
+    }
+
+    #[test]
+    fn portus_migration_deduplicates_existing_entries() {
+        let portus_dir = tempfile::tempdir().unwrap();
+        let target_dir = tempfile::tempdir().unwrap();
+
+        let existing_host = SshResourceConfig {
+            id: "manual-1".into(),
+            name: "Existing Bastion".into(),
+            address: "bastion.example.com".into(),
+            port: 22,
+            username: "ops".into(),
+            ..Default::default()
+        };
+        save_ssh_resources_in(target_dir.path(), &[existing_host]);
+        save_shell_snippets_in(
+            target_dir.path(),
+            &[ShellSnippet {
+                id: "custom-1".into(),
+                name: "Uptime".into(),
+                command: "uptime".into(),
+                group: "Ops".into(),
+                tags: vec![],
+                auto_enter: false,
+            }],
+        );
+
+        let settings_json = serde_json::json!({
+            "hosts": [
+                {
+                    "id": 10,
+                    "name": "Duplicate Bastion",
+                    "protocol": "ssh",
+                    "address": "BASTION.EXAMPLE.COM",
+                    "username": "ops",
+                    "port": 22,
+                    "group": "Unused"
+                },
+                {
+                    "id": 11,
+                    "name": "Fresh Host",
+                    "protocol": "ssh",
+                    "address": "10.9.9.9",
+                    "username": "root",
+                    "port": 22,
+                    "group": "Core"
+                }
+            ],
+            "snippets": [
+                {
+                    "id": 7,
+                    "name": "Uptime",
+                    "command": "uptime",
+                    "group": "Ops",
+                    "add_newline": true
+                }
+            ]
+        });
+        fs::write(
+            portus_dir.path().join("settings.json"),
+            serde_json::to_string_pretty(&settings_json).unwrap(),
+        )
+        .unwrap();
+
+        let backend = MemSecrets::default();
+        let report = migrate_portus_into_dir_with(target_dir.path(), portus_dir.path(), |hosts| {
+            secrets::redact_and_store_ssh_resources_with(&backend, hosts)
+        })
+        .unwrap()
+        .unwrap();
+        assert_eq!(report.hosts_added, 1);
+        assert_eq!(report.snippets_added, 0);
+        assert_eq!(report.groups_added, 1);
+        assert_eq!(load_ssh_resources_in(target_dir.path()).len(), 2);
+        assert_eq!(load_shell_snippets_in(target_dir.path()).len(), 1);
     }
 }

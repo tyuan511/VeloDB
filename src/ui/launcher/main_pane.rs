@@ -6,8 +6,6 @@ impl VeloDbApp {
     pub(super) fn render_launcher_main(
         &self,
         sections: &[LauncherSection],
-        ssh_indices: &[usize],
-        s3_indices: &[usize],
         recent_quick_indices: &[usize],
         scope_total: usize,
         matched_count: usize,
@@ -46,8 +44,7 @@ impl VeloDbApp {
             };
 
         let res_filter = self.data.launcher_resource_filter;
-        let show_db_filters =
-            matches!(res_filter, LauncherResourceFilter::All | LauncherResourceFilter::Database);
+        let show_db_filters = res_filter == LauncherResourceFilter::Database;
         let is_filtering = !self.data.launcher_search.trim().is_empty()
             || (show_db_filters && self.data.launcher_driver_filter.is_some());
         let count_text = if is_filtering {
@@ -66,12 +63,8 @@ impl VeloDbApp {
         let view_mode = self.data.launcher_view;
         let is_recent_view = self.data.launcher_filter == LauncherGroupFilter::RecentQuick;
         let show_s3_empty =
-            res_filter == LauncherResourceFilter::ObjectStorage && s3_indices.is_empty();
-        let show_empty = !show_s3_empty
-            && sections.is_empty()
-            && ssh_indices.is_empty()
-            && s3_indices.is_empty()
-            && recent_quick_indices.is_empty();
+            res_filter == LauncherResourceFilter::ObjectStorage && sections.is_empty();
+        let show_empty = !show_s3_empty && sections.is_empty() && recent_quick_indices.is_empty();
         let all_res_count = self.data.connections.len()
             + self.data.ssh_resources.len()
             + self.data.object_storage_resources.len();
@@ -667,11 +660,7 @@ impl VeloDbApp {
                                             })
                                             .on_click(cx.listener(move |this, _, _, cx| {
                                                 this.data.launcher_resource_filter = target;
-                                                if !matches!(
-                                                    target,
-                                                    LauncherResourceFilter::All
-                                                        | LauncherResourceFilter::Database
-                                                ) {
+                                                if target != LauncherResourceFilter::Database {
                                                     this.data.launcher_driver_filter = None;
                                                 }
                                                 cx.notify();
@@ -802,24 +791,6 @@ impl VeloDbApp {
                             cx,
                         )
                     }))
-                    .when(!ssh_indices.is_empty(), |d| {
-                        d.child(self.render_ssh_section(
-                            ssh_indices,
-                            is_filtering,
-                            grid_cols,
-                            t,
-                            cx,
-                        ))
-                    })
-                    .when(!s3_indices.is_empty(), |d| {
-                        d.child(self.render_s3_section(
-                            s3_indices,
-                            is_filtering,
-                            grid_cols,
-                            t,
-                            cx,
-                        ))
-                    })
                     .when(!recent_quick_indices.is_empty(), |d| {
                         d.child(self.render_recent_quick_section(
                             recent_quick_indices,

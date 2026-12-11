@@ -7,6 +7,7 @@ use velodeck_core::i18n::tr;
 use velodeck_core::storage::FileProtocol;
 
 use crate::ui::app::VeloDbApp;
+use crate::ui::file_icons::material_icon_element;
 use crate::ui::icons::hgi;
 use crate::ui::kit::{badge_pill, small_action_btn};
 use crate::ui::theme::{with_alpha, VeloTheme};
@@ -198,6 +199,13 @@ impl VeloDbApp {
             .children(local_bookmarks.into_iter().enumerate().map(|(i, (id, label, path))| {
                 let is_cur = active_proto == Some(FileProtocol::Local)
                     && active_resource_id.as_deref() == Some(id);
+                let icon_key = match id {
+                    "local-home" => "folder-home",
+                    "local-desktop" => "folder-desktop",
+                    "local-downloads" => "folder-download",
+                    "local-documents" => "folder-docs",
+                    _ => "folder-open",
+                };
                 let path_str = path.to_string_lossy().into_owned();
                 let open_path = path.clone();
                 let title = label.to_owned();
@@ -233,7 +241,7 @@ impl VeloDbApp {
                                 .bg(t.green),
                         )
                     })
-                    .child(hgi("hard-drive", 13.0, t.green))
+                    .child(material_icon_element(icon_key, 15.0))
                     .child(
                         div()
                             .flex_1()

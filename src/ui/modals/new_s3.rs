@@ -162,7 +162,27 @@ impl VeloDbApp {
     }
 
     pub fn open_new_s3_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.data.new_s3 = NewS3Form::default();
+        let default_group = match &self.data.launcher_filter {
+            crate::ui::state::LauncherGroupFilter::Group(g)
+                if !self.has_workspace_sessions() || self.data.show_home_tab =>
+            {
+                Some(g.clone())
+            }
+            _ => None,
+        };
+        self.open_new_s3_modal_in_group(default_group, window, cx);
+    }
+
+    pub fn open_new_s3_modal_in_group(
+        &mut self,
+        group: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.data.new_s3 = NewS3Form {
+            group: group.unwrap_or_default(),
+            ..NewS3Form::default()
+        };
         self.init_new_s3_inputs(window, cx);
         self.data.active_modal = ActiveModal::NewObjectStorage;
         if let Some(inputs) = &self.new_s3_inputs {

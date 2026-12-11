@@ -52,7 +52,7 @@ impl VeloDbApp {
                                     .text_size(t.fs_2xl())
                                     .font_weight(gpui::FontWeight::SEMIBOLD)
                                     .text_color(t.text_1)
-                                    .child(tr("连接到数据库", "Connect to a Database")),
+                                    .child(tr("欢迎使用 VeloDeck", "Welcome to VeloDeck")),
                             )
                             .child(
                                 div()
@@ -60,10 +60,10 @@ impl VeloDbApp {
                                     .text_size(t.fs_lg())
                                     .text_color(t.text_2)
                                     .text_center()
-                                    .max_w(px(390.0))
+                                    .max_w(px(420.0))
                                     .child(tr(
-                                        "尚未添加任何数据库连接。新建连接、从其他客户端导入，或直接粘贴 URI 开始工作。",
-                                        "No database connections yet. Create a new connection, import from another client, or paste a URI to get started.",
+                                        "统一管理数据库、SSH 主机、SFTP 与 S3 对象存储。新建任意资源、从已有客户端导入，或直接粘贴 URI 快速连接。",
+                                        "Unified workbench for Databases, SSH hosts, SFTP, and S3 object storage. Create any resource, import configs, or paste a URI to connect.",
                                     )),
                             )
                             // Quick URI Box (onboarding convenience when zero connections)
@@ -117,53 +117,22 @@ impl VeloDbApp {
                                             .child(tr("直连", "Connect")),
                                     ),
                             )
-                            // Primary CTA Row
+                            // Equal Resource CTA Row (Database / SSH / S3)
                             .child(
                                 div()
                                     .w_full()
-                                    .flex()
-                                    .items_center()
+                                    .grid()
+                                    .grid_cols(3)
                                     .gap(px(10.0))
                                     .child(
                                         div()
                                             .id("launcher-new-conn-btn")
-                                            .flex_1()
-                                            .h(px(36.0))
+                                            .h(px(38.0))
+                                            .px(px(10.0))
                                             .rounded(px(9.0))
-                                            .bg(t.accent)
-                                            .text_color(gpui::white())
-                                            .text_size(t.fs_lg())
-                                            .font_weight(gpui::FontWeight::MEDIUM)
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .gap(px(6.0))
-                                            .cursor_pointer()
-                                            .hover(|s| s.opacity(0.92))
-                                            .on_click(cx.listener(|this, _, window, cx| {
-                                                this.open_new_connection_modal(window, cx);
-                                            }))
-                                            .child(hgi("plus", 15.0, gpui::white()))
-                                            .child(tr("新建数据库连接", "New Connection")),
-                                    )
-                                    .child(self.import_menu("launcher-import-conn-btn", t, cx)),
-                            )
-                            // Secondary Terminal & SSH Row
-                            .child(
-                                div()
-                                    .w_full()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(10.0))
-                                    .child(
-                                        div()
-                                            .id("launcher-empty-new-ssh-host-btn")
-                                            .flex_1()
-                                            .h(px(34.0))
-                                            .rounded(px(8.0))
                                             .bg(t.panel_bg)
                                             .border_1()
-                                            .border_color(t.border_strong)
+                                            .border_color(with_alpha(t.accent, 0.35))
                                             .text_color(t.text_1)
                                             .text_size(t.fs_md())
                                             .font_weight(gpui::FontWeight::MEDIUM)
@@ -172,13 +141,69 @@ impl VeloDbApp {
                                             .justify_center()
                                             .gap(px(6.0))
                                             .cursor_pointer()
-                                            .hover(|s| s.bg(t.surface_2))
+                                            .hover(|s| s.border_color(t.accent).bg(t.accent_soft))
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.open_new_connection_modal(window, cx);
+                                            }))
+                                            .child(hgi("database", 14.0, t.accent))
+                                            .child(tr("新建数据库", "New Database")),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("launcher-empty-new-ssh-host-btn")
+                                            .h(px(38.0))
+                                            .px(px(10.0))
+                                            .rounded(px(9.0))
+                                            .bg(t.panel_bg)
+                                            .border_1()
+                                            .border_color(with_alpha(t.cyan, 0.35))
+                                            .text_color(t.text_1)
+                                            .text_size(t.fs_md())
+                                            .font_weight(gpui::FontWeight::MEDIUM)
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .gap(px(6.0))
+                                            .cursor_pointer()
+                                            .hover(|s| s.border_color(t.cyan).bg(t.cyan_soft))
                                             .on_click(cx.listener(|this, _, window, cx| {
                                                 this.open_new_ssh_host_modal(window, cx);
                                             }))
                                             .child(hgi("server", 14.0, t.cyan))
                                             .child(tr("新建 SSH 主机", "New SSH Host")),
                                     )
+                                    .child(
+                                        div()
+                                            .id("launcher-empty-new-s3")
+                                            .h(px(38.0))
+                                            .px(px(10.0))
+                                            .rounded(px(9.0))
+                                            .bg(t.panel_bg)
+                                            .border_1()
+                                            .border_color(with_alpha(t.amber, 0.35))
+                                            .text_color(t.text_1)
+                                            .text_size(t.fs_md())
+                                            .font_weight(gpui::FontWeight::MEDIUM)
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .gap(px(6.0))
+                                            .cursor_pointer()
+                                            .hover(|s| s.border_color(t.amber).bg(t.amber_soft))
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.open_new_s3_modal(window, cx);
+                                            }))
+                                            .child(hgi("bucket", 14.0, t.amber))
+                                            .child(tr("新建 S3 存储", "New S3")),
+                                    ),
+                            )
+                            // Secondary Workbench Actions (Terminal / Files / Import)
+                            .child(
+                                div()
+                                    .w_full()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(10.0))
                                     .child(
                                         div()
                                             .id("launcher-empty-new-term-btn")
@@ -201,37 +226,13 @@ impl VeloDbApp {
                                                 this.open_local_terminal_tab(None, window, cx);
                                             }))
                                             .child(hgi("terminal", 14.0, t.text_2))
-                                            .child(tr("新建本地终端", "New Local Terminal")),
-                                    )
-                                    .child(
-                                        div()
-                                            .id("launcher-empty-new-s3")
-                                            .h(px(36.0))
-                                            .px(px(14.0))
-                                            .rounded(px(8.0))
-                                            .bg(t.panel_bg)
-                                            .border_1()
-                                            .border_color(t.border_strong)
-                                            .text_color(t.text_1)
-                                            .text_size(t.fs_md())
-                                            .font_weight(gpui::FontWeight::MEDIUM)
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .gap(px(6.0))
-                                            .cursor_pointer()
-                                            .hover(|s| s.bg(t.surface_2))
-                                            .on_click(cx.listener(|this, _, window, cx| {
-                                                this.open_new_s3_modal(window, cx);
-                                            }))
-                                            .child(hgi("bucket", 14.0, t.amber))
-                                            .child(tr("新建 S3 存储", "New S3")),
+                                            .child(tr("本地终端", "Local Terminal")),
                                     )
                                     .child(
                                         div()
                                             .id("launcher-empty-open-files")
-                                            .h(px(36.0))
-                                            .px(px(14.0))
+                                            .flex_1()
+                                            .h(px(34.0))
                                             .rounded(px(8.0))
                                             .bg(t.panel_bg)
                                             .border_1()
@@ -249,8 +250,9 @@ impl VeloDbApp {
                                                 this.open_local_files_tab(None, window, cx);
                                             }))
                                             .child(hgi("folder", 14.0, t.amber))
-                                            .child(tr("文件管理", "Files")),
-                                    ),
+                                            .child(tr("文件管理", "File Manager")),
+                                    )
+                                    .child(self.import_menu("launcher-import-conn-btn", t, cx)),
                             )
                             // Shortcut feature cards
                             .child(
@@ -383,42 +385,17 @@ impl VeloDbApp {
         let res_filter = self.data.launcher_resource_filter;
         let show_db =
             matches!(res_filter, LauncherResourceFilter::All | LauncherResourceFilter::Database);
-        let show_ssh =
-            matches!(res_filter, LauncherResourceFilter::All | LauncherResourceFilter::Ssh);
-        let show_s3 = matches!(
-            res_filter,
-            LauncherResourceFilter::All | LauncherResourceFilter::ObjectStorage
-        );
 
-        let sections = if show_db {
-            build_launcher_sections(
-                &self.data.connections,
-                &self.data.connection_groups,
-                &self.data.launcher_filter,
-                self.data.launcher_driver_filter,
-                &self.data.launcher_search,
-            )
-        } else {
-            Vec::new()
-        };
-        let ssh_indices = if show_ssh {
-            filter_ssh_indices(
-                &self.data.ssh_resources,
-                &self.data.launcher_filter,
-                &self.data.launcher_search,
-            )
-        } else {
-            Vec::new()
-        };
-        let s3_indices = if show_s3 {
-            filter_s3_indices(
-                &self.data.object_storage_resources,
-                &self.data.launcher_filter,
-                &self.data.launcher_search,
-            )
-        } else {
-            Vec::new()
-        };
+        let sections = build_unified_launcher_sections(
+            &self.data.connections,
+            &self.data.ssh_resources,
+            &self.data.object_storage_resources,
+            &self.data.connection_groups,
+            &self.data.launcher_filter,
+            res_filter,
+            self.data.launcher_driver_filter,
+            &self.data.launcher_search,
+        );
 
         let recent_quick_indices: Vec<usize> = if !show_db {
             Vec::new()
@@ -431,10 +408,12 @@ impl VeloDbApp {
                     .enumerate()
                     .filter(|(i, _)| {
                         let (cfg, _, _) = self.resolve_recent_entry(*i);
-                        self.data
-                            .launcher_driver_filter
-                            .is_none_or(|d| cfg.driver == d)
-                            && matches_connection_query(cfg, &self.data.launcher_search)
+                        let drv_ok = res_filter != LauncherResourceFilter::Database
+                            || self
+                                .data
+                                .launcher_driver_filter
+                                .is_none_or(|d| cfg.driver == d);
+                        drv_ok && matches_connection_query(cfg, &self.data.launcher_search)
                     })
                     .map(|(i, _)| i)
                     .collect(),
@@ -445,11 +424,13 @@ impl VeloDbApp {
                     .enumerate()
                     .filter(|(i, _)| {
                         let (cfg, is_saved, _) = self.resolve_recent_entry(*i);
-                        !is_saved
-                            && self
+                        let drv_ok = res_filter != LauncherResourceFilter::Database
+                            || self
                                 .data
                                 .launcher_driver_filter
-                                .is_none_or(|d| cfg.driver == d)
+                                .is_none_or(|d| cfg.driver == d);
+                        !is_saved
+                            && drv_ok
                             && matches_connection_query(cfg, &self.data.launcher_search)
                     })
                     .map(|(i, _)| i)
@@ -527,7 +508,7 @@ impl VeloDbApp {
             LauncherResourceFilter::ObjectStorage => s3_scope_total,
         };
 
-        // Count unique matching resources across sections
+        // Count unique matching resources across types
         let db_matched = match &self.data.launcher_filter {
             LauncherGroupFilter::RecentQuick => recent_quick_indices.len(),
             _ => self
@@ -535,27 +516,40 @@ impl VeloDbApp {
                 .connections
                 .iter()
                 .filter(|c| {
-                    let in_scope = match &self.data.launcher_filter {
-                        LauncherGroupFilter::All => true,
-                        LauncherGroupFilter::Pinned => c.pinned,
-                        LauncherGroupFilter::RecentQuick => false,
-                        LauncherGroupFilter::Ungrouped => c.normalized_group().is_none(),
-                        LauncherGroupFilter::Group(g) => c.normalized_group() == Some(g.as_str()),
-                    };
-                    in_scope
-                        && self
+                    let drv_ok = res_filter != LauncherResourceFilter::Database
+                        || self
                             .data
                             .launcher_driver_filter
-                            .is_none_or(|d| c.driver == d)
+                            .is_none_or(|d| c.driver == d);
+                    in_group_scope(c.normalized_group(), c.pinned, &self.data.launcher_filter)
+                        && drv_ok
                         && matches_connection_query(c, &self.data.launcher_search)
                 })
                 .count(),
         };
+        let ssh_matched = self
+            .data
+            .ssh_resources
+            .iter()
+            .filter(|h| {
+                in_group_scope(h.normalized_group(), h.pinned, &self.data.launcher_filter)
+                    && matches_ssh_query(h, &self.data.launcher_search)
+            })
+            .count();
+        let s3_matched = self
+            .data
+            .object_storage_resources
+            .iter()
+            .filter(|s| {
+                in_group_scope(s.normalized_group(), s.pinned, &self.data.launcher_filter)
+                    && matches_s3_query(s, &self.data.launcher_search)
+            })
+            .count();
         let matched_count = match res_filter {
-            LauncherResourceFilter::All => db_matched + ssh_indices.len() + s3_indices.len(),
+            LauncherResourceFilter::All => db_matched + ssh_matched + s3_matched,
             LauncherResourceFilter::Database => db_matched,
-            LauncherResourceFilter::Ssh => ssh_indices.len(),
-            LauncherResourceFilter::ObjectStorage => s3_indices.len(),
+            LauncherResourceFilter::Ssh => ssh_matched,
+            LauncherResourceFilter::ObjectStorage => s3_matched,
         };
 
         // Collect distinct drivers present in the current scope (in stable appearance order)
@@ -613,8 +607,6 @@ impl VeloDbApp {
             ))
             .child(self.render_launcher_main(
                 &sections,
-                &ssh_indices,
-                &s3_indices,
                 &recent_quick_indices,
                 scope_total,
                 matched_count,
@@ -966,7 +958,7 @@ impl VeloDbApp {
                             .text_size(t.fs_xs())
                             .font_weight(gpui::FontWeight::SEMIBOLD)
                             .text_color(t.text_3)
-                            .child(tr("连接分组", "Groups")),
+                            .child(tr("资源分组", "Groups")),
                     )
                     .child(
                         div()
@@ -1003,7 +995,7 @@ impl VeloDbApp {
                     .min_h_0()
                     .overflow_y_scrollbar()
                     .px(px(8.0))
-                    .pb(px(10.0))
+                    .pb(px(12.0))
                     .flex()
                     .flex_col()
                     .gap(px(2.0))
@@ -1037,128 +1029,6 @@ impl VeloDbApp {
                         )
                     }),
             )
-            .child({
-                let term_count = self.terminal_tabs.len();
-                let fm_count = self.file_manager_tabs.len();
-                div()
-                    .flex_shrink_0()
-                    .border_t_1()
-                    .border_color(t.border)
-                    .px(px(8.0))
-                    .py(px(8.0))
-                    .flex()
-                    .flex_col()
-                    .gap(px(3.0))
-                    .child(
-                        div()
-                            .px(px(6.0))
-                            .pb(px(2.0))
-                            .text_size(t.fs_xs())
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_color(t.text_3)
-                            .child(tr("工作台快捷入口", "Workspace")),
-                    )
-                    .child(
-                        div()
-                            .id("launcher-sb-terminal")
-                            .h(px(28.0))
-                            .px(px(8.0))
-                            .rounded(px(7.0))
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(6.0))
-                            .cursor_pointer()
-                            .hover(|s| s.bg(t.row_hover))
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.open_local_terminal_tab(None, window, cx);
-                            }))
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(7.0))
-                                    .min_w_0()
-                                    .child(hgi("terminal", 13.0, t.green))
-                                    .child(
-                                        div()
-                                            .truncate()
-                                            .text_size(t.fs_sm())
-                                            .font_weight(gpui::FontWeight::MEDIUM)
-                                            .text_color(t.text_1)
-                                            .child(tr("本地终端", "Terminal")),
-                                    ),
-                            )
-                            .child(if term_count > 0 {
-                                div()
-                                    .px(px(6.0))
-                                    .py(px(1.0))
-                                    .rounded(px(999.0))
-                                    .bg(t.green_soft)
-                                    .text_size(t.fs_xs())
-                                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .text_color(t.green)
-                                    .child(term_count.to_string())
-                                    .into_any_element()
-                            } else {
-                                div()
-                                    .text_size(t.fs_xs())
-                                    .text_color(t.text_3)
-                                    .child("⌘⌥T")
-                                    .into_any_element()
-                            }),
-                    )
-                    .child(
-                        div()
-                            .id("launcher-sb-files")
-                            .h(px(28.0))
-                            .px(px(8.0))
-                            .rounded(px(7.0))
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(6.0))
-                            .cursor_pointer()
-                            .hover(|s| s.bg(t.row_hover))
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.open_local_files_tab(None, window, cx);
-                            }))
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(7.0))
-                                    .min_w_0()
-                                    .child(hgi("folder", 13.0, t.amber))
-                                    .child(
-                                        div()
-                                            .truncate()
-                                            .text_size(t.fs_sm())
-                                            .font_weight(gpui::FontWeight::MEDIUM)
-                                            .text_color(t.text_1)
-                                            .child(tr("文件管理", "Files")),
-                                    ),
-                            )
-                            .child(if fm_count > 0 {
-                                div()
-                                    .px(px(6.0))
-                                    .py(px(1.0))
-                                    .rounded(px(999.0))
-                                    .bg(t.amber_soft)
-                                    .text_size(t.fs_xs())
-                                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .text_color(t.amber)
-                                    .child(fm_count.to_string())
-                                    .into_any_element()
-                            } else {
-                                div()
-                                    .text_size(t.fs_xs())
-                                    .text_color(t.text_3)
-                                    .child("⌘⌥F")
-                                    .into_any_element()
-                            }),
-                    )
-            })
             .into_any_element()
     }
 }

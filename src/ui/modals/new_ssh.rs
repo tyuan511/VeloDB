@@ -98,7 +98,27 @@ impl VeloDbApp {
     }
 
     pub fn open_new_ssh_host_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.data.new_ssh = NewSshForm::default();
+        let default_group = match &self.data.launcher_filter {
+            crate::ui::state::LauncherGroupFilter::Group(g)
+                if !self.has_workspace_sessions() || self.data.show_home_tab =>
+            {
+                Some(g.clone())
+            }
+            _ => None,
+        };
+        self.open_new_ssh_host_modal_in_group(default_group, window, cx);
+    }
+
+    pub fn open_new_ssh_host_modal_in_group(
+        &mut self,
+        group: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.data.new_ssh = NewSshForm {
+            group: group.unwrap_or_default(),
+            ..NewSshForm::default()
+        };
         self.new_ssh_inputs = None;
         self.ensure_new_ssh_inputs(window, cx);
         self.data.active_modal = ActiveModal::NewSshHost;

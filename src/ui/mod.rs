@@ -8,6 +8,7 @@ pub mod data_grid;
 mod db_dump;
 mod er_diagram;
 pub(crate) mod export_import;
+pub mod file_icons;
 pub mod file_manager;
 mod global_search;
 pub mod icons;

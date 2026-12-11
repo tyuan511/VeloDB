@@ -4,6 +4,7 @@ impl VeloDbApp {
     pub fn new(rt: TokioHandle, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let settings = load_settings();
         let active_language = crate::i18n::init(&settings.language);
+        let portus_migration = velodeck_config::ensure_portus_migrated();
         let connections = load_connections();
         let ssh_resources = load_ssh_resources();
         let object_storage_resources = velodeck_config::load_object_storage_resources();
@@ -29,8 +30,8 @@ impl VeloDbApp {
         });
         let launcher_search_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder(tr(
-                "搜索连接名称、地址、标签或数据库类型...",
-                "Search connections by name, host, tag, or driver...",
+                "搜索数据库、SSH 主机、S3 存储、分组或标签...",
+                "Search databases, SSH hosts, S3 storage, groups, or tags...",
             ))
         });
         let group_name_input = cx.new(|cx| {
@@ -617,6 +618,25 @@ impl VeloDbApp {
             restoring_workspace_session: false,
         };
         let mut app = app;
+        if let Some(report) = portus_migration {
+            if report.hosts_added > 0 || report.tunnels_added > 0 || report.snippets_added > 0 {
+                let hosts = report.hosts_added;
+                let tunnels = report.tunnels_added;
+                let snips = report.snippets_added;
+                let msg = if tunnels > 0 {
+                    tf!(
+                        "已自动迁移 Portus 数据：{hosts} 主机 · {tunnels} 隧道 · {snips} 片段",
+                        "Migrated Portus data: {hosts} hosts · {tunnels} tunnels · {snips} snippets"
+                    )
+                } else {
+                    tf!(
+                        "已自动迁移 Portus 数据：{hosts} 主机 · {snips} 片段",
+                        "Migrated Portus data: {hosts} hosts · {snips} snippets"
+                    )
+                };
+                app.show_toast(msg, cx);
+            }
+        }
         app.focus_handle.focus(window, cx);
         cx.on_focus_lost(window, |app, window, cx| app.focus_handle.focus(window, cx))
             .detach();

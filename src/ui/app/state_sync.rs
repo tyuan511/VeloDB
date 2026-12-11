@@ -93,7 +93,7 @@ impl VeloDbApp {
         use crate::i18n::tr;
         let entries: [(&Entity<InputState>, &'static str); 23] = [
             (&self.quick_uri_input, tr("粘贴 DB / ssh:// / sftp:// / s3:// / file:// URI 直连", "Paste DB, ssh://, sftp://, s3://, or file:// URI to connect")),
-            (&self.launcher_search_input, tr("搜索连接名称、地址、标签或数据库类型...", "Search connections by name, host, tag, or driver...")),
+            (&self.launcher_search_input, tr("搜索数据库、SSH 主机、S3 存储、分组或标签...", "Search databases, SSH hosts, S3 storage, groups, or tags...")),
             (&self.group_name_input, tr("输入分组名称（例如：生产业务、数据仓库、本地开发）", "Enter group name (e.g. Production, Analytics, Local Dev)")),
             (&self.sidebar_filter_input, tr("搜索表、集合或键名...", "Search tables, collections, or keys...")),
             (&self.fm_sidebar_filter_input, tr("筛选 SSH / S3 资源…", "Filter SSH / S3…")),

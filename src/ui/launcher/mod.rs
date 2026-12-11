@@ -21,6 +21,13 @@ use gpui_component::menu::{DropdownMenu, PopupMenu, PopupMenuItem};
 use gpui_component::scroll::ScrollableElement;
 use velodeck_core::resource::{ObjectStorageConfig, SshResourceConfig};
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LauncherItem {
+    Database(usize),
+    Ssh(usize),
+    ObjectStorage(usize),
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct LauncherSection {
     pub key: String,
@@ -28,7 +35,7 @@ pub(crate) struct LauncherSection {
     pub is_pinned: bool,
     pub is_ungrouped: bool,
     pub group_name: Option<String>,
-    pub indices: Vec<usize>,
+    pub items: Vec<LauncherItem>,
 }
 
 pub(crate) fn matches_connection_query(conn: &ConnectionConfig, query: &str) -> bool {
@@ -86,36 +93,6 @@ pub(crate) fn matches_ssh_query(host: &SshResourceConfig, query: &str) -> bool {
     })
 }
 
-pub(crate) fn filter_ssh_indices(
-    hosts: &[SshResourceConfig],
-    filter: &LauncherGroupFilter,
-    query: &str,
-) -> Vec<usize> {
-    let mut indices: Vec<usize> = hosts
-        .iter()
-        .enumerate()
-        .filter(|(_, h)| {
-            let in_scope = match filter {
-                LauncherGroupFilter::RecentQuick => false,
-                LauncherGroupFilter::All => true,
-                LauncherGroupFilter::Pinned => h.pinned,
-                LauncherGroupFilter::Ungrouped => h.normalized_group().is_none(),
-                LauncherGroupFilter::Group(g) => h.normalized_group() == Some(g.as_str()),
-            };
-            in_scope && matches_ssh_query(h, query)
-        })
-        .map(|(i, _)| i)
-        .collect();
-    indices.sort_by_key(|&idx| {
-        (
-            !hosts[idx].pinned,
-            search_match_rank("", hosts[idx].display_title(), query),
-            idx,
-        )
-    });
-    indices
-}
-
 pub(crate) fn matches_s3_query(store: &ObjectStorageConfig, query: &str) -> bool {
     let q = query.trim();
     if q.is_empty() {
@@ -142,163 +119,245 @@ pub(crate) fn matches_s3_query(store: &ObjectStorageConfig, query: &str) -> bool
     })
 }
 
-pub(crate) fn filter_s3_indices(
-    stores: &[ObjectStorageConfig],
+pub(crate) fn in_group_scope(
+    group: Option<&str>,
+    pinned: bool,
     filter: &LauncherGroupFilter,
-    query: &str,
-) -> Vec<usize> {
-    let mut indices: Vec<usize> = stores
-        .iter()
-        .enumerate()
-        .filter(|(_, s)| {
-            let in_scope = match filter {
-                LauncherGroupFilter::RecentQuick => false,
-                LauncherGroupFilter::All => true,
-                LauncherGroupFilter::Pinned => s.pinned,
-                LauncherGroupFilter::Ungrouped => s.normalized_group().is_none(),
-                LauncherGroupFilter::Group(g) => s.normalized_group() == Some(g.as_str()),
-            };
-            in_scope && matches_s3_query(s, query)
-        })
-        .map(|(i, _)| i)
-        .collect();
-    indices.sort_by_key(|&idx| {
-        (
-            !stores[idx].pinned,
-            std::cmp::Reverse(stores[idx].last_connected_at.unwrap_or(0)),
-            search_match_rank("", stores[idx].display_title(), query),
-            idx,
-        )
-    });
-    indices
+) -> bool {
+    match filter {
+        LauncherGroupFilter::RecentQuick => false,
+        LauncherGroupFilter::All => true,
+        LauncherGroupFilter::Pinned => pinned,
+        LauncherGroupFilter::Ungrouped => group.is_none(),
+        LauncherGroupFilter::Group(target) => group == Some(target.as_str()),
+    }
 }
 
-fn sort_pinned_first(indices: &mut [usize], connections: &[ConnectionConfig], query: &str) {
+fn item_pinned(
+    item: LauncherItem,
+    connections: &[ConnectionConfig],
+    ssh_resources: &[SshResourceConfig],
+    object_storage_resources: &[ObjectStorageConfig],
+) -> bool {
+    match item {
+        LauncherItem::Database(i) => connections[i].pinned,
+        LauncherItem::Ssh(i) => ssh_resources[i].pinned,
+        LauncherItem::ObjectStorage(i) => object_storage_resources[i].pinned,
+    }
+}
+
+fn item_group<'a>(
+    item: LauncherItem,
+    connections: &'a [ConnectionConfig],
+    ssh_resources: &'a [SshResourceConfig],
+    object_storage_resources: &'a [ObjectStorageConfig],
+) -> Option<&'a str> {
+    match item {
+        LauncherItem::Database(i) => connections[i].normalized_group(),
+        LauncherItem::Ssh(i) => ssh_resources[i].normalized_group(),
+        LauncherItem::ObjectStorage(i) => object_storage_resources[i].normalized_group(),
+    }
+}
+
+fn sort_unified_items(
+    items: &mut [LauncherItem],
+    connections: &[ConnectionConfig],
+    ssh_resources: &[SshResourceConfig],
+    object_storage_resources: &[ObjectStorageConfig],
+    query: &str,
+) {
     // Pinned first, then most precise name match (exact -> prefix -> substring -> fuzzy),
-    // then original order. With an empty query every rank is 0, keeping the natural order.
-    indices.sort_by_key(|&idx| {
-        (
+    // then resource kind tie-break, then original index.
+    items.sort_by_key(|&item| match item {
+        LauncherItem::Database(idx) => (
             !connections[idx].pinned,
             search_match_rank("", &connections[idx].name, query),
+            0u8,
             idx,
-        )
+        ),
+        LauncherItem::Ssh(idx) => (
+            !ssh_resources[idx].pinned,
+            search_match_rank("", ssh_resources[idx].display_title(), query),
+            1u8,
+            idx,
+        ),
+        LauncherItem::ObjectStorage(idx) => (
+            !object_storage_resources[idx].pinned,
+            search_match_rank("", object_storage_resources[idx].display_title(), query),
+            2u8,
+            idx,
+        ),
     });
 }
 
-pub(crate) fn build_launcher_sections(
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_unified_launcher_sections(
     connections: &[ConnectionConfig],
+    ssh_resources: &[SshResourceConfig],
+    object_storage_resources: &[ObjectStorageConfig],
     groups: &[String],
     filter: &LauncherGroupFilter,
+    resource_filter: LauncherResourceFilter,
     driver_filter: Option<DbDriver>,
     query: &str,
 ) -> Vec<LauncherSection> {
-    let matches_common = |conn: &ConnectionConfig| {
-        driver_filter.is_none_or(|drv| conn.driver == drv) && matches_connection_query(conn, query)
+    if *filter == LauncherGroupFilter::RecentQuick {
+        return Vec::new();
+    }
+
+    let include_db = matches!(
+        resource_filter,
+        LauncherResourceFilter::All | LauncherResourceFilter::Database
+    );
+    let include_ssh = matches!(
+        resource_filter,
+        LauncherResourceFilter::All | LauncherResourceFilter::Ssh
+    );
+    let include_s3 = matches!(
+        resource_filter,
+        LauncherResourceFilter::All | LauncherResourceFilter::ObjectStorage
+    );
+    let eff_driver = if resource_filter == LauncherResourceFilter::Database {
+        driver_filter
+    } else {
+        None
     };
+
+    let mut matching: Vec<LauncherItem> = Vec::new();
+    if include_db {
+        for (i, conn) in connections.iter().enumerate() {
+            if eff_driver.is_none_or(|drv| conn.driver == drv)
+                && in_group_scope(conn.normalized_group(), conn.pinned, filter)
+                && matches_connection_query(conn, query)
+            {
+                matching.push(LauncherItem::Database(i));
+            }
+        }
+    }
+    if include_ssh {
+        for (i, host) in ssh_resources.iter().enumerate() {
+            if in_group_scope(host.normalized_group(), host.pinned, filter)
+                && matches_ssh_query(host, query)
+            {
+                matching.push(LauncherItem::Ssh(i));
+            }
+        }
+    }
+    if include_s3 {
+        for (i, store) in object_storage_resources.iter().enumerate() {
+            if in_group_scope(store.normalized_group(), store.pinned, filter)
+                && matches_s3_query(store, query)
+            {
+                matching.push(LauncherItem::ObjectStorage(i));
+            }
+        }
+    }
+
+    if matching.is_empty() {
+        return Vec::new();
+    }
 
     match filter {
         LauncherGroupFilter::RecentQuick => Vec::new(),
         LauncherGroupFilter::Pinned => {
-            let mut indices: Vec<usize> = connections
-                .iter()
-                .enumerate()
-                .filter(|(_, c)| c.pinned && matches_common(c))
-                .map(|(i, _)| i)
-                .collect();
-            if indices.is_empty() {
-                Vec::new()
-            } else {
-                sort_pinned_first(&mut indices, connections, query);
-                vec![LauncherSection {
-                    key: "__pinned_view__".to_string(),
-                    title: String::new(),
-                    is_pinned: true,
-                    is_ungrouped: false,
-                    group_name: None,
-                    indices,
-                }]
-            }
+            sort_unified_items(
+                &mut matching,
+                connections,
+                ssh_resources,
+                object_storage_resources,
+                query,
+            );
+            vec![LauncherSection {
+                key: "__pinned_view__".to_string(),
+                title: String::new(),
+                is_pinned: true,
+                is_ungrouped: false,
+                group_name: None,
+                items: matching,
+            }]
         }
         LauncherGroupFilter::Ungrouped => {
-            let mut indices: Vec<usize> = connections
-                .iter()
-                .enumerate()
-                .filter(|(_, c)| c.normalized_group().is_none() && matches_common(c))
-                .map(|(i, _)| i)
-                .collect();
-            if indices.is_empty() {
-                Vec::new()
-            } else {
-                sort_pinned_first(&mut indices, connections, query);
-                vec![LauncherSection {
-                    key: "__ungrouped_view__".to_string(),
-                    title: String::new(),
-                    is_pinned: false,
-                    is_ungrouped: true,
-                    group_name: None,
-                    indices,
-                }]
-            }
+            sort_unified_items(
+                &mut matching,
+                connections,
+                ssh_resources,
+                object_storage_resources,
+                query,
+            );
+            vec![LauncherSection {
+                key: "__ungrouped_view__".to_string(),
+                title: String::new(),
+                is_pinned: false,
+                is_ungrouped: true,
+                group_name: None,
+                items: matching,
+            }]
         }
         LauncherGroupFilter::Group(target) => {
-            let mut indices: Vec<usize> = connections
-                .iter()
-                .enumerate()
-                .filter(|(_, c)| c.normalized_group() == Some(target.as_str()) && matches_common(c))
-                .map(|(i, _)| i)
-                .collect();
-            if indices.is_empty() {
-                Vec::new()
-            } else {
-                sort_pinned_first(&mut indices, connections, query);
-                vec![LauncherSection {
-                    key: format!("view:{target}"),
-                    title: String::new(),
-                    is_pinned: false,
-                    is_ungrouped: false,
-                    group_name: Some(target.clone()),
-                    indices,
-                }]
-            }
+            sort_unified_items(
+                &mut matching,
+                connections,
+                ssh_resources,
+                object_storage_resources,
+                query,
+            );
+            vec![LauncherSection {
+                key: format!("view:{target}"),
+                title: String::new(),
+                is_pinned: false,
+                is_ungrouped: false,
+                group_name: Some(target.clone()),
+                items: matching,
+            }]
         }
         LauncherGroupFilter::All => {
-            let matching: Vec<usize> = connections
-                .iter()
-                .enumerate()
-                .filter(|(_, c)| matches_common(c))
-                .map(|(i, _)| i)
-                .collect();
-            if matching.is_empty() {
-                return Vec::new();
-            }
-
-            let mut pinned: Vec<usize> = matching
+            let mut pinned: Vec<LauncherItem> = matching
                 .iter()
                 .copied()
-                .filter(|&i| connections[i].pinned)
+                .filter(|&it| {
+                    item_pinned(it, connections, ssh_resources, object_storage_resources)
+                })
                 .collect();
-            sort_pinned_first(&mut pinned, connections, query);
+            sort_unified_items(
+                &mut pinned,
+                connections,
+                ssh_resources,
+                object_storage_resources,
+                query,
+            );
 
             // When no custom groups exist, avoid redundant headings or duplicate cards.
             if groups.is_empty() {
                 if pinned.is_empty() || pinned.len() == matching.len() {
-                    let mut flat = matching;
-                    sort_pinned_first(&mut flat, connections, query);
+                    sort_unified_items(
+                        &mut matching,
+                        connections,
+                        ssh_resources,
+                        object_storage_resources,
+                        query,
+                    );
                     return vec![LauncherSection {
                         key: "__flat__".to_string(),
                         title: String::new(),
                         is_pinned: false,
                         is_ungrouped: false,
                         group_name: None,
-                        indices: flat,
+                        items: matching,
                     }];
                 }
-                let mut others: Vec<usize> = matching
-                    .iter()
-                    .copied()
-                    .filter(|&i| !connections[i].pinned)
+                let mut others: Vec<LauncherItem> = matching
+                    .into_iter()
+                    .filter(|&it| {
+                        !item_pinned(it, connections, ssh_resources, object_storage_resources)
+                    })
                     .collect();
-                sort_pinned_first(&mut others, connections, query);
+                sort_unified_items(
+                    &mut others,
+                    connections,
+                    ssh_resources,
+                    object_storage_resources,
+                    query,
+                );
                 return vec![
                     LauncherSection {
                         key: "__pinned__".to_string(),
@@ -306,15 +365,15 @@ pub(crate) fn build_launcher_sections(
                         is_pinned: true,
                         is_ungrouped: false,
                         group_name: None,
-                        indices: pinned,
+                        items: pinned,
                     },
                     LauncherSection {
                         key: "__others__".to_string(),
-                        title: tr("其他连接", "Other Connections").to_string(),
+                        title: tr("其他资源", "Other Resources").to_string(),
                         is_pinned: false,
                         is_ungrouped: true,
                         group_name: None,
-                        indices: others,
+                        items: others,
                     },
                 ];
             }
@@ -327,43 +386,59 @@ pub(crate) fn build_launcher_sections(
                     is_pinned: true,
                     is_ungrouped: false,
                     group_name: None,
-                    indices: pinned,
+                    items: pinned,
                 });
             }
 
             for g in groups {
-                let mut group_indices: Vec<usize> = matching
+                let mut group_items: Vec<LauncherItem> = matching
                     .iter()
                     .copied()
-                    .filter(|&i| connections[i].normalized_group() == Some(g.as_str()))
+                    .filter(|&it| {
+                        item_group(it, connections, ssh_resources, object_storage_resources)
+                            == Some(g.as_str())
+                    })
                     .collect();
-                if !group_indices.is_empty() {
-                    sort_pinned_first(&mut group_indices, connections, query);
+                if !group_items.is_empty() {
+                    sort_unified_items(
+                        &mut group_items,
+                        connections,
+                        ssh_resources,
+                        object_storage_resources,
+                        query,
+                    );
                     sections.push(LauncherSection {
                         key: format!("group:{g}"),
                         title: g.clone(),
                         is_pinned: false,
                         is_ungrouped: false,
                         group_name: Some(g.clone()),
-                        indices: group_indices,
+                        items: group_items,
                     });
                 }
             }
 
-            let mut ungrouped: Vec<usize> = matching
-                .iter()
-                .copied()
-                .filter(|&i| connections[i].normalized_group().is_none())
+            let mut ungrouped: Vec<LauncherItem> = matching
+                .into_iter()
+                .filter(|&it| {
+                    item_group(it, connections, ssh_resources, object_storage_resources).is_none()
+                })
                 .collect();
             if !ungrouped.is_empty() {
-                sort_pinned_first(&mut ungrouped, connections, query);
+                sort_unified_items(
+                    &mut ungrouped,
+                    connections,
+                    ssh_resources,
+                    object_storage_resources,
+                    query,
+                );
                 sections.push(LauncherSection {
                     key: "__ungrouped__".to_string(),
                     title: tr("未分组", "Ungrouped").to_string(),
                     is_pinned: false,
                     is_ungrouped: true,
                     group_name: None,
-                    indices: ungrouped,
+                    items: ungrouped,
                 });
             }
 

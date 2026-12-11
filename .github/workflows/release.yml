@@ -1,4 +1,4 @@
-name: Release VeloDB
+name: Release VeloDeck
 
 on:
   push:
@@ -45,7 +45,7 @@ jobs:
         id: version
         run: |
           version=$(cargo +stable metadata --locked --no-deps --format-version 1 |
-            jq -er '.packages[] | select(.name == "velodb").version')
+            jq -er '.packages[] | select(.name == "velodeck").version')
           if [[ "$GITHUB_REF_NAME" != "v$version" ]]; then
             echo "::error::Tag $GITHUB_REF_NAME must match the Cargo package version v$version."
             exit 1
@@ -66,7 +66,7 @@ jobs:
           save-if: 'false'
 
       - name: Build release binary
-        run: cargo +stable build --locked --release --target "$RUST_TARGET" --bin velodb
+        run: cargo +stable build --locked --release --target "$RUST_TARGET" --bin velodeck
 
       - name: Import Apple Developer certificate
         env:
@@ -78,7 +78,7 @@ jobs:
             echo "No APPLE_CERTIFICATE_P12 secret configured; skipping Developer ID import."
             exit 0
           fi
-          keychain="$RUNNER_TEMP/velodb-signing.keychain-db"
+          keychain="$RUNNER_TEMP/velodeck-signing.keychain-db"
           keychain_pass=$(openssl rand -base64 24)
           cert_path="$RUNNER_TEMP/certificate.p12"
           echo "$APPLE_CERTIFICATE_P12" | base64 --decode > "$cert_path"
@@ -108,12 +108,12 @@ jobs:
           APPLE_ID: ${{ secrets.APPLE_ID }}
           APPLE_ID_PASSWORD: ${{ secrets.APPLE_ID_PASSWORD }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
-        run: scripts/package-macos.sh "target/$RUST_TARGET/release/velodb" "$VERSION" target/dist
+        run: scripts/package-macos.sh "target/$RUST_TARGET/release/velodeck" "$VERSION" target/dist
 
       - name: Clean up signing keychain
         if: always()
         run: |
-          security delete-keychain "$RUNNER_TEMP/velodb-signing.keychain-db" 2>/dev/null || true
+          security delete-keychain "$RUNNER_TEMP/velodeck-signing.keychain-db" 2>/dev/null || true
           rm -f "$RUNNER_TEMP/certificate.p8" "$RUNNER_TEMP/certificate.p12" "$RUNNER_TEMP/AuthKey.p8"
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -144,7 +144,7 @@ jobs:
         id: version
         run: |
           version=$(cargo +stable metadata --locked --no-deps --format-version 1 |
-            jq -er '.packages[] | select(.name == "velodb").version')
+            jq -er '.packages[] | select(.name == "velodeck").version')
           if [[ "$GITHUB_REF_NAME" != "v$version" ]]; then
             echo "::error::Tag $GITHUB_REF_NAME must match the Cargo package version v$version."
             exit 1
@@ -208,7 +208,7 @@ jobs:
         id: version
         run: |
           version=$(cargo +stable metadata --locked --no-deps --format-version 1 |
-            jq -er '.packages[] | select(.name == "velodb").version')
+            jq -er '.packages[] | select(.name == "velodeck").version')
           if [[ "$GITHUB_REF_NAME" != "v$version" ]]; then
             echo "::error::Tag $GITHUB_REF_NAME must match the Cargo package version v$version."
             exit 1
@@ -255,10 +255,10 @@ jobs:
       - name: Verify release assets
         run: |
           expected=(
-            "VeloDB-$GITHUB_REF_NAME-macos-arm64.dmg"
-            "VeloDB-$GITHUB_REF_NAME-macos-x86_64.dmg"
-            "VeloDB-$GITHUB_REF_NAME-windows-x86_64.zip"
-            "VeloDB-$GITHUB_REF_NAME-linux-x86_64.tar.gz"
+            "VeloDeck-$GITHUB_REF_NAME-macos-arm64.dmg"
+            "VeloDeck-$GITHUB_REF_NAME-macos-x86_64.dmg"
+            "VeloDeck-$GITHUB_REF_NAME-windows-x86_64.zip"
+            "VeloDeck-$GITHUB_REF_NAME-linux-x86_64.tar.gz"
           )
           for name in "${expected[@]}"; do
             if [[ ! -f "dist/$name" ]]; then
@@ -321,7 +321,7 @@ jobs:
           GH_PROMPT_DISABLED: '1'
         run: |
           shopt -s nullglob
-          assets=(dist/VeloDB-"$GITHUB_REF_NAME"-* dist/latest.json)
+          assets=(dist/VeloDeck-"$GITHUB_REF_NAME"-* dist/latest.json)
           notes_file="docs/release-note/$GITHUB_REF_NAME.md"
           notes_args=(--generate-notes)
           if [[ -f "$notes_file" ]]; then
@@ -342,5 +342,5 @@ jobs:
             fi
           else
             gh release create "$GITHUB_REF_NAME" "${assets[@]}" --verify-tag \
-              --title "VeloDB $GITHUB_REF_NAME" "${notes_args[@]}"
+              --title "VeloDeck $GITHUB_REF_NAME" "${notes_args[@]}"
           fi

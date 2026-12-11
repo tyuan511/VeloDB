@@ -25,16 +25,16 @@ esac
 
 repo_root=$(cd "$(dirname "$0")/.." && pwd)
 mkdir -p "$output_dir"
-staging=$(mktemp -d "$output_dir/.velodb-package.XXXXXXXX")
+staging=$(mktemp -d "$output_dir/.velodeck-package.XXXXXXXX")
 trap 'rm -rf "$staging"' EXIT
 
 image_root="$staging/image"
-app="$image_root/VeloDB.app"
+app="$image_root/VeloDeck.app"
 contents="$app/Contents"
 
 mkdir -p "$contents/MacOS" "$contents/Resources"
-install -m 755 "$binary" "$contents/MacOS/velodb"
-strip -x "$contents/MacOS/velodb"
+install -m 755 "$binary" "$contents/MacOS/velodeck"
+strip -x "$contents/MacOS/velodeck"
 ln -s /Applications "$image_root/Applications"
 
 cp "$repo_root/assets/AppIcon.icns" "$contents/Resources/AppIcon.icns"
@@ -50,8 +50,8 @@ else
 fi
 codesign --verify --deep --strict "$app"
 
-name="VeloDB-v${version}-macos-${arch}.dmg"
-hdiutil create -quiet -srcfolder "$image_root" -volname VeloDB -fs HFS+ -format ULFO "$staging/$name"
+name="VeloDeck-v${version}-macos-${arch}.dmg"
+hdiutil create -quiet -srcfolder "$image_root" -volname VeloDeck -fs HFS+ -format ULFO "$staging/$name"
 hdiutil verify -quiet "$staging/$name"
 
 if [[ -n "${APPLE_SIGNING_IDENTITY:-}" ]]; then

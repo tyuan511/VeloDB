@@ -15,7 +15,7 @@ if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
   exit 2
 fi
 
-for name in velodb velodb-mcp; do
+for name in velodeck velodeck-mcp; do
   if [[ ! -x "$binary_dir/$name" ]]; then
     echo "Expected a built binary at $binary_dir/$name." >&2
     exit 1
@@ -25,15 +25,15 @@ done
 repo_root=$(cd "$(dirname "$0")/.." && pwd)
 mkdir -p "$output_dir"
 
-name="VeloDB-v${version}-linux-x86_64"
+name="VeloDeck-v${version}-linux-x86_64"
 archive="$output_dir/$name.tar.gz"
-staging=$(mktemp -d "$output_dir/.velodb-package.XXXXXXXX")
+staging=$(mktemp -d "$output_dir/.velodeck-package.XXXXXXXX")
 trap 'rm -rf "$staging"' EXIT
 
 folder="$staging/$name"
 mkdir -p "$folder"
-install -m 755 "$binary_dir/velodb" "$folder/velodb"
-install -m 755 "$binary_dir/velodb-mcp" "$folder/velodb-mcp"
+install -m 755 "$binary_dir/velodeck" "$folder/velodeck"
+install -m 755 "$binary_dir/velodeck-mcp" "$folder/velodeck-mcp"
 cp "$repo_root/README.md" "$folder/README.md"
 
 tar -czf "$archive" -C "$staging" "$name"

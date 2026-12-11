@@ -5,21 +5,21 @@ export PATH=/usr/bin:/bin:/usr/sbin:/sbin
 action=$1
 work=$2
 target=$3
-staged="$work/VeloDB.app"
+staged="$work/VeloDeck.app"
 
 # Cleanup and replacement are confined to the private sibling directory created by prepare().
 [ "$(dirname "$work")" = "$(dirname "$target")" ] && [ -d "$work" ] && [ ! -L "$work" ] || exit 2
-case "$(basename "$work")" in .velodb-update-?*) ;; *) exit 2 ;; esac
+case "$(basename "$work")" in .velodeck-update-?*|.velodb-update-?*) ;; *) exit 2 ;; esac
 case "$target" in /*.app) ;; *) exit 2 ;; esac
 
 if [ "$action" = stage ]; then
     version=$4
     stat -f '%d:%i:%m' "$target" > "$work/original"
     if [ "$(plutil -extract CFBundleShortVersionString raw "$target/Contents/Info.plist")" != "$5" ]; then
-        echo '当前安装的版本已改变，请重新打开 VeloDB 后检查更新' >&2
+        echo '当前安装的版本已改变，请重新打开 VeloDeck 后检查更新' >&2
         exit 1
     fi
-    mount=$(mktemp -d "${TMPDIR:-/tmp}/velodb-mount.XXXXXXXX")
+    mount=$(mktemp -d "${TMPDIR:-/tmp}/velodeck-mount.XXXXXXXX")
     mounted=false
     cleanup_mount() {
         if [ "$mounted" = true ]; then
@@ -30,15 +30,15 @@ if [ "$action" = stage ]; then
     trap cleanup_mount EXIT
     hdiutil attach -readonly -nobrowse -quiet -mountpoint "$mount" "$work/update.dmg"
     mounted=true
-    ditto "$mount/VeloDB.app" "$staged"
+    ditto "$mount/VeloDeck.app" "$staged"
     plist="$staged/Contents/Info.plist"
-    if [ "$(plutil -extract CFBundleIdentifier raw "$plist")" != com.velodb.app ] ||
+    if [ "$(plutil -extract CFBundleIdentifier raw "$plist")" != com.velodeck.app ] ||
        [ "$(plutil -extract CFBundleShortVersionString raw "$plist")" != "$version" ] ||
-       [ "$(plutil -extract CFBundleExecutable raw "$plist")" != velodb ]; then
+       [ "$(plutil -extract CFBundleExecutable raw "$plist")" != velodeck ]; then
         echo '安装包的应用标识或版本不匹配' >&2
         exit 1
     fi
-    lipo -verify_arch arm64 "$staged/Contents/MacOS/velodb"
+    lipo -verify_arch "$(uname -m)" "$staged/Contents/MacOS/velodeck"
     codesign --verify --deep --strict "$staged"
     # A Developer ID installation must continue to be signed by the same team.
     signing=$(codesign -dv --verbose=4 "$target" 2>&1)
@@ -77,7 +77,7 @@ locked=true
 [ "$(stat -f '%d:%i:%m' "$target")" = "$(cat "$work/original")" ] || exit 1
 if ! mv "$target" "$backup"; then
     open -n "$target" || true
-    osascript -e 'display notification "无法替换当前应用，请从 GitHub Release 手动安装。" with title "VeloDB 软件更新"' || true
+    osascript -e 'display notification "无法替换当前应用，请从 GitHub Release 手动安装。" with title "VeloDeck 软件更新"' || true
     exit 1
 fi
 if mv "$staged" "$target"; then
@@ -89,5 +89,5 @@ if mv "$staged" "$target"; then
 fi
 mv "$backup" "$target"
 open -n "$target" || true
-osascript -e 'display notification "安装失败，已恢复之前的版本。" with title "VeloDB 软件更新"' || true
+osascript -e 'display notification "安装失败，已恢复之前的版本。" with title "VeloDeck 软件更新"' || true
 exit 1

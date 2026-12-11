@@ -11,7 +11,7 @@ if ($Version -notmatch '^[0-9]+\.[0-9]+\.[0-9]+$') {
 
 $repoRoot = Split-Path -Parent $PSScriptRoot
 $binaryDir = Join-Path $repoRoot "target/$Target/release"
-$binaries = @((Join-Path $binaryDir 'velodb.exe'), (Join-Path $binaryDir 'velodb-mcp.exe'))
+$binaries = @((Join-Path $binaryDir 'velodeck.exe'), (Join-Path $binaryDir 'velodeck-mcp.exe'))
 foreach ($binary in $binaries) {
     if (-not (Test-Path $binary)) {
         throw "Expected a built binary at $binary."
@@ -22,8 +22,8 @@ if (-not (Test-Path $OutputDirectory)) {
     New-Item -ItemType Directory -Path $OutputDirectory | Out-Null
 }
 
-$name = "VeloDB-v$Version-windows-x86_64.zip"
-$staging = Join-Path ([System.IO.Path]::GetTempPath()) ("velodb-package-" + [Guid]::NewGuid().ToString('N'))
+$name = "VeloDeck-v$Version-windows-x86_64.zip"
+$staging = Join-Path ([System.IO.Path]::GetTempPath()) ("velodeck-package-" + [Guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $staging | Out-Null
 try {
     $files = $binaries + @((Join-Path $repoRoot 'README.md'))

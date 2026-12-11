@@ -190,7 +190,7 @@ fn ungh_latest_release_url(repo: &str) -> String {
 
 fn build_client(connect_timeout: Duration) -> Result<Client> {
     Ok(Client::builder()
-        .user_agent(concat!("VeloDB/", env!("CARGO_PKG_VERSION")))
+        .user_agent(concat!("VeloDeck/", env!("CARGO_PKG_VERSION")))
         .https_only(true)
         .connect_timeout(connect_timeout)
         .build()?)
@@ -684,7 +684,7 @@ impl PreparedUpdate {
     // Only the helper owns cleanup once GPUI starts shutting down.
     pub fn restart(&mut self) -> Result<()> {
         Command::new("/bin/sh")
-            .args(["-c", INSTALL_SCRIPT, "velodb-update", "install"])
+            .args(["-c", INSTALL_SCRIPT, "velodeck-update", "install"])
             .arg(self.root.path())
             .arg(&self.target)
             .arg(std::process::id().to_string())
@@ -755,7 +755,7 @@ pub(crate) async fn prepare(
     }
     progress.send_replace(Progress::Preparing);
     let result = tokio::process::Command::new("/bin/sh")
-        .args(["-c", INSTALL_SCRIPT, "velodb-update", "stage"])
+        .args(["-c", INSTALL_SCRIPT, "velodeck-update", "stage"])
         .arg(root.path())
         .arg(&target)
         .arg(release.version.to_string())

@@ -172,3 +172,22 @@ fn apply_mirror_routes_orders_candidates_correctly() {
     apply_mirror_routes(&mut direct_only, None, false);
     assert!(direct_only.asset.unwrap().mirror_urls.is_empty());
 }
+
+#[test]
+fn prefers_velodeck_asset_over_legacy_velodb_asset() {
+    let current = Version::new(1, 9, 0);
+    let rel: GithubRelease = serde_json::from_value(json!({
+        "tag_name": "v1.10.0",
+        "draft": false,
+        "prerelease": false,
+        "assets": [
+            {"name": "VeloDB-v1.10.0-macos-arm64.dmg", "size": 42},
+            {"name": "VeloDeck-v1.10.0-macos-arm64.dmg", "size": 42}
+        ]
+    }))
+    .unwrap();
+    let update = newer_release(rel, &current, Some("macos-arm64"))
+        .unwrap()
+        .unwrap();
+    assert_eq!(update.asset.unwrap().name, "VeloDeck-v1.10.0-macos-arm64.dmg");
+}

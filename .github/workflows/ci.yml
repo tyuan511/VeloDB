@@ -65,7 +65,7 @@ jobs:
 
       - name: Run locked tests and bin check
         run: |
-          cargo +stable test --locked
+          cargo +stable test --workspace --locked
           cargo +stable check --bins --locked
 
   warm-release-cache:
@@ -80,11 +80,11 @@ jobs:
           - label: macOS arm64
             os: macos-15
             target: aarch64-apple-darwin
-            bins_flag: --bin velodb
+            bins_flag: --bin velodeck
           - label: macOS x86_64
             os: macos-15
             target: x86_64-apple-darwin
-            bins_flag: --bin velodb
+            bins_flag: --bin velodeck
           - label: Windows x86_64
             os: windows-2025
             target: x86_64-pc-windows-msvc

@@ -4,17 +4,17 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT_DIR"
 
-echo "Building VeloDB (release)..."
-cargo build --release --bin velodb
+echo "Building VeloDeck (release)..."
+cargo build --release --bin velodeck
 
-APP_DIR="$ROOT_DIR/target/release/VeloDB.app"
+APP_DIR="$ROOT_DIR/target/release/VeloDeck.app"
 rm -rf "$APP_DIR"
 mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources"
 
-cp "$ROOT_DIR/target/release/velodb" "$APP_DIR/Contents/MacOS/velodb"
-strip -x "$APP_DIR/Contents/MacOS/velodb"
+cp "$ROOT_DIR/target/release/velodeck" "$APP_DIR/Contents/MacOS/velodeck"
+strip -x "$APP_DIR/Contents/MacOS/velodeck"
 cp "$ROOT_DIR/macos/Info.plist" "$APP_DIR/Contents/Info.plist"
-version=$(cargo pkgid --package velodb)
+version=$(cargo pkgid --package velodeck)
 version=${version##*#}
 version=${version##*@}
 /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $version" "$APP_DIR/Contents/Info.plist"

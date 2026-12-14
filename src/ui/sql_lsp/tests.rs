@@ -210,3 +210,129 @@ fn completion_ranks_exact_table_and_column_matches_first() {
     let labels: Vec<&str> = items.iter().map(|i| i.label.as_str()).collect();
     assert_eq!(labels, vec!["id", "id_extra", "parent_id"]);
 }
+
+#[test]
+fn does_not_suggest_table_names_after_from_table_name() {
+    let mut cat = SqlLspCatalog::default();
+    let groups = Arc::new(BTreeMap::from([(
+        "tables".into(),
+        ["user", "orders", "edu_verify_whitelist", "trusted_user_whitelist"]
+            .iter()
+            .map(|&name| SchemaObject {
+                name: name.into(),
+                schema: "public".into(),
+                object_type: SchemaObjectType::Table,
+                meta: String::new(),
+            })
+            .collect(),
+    )]));
+    cat.update_schema_objects(
+        DbDriver::Postgres,
+        "app".into(),
+        "public".into(),
+        vec!["app".into()],
+        vec!["public".into()],
+        groups,
+    );
+    let make_col = |name: &str| ColumnDef {
+        name: name.into(),
+        data_type: "text".into(),
+        is_pk: false,
+        is_auto_increment: false,
+        fk_table: None,
+        fk_column: None,
+        nullable: true,
+        default_expr: None,
+        comment: None,
+        enum_values: Vec::new(),
+    };
+    cat.update_table_columns("user", vec![make_col("id"), make_col("name")].into());
+    cat.update_table_columns("edu_verify_whitelist", vec![make_col("wh_code")].into());
+
+    let labels_for = |sql: &str, prefix: &str| -> Vec<String> {
+        let CompletionResponse::Array(items) =
+            cat.complete_with_context(None, prefix, sql, sql)
+        else {
+            panic!("expected array");
+        };
+        items.into_iter().map(|i| i.label).collect()
+    };
+
+    // Exact issue #1 repro: after `FROM user`, typing `wh` suggests WHERE/WHEN only, no *_whitelist tables.
+    assert_eq!(
+        labels_for("select * from user wh", "wh"),
+        vec!["WHERE", "WHEN"]
+    );
+    assert_eq!(
+        labels_for("select * from user u wh", "wh"),
+        vec!["WHERE", "WHEN"]
+    );
+    assert_eq!(
+        labels_for("select * from user as u wh", "wh"),
+        vec!["WHERE", "WHEN"]
+    );
+    assert_eq!(
+        labels_for("select * from public.user wh", "wh"),
+        vec!["WHERE", "WHEN"]
+    );
+    assert_eq!(
+        labels_for("select * from (select * from user) u wh", "wh"),
+        vec!["WHERE", "WHEN"]
+    );
+    assert_eq!(
+        labels_for("select * from user join orders wh", "wh"),
+        vec!["WHERE", "WHEN"]
+    );
+    assert_eq!(
+        labels_for("delete from user wh", "wh"),
+        vec!["WHERE", "WHEN"]
+    );
+    assert_eq!(
+        labels_for("update user se", "se"),
+        vec!["SELECT", "SET"]
+    );
+
+    // After `AS`, user is naming an alias: do not suggest tables or keywords.
+    assert!(labels_for("select * from user as wh", "wh").is_empty());
+
+    // Immediately after FROM / comma / JOIN / subquery FROM, table names ARE expected.
+    assert_eq!(
+        labels_for("select * from wh", "wh"),
+        vec!["edu_verify_whitelist", "trusted_user_whitelist"]
+    );
+    assert_eq!(
+        labels_for("select * from user, wh", "wh"),
+        vec!["edu_verify_whitelist", "trusted_user_whitelist"]
+    );
+    assert_eq!(
+        labels_for("select * from user join wh", "wh"),
+        vec!["edu_verify_whitelist", "trusted_user_whitelist"]
+    );
+    assert_eq!(
+        labels_for("select * from (select * from wh", "wh"),
+        vec!["edu_verify_whitelist", "trusted_user_whitelist"]
+    );
+
+    // Inside WHERE / GROUP BY / statement start, unrelated tables/columns do not crowd out keywords.
+    assert_eq!(
+        labels_for("select * from user where wh", "wh"),
+        vec!["WHERE", "WHEN"]
+    );
+    assert_eq!(
+        labels_for("select * from user where id = 1 or", "or"),
+        vec!["OR", "ORDER BY"]
+    );
+    assert_eq!(
+        labels_for("select * from user group by id, na", "na"),
+        vec!["name"]
+    );
+    assert_eq!(labels_for("sel", "sel"), vec!["SELECT"]);
+    assert_eq!(
+        labels_for("select * from user; sel", "sel"),
+        vec!["SELECT"]
+    );
+    assert_eq!(
+        labels_for("with cte as (select * from user) sel", "sel"),
+        vec!["SELECT"]
+    );
+}

@@ -274,9 +274,16 @@ impl SqlLspCatalog {
         full_sql: &str,
         sql_before_cursor: &str,
     ) -> CompletionResponse {
+        let prefix_owned;
+        let prefix = if prefix.chars().any(|c| c.is_uppercase()) {
+            prefix_owned = prefix.to_lowercase();
+            prefix_owned.as_str()
+        } else {
+            prefix
+        };
         let mut items: Vec<CompletionItem> = Vec::new();
         let (aliases, referenced_tables) = extract_sql_aliases(full_sql);
-        let clause = detect_sql_clause(sql_before_cursor);
+        let clause = detect_sql_clause(sql_before_cursor, prefix);
 
         if let Some(qual) = qualifier {
             let resolved_table = aliases.get(&qual).cloned().unwrap_or_else(|| qual.clone());
@@ -338,8 +345,7 @@ impl SqlLspCatalog {
                         for col in
                             Self::ranked_columns(cols, prefix).into_iter().take(40 - items.len())
                         {
-                            if seen.insert((tbl.clone(), col.name.clone()))
-                            {
+                            if seen.insert((tbl.clone(), col.name.clone())) {
                                 let pk = if col.is_pk { " · PK" } else { "" };
                                 items.push(CompletionItem {
                                     label: col.name.clone(),
@@ -353,99 +359,33 @@ impl SqlLspCatalog {
                 }
             };
 
-            // 0. Smart FK join suggestions right after `ON`
-            if clause == SqlClauseContext::OnClause && referenced_tables.len() >= 2 {
-                let alias_for = |tbl: &str| -> String {
-                    aliases
-                        .iter()
-                        .find_map(|(a, t)| (t == tbl).then(|| a.clone()))
-                        .unwrap_or_else(|| tbl.to_string())
-                };
-                for tbl in &referenced_tables {
-                    if let Some(cols) = self.columns_for(tbl) {
-                        for col in cols.iter() {
-                            if let Some(ref fk_tbl) = col.fk_table {
-                                let fk_lower = fk_tbl.to_ascii_lowercase();
-                                if referenced_tables.contains(&fk_lower) {
-                                    let fk_col = col.fk_column.as_deref().unwrap_or("id");
-                                    let expr = format!(
-                                        "{}.{} = {}.{}",
-                                        alias_for(tbl),
-                                        col.name,
-                                        alias_for(&fk_lower),
-                                        fk_col
-                                    );
-                                    if prefix.is_empty()
-                                        || expr.to_ascii_lowercase().contains(prefix)
-                                    {
-                                        items.push(CompletionItem {
-                                            label: expr,
-                                            kind: Some(CompletionItemKind::SNIPPET),
-                                            detail: Some(
-                                                tr("外键推荐连接条件", "FK join condition")
-                                                    .to_string(),
-                                            ),
-                                            ..Default::default()
-                                        });
-                                    }
-                                }
-                            }
+            let push_matching_objects = |items: &mut Vec<CompletionItem>| {
+                for obj in self
+                    .ranked_matching_objects(prefix, 40usize.saturating_sub(items.len()))
+                    .into_iter()
+                {
+                    let kind = match obj.object_type {
+                        crate::adapter::SchemaObjectType::Function => CompletionItemKind::FUNCTION,
+                        crate::adapter::SchemaObjectType::View
+                        | crate::adapter::SchemaObjectType::MaterializedView => {
+                            CompletionItemKind::INTERFACE
                         }
-                    }
+                        _ => CompletionItemKind::STRUCT,
+                    };
+                    items.push(CompletionItem {
+                        label: obj.name.clone(),
+                        kind: Some(kind),
+                        detail: Some(format!(
+                            "{} · {}",
+                            obj.schema,
+                            schema_object_meta_label(&obj.meta)
+                        )),
+                        ..Default::default()
+                    });
                 }
-            }
+            };
 
-            // In SELECT / WHERE / ORDER BY, prioritize columns of referenced tables FIRST
-            if matches!(clause, SqlClauseContext::ColumnExpr | SqlClauseContext::OnClause) {
-                push_referenced_cols(&mut items, &mut seen_cols);
-            }
-
-            // 1. Tables / Views / Functions in current DB/Schema
-            for obj in self
-                .ranked_matching_objects(prefix, 40usize.saturating_sub(items.len()))
-                .into_iter()
-            {
-                let kind = match obj.object_type {
-                    crate::adapter::SchemaObjectType::Function => CompletionItemKind::FUNCTION,
-                    crate::adapter::SchemaObjectType::View
-                    | crate::adapter::SchemaObjectType::MaterializedView => {
-                        CompletionItemKind::INTERFACE
-                    }
-                    _ => CompletionItemKind::STRUCT,
-                };
-                items.push(CompletionItem {
-                    label: obj.name.clone(),
-                    kind: Some(kind),
-                    detail: Some(format!(
-                        "{} · {}",
-                        obj.schema,
-                        schema_object_meta_label(&obj.meta)
-                    )),
-                    ..Default::default()
-                });
-            }
-
-            // 2. Remaining cached columns from referenced/opened tables
-            push_referenced_cols(&mut items, &mut seen_cols);
-            for (tbl, cols) in &self.columns_by_table {
-                if items.len() >= 40 {
-                    break;
-                }
-                for col in Self::ranked_columns(cols, prefix).into_iter().take(40 - items.len()) {
-                    if seen_cols.insert((tbl.clone(), col.name.clone()))
-                    {
-                        items.push(CompletionItem {
-                            label: col.name.clone(),
-                            kind: Some(CompletionItemKind::FIELD),
-                            detail: Some(format!("{tbl} ({})", col.data_type)),
-                            ..Default::default()
-                        });
-                    }
-                }
-            }
-
-            // 3. Databases / Schemas, best matches first
-            {
+            let push_matching_databases = |items: &mut Vec<CompletionItem>| {
                 let mut db_hits: Vec<(u8, &String)> = self
                     .databases
                     .iter()
@@ -465,35 +405,121 @@ impl SqlLspCatalog {
                         ..Default::default()
                     });
                 }
-            }
+            };
 
-            // 4. SQL Keywords
-            for &kw in SQL_KEYWORDS {
-                if items.len() == 40 {
-                    break;
+            let push_keywords = |items: &mut Vec<CompletionItem>| {
+                for &kw in SQL_KEYWORDS {
+                    if items.len() >= 40 {
+                        break;
+                    }
+                    if prefix.is_empty() || kw.to_lowercase().starts_with(prefix) {
+                        items.push(CompletionItem {
+                            label: kw.to_string(),
+                            kind: Some(CompletionItemKind::KEYWORD),
+                            detail: Some("SQL Keyword".to_string()),
+                            ..Default::default()
+                        });
+                    }
                 }
-                if prefix.is_empty() || kw.to_lowercase().starts_with(prefix) {
-                    items.push(CompletionItem {
-                        label: kw.to_string(),
-                        kind: Some(CompletionItemKind::KEYWORD),
-                        detail: Some("SQL Keyword".to_string()),
-                        ..Default::default()
-                    });
-                }
-            }
+            };
 
-            // 5. SQL Functions
-            for &(func, doc) in SQL_FUNCTIONS {
-                if items.len() == 40 {
-                    break;
+            let push_functions = |items: &mut Vec<CompletionItem>| {
+                for &(func, doc) in SQL_FUNCTIONS {
+                    if items.len() >= 40 {
+                        break;
+                    }
+                    if prefix.is_empty() || func.to_lowercase().starts_with(prefix) {
+                        items.push(CompletionItem {
+                            label: func.to_string(),
+                            kind: Some(CompletionItemKind::FUNCTION),
+                            detail: Some(doc.to_string()),
+                            ..Default::default()
+                        });
+                    }
                 }
-                if prefix.is_empty() || func.to_lowercase().starts_with(prefix) {
-                    items.push(CompletionItem {
-                        label: func.to_string(),
-                        kind: Some(CompletionItemKind::FUNCTION),
-                        detail: Some(doc.to_string()),
-                        ..Default::default()
-                    });
+            };
+
+            match clause {
+                SqlClauseContext::ExpectTable => {
+                    push_matching_objects(&mut items);
+                    push_matching_databases(&mut items);
+                }
+                SqlClauseContext::AfterTable | SqlClauseContext::StatementStart => {
+                    push_keywords(&mut items);
+                }
+                SqlClauseContext::ExpectAlias => {}
+                SqlClauseContext::OnClause => {
+                    // Smart FK join suggestions right after `ON`
+                    if referenced_tables.len() >= 2 {
+                        let alias_for = |tbl: &str| -> String {
+                            aliases
+                                .iter()
+                                .find_map(|(a, t)| (t == tbl).then(|| a.clone()))
+                                .unwrap_or_else(|| tbl.to_string())
+                        };
+                        'fk: for tbl in &referenced_tables {
+                            if let Some(cols) = self.columns_for(tbl) {
+                                for col in cols.iter() {
+                                    if items.len() >= 40 {
+                                        break 'fk;
+                                    }
+                                    if let Some(ref fk_tbl) = col.fk_table {
+                                        let fk_lower = fk_tbl.to_ascii_lowercase();
+                                        if referenced_tables.contains(&fk_lower) {
+                                            let fk_col = col.fk_column.as_deref().unwrap_or("id");
+                                            let expr = format!(
+                                                "{}.{} = {}.{}",
+                                                alias_for(tbl),
+                                                col.name,
+                                                alias_for(&fk_lower),
+                                                fk_col
+                                            );
+                                            if prefix.is_empty()
+                                                || expr.to_ascii_lowercase().contains(prefix)
+                                            {
+                                                items.push(CompletionItem {
+                                                    label: expr,
+                                                    kind: Some(CompletionItemKind::SNIPPET),
+                                                    detail: Some(
+                                                        tr("外键推荐连接条件", "FK join condition")
+                                                            .to_string(),
+                                                    ),
+                                                    ..Default::default()
+                                                });
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    push_referenced_cols(&mut items, &mut seen_cols);
+                    push_keywords(&mut items);
+                    push_functions(&mut items);
+                }
+                SqlClauseContext::ColumnExpr => {
+                    push_referenced_cols(&mut items, &mut seen_cols);
+                    push_keywords(&mut items);
+                    push_functions(&mut items);
+                    if referenced_tables.is_empty() {
+                        for (tbl, cols) in &self.columns_by_table {
+                            if items.len() >= 40 {
+                                break;
+                            }
+                            for col in
+                                Self::ranked_columns(cols, prefix).into_iter().take(40 - items.len())
+                            {
+                                if seen_cols.insert((tbl.clone(), col.name.clone())) {
+                                    items.push(CompletionItem {
+                                        label: col.name.clone(),
+                                        kind: Some(CompletionItemKind::FIELD),
+                                        detail: Some(format!("{tbl} ({})", col.data_type)),
+                                        ..Default::default()
+                                    });
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }

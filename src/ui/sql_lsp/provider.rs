@@ -162,7 +162,7 @@ impl CompletionProvider for SqlLspProvider {
         let end = full_sql.floor_char_boundary(offset.min(full_sql.len()));
         let should_run = qualifier.is_some()
             || !prefix.is_empty()
-            || detect_sql_clause(&full_sql[..end]) == SqlClauseContext::OnClause;
+            || detect_sql_clause(&full_sql[..end], &prefix) == SqlClauseContext::OnClause;
         if !should_run {
             return Task::ready(Ok(CompletionResponse::Array(Vec::new())));
         }

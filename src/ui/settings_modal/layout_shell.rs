@@ -119,14 +119,22 @@ impl VeloDbApp {
         let has_update_badge = self.update_state.badge().is_some();
 
         let sidebar = div()
-            .w(px(238.0))
+            .w(px(244.0))
             .flex_shrink_0()
-            .bg(p.nav_bg)
-            .border_r_1()
-            .border_color(p.card_border)
+            .p(px(10.0))
+            .pr_0()
             .flex()
-            .flex_col()
-            .justify_between()
+            .child(
+                div()
+                    .size_full()
+                    .rounded(px(14.0))
+                    .bg(p.nav_bg)
+                    .border_1()
+                    .border_color(p.card_border)
+                    .overflow_hidden()
+                    .flex()
+                    .flex_col()
+                    .justify_between()
             // Top Brand + Title
             .child(
                 div()
@@ -222,9 +230,9 @@ impl VeloDbApp {
                                                 div()
                                                     .id(("snav", gi * 16 + ii))
                                                     .relative()
-                                                    .h(px(34.0))
+                                                    .h(px(33.0))
                                                     .px(px(10.0))
-                                                    .rounded(px(8.0))
+                                                    .rounded(px(10.0))
                                                     .flex()
                                                     .items_center()
                                                     .gap(px(10.0))
@@ -340,6 +348,7 @@ impl VeloDbApp {
                             .text_color(t.text_3)
                             .child(tr("自动保存", "Auto-saved")),
                     ),
+            ),
             );
 
         // Right Content Pane
@@ -414,7 +423,7 @@ impl VeloDbApp {
                         div()
                             .id("settings-close-x")
                             .size(px(30.0))
-                            .rounded(px(8.0))
+                            .rounded_full()
                             .border_1()
                             .border_color(gpui::transparent_black())
                             .flex()
@@ -450,23 +459,8 @@ impl VeloDbApp {
             .bg(p.canvas_bg)
             .border_1()
             .border_color(p.outer_border)
-            .rounded(px(18.0))
-            .shadow(vec![
-                BoxShadow {
-                    color: hsla(0.0, 0.0, 0.0, if t.is_dark { 0.62 } else { 0.22 }),
-                    offset: point(px(0.0), px(24.0)),
-                    blur_radius: px(64.0),
-                    spread_radius: px(-8.0),
-                    inset: false,
-                },
-                BoxShadow {
-                    color: hsla(0.0, 0.0, 0.0, if t.is_dark { 0.36 } else { 0.09 }),
-                    offset: point(px(0.0), px(6.0)),
-                    blur_radius: px(18.0),
-                    spread_radius: px(-2.0),
-                    inset: false,
-                },
-            ])
+            .rounded(px(20.0))
+            .shadow(t.modal_shadow())
             .overflow_hidden()
             .flex()
             .on_click(cx.listener(|_, _, _, cx| cx.stop_propagation()))

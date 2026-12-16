@@ -47,13 +47,13 @@ impl VeloDbApp {
         let sidebar_w = self.data.settings.sidebar_width.clamp(180.0, 520.0);
         let resizing = self.data.sidebar_resizing;
 
-        div()
-            .w(px(sidebar_w))
-            .h_full()
-            .flex_shrink_0()
-            .bg(t.sidebar_bg)
-            .border_r_1()
-            .border_color(t.border)
+        let sidebar_island = div()
+            .size_full()
+            .rounded(px(16.0))
+            .bg(t.glass_island_bg())
+            .border_1()
+            .border_color(t.glass_rim())
+            .overflow_hidden()
             .flex()
             .flex_col()
             .min_h_0()
@@ -66,7 +66,7 @@ impl VeloDbApp {
                     .flex_col()
                     .gap(px(8.0))
                     .border_b_1()
-                    .border_color(t.border)
+                    .border_color(t.hairline())
                     .child(
                         div()
                             .flex()
@@ -95,18 +95,18 @@ impl VeloDbApp {
                                     .flex_1()
                                     .min_w_0()
                                     .h(t.control_h())
-                                    .px(px(8.0))
-                                    .rounded(px(6.0))
+                                    .px(px(9.0))
+                                    .rounded(px(9.0))
                                     .bg(if is_switching_db {
                                         t.accent_soft
                                     } else {
-                                        t.surface_2
+                                        t.glass_capsule_bg()
                                     })
                                     .border_1()
                                     .border_color(if self.data.db_dropdown_open || is_switching_db {
                                         t.accent
                                     } else {
-                                        t.border
+                                        t.glass_rim()
                                     })
                                     .text_size(t.fs_md())
                                     .font_weight(gpui::FontWeight::MEDIUM)
@@ -122,7 +122,7 @@ impl VeloDbApp {
                                         s.bg(if is_switching_db {
                                             t.accent_soft
                                         } else {
-                                            t.surface_3
+                                            t.glass_hover_pill()
                                         })
                                     })
                                     .flex()
@@ -229,15 +229,15 @@ impl VeloDbApp {
                                             .flex_shrink_0()
                                             .h(t.control_h())
                                             .w(t.control_h())
-                                            .rounded(px(6.0))
-                                            .bg(t.surface_2)
+                                            .rounded(px(9.0))
+                                            .bg(t.glass_capsule_bg())
                                             .border_1()
-                                            .border_color(t.border)
+                                            .border_color(t.glass_rim())
                                             .flex()
                                             .items_center()
                                             .justify_center()
                                             .cursor_pointer()
-                                            .hover(|s| s.bg(t.surface_3))
+                                            .hover(|s| s.bg(t.glass_hover_pill()))
                                             .tooltip_show_delay(SIDEBAR_TOOLTIP_DELAY)
                                             .tooltip(move |window, cx| {
                                                 build_sidebar_tooltip(
@@ -274,15 +274,15 @@ impl VeloDbApp {
                                                 .flex_shrink_0()
                                                 .h(t.control_h())
                                                 .w(t.control_h())
-                                                .rounded(px(6.0))
-                                                .bg(t.surface_2)
+                                                .rounded(px(9.0))
+                                                .bg(t.glass_capsule_bg())
                                                 .border_1()
-                                                .border_color(t.border)
+                                                .border_color(t.glass_rim())
                                                 .flex()
                                                 .items_center()
                                                 .justify_center()
                                                 .cursor_pointer()
-                                                .hover(|s| s.bg(t.surface_3))
+                                                .hover(|s| s.bg(t.glass_hover_pill()))
                                                 .tooltip_show_delay(SIDEBAR_TOOLTIP_DELAY)
                                                 .tooltip(move |window, cx| {
                                                     build_sidebar_tooltip(
@@ -313,17 +313,17 @@ impl VeloDbApp {
                                     .flex_shrink_0()
                                     .h(t.control_h())
                                     .w(t.control_h())
-                                    .rounded(px(6.0))
+                                    .rounded(px(9.0))
                                     .bg(if is_refreshing_meta {
                                         t.accent_soft
                                     } else {
-                                        t.surface_2
+                                        t.glass_capsule_bg()
                                     })
                                     .border_1()
                                     .border_color(if is_refreshing_meta {
                                         t.accent
                                     } else {
-                                        t.border
+                                        t.glass_rim()
                                     })
                                     .flex()
                                     .items_center()
@@ -333,7 +333,7 @@ impl VeloDbApp {
                                         s.bg(if is_refreshing_meta {
                                             t.accent_soft
                                         } else {
-                                            t.surface_3
+                                            t.glass_hover_pill()
                                         })
                                     })
                                     .on_click(cx.listener(|this, _, _, cx| {
@@ -375,19 +375,19 @@ impl VeloDbApp {
                                 .id("schema-dropdown-btn")
                                 .w_full()
                                 .h(t.control_h())
-                                .px(px(8.0))
-                                .rounded(px(6.0))
+                                .px(px(9.0))
+                                .rounded(px(9.0))
                                 .bg(if is_switching_schema {
                                     t.accent_soft
                                 } else {
-                                    t.surface_1
+                                    t.glass_capsule_bg()
                                 })
                                 .border_1()
                                 .border_color(
                                     if self.data.schema_dropdown_open || is_switching_schema {
                                         t.accent
                                     } else {
-                                        t.border
+                                        t.glass_rim()
                                     },
                                 )
                                 .text_size(t.fs_sm())
@@ -402,7 +402,7 @@ impl VeloDbApp {
                                     if is_switching_schema {
                                         s.bg(t.accent_soft)
                                     } else {
-                                        s.bg(t.surface_2).text_color(t.text_1)
+                                        s.bg(t.glass_hover_pill()).text_color(t.text_1)
                                     }
                                 })
                                 .flex()
@@ -495,15 +495,15 @@ impl VeloDbApp {
                                     .flex_1()
                                     .min_w_0()
                                     .h(t.control_h())
-                                    .rounded(px(6.0))
-                                    .bg(t.surface_1)
+                                    .rounded_full()
+                                    .bg(t.glass_capsule_bg())
                                     .border_1()
                                     .border_color(if !self.data.sidebar_filter.trim().is_empty() {
                                         t.accent
                                     } else {
-                                        t.border
+                                        t.glass_rim()
                                     })
-                                    .px(px(8.0))
+                                    .px(px(10.0))
                                     .flex()
                                     .items_center()
                                     .gap(px(6.0))
@@ -535,10 +535,18 @@ impl VeloDbApp {
                                     .flex_shrink_0()
                                     .h(t.control_h())
                                     .w(t.control_h())
-                                    .rounded(px(6.0))
-                                    .bg(if fav_only { t.amber_soft } else { t.surface_2 })
+                                    .rounded_full()
+                                    .bg(if fav_only {
+                                        t.amber_soft
+                                    } else {
+                                        t.glass_capsule_bg()
+                                    })
                                     .border_1()
-                                    .border_color(if fav_only { t.amber } else { t.border })
+                                    .border_color(if fav_only {
+                                        t.amber
+                                    } else {
+                                        t.glass_rim()
+                                    })
                                     .flex()
                                     .items_center()
                                     .justify_center()
@@ -547,7 +555,7 @@ impl VeloDbApp {
                                         s.bg(if fav_only {
                                             t.amber_soft
                                         } else {
-                                            t.surface_3
+                                            t.glass_hover_pill()
                                         })
                                     })
                                     .tooltip_show_delay(SIDEBAR_TOOLTIP_DELAY)
@@ -742,7 +750,18 @@ impl VeloDbApp {
                     })
                     .into_any_element()
                 },
-            )
+            );
+
+        div()
+            .w(px(sidebar_w))
+            .h_full()
+            .flex_shrink_0()
+            .pt(px(4.0))
+            .pl(px(8.0))
+            .pb(px(8.0))
+            .relative()
+            .flex()
+            .child(sidebar_island)
             // Database Dropdown Popover (rendered on top via deferred + absolute outer container)
             .when(self.data.db_dropdown_open, |d| {
                 d.child(self.render_db_dropdown_popover(t, cx))
@@ -755,8 +774,8 @@ impl VeloDbApp {
                 div()
                     .id("sidebar-resize-handle")
                     .absolute()
-                    .top_0()
-                    .bottom_0()
+                    .top(px(8.0))
+                    .bottom(px(12.0))
                     .right(px(-3.0))
                     .w(px(6.0))
                     .cursor_col_resize()
@@ -774,6 +793,7 @@ impl VeloDbApp {
                         div()
                             .w(px(2.0))
                             .h_full()
+                            .rounded_full()
                             .bg(if resizing {
                                 t.accent
                             } else {

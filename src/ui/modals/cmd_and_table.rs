@@ -61,11 +61,7 @@ impl VeloDbApp {
             .absolute()
             .inset_0()
             .occlude()
-            .bg(if is_settings {
-                gpui::hsla(0.0, 0.0, 0.0, if t.is_dark { 0.56 } else { 0.34 })
-            } else {
-                gpui::hsla(0.0, 0.0, 0.0, 0.48)
-            })
+            .bg(t.overlay_backdrop())
             .flex()
             .when(is_settings, |d| d.items_center())
             .when(!is_settings, |d| d.items_start().pt(px(56.0)))
@@ -100,11 +96,11 @@ impl VeloDbApp {
             .id(id)
             .w(px(width))
             .max_h(px(720.0))
-            .bg(t.panel_bg)
+            .bg(t.popover_bg())
             .border_1()
-            .border_color(t.border_strong)
-            .rounded(px(12.0))
-            .shadow_lg()
+            .border_color(t.glass_rim_strong())
+            .rounded(px(20.0))
+            .shadow(t.modal_shadow())
             .overflow_hidden()
             .flex()
             .flex_col()
@@ -113,10 +109,10 @@ impl VeloDbApp {
             }))
             .child(
                 div()
-                    .px(px(16.0))
-                    .py(px(13.0))
+                    .px(px(18.0))
+                    .py(px(14.0))
                     .border_b_1()
-                    .border_color(t.border)
+                    .border_color(t.hairline())
                     .flex()
                     .items_center()
                     .justify_between()
@@ -129,29 +125,28 @@ impl VeloDbApp {
                     .child(
                         div()
                             .id("modal-close-x")
-                            .w(px(24.0))
-                            .h(px(24.0))
-                            .rounded(px(6.0))
+                            .size(px(26.0))
+                            .rounded_full()
                             .flex()
                             .items_center()
                             .justify_center()
                             .cursor_pointer()
                             .text_color(t.text_2)
-                            .hover(|s| s.bg(t.surface_2))
+                            .hover(|s| s.bg(t.glass_hover_pill()))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.dismiss_active_modal(cx);
                             }))
-                            .child(hgi("cancel", 14.0, t.text_2)),
+                            .child(hgi("cancel", 13.5, t.text_2)),
                     ),
             )
             .child(div().flex_1().overflow_y_scrollbar().child(body))
             .when_some(footer, |d, f| {
                 d.child(
                     div()
-                        .px(px(16.0))
-                        .py(px(12.0))
+                        .px(px(18.0))
+                        .py(px(13.0))
                         .border_t_1()
-                        .border_color(t.border)
+                        .border_color(t.hairline())
                         .bg(t.surface_1)
                         .flex()
                         .justify_end()
@@ -565,6 +560,7 @@ impl VeloDbApp {
                 .to_string();
                 app.sync_component_theme(window, cx);
                 save_settings(&app.data.settings);
+                app.notify_all_views(cx);
                 let theme_label = match app.data.settings.theme.as_str() {
                     "light" => tr("浅色", "Light"),
                     "dark" => tr("深色", "Dark"),

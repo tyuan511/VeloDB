@@ -45,13 +45,17 @@ pub(super) fn dialog_button(
     let label = label.into();
     gpui_base::Button::new(id)
         .accessibility_label(label.clone())
-        .min_w(px(76.0))
-        .h(px(t.font_size + 23.0))
+        .min_w(px(78.0))
+        .h(px(t.font_size + 22.0))
         .px(px(16.0))
-        .rounded(px(8.0))
+        .rounded_full()
         .border_1()
-        .border_color(if primary { t.accent } else { t.border_strong })
-        .bg(if primary { t.accent } else { t.panel_bg })
+        .border_color(if primary { t.accent } else { t.glass_rim_strong() })
+        .bg(if primary {
+            t.accent
+        } else {
+            t.glass_capsule_bg()
+        })
         .text_color(if primary { gpui::white() } else { t.text_1 })
         .text_size(t.fs_lg())
         .font_weight(gpui::FontWeight::MEDIUM)

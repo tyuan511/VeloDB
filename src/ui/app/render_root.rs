@@ -55,16 +55,41 @@ impl Render for VeloDbApp {
                                 .flex_1()
                                 .min_w_0()
                                 .min_h_0()
-                                .relative()
+                                .px(px(8.0))
+                                .pb(px(8.0))
+                                .flex()
+                                .flex_col()
                                 .child(
-                                    self.workspace_view
-                                        .clone()
-                                        .cached(gpui::StyleRefinement::default().absolute().size_full()),
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .min_h_0()
+                                        .rounded(px(14.0))
+                                        .bg(t.content_bg)
+                                        .border_1()
+                                        .border_color(t.glass_rim())
+                                        .overflow_hidden()
+                                        .flex()
+                                        .flex_col()
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .min_h_0()
+                                                .relative()
+                                                .child(
+                                                    self.workspace_view.clone().cached(
+                                                        gpui::StyleRefinement::default()
+                                                            .absolute()
+                                                            .size_full(),
+                                                    ),
+                                                ),
+                                        )
+                                        .when(!self.data.staged_changes.is_empty(), |d| {
+                                            d.child(self.render_staged_bar(&t, cx))
+                                        }),
                                 ),
-                        )
-                        .when(!self.data.staged_changes.is_empty(), |d| {
-                            d.child(self.render_staged_bar(&t, cx))
-                        }),
+                        ),
                 )
                 .when(
                     self.data.drawer_open
@@ -74,9 +99,9 @@ impl Render for VeloDbApp {
                             self.inspector_view.clone().cached(
                                 gpui::StyleRefinement::default()
                                     .absolute()
-                                    .top_0()
-                                    .right_0()
-                                    .bottom_0()
+                                    .top(px(6.0))
+                                    .right(px(8.0))
+                                    .bottom(px(8.0))
                                     .w(px(inspector_w)),
                             ),
                         )
@@ -225,7 +250,7 @@ impl Render for VeloDbApp {
             .flex()
             .flex_col()
             .font_family(cx.theme().font_family.clone())
-            .bg(t.window_bg)
+            .bg(t.root_bg())
             .text_color(t.text_1)
             .text_size(t.fs_md())
             .child(self.render_titlebar(&t, cx))
@@ -278,12 +303,12 @@ impl Render for VeloDbApp {
                                         .id("crash-notice")
                                         .w(px(340.0))
                                         .px(px(14.0))
-                                        .py(px(11.0))
-                                        .rounded(px(9.0))
-                                        .bg(t.panel_bg)
+                                        .py(px(12.0))
+                                        .rounded(px(14.0))
+                                        .bg(t.popover_bg())
                                         .border_1()
-                                        .border_color(t.amber)
-                                        .shadow_lg()
+                                        .border_color(with_alpha(t.amber, 0.5))
+                                        .shadow(t.glass_shadow())
                                         .flex()
                                         .flex_col()
                                         .gap(px(6.0))
@@ -380,14 +405,14 @@ impl Render for VeloDbApp {
                                 |d, load| {
                                     d.child(
                                         div()
-                                            .w(px(258.0))
+                                            .w(px(264.0))
                                             .px(px(14.0))
-                                            .py(px(9.0))
-                                            .rounded(px(9.0))
-                                            .bg(t.panel_bg)
+                                            .py(px(10.0))
+                                            .rounded(px(14.0))
+                                            .bg(t.popover_bg())
                                             .border_1()
-                                            .border_color(t.border_strong)
-                                            .shadow_lg()
+                                            .border_color(t.glass_rim_strong())
+                                            .shadow(t.glass_shadow())
                                             .flex()
                                             .flex_col()
                                             .gap(px(6.0))
@@ -411,12 +436,12 @@ impl Render for VeloDbApp {
                                         .aria_label(msg.clone())
                                         .px(px(14.0))
                                         .py(px(9.0))
-                                        .rounded(px(9.0))
-                                        .bg(t.panel_bg)
+                                        .rounded_full()
+                                        .bg(t.popover_bg())
                                         .border_1()
-                                        .border_color(t.border_strong)
-                                        .shadow_lg()
-                                        .text_size(t.fs_md())
+                                        .border_color(t.glass_rim_strong())
+                                        .shadow(t.glass_shadow())
+                                        .text_size(t.fs_sm())
                                         .font_weight(gpui::FontWeight::MEDIUM)
                                         .text_color(t.text_1)
                                         .child(msg),

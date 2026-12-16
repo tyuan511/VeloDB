@@ -14,6 +14,7 @@ use gpui::{
 };
 use gpui_component::input::{Input, InputState};
 use gpui_component::scroll::ScrollableElement;
+use gpui_component::slider::Slider;
 use gpui_component::ActiveTheme as _;
 
 const UI_FONT_PICKER_ID: &str = "set-ui-font";
@@ -117,43 +118,43 @@ impl SettingsPalette {
     pub(super) fn from_theme(t: &VeloTheme) -> Self {
         if t.is_dark {
             Self {
-                nav_bg: rgb(0x10131a).into(),
-                canvas_bg: rgb(0x141821).into(),
-                card_bg: rgb(0x1a1f2b).into(),
-                card_border: hsla(0.0, 0.0, 1.0, 0.08),
-                card_divider: hsla(0.0, 0.0, 1.0, 0.06),
-                track_bg: rgb(0x11151d).into(),
-                thumb_bg: rgb(0x272e3e).into(),
-                thumb_border: hsla(0.0, 0.0, 1.0, 0.14),
-                nav_active_bg: hsla(0.0, 0.0, 1.0, 0.075),
-                nav_active_border: hsla(0.0, 0.0, 1.0, 0.10),
-                nav_hover_bg: hsla(0.0, 0.0, 1.0, 0.04),
-                input_bg: rgb(0x11151d).into(),
-                kbd_bg: rgb(0x212735).into(),
-                kbd_border: hsla(0.0, 0.0, 1.0, 0.14),
-                code_bg: rgb(0x0f1219).into(),
-                code_header_bg: rgb(0x171b26).into(),
-                outer_border: hsla(0.0, 0.0, 1.0, 0.13),
+                nav_bg: t.glass_island_bg(),
+                canvas_bg: t.settings_canvas_bg(),
+                card_bg: t.glass_capsule_bg(),
+                card_border: t.glass_rim(),
+                card_divider: t.hairline(),
+                track_bg: t.glass_capsule_bg(),
+                thumb_bg: t.glass_active_pill(),
+                thumb_border: t.glass_rim_strong(),
+                nav_active_bg: t.glass_active_pill(),
+                nav_active_border: t.glass_rim(),
+                nav_hover_bg: t.glass_hover_pill(),
+                input_bg: t.glass_capsule_bg(),
+                kbd_bg: t.glass_capsule_bg(),
+                kbd_border: t.glass_rim(),
+                code_bg: hsla(0.0, 0.0, 0.0, 0.28),
+                code_header_bg: hsla(0.0, 0.0, 1.0, 0.04),
+                outer_border: t.glass_rim_strong(),
             }
         } else {
             Self {
-                nav_bg: rgb(0xf1f4f9).into(),
-                canvas_bg: rgb(0xf8fafc).into(),
-                card_bg: rgb(0xffffff).into(),
-                card_border: hsla(222.0 / 360.0, 0.47, 0.11, 0.09),
-                card_divider: hsla(222.0 / 360.0, 0.47, 0.11, 0.065),
-                track_bg: rgb(0xeef2f7).into(),
-                thumb_bg: rgb(0xffffff).into(),
-                thumb_border: hsla(222.0 / 360.0, 0.47, 0.11, 0.12),
-                nav_active_bg: rgb(0xffffff).into(),
-                nav_active_border: hsla(222.0 / 360.0, 0.47, 0.11, 0.09),
-                nav_hover_bg: hsla(222.0 / 360.0, 0.47, 0.11, 0.045),
-                input_bg: rgb(0xffffff).into(),
-                kbd_bg: rgb(0xffffff).into(),
-                kbd_border: hsla(222.0 / 360.0, 0.47, 0.11, 0.14),
-                code_bg: rgb(0xf4f6fa).into(),
-                code_header_bg: rgb(0xedf1f7).into(),
-                outer_border: hsla(222.0 / 360.0, 0.47, 0.11, 0.15),
+                nav_bg: t.glass_island_bg(),
+                canvas_bg: t.settings_canvas_bg(),
+                card_bg: t.glass_capsule_bg(),
+                card_border: t.glass_rim(),
+                card_divider: t.hairline(),
+                track_bg: t.glass_capsule_bg(),
+                thumb_bg: t.glass_active_pill(),
+                thumb_border: t.glass_rim_strong(),
+                nav_active_bg: t.glass_active_pill(),
+                nav_active_border: t.glass_rim(),
+                nav_hover_bg: t.glass_hover_pill(),
+                input_bg: t.glass_capsule_bg(),
+                kbd_bg: t.glass_capsule_bg(),
+                kbd_border: t.glass_rim(),
+                code_bg: hsla(0.0, 0.0, 0.0, 0.035),
+                code_header_bg: hsla(0.0, 0.0, 0.0, 0.05),
+                outer_border: t.glass_rim_strong(),
             }
         }
     }
@@ -183,13 +184,13 @@ pub(super) fn settings_card(p: &SettingsPalette, t: &VeloTheme) -> Div {
     div()
         .w_full()
         .min_w_0()
-        .rounded(px(12.0))
+        .rounded(px(14.0))
         .bg(p.card_bg)
         .border_1()
         .border_color(p.card_border)
         .when(!t.is_dark, |d| {
             d.shadow(vec![BoxShadow {
-                color: hsla(222.0 / 360.0, 0.47, 0.11, 0.04),
+                color: hsla(0.0, 0.0, 0.0, 0.035),
                 offset: point(px(0.0), px(1.0)),
                 blur_radius: px(3.0),
                 spread_radius: px(0.0),
@@ -259,8 +260,8 @@ pub(super) fn settings_segmented(
     let ff = font_family.map(str::to_string);
 
     div()
-        .p(px(3.0))
-        .rounded(px(8.0))
+        .p(px(2.5))
+        .rounded_full()
         .bg(p.track_bg)
         .border_1()
         .border_color(p.card_border)
@@ -271,9 +272,9 @@ pub(super) fn settings_segmented(
             let ff = ff.clone();
             div()
                 .id(SharedString::from(format!("{id_prefix}-{i}")))
-                .h(px(25.0))
+                .h(px(24.0))
                 .px(px(11.0))
-                .rounded(px(6.0))
+                .rounded_full()
                 .flex()
                 .items_center()
                 .justify_center()

@@ -13,9 +13,9 @@ impl VeloDbApp {
     ) -> AnyElement {
         div()
             .id(id)
-            .px(px(8.0))
-            .py(px(6.0))
-            .rounded(px(5.0))
+            .px(px(10.0))
+            .py(px(6.5))
+            .rounded(px(9.0))
             .flex()
             .items_center()
             .justify_between()
@@ -23,7 +23,7 @@ impl VeloDbApp {
             .text_size(t.fs_md())
             .text_color(t.text_1)
             .cursor_pointer()
-            .hover(|s| s.bg(t.surface_2))
+            .hover(|s| s.bg(t.glass_hover_pill()))
             .on_mouse_down(MouseButton::Left, |_, window, cx| {
                 window.prevent_default();
                 cx.stop_propagation();
@@ -47,14 +47,14 @@ impl VeloDbApp {
                 row.child(
                     div()
                         .flex_shrink_0()
-                        .px(px(5.0))
-                        .py(px(1.0))
-                        .rounded(px(4.0))
-                        .bg(t.surface_2)
+                        .px(px(6.5))
+                        .py(px(1.5))
+                        .rounded_full()
+                        .bg(t.glass_capsule_bg())
                         .border_1()
-                        .border_color(t.border)
+                        .border_color(t.glass_rim())
                         .text_size(t.fs_xs())
-                        .text_color(t.text_3)
+                        .text_color(t.text_2)
                         .child(kbd),
                 )
             })
@@ -74,28 +74,28 @@ impl VeloDbApp {
             .child(
                 div()
                     .id("titlebar-tools-btn")
-                    .h(px(28.0))
-                    .px(px(7.0))
-                    .rounded(px(6.0))
+                    .h(px(24.0))
+                    .px(px(8.0))
+                    .rounded_full()
                     .flex()
                     .items_center()
-                    .gap(px(5.0))
+                    .gap(px(4.5))
                     .cursor_pointer()
                     .bg(if is_open {
-                        t.surface_2
+                        t.glass_active_pill()
                     } else {
                         gpui::transparent_black()
                     })
                     .border_1()
                     .border_color(if is_open {
-                        t.border_strong
+                        t.glass_rim()
                     } else {
                         gpui::transparent_black()
                     })
                     .text_size(t.fs_sm())
                     .font_weight(gpui::FontWeight::MEDIUM)
                     .text_color(if is_open { t.text_1 } else { t.text_2 })
-                    .hover(|s| s.bg(t.surface_2).text_color(t.text_1))
+                    .hover(|s| s.bg(t.glass_hover_pill()).text_color(t.text_1))
                     .tooltip_show_delay(SIDEBAR_TOOLTIP_DELAY)
                     .tooltip(move |window, cx| {
                         build_sidebar_tooltip(
@@ -119,9 +119,9 @@ impl VeloDbApp {
                             };
                         cx.notify();
                     }))
-                    .child(hgi("grid", 14.0, if is_open { t.text_1 } else { t.text_2 }))
+                    .child(hgi("grid", 13.5, if is_open { t.text_1 } else { t.text_2 }))
                     .child(tr("工具", "Tools"))
-                    .child(hgi("arrow-down", 11.0, t.text_3)),
+                    .child(hgi("arrow-down", 10.5, t.text_3)),
             )
             .when(is_open, |d| {
                 d.child(
@@ -131,14 +131,14 @@ impl VeloDbApp {
                             .absolute()
                             .top(px(34.0))
                             .right_0()
-                            .w(px(252.0))
+                            .w(px(264.0))
                             .occlude()
-                            .rounded(px(8.0))
-                            .bg(t.panel_bg)
+                            .rounded(px(14.0))
+                            .bg(t.popover_bg())
                             .border_1()
-                            .border_color(t.border_strong)
-                            .shadow_lg()
-                            .p(px(5.0))
+                            .border_color(t.glass_rim_strong())
+                            .shadow(t.glass_shadow())
+                            .p(px(6.0))
                             .flex()
                             .flex_col()
                             .gap(px(2.0))
@@ -221,18 +221,17 @@ impl VeloDbApp {
             .unwrap_or_else(|| tr("切换或管理连接", "Switch or Manage Connections").to_string());
 
         TitleBar::new()
-            .h(px(44.0))
+            .h(px(42.0))
             .bg(t.titlebar_bg)
-            .border_b_1()
-            .border_color(t.border)
+            .border_b_0()
             .pl(px(78.0)) // Space for macOS native traffic lights
-            .pr(px(12.0))
+            .pr(px(10.0))
             .child(
                 div()
                     .size_full()
                     .flex()
                     .items_center()
-                    .gap(px(12.0))
+                    .gap(px(10.0))
                     .child(
                         div()
                             .flex_1()
@@ -240,10 +239,10 @@ impl VeloDbApp {
                             .overflow_hidden()
                             .flex()
                             .items_center()
-                            .gap(px(8.0))
+                            .gap(px(6.0))
                             .when(self.data.is_connected, |d| {
                                 let sidebar_icon_color = if self.data.sidebar_open {
-                                    t.accent
+                                    t.text_1
                                 } else {
                                     t.text_2
                                 };
@@ -251,40 +250,50 @@ impl VeloDbApp {
                                 let conn_tip_theme = *t;
                                 d.child(
                                     div()
-                                        .id("toggle-sidebar-btn")
                                         .flex_shrink_0()
                                         .h(px(28.0))
-                                        .w(px(28.0))
-                                        .rounded(px(6.0))
+                                        .px(px(2.0))
+                                        .rounded_full()
+                                        .bg(t.glass_capsule_bg())
+                                        .border_1()
+                                        .border_color(t.glass_rim())
                                         .flex()
                                         .items_center()
-                                        .justify_center()
-                                        .cursor_pointer()
-                                        .bg(if self.data.sidebar_open {
-                                            t.accent_soft
-                                        } else {
-                                            gpui::transparent_black()
-                                        })
-                                        .hover(|s| s.bg(t.surface_2))
-                                        .tooltip_show_delay(SIDEBAR_TOOLTIP_DELAY)
-                                        .tooltip(move |window, cx| {
-                                            build_sidebar_tooltip(
-                                                tr("切换左侧栏 (⌘B)", "Toggle Sidebar (⌘B)")
-                                                    .to_string(),
-                                                sidebar_tip_theme,
-                                                window,
-                                                cx,
-                                            )
-                                        })
-                                        .on_mouse_down(MouseButton::Left, |_, window, _| {
-                                            window.prevent_default();
-                                        })
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            cx.stop_propagation();
-                                            this.data.open_dropdown = None;
-                                            this.toggle_sidebar(cx);
-                                        }))
-                                        .child(hgi("sidebar-left", 15.0, sidebar_icon_color)),
+                                        .child(
+                                            div()
+                                                .id("toggle-sidebar-btn")
+                                                .size(px(24.0))
+                                                .rounded_full()
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .cursor_pointer()
+                                                .bg(if self.data.sidebar_open {
+                                                    t.glass_active_pill()
+                                                } else {
+                                                    gpui::transparent_black()
+                                                })
+                                                .hover(|s| s.bg(t.glass_hover_pill()))
+                                                .tooltip_show_delay(SIDEBAR_TOOLTIP_DELAY)
+                                                .tooltip(move |window, cx| {
+                                                    build_sidebar_tooltip(
+                                                        tr("切换左侧栏 (⌘B)", "Toggle Sidebar (⌘B)")
+                                                            .to_string(),
+                                                        sidebar_tip_theme,
+                                                        window,
+                                                        cx,
+                                                    )
+                                                })
+                                                .on_mouse_down(MouseButton::Left, |_, window, _| {
+                                                    window.prevent_default();
+                                                })
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    cx.stop_propagation();
+                                                    this.data.open_dropdown = None;
+                                                    this.toggle_sidebar(cx);
+                                                }))
+                                                .child(hgi("sidebar-left", 14.0, sidebar_icon_color)),
+                                        ),
                                 )
                                 .child(
                                     div()
@@ -292,16 +301,19 @@ impl VeloDbApp {
                                         .min_w_0()
                                         .max_w_full()
                                         .h(px(28.0))
-                                        .px(px(9.0))
-                                        .rounded(px(6.0))
-                                        .bg(t.surface_1)
+                                        .px(px(10.0))
+                                        .rounded_full()
+                                        .bg(t.glass_capsule_bg())
                                         .border_1()
-                                        .border_color(t.border)
+                                        .border_color(t.glass_rim())
                                         .flex()
                                         .items_center()
                                         .gap(px(7.0))
                                         .cursor_pointer()
-                                        .hover(|s| s.bg(t.surface_2).border_color(t.border_strong))
+                                        .hover(|s| {
+                                            s.bg(t.glass_hover_pill())
+                                                .border_color(t.glass_rim_strong())
+                                        })
                                         .tooltip_show_delay(SIDEBAR_TOOLTIP_DELAY)
                                         .tooltip(move |window, cx| {
                                             build_sidebar_tooltip(
@@ -323,8 +335,8 @@ impl VeloDbApp {
                                         .child(
                                             div()
                                                 .flex_shrink_0()
-                                                .w(px(7.0))
-                                                .h(px(7.0))
+                                                .w(px(6.5))
+                                                .h(px(6.5))
                                                 .rounded_full()
                                                 .bg(conn_color),
                                         )
@@ -333,7 +345,7 @@ impl VeloDbApp {
                                                 .flex_initial()
                                                 .min_w_0()
                                                 .truncate()
-                                                .text_size(t.fs_md())
+                                                .text_size(t.fs_sm())
                                                 .font_weight(gpui::FontWeight::MEDIUM)
                                                 .text_color(t.text_1)
                                                 .child(conn_name),
@@ -342,10 +354,10 @@ impl VeloDbApp {
                                             row.child(
                                                 div()
                                                     .flex_shrink_0()
-                                                    .px(px(5.0))
+                                                    .px(px(6.0))
                                                     .py(px(1.0))
-                                                    .rounded(px(4.0))
-                                                    .bg(with_alpha(conn_color, 0.14))
+                                                    .rounded_full()
+                                                    .bg(with_alpha(conn_color, 0.16))
                                                     .text_color(conn_color)
                                                     .text_size(t.fs_xs())
                                                     .font_weight(gpui::FontWeight::SEMIBOLD)
@@ -355,7 +367,7 @@ impl VeloDbApp {
                                         .child(
                                             div()
                                                 .flex_shrink_0()
-                                                .child(hgi("arrow-down", 12.0, t.text_3)),
+                                                .child(hgi("arrow-down", 11.0, t.text_3)),
                                         ),
                                 )
                             }),
@@ -365,19 +377,22 @@ impl VeloDbApp {
                             .id("cmd-trigger-btn")
                             .flex_1()
                             .min_w(px(180.0))
-                            .max_w(px(440.0))
-                            .h(t.control_h())
+                            .max_w(px(430.0))
+                            .h(px(28.0))
                             .px(px(12.0))
-                            .rounded(px(6.0))
-                            .bg(t.surface_1)
+                            .rounded_full()
+                            .bg(t.glass_capsule_bg())
                             .border_1()
-                            .border_color(t.border)
+                            .border_color(t.glass_rim())
                             .flex()
                             .items_center()
                             .justify_between()
                             .gap(px(8.0))
                             .cursor_pointer()
-                            .hover(|s| s.bg(t.surface_2).border_color(t.border_strong))
+                            .hover(|s| {
+                                s.bg(t.glass_hover_pill())
+                                    .border_color(t.glass_rim_strong())
+                            })
                             .on_mouse_down(MouseButton::Left, |_, window, _| {
                                 window.prevent_default();
                             })
@@ -392,13 +407,13 @@ impl VeloDbApp {
                                     .min_w_0()
                                     .flex()
                                     .items_center()
-                                    .gap(px(8.0))
-                                    .text_size(t.fs_md())
+                                    .gap(px(7.0))
+                                    .text_size(t.fs_sm())
                                     .text_color(t.text_3)
                                     .child(
                                         div()
                                             .flex_shrink_0()
-                                            .child(hgi("search", 13.0, t.text_3)),
+                                            .child(hgi("search", 12.5, t.text_3)),
                                     )
                                     .child(
                                         div()
@@ -414,12 +429,12 @@ impl VeloDbApp {
                             .child(
                                 div()
                                     .flex_shrink_0()
-                                    .px(px(5.0))
+                                    .px(px(6.5))
                                     .py(px(1.0))
-                                    .rounded(px(4.0))
-                                    .bg(t.surface_2)
+                                    .rounded_full()
+                                    .bg(t.glass_capsule_bg())
                                     .border_1()
-                                    .border_color(t.border)
+                                    .border_color(t.glass_rim())
                                     .text_size(t.fs_xs())
                                     .text_color(t.text_2)
                                     .child("⌘K"),
@@ -432,41 +447,135 @@ impl VeloDbApp {
                             .flex()
                             .items_center()
                             .justify_end()
-                            .gap(px(4.0))
-                            .when(self.data.is_connected, |d| {
-                                let inspector_icon_color = if self.data.drawer_open {
-                                    t.accent
-                                } else {
-                                    t.text_2
-                                };
-                                let inspector_tip_theme = *t;
-                                d.child(self.render_titlebar_tools_menu(t, cx))
-                                    .child(
+                            .gap(px(6.0))
+                            .when_some(self.update_state.badge(), |d, label| {
+                                d.child(
+                                    div()
+                                        .id("titlebar-update")
+                                        .flex_shrink_0()
+                                        .h(px(28.0))
+                                        .px(px(10.0))
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(4.5))
+                                        .rounded_full()
+                                        .border_1()
+                                        .border_color(with_alpha(t.accent, 0.36))
+                                        .text_size(t.fs_xs())
+                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                        .text_color(t.accent)
+                                        .bg(t.accent_soft)
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(with_alpha(t.accent, 0.24)))
+                                        .on_mouse_down(MouseButton::Left, |_, window, _| {
+                                            window.prevent_default();
+                                        })
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            this.data.open_dropdown = None;
+                                            this.open_updates(cx);
+                                        }))
+                                        .child(hgi("download", 12.5, t.accent))
+                                        .child(label),
+                                )
+                            })
+                            .child(
+                                // Portus-inspired unified Liquid Glass right-side control capsule
+                                div()
+                                    .h(px(28.0))
+                                    .flex_shrink_0()
+                                    .px(px(2.5))
+                                    .rounded_full()
+                                    .bg(t.glass_capsule_bg())
+                                    .border_1()
+                                    .border_color(t.glass_rim())
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(1.5))
+                                    .when(self.data.is_connected, |d| {
+                                        let inspector_icon_color = if self.data.drawer_open {
+                                            t.text_1
+                                        } else {
+                                            t.text_2
+                                        };
+                                        let inspector_tip_theme = *t;
+                                        d.child(self.render_titlebar_tools_menu(t, cx))
+                                            .child(
+                                                div()
+                                                    .id("toggle-inspector-btn")
+                                                    .flex_shrink_0()
+                                                    .size(px(24.0))
+                                                    .rounded_full()
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .cursor_pointer()
+                                                    .bg(if self.data.drawer_open {
+                                                        t.glass_active_pill()
+                                                    } else {
+                                                        gpui::transparent_black()
+                                                    })
+                                                    .hover(|s| s.bg(t.glass_hover_pill()))
+                                                    .tooltip_show_delay(SIDEBAR_TOOLTIP_DELAY)
+                                                    .tooltip(move |window, cx| {
+                                                        build_sidebar_tooltip(
+                                                            tr(
+                                                                "切换右侧检视器 (⌘J)",
+                                                                "Toggle Inspector (⌘J)",
+                                                            )
+                                                            .to_string(),
+                                                            inspector_tip_theme,
+                                                            window,
+                                                            cx,
+                                                        )
+                                                    })
+                                                    .on_mouse_down(
+                                                        MouseButton::Left,
+                                                        |_, window, _| {
+                                                            window.prevent_default();
+                                                        },
+                                                    )
+                                                    .on_click(cx.listener(|this, _, window, cx| {
+                                                        cx.stop_propagation();
+                                                        this.data.open_dropdown = None;
+                                                        this.toggle_inspector(window, cx);
+                                                    }))
+                                                    .child(hgi(
+                                                        "sidebar-right",
+                                                        14.0,
+                                                        inspector_icon_color,
+                                                    )),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex_shrink_0()
+                                                    .w(px(1.0))
+                                                    .h(px(14.0))
+                                                    .bg(t.hairline_strong())
+                                                    .mx(px(2.0)),
+                                            )
+                                    })
+                                    .child({
+                                        let log_tip_theme = *t;
                                         div()
-                                            .id("toggle-inspector-btn")
+                                            .id("open-exec-log-btn")
                                             .flex_shrink_0()
-                                            .h(px(28.0))
-                                            .w(px(28.0))
-                                            .rounded(px(6.0))
+                                            .size(px(24.0))
+                                            .rounded_full()
                                             .flex()
                                             .items_center()
                                             .justify_center()
                                             .cursor_pointer()
-                                            .bg(if self.data.drawer_open {
-                                                t.accent_soft
-                                            } else {
-                                                gpui::transparent_black()
-                                            })
-                                            .hover(|s| s.bg(t.surface_2))
+                                            .hover(|s| s.bg(t.glass_hover_pill()))
                                             .tooltip_show_delay(SIDEBAR_TOOLTIP_DELAY)
                                             .tooltip(move |window, cx| {
                                                 build_sidebar_tooltip(
                                                     tr(
-                                                        "切换右侧检视器 (⌘J)",
-                                                        "Toggle Inspector (⌘J)",
+                                                        "全局执行日志 (⌘⇧H)",
+                                                        "Global Execution Log (⌘⇧H)",
                                                     )
                                                     .to_string(),
-                                                    inspector_tip_theme,
+                                                    log_tip_theme,
                                                     window,
                                                     cx,
                                                 )
@@ -477,116 +586,44 @@ impl VeloDbApp {
                                             .on_click(cx.listener(|this, _, window, cx| {
                                                 cx.stop_propagation();
                                                 this.data.open_dropdown = None;
-                                                this.toggle_inspector(window, cx);
+                                                this.open_execution_log_modal(window, cx);
                                             }))
-                                            .child(hgi(
-                                                "sidebar-right",
-                                                15.0,
-                                                inspector_icon_color,
-                                            )),
-                                    )
-                                    .child(
+                                            .child(hgi("clock", 14.0, t.text_2))
+                                    })
+                                    .child({
+                                        let settings_tip_theme = *t;
                                         div()
+                                            .id("open-settings-btn")
                                             .flex_shrink_0()
-                                            .w(px(1.0))
-                                            .h(px(16.0))
-                                            .bg(t.border_strong)
-                                            .mx(px(2.0)),
-                                    )
-                            })
-                            .when_some(self.update_state.badge(), |d, label| {
-                                d.child(
-                                    div()
-                                        .id("titlebar-update")
-                                        .flex_shrink_0()
-                                        .h(px(28.0))
-                                        .px(px(8.0))
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(4.0))
-                                        .rounded(px(6.0))
-                                        .text_size(t.fs_sm())
-                                        .text_color(t.accent)
-                                        .bg(t.accent_soft)
-                                        .cursor_pointer()
-                                        .on_mouse_down(MouseButton::Left, |_, window, _| {
-                                            window.prevent_default();
-                                        })
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            cx.stop_propagation();
-                                            this.data.open_dropdown = None;
-                                            this.open_updates(cx);
-                                        }))
-                                        .child(hgi("download", 13.0, t.accent))
-                                        .child(label),
-                                )
-                            })
-                            .child({
-                                let log_tip_theme = *t;
-                                div()
-                                    .id("open-exec-log-btn")
-                                    .flex_shrink_0()
-                                    .h(px(28.0))
-                                    .w(px(28.0))
-                                    .rounded(px(6.0))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .cursor_pointer()
-                                    .hover(|s| s.bg(t.surface_2))
-                                    .tooltip_show_delay(SIDEBAR_TOOLTIP_DELAY)
-                                    .tooltip(move |window, cx| {
-                                        build_sidebar_tooltip(
-                                            tr("全局执行日志 (⌘⇧H)", "Global Execution Log (⌘⇧H)")
-                                                .to_string(),
-                                            log_tip_theme,
-                                            window,
-                                            cx,
-                                        )
-                                    })
-                                    .on_mouse_down(MouseButton::Left, |_, window, _| {
-                                        window.prevent_default();
-                                    })
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        cx.stop_propagation();
-                                        this.data.open_dropdown = None;
-                                        this.open_execution_log_modal(window, cx);
-                                    }))
-                                    .child(hgi("clock", 15.0, t.text_2))
-                            })
-                            .child({
-                                let settings_tip_theme = *t;
-                                div()
-                                    .id("open-settings-btn")
-                                    .flex_shrink_0()
-                                    .h(px(28.0))
-                                    .w(px(28.0))
-                                    .rounded(px(6.0))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .cursor_pointer()
-                                    .hover(|s| s.bg(t.surface_2))
-                                    .tooltip_show_delay(SIDEBAR_TOOLTIP_DELAY)
-                                    .tooltip(move |window, cx| {
-                                        build_sidebar_tooltip(
-                                            tr("偏好设置 (⌘,)", "Preferences (⌘,)").to_string(),
-                                            settings_tip_theme,
-                                            window,
-                                            cx,
-                                        )
-                                    })
-                                    .on_mouse_down(MouseButton::Left, |_, window, _| {
-                                        window.prevent_default();
-                                    })
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        cx.stop_propagation();
-                                        this.data.open_dropdown = None;
-                                        this.data.active_modal = ActiveModal::Settings;
-                                        cx.notify();
-                                    }))
-                                    .child(hgi("settings", 15.0, t.text_2))
-                            }),
+                                            .size(px(24.0))
+                                            .rounded_full()
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .cursor_pointer()
+                                            .hover(|s| s.bg(t.glass_hover_pill()))
+                                            .tooltip_show_delay(SIDEBAR_TOOLTIP_DELAY)
+                                            .tooltip(move |window, cx| {
+                                                build_sidebar_tooltip(
+                                                    tr("偏好设置 (⌘,)", "Preferences (⌘,)")
+                                                        .to_string(),
+                                                    settings_tip_theme,
+                                                    window,
+                                                    cx,
+                                                )
+                                            })
+                                            .on_mouse_down(MouseButton::Left, |_, window, _| {
+                                                window.prevent_default();
+                                            })
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                this.data.open_dropdown = None;
+                                                this.data.active_modal = ActiveModal::Settings;
+                                                cx.notify();
+                                            }))
+                                            .child(hgi("settings", 14.0, t.text_2))
+                                    }),
+                            ),
                     ),
             )
             .into_any_element()

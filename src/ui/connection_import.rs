@@ -10,7 +10,7 @@ use crate::i18n::tr;
 use crate::tf;
 use gpui::{div, img, prelude::*, px, Anchor, AnyElement, Context, Image, ImageFormat, Task};
 use gpui_component::{
-    button::Button,
+    button::{Button, ButtonVariants as _},
     menu::{DropdownMenu, PopupMenuItem},
     Disableable,
 };
@@ -31,7 +31,15 @@ impl VeloDbApp {
         t: &VeloTheme,
         cx: &Context<Self>,
     ) -> AnyElement {
-        self.import_menu_with_style(id, px(t.font_size + 23.0), t.fs_lg(), px(8.0), px(14.0), t, cx)
+        self.import_menu_with_style(
+            id,
+            px(t.font_size + 23.0),
+            t.fs_lg(),
+            px(999.0),
+            px(14.0),
+            t,
+            cx,
+        )
     }
 
     pub(super) fn import_menu_sized(
@@ -41,7 +49,7 @@ impl VeloDbApp {
         t: &VeloTheme,
         cx: &Context<Self>,
     ) -> AnyElement {
-        self.import_menu_with_style(id, height, t.fs_md(), px(7.0), px(10.0), t, cx)
+        self.import_menu_with_style(id, height, t.fs_sm(), px(999.0), px(12.0), t, cx)
     }
 
     fn import_menu_with_style(
@@ -67,7 +75,10 @@ impl VeloDbApp {
         Button::new(id)
             .accessibility_id(id)
             .accessibility_label(label.clone())
-            .outline()
+            .ghost()
+            .bg(t.glass_capsule_bg())
+            .border_1()
+            .border_color(t.glass_rim())
             .child(
                 div()
                     .text_size(font_size)

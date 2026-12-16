@@ -314,22 +314,34 @@ impl VeloDbApp {
             .flex()
             .items_center()
             .gap(px(6.0))
-            .px(px(8.0))
+            .px(px(9.0))
             .h(t.control_h())
-            .rounded(px(6.0))
-            .cursor_pointer()
-            .bg(if is_active {
-                t.accent_soft
+            .rounded(px(9.0))
+            .border_1()
+            .border_color(if is_active {
+                t.glass_rim()
             } else {
                 gpui::transparent_black()
             })
-            .text_color(if is_active { t.accent } else { t.text_2 })
+            .cursor_pointer()
+            .bg(if is_active {
+                t.glass_active_pill()
+            } else {
+                gpui::transparent_black()
+            })
+            .text_color(if is_active { t.text_1 } else { t.text_2 })
             .font_weight(if is_active {
                 gpui::FontWeight::MEDIUM
             } else {
                 gpui::FontWeight::NORMAL
             })
-            .hover(|s| s.bg(t.surface_2).text_color(t.text_1))
+            .hover(|s| {
+                if is_active {
+                    s
+                } else {
+                    s.bg(t.glass_hover_pill()).text_color(t.text_1)
+                }
+            })
             .tooltip_show_delay(SIDEBAR_TOOLTIP_DELAY)
             .tooltip(move |window, cx| {
                 build_sidebar_tooltip(tooltip_name.to_string(), tooltip_theme, window, cx)

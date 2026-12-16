@@ -49,20 +49,27 @@ pub(crate) fn installed_font_names(cx: &App) -> &'static [String] {
     NAMES.get_or_init(|| cx.text_system().all_font_names())
 }
 
+fn forced_dark_preference(theme: &str) -> Option<bool> {
+    match theme {
+        "dark" => Some(true),
+        "light" => Some(false),
+        _ => None,
+    }
+}
+
 fn apply_settings_to_component_theme(
     settings: &crate::config::AppSettings,
     window: &Window,
     cx: &mut App,
     blink: Option<gpui_base::input::CursorBlink>,
 ) {
-    let is_dark = match settings.theme.as_str() {
-        "dark" => true,
-        "light" => false,
-        _ => matches!(
+    let forced_dark = forced_dark_preference(settings.theme.as_str());
+    let is_dark = forced_dark.unwrap_or_else(|| {
+        matches!(
             window.appearance(),
             gpui::WindowAppearance::Dark | gpui::WindowAppearance::VibrantDark
-        ),
-    };
+        )
+    });
     let target_mode = if is_dark {
         ComponentThemeMode::Dark
     } else {
@@ -76,11 +83,47 @@ fn apply_settings_to_component_theme(
     let mono_font: gpui::SharedString = settings.resolve_mono_font_family(installed).into();
     let fs = px(settings.effective_font_size());
     let editor_fs = px(settings.effective_editor_font_size());
+    let velo_theme = VeloTheme::from_settings_mode(
+        is_dark,
+        settings.vibrancy,
+        settings.window_opacity,
+        None,
+        settings.effective_font_size(),
+    );
     ComponentTheme::update(cx, |ct| {
         ct.font_family = ui_font;
         ct.mono_font_family = mono_font;
         ct.font_size = fs;
         ct.mono_font_size = editor_fs;
+        ct.radius = px(9.0);
+        ct.radius_lg = px(14.0);
+        ct.focus_ring = false;
+        let c = &mut ct.colors;
+        c.background = velo_theme.content_bg;
+        c.foreground = velo_theme.text_1;
+        c.muted = velo_theme.surface_2;
+        c.muted_foreground = velo_theme.text_3;
+        c.border = velo_theme.border;
+        c.input = velo_theme.border_strong;
+        c.ring = velo_theme.accent;
+        c.primary = velo_theme.accent;
+        c.primary_hover = with_alpha(velo_theme.accent, 0.88);
+        c.primary_active = with_alpha(velo_theme.accent, 0.78);
+        c.primary_foreground = gpui::white();
+        c.secondary = velo_theme.surface_2;
+        c.secondary_hover = velo_theme.surface_3;
+        c.secondary_active = velo_theme.surface_3;
+        c.secondary_foreground = velo_theme.text_1;
+        c.accent = velo_theme.surface_2;
+        c.accent_foreground = velo_theme.text_1;
+        c.popover = velo_theme.popover_bg();
+        c.popover_foreground = velo_theme.text_1;
+        c.title_bar = gpui::transparent_black();
+        c.title_bar_border = gpui::transparent_black();
+        c.slider_bar = velo_theme.accent;
+        c.slider_thumb = gpui::white();
+        c.caret = velo_theme.accent;
+        c.selection = velo_theme.accent_soft;
         if let Some(blink) = blink {
             ct.cursor_blink = blink;
         }
@@ -88,6 +131,13 @@ fn apply_settings_to_component_theme(
     if let Some(blink) = blink {
         gpui_base::Theme::global_mut(cx).cursor_blink = blink;
     }
+    crate::ui::platform::apply_window_style(
+        window,
+        settings.vibrancy,
+        settings.window_opacity,
+        forced_dark,
+        cx,
+    );
 }
 
 // Animate in a separate view so each frame only invalidates the progress bar.
@@ -231,16 +281,20 @@ pub fn open_workspace_window(
         .as_ref()
         .map(|c| format!("VeloDB — {}", c.name))
         .unwrap_or_else(|| "VeloDB".to_string());
+    let initial_settings = load_settings();
     let options = gpui::WindowOptions {
         window_bounds: Some(gpui::WindowBounds::Windowed(bounds)),
         window_min_size: Some(gpui::size(px(900.0), px(620.0))),
         titlebar: Some(gpui::TitlebarOptions {
             title: Some(title.into()),
             appears_transparent: true,
-            traffic_light_position: Some(gpui::point(px(12.0), px(14.0))),
+            traffic_light_position: Some(gpui::point(px(13.0), px(14.0))),
         }),
         app_owns_titlebar_drag: true,
-        window_background: gpui::WindowBackgroundAppearance::Blurred,
+        window_background: crate::ui::platform::window_background_appearance(
+            initial_settings.vibrancy,
+            initial_settings.window_opacity,
+        ),
         focus: true,
         show: true,
         ..Default::default()
@@ -260,7 +314,18 @@ pub fn open_workspace_window(
         if let Some(bench) = crate::bench::bench_config() {
             install_bench_driver(bench, app_view.clone(), window, cx);
         }
-        cx.new(|cx| gpui_component::Root::new(app_view, window, cx))
+        let root_view = cx.new(|cx| {
+            let mut root = gpui_component::Root::new(app_view, window, cx);
+            root.style().background = Some(gpui::transparent_black().into());
+            root
+        });
+        crate::ui::platform::apply_window_surface(
+            window,
+            initial_settings.vibrancy,
+            initial_settings.window_opacity,
+            forced_dark_preference(initial_settings.theme.as_str()),
+        );
+        root_view
     })?;
 
     crate::bench::record_startup_stage("workspace_drawn");
@@ -723,6 +788,7 @@ pub struct VeloDbApp {
     pub page_jump_input: Entity<InputState>,
     pub import_new_table_input: Entity<InputState>,
     pub font_search_input: Entity<InputState>,
+    pub opacity_slider: Entity<gpui_component::slider::SliderState>,
 
     // New connection form inputs (lazily created when New/Edit Connection modal opens)
     pub nc_inputs: Option<NewConnInputs>,

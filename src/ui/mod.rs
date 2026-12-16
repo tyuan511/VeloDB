@@ -18,6 +18,7 @@ pub mod menus;
 pub mod modals;
 mod mongo_editor;
 pub mod monitor;
+pub mod platform;
 mod redis_editor;
 mod schema_diff;
 mod settings_modal;

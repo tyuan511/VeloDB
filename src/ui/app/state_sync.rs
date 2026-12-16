@@ -174,9 +174,10 @@ impl VeloDbApp {
         } else {
             None
         };
-        VeloTheme::from_mode(
+        VeloTheme::from_settings_mode(
             is_dark,
             self.data.settings.vibrancy,
+            self.data.settings.window_opacity,
             conn_color,
             self.data.settings.effective_font_size(),
         )

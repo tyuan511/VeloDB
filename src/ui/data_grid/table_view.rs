@@ -121,22 +121,29 @@ impl VeloDbApp {
                 d.child(
                     div()
                         .flex()
-                        .p(px(2.0))
-                        .rounded(px(6.0))
-                        .bg(t.surface_2)
+                        .p(px(2.5))
+                        .rounded_full()
+                        .bg(t.glass_capsule_bg())
                         .border_1()
-                        .border_color(t.border)
+                        .border_color(t.glass_rim())
+                        .gap(px(2.0))
                         .child(
                             div()
                                 .id("subview-data")
-                                .px(px(10.0))
-                                .py(px(4.0))
-                                .rounded(px(4.0))
+                                .px(px(11.0))
+                                .py(px(3.5))
+                                .rounded_full()
+                                .border_1()
+                                .border_color(if is_data {
+                                    t.glass_rim()
+                                } else {
+                                    gpui::transparent_black()
+                                })
                                 .text_size(t.fs_sm())
                                 .font_weight(gpui::FontWeight::MEDIUM)
                                 .cursor_pointer()
                                 .bg(if is_data {
-                                    t.panel_bg
+                                    t.glass_active_pill()
                                 } else {
                                     gpui::transparent_black()
                                 })
@@ -153,14 +160,20 @@ impl VeloDbApp {
                         .child(
                             div()
                                 .id("subview-structure")
-                                .px(px(10.0))
-                                .py(px(4.0))
-                                .rounded(px(4.0))
+                                .px(px(11.0))
+                                .py(px(3.5))
+                                .rounded_full()
+                                .border_1()
+                                .border_color(if !is_data {
+                                    t.glass_rim()
+                                } else {
+                                    gpui::transparent_black()
+                                })
                                 .text_size(t.fs_sm())
                                 .font_weight(gpui::FontWeight::MEDIUM)
                                 .cursor_pointer()
                                 .bg(if !is_data {
-                                    t.panel_bg
+                                    t.glass_active_pill()
                                 } else {
                                     gpui::transparent_black()
                                 })

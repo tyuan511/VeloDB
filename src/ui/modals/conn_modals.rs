@@ -12,39 +12,46 @@ impl VeloDbApp {
         div()
             .id("cmd-modal-card")
             .w(px(580.0))
-            .bg(t.panel_bg)
+            .bg(t.popover_bg())
             .border_1()
-            .border_color(t.border_strong)
-            .rounded(px(12.0))
-            .shadow_lg()
+            .border_color(t.glass_rim_strong())
+            .rounded(px(20.0))
+            .shadow(t.modal_shadow())
             .overflow_hidden()
             .on_click(cx.listener(|_, _, _, cx| cx.stop_propagation()))
             .child(
                 div()
-                    .px(px(14.0))
-                    .py(px(10.0))
+                    .px(px(16.0))
+                    .py(px(12.0))
                     .border_b_1()
-                    .border_color(t.border)
+                    .border_color(t.hairline())
+                    .flex()
+                    .items_center()
+                    .gap(px(10.0))
+                    .child(hgi("search", 15.0, t.text_3))
                     .child(
-                        Input::new(&self.cmd_search_input)
-                            .appearance(false)
-                            .px_0()
-                            .py_0()
-                            .h(t.control_h())
-                            .text_size(t.fs_md()),
+                        div().flex_1().min_w_0().child(
+                            Input::new(&self.cmd_search_input)
+                                .appearance(false)
+                                .px_0()
+                                .py_0()
+                                .h(t.control_h())
+                                .text_size(t.fs_md()),
+                        ),
                     ),
             )
             .child(
                 div()
-                    .max_h(px(340.0))
+                    .max_h(px(360.0))
                     .overflow_y_scrollbar()
-                    .p(px(6.0))
+                    .p(px(8.0))
                     .flex()
                     .flex_col()
+                    .gap(px(2.0))
                     .when(filtered.is_empty(), |d| {
                         d.child(
                             div()
-                                .p(px(18.0))
+                                .p(px(22.0))
                                 .text_center()
                                 .text_size(t.fs_md())
                                 .text_color(t.text_3)
@@ -56,44 +63,58 @@ impl VeloDbApp {
                         div()
                             .id(("cmd-item", i))
                             .px(px(12.0))
-                            .py(px(8.0))
-                            .rounded(px(6.0))
+                            .py(px(9.0))
+                            .rounded(px(11.0))
+                            .border_1()
+                            .border_color(if is_sel {
+                                t.glass_rim()
+                            } else {
+                                gpui::transparent_black()
+                            })
                             .flex()
                             .items_center()
                             .justify_between()
+                            .gap(px(10.0))
                             .text_size(t.fs_md())
+                            .font_weight(if is_sel {
+                                gpui::FontWeight::MEDIUM
+                            } else {
+                                gpui::FontWeight::NORMAL
+                            })
                             .bg(if is_sel {
-                                t.accent_soft
+                                t.glass_active_pill()
                             } else {
                                 gpui::transparent_black()
                             })
                             .text_color(if is_sel { t.text_1 } else { t.text_2 })
                             .cursor_pointer()
-                            .hover(|s| s.bg(t.accent_soft).text_color(t.text_1))
+                            .hover(|s| s.bg(t.glass_hover_pill()).text_color(t.text_1))
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.data.active_modal = ActiveModal::None;
                                 act(this, window, cx);
                             }))
-                            .child(label)
+                            .child(div().flex_1().min_w_0().truncate().child(label))
                             .child(
                                 div()
-                                    .px(px(5.0))
-                                    .py(px(1.0))
-                                    .rounded(px(4.0))
-                                    .bg(t.surface_2)
+                                    .flex_shrink_0()
+                                    .px(px(7.5))
+                                    .py(px(1.5))
+                                    .rounded_full()
+                                    .bg(t.glass_capsule_bg())
                                     .border_1()
-                                    .border_color(t.border)
+                                    .border_color(t.glass_rim())
                                     .text_size(t.fs_xs())
+                                    .text_color(t.text_2)
                                     .child(tag),
                             )
                     })),
             )
             .child(
                 div()
-                    .px(px(12.0))
-                    .py(px(6.0))
+                    .px(px(16.0))
+                    .py(px(8.0))
                     .border_t_1()
-                    .border_color(t.border)
+                    .border_color(t.hairline())
                     .bg(t.surface_1)
                     .flex()
                     .items_center()
@@ -101,7 +122,17 @@ impl VeloDbApp {
                     .text_size(t.fs_xs())
                     .text_color(t.text_3)
                     .child(tr("↑↓ 选择 · ⏎ 执行 · Esc 关闭", "↑↓ Navigate · ⏎ Run · Esc Close"))
-                    .child("⌘K"),
+                    .child(
+                        div()
+                            .px(px(7.0))
+                            .py(px(1.5))
+                            .rounded_full()
+                            .bg(t.glass_capsule_bg())
+                            .border_1()
+                            .border_color(t.glass_rim())
+                            .text_color(t.text_2)
+                            .child("⌘K"),
+                    ),
             )
             .into_any_element()
     }
@@ -140,19 +171,26 @@ impl VeloDbApp {
                 div()
                     .id(("cm-item", i))
                     .p(px(10.0))
-                    .rounded(px(9.0))
+                    .rounded(px(12.0))
                     .border_1()
-                    .border_color(if is_active { t.accent } else { t.border })
-                    .bg(if is_active {
-                        t.accent_soft
+                    .border_color(if is_active {
+                        t.glass_rim_strong()
                     } else {
-                        t.surface_1
+                        t.glass_rim()
+                    })
+                    .bg(if is_active {
+                        t.glass_active_pill()
+                    } else {
+                        t.glass_card_bg()
                     })
                     .flex()
                     .items_center()
                     .gap(px(10.0))
                     .cursor_pointer()
-                    .hover(|s| s.border_color(t.accent))
+                    .hover(|s| {
+                        s.border_color(t.glass_rim_strong())
+                            .bg(t.glass_card_hover_bg())
+                    })
                     .on_click(cx.listener(move |this, _, _, cx| {
                         if let Some(cfg) = this.data.connections.iter().find(|c| c.id == connect_id).cloned() {
                             this.connect_with_config(cfg, cx);

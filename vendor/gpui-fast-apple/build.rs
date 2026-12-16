@@ -22,12 +22,24 @@ mod apple_build {
     use cbindgen::Config;
 
     pub fn run() {
+        println!("cargo::rustc-check-cfg=cfg(velodb_runtime_shaders)");
         let header_path = generate_shader_bindings();
 
         #[cfg(feature = "runtime_shaders")]
-        emit_stitched_shaders(&header_path);
+        {
+            println!("cargo::rustc-cfg=velodb_runtime_shaders");
+            emit_stitched_shaders(&header_path);
+        }
         #[cfg(not(feature = "runtime_shaders"))]
-        compile_metal_shaders(&header_path);
+        {
+            if !compile_metal_shaders(&header_path) {
+                println!(
+                    "cargo::warning=Xcode Metal toolchain unavailable (`xcrun metal` not found); falling back to runtime Metal shaders"
+                );
+                println!("cargo::rustc-cfg=velodb_runtime_shaders");
+                emit_stitched_shaders(&header_path);
+            }
+        }
     }
 
     fn generate_shader_bindings() -> PathBuf {
@@ -112,7 +124,6 @@ mod apple_build {
 
     /// To enable runtime compilation, we need to "stitch" the shaders file with the generated header
     /// so that it is self-contained.
-    #[cfg(feature = "runtime_shaders")]
     fn emit_stitched_shaders(header_path: &Path) {
         fn stitch_header(header: &Path, shader_path: &Path) -> std::io::Result<PathBuf> {
             let header_contents = std::fs::read_to_string(header)?;
@@ -131,7 +142,7 @@ mod apple_build {
     }
 
     #[cfg(not(feature = "runtime_shaders"))]
-    fn compile_metal_shaders(header_path: &Path) {
+    fn compile_metal_shaders(header_path: &Path) -> bool {
         use std::process::{self, Command};
 
         println!("cargo:rerun-if-env-changed=SDKROOT");
@@ -161,6 +172,17 @@ mod apple_build {
         } else {
             OsString::from(sdk)
         };
+
+        // Detect missing Xcode Metal toolchain (e.g. Command Line Tools only) so
+        // local `cargo run` falls back cleanly to runtime shader compilation.
+        let metal_probe = Command::new("xcrun")
+            .arg("-sdk")
+            .arg(&sdk)
+            .args(["-find", "metal"])
+            .output();
+        if !matches!(metal_probe, Ok(ref out) if out.status.success()) {
+            return false;
+        }
 
         let shader_path = "./src/shaders.metal";
         let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
@@ -224,5 +246,6 @@ mod apple_build {
 
         // Nothing reads the .air intermediate after this point.
         std::fs::remove_file(&air_output_path).unwrap();
+        true
     }
 }

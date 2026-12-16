@@ -135,6 +135,40 @@ impl VeloDbApp {
             InputState::new(window, cx)
                 .placeholder(tr("搜索已安装字体…", "Search installed fonts…"))
         });
+        let initial_opacity = settings.effective_window_opacity();
+        let opacity_slider = cx.new(|_| {
+            gpui_component::slider::SliderState::new()
+                .min(f32::from(crate::config::MIN_WINDOW_OPACITY))
+                .max(f32::from(crate::config::MAX_WINDOW_OPACITY))
+                .step(1.0)
+                .default_value(f32::from(initial_opacity))
+        });
+        cx.subscribe_in(
+            &opacity_slider,
+            window,
+            |this, _, ev: &gpui_component::slider::SliderEvent, window, cx| {
+                if let gpui_component::slider::SliderEvent::Change(val) = ev {
+                    let next = val
+                        .end()
+                        .round()
+                        .clamp(
+                            f32::from(crate::config::MIN_WINDOW_OPACITY),
+                            f32::from(crate::config::MAX_WINDOW_OPACITY),
+                        ) as u8;
+                    let next_vibrancy = next < crate::config::MAX_WINDOW_OPACITY;
+                    if this.data.settings.window_opacity != next
+                        || this.data.settings.vibrancy != next_vibrancy
+                    {
+                        this.data.settings.window_opacity = next;
+                        this.data.settings.vibrancy = next_vibrancy;
+                        this.sync_component_theme(window, cx);
+                        save_settings(&this.data.settings);
+                        this.notify_all_views(cx);
+                    }
+                }
+            },
+        )
+        .detach();
         cx.subscribe(&font_search_input, |this, _, ev: &InputEvent, cx| {
             if matches!(ev, InputEvent::Change) {
                 this.notify_modal(cx);
@@ -386,7 +420,7 @@ impl VeloDbApp {
 
         cx.observe_window_appearance(window, |this, window, cx| {
             this.sync_component_theme(window, cx);
-            cx.notify();
+            this.notify_all_views(cx);
         })
         .detach();
 
@@ -557,6 +591,7 @@ impl VeloDbApp {
             page_jump_input,
             import_new_table_input,
             font_search_input,
+            opacity_slider,
             nc_inputs: None,
             sync_inputs: None,
             last_rendered_language: active_language,

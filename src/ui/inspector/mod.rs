@@ -11,7 +11,7 @@ use crate::ui::data_grid::compact_cell_preview;
 use crate::ui::icons::hgi;
 use crate::ui::sidebar::{build_sidebar_tooltip, SIDEBAR_TOOLTIP_DELAY};
 use crate::ui::state::{DrawerTab, InspectorViewMode, TabKind};
-use crate::ui::theme::{with_alpha, VeloTheme};
+use crate::ui::theme::VeloTheme;
 use gpui::{
     div, prelude::*, px, AnyElement, Context, InteractiveElement, MouseButton, ParentElement,
     Styled,
@@ -335,7 +335,6 @@ impl VeloDbApp {
         }
 
         let is_cell = self.data.drawer_tab == DrawerTab::Cell;
-        let inspector_w = self.data.settings.inspector_width.clamp(260.0, 900.0);
         let resizing = self.data.inspector_resizing;
         let conn_read_only = self.data.active_conn.as_ref().is_some_and(|c| c.read_only || !c.driver.supports_grid_edit());
 
@@ -430,46 +429,57 @@ impl VeloDbApp {
 
         div()
             .id("inspector-panel")
-            .absolute()
-            .top_0()
-            .right_0()
-            .bottom_0()
-            .w(px(inspector_w))
+            .size_full()
             .occlude()
-            .bg(with_alpha(t.sidebar_bg, 1.0))
-            .border_l_1()
-            .border_color(t.border_strong)
-            .shadow_lg()
+            .rounded(px(16.0))
+            .bg(t.popover_bg())
+            .border_1()
+            .border_color(t.glass_rim_strong())
+            .shadow(t.glass_shadow())
+            .overflow_hidden()
+            .relative()
             .flex()
             .flex_col()
             .min_h_0()
             .child(
                 div()
                     .px(px(12.0))
-                    .py(px(9.0))
+                    .py(px(10.0))
                     .border_b_1()
-                    .border_color(t.border)
+                    .border_color(t.hairline())
                     .flex()
                     .items_center()
                     .justify_between()
                     .child(
                         div()
                             .flex()
-                            .p(px(2.0))
-                            .rounded(px(6.0))
-                            .bg(t.surface_2)
+                            .p(px(2.5))
+                            .rounded_full()
+                            .bg(t.glass_capsule_bg())
                             .border_1()
-                            .border_color(t.border)
+                            .border_color(t.glass_rim())
+                            .gap(px(2.0))
                             .child(
                                 div()
                                     .id("drawer-cell-tab")
-                                    .px(px(10.0))
-                                    .py(px(4.0))
-                                    .rounded(px(4.0))
+                                    .px(px(11.0))
+                                    .py(px(3.5))
+                                    .rounded_full()
+                                    .border_1()
+                                    .border_color(if is_cell {
+                                        t.glass_rim()
+                                    } else {
+                                        gpui::transparent_black()
+                                    })
                                     .text_size(t.fs_sm())
+                                    .font_weight(if is_cell {
+                                        gpui::FontWeight::MEDIUM
+                                    } else {
+                                        gpui::FontWeight::NORMAL
+                                    })
                                     .cursor_pointer()
                                     .bg(if is_cell {
-                                        t.panel_bg
+                                        t.glass_active_pill()
                                     } else {
                                         gpui::transparent_black()
                                     })
@@ -483,13 +493,24 @@ impl VeloDbApp {
                             .child(
                                 div()
                                     .id("drawer-row-tab")
-                                    .px(px(10.0))
-                                    .py(px(4.0))
-                                    .rounded(px(4.0))
+                                    .px(px(11.0))
+                                    .py(px(3.5))
+                                    .rounded_full()
+                                    .border_1()
+                                    .border_color(if !is_cell {
+                                        t.glass_rim()
+                                    } else {
+                                        gpui::transparent_black()
+                                    })
                                     .text_size(t.fs_sm())
+                                    .font_weight(if !is_cell {
+                                        gpui::FontWeight::MEDIUM
+                                    } else {
+                                        gpui::FontWeight::NORMAL
+                                    })
                                     .cursor_pointer()
                                     .bg(if !is_cell {
-                                        t.panel_bg
+                                        t.glass_active_pill()
                                     } else {
                                         gpui::transparent_black()
                                     })
@@ -504,20 +525,19 @@ impl VeloDbApp {
                     .child(
                         div()
                             .id("close-drawer-btn")
-                            .w(px(26.0))
-                            .h(px(26.0))
-                            .rounded(px(6.0))
+                            .size(px(26.0))
+                            .rounded_full()
                             .flex()
                             .items_center()
                             .justify_center()
                             .text_color(t.text_2)
                             .cursor_pointer()
-                            .hover(|s| s.bg(t.surface_2))
+                            .hover(|s| s.bg(t.glass_hover_pill()))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.close_inspector();
                                 cx.notify();
                             }))
-                            .child(hgi("cancel", 14.0, t.text_2)),
+                            .child(hgi("cancel", 13.5, t.text_2)),
                     ),
             )
             .child(body)

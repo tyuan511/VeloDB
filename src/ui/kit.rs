@@ -9,13 +9,13 @@ use gpui::{
 use gpui_component::input::{Input, InputState};
 use gpui_component::ActiveTheme as _;
 
-/// Standard modal/dialog text input wrapper matching VeloDB's surface_1 + strong border style.
+/// Standard modal/dialog text input wrapper matching VeloDB's Liquid Glass style.
 pub(super) fn input_frame(input: &Entity<InputState>, t: &VeloTheme) -> Div {
     div()
-        .rounded(px(7.0))
-        .bg(t.surface_1)
+        .rounded(px(9.0))
+        .bg(t.glass_capsule_bg())
         .border_1()
-        .border_color(t.border_strong)
+        .border_color(t.glass_rim())
         .px(px(10.0))
         .py(px(2.0))
         .child(
@@ -74,9 +74,9 @@ pub(super) fn badge_pill(
     t: &VeloTheme,
 ) -> Div {
     div()
-        .px(px(6.0))
-        .py(px(1.0))
-        .rounded(px(4.0))
+        .px(px(7.0))
+        .py(px(1.5))
+        .rounded_full()
         .bg(bg)
         .text_size(t.fs_xs())
         .text_color(fg)
@@ -94,16 +94,16 @@ pub(super) fn small_action_btn(
 ) -> Stateful<Div> {
     div()
         .id(id)
-        .px(px(8.0))
+        .px(px(9.0))
         .py(px(3.0))
-        .rounded(px(5.0))
-        .bg(t.panel_bg)
+        .rounded_full()
+        .bg(t.glass_capsule_bg())
         .border_1()
-        .border_color(t.border)
+        .border_color(t.glass_rim())
         .text_size(t.fs_xs())
         .text_color(t.text_2)
         .cursor_pointer()
-        .hover(|s| s.bg(t.surface_2).text_color(t.text_1))
+        .hover(|s| s.bg(t.glass_hover_pill()).text_color(t.text_1))
         .child(label.into())
 }
 
@@ -115,14 +115,18 @@ pub(super) fn toggle_chip(
 ) -> Stateful<Div> {
     div()
         .id(id)
-        .px(px(7.0))
+        .px(px(8.0))
         .py(px(3.0))
-        .rounded(px(4.0))
+        .rounded_full()
         .text_size(t.fs_xs())
         .cursor_pointer()
-        .bg(if active { t.accent_soft } else { t.surface_2 })
+        .bg(if active {
+            t.accent_soft
+        } else {
+            t.glass_capsule_bg()
+        })
         .border_1()
-        .border_color(if active { t.accent } else { t.border })
+        .border_color(if active { t.accent } else { t.glass_rim() })
         .text_color(if active { t.accent } else { t.text_3 })
         .child(label.into())
 }
@@ -243,7 +247,7 @@ pub(super) fn icon_tooltip_btn(
         .id(id)
         .w(px(size))
         .h(px(size))
-        .rounded(px(6.0))
+        .rounded_full()
         .flex_shrink_0()
         .flex()
         .items_center()

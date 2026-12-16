@@ -20,6 +20,7 @@ impl VeloDbApp {
         div()
             .flex_1()
             .min_h_0()
+            .bg(t.content_bg)
             .overflow_y_scrollbar()
             .child(
                 div()
@@ -72,12 +73,12 @@ impl VeloDbApp {
                                     .items_center()
                                     .gap(px(8.0))
                                     .p(px(6.0))
-                                    .pl(px(12.0))
-                                    .rounded(px(9.0))
-                                    .bg(t.panel_bg)
+                                    .pl(px(14.0))
+                                    .rounded_full()
+                                    .bg(t.glass_capsule_bg())
                                     .border_1()
-                                    .border_color(t.border_strong)
-                                    .shadow_sm()
+                                    .border_color(t.glass_rim_strong())
+                                    .shadow(t.glass_shadow())
                                     .child(hgi("link-up", 14.0, t.text_3))
                                     .child(
                                         div()
@@ -99,8 +100,8 @@ impl VeloDbApp {
                                         div()
                                             .id("quick-uri-connect-btn")
                                             .h(px(28.0))
-                                            .px(px(12.0))
-                                            .rounded(px(6.0))
+                                            .px(px(14.0))
+                                            .rounded_full()
                                             .bg(t.accent)
                                             .text_color(gpui::white())
                                             .text_size(t.fs_md())
@@ -127,7 +128,7 @@ impl VeloDbApp {
                                             .id("launcher-new-conn-btn")
                                             .flex_1()
                                             .h(px(36.0))
-                                            .rounded(px(9.0))
+                                            .rounded_full()
                                             .bg(t.accent)
                                             .text_color(gpui::white())
                                             .text_size(t.fs_lg())
@@ -156,13 +157,16 @@ impl VeloDbApp {
                                     .child(
                                         div()
                                             .id("empty-mcp-card")
-                                            .p(px(12.0))
-                                            .rounded(px(9.0))
-                                            .bg(t.panel_bg)
+                                            .p(px(14.0))
+                                            .rounded(px(14.0))
+                                            .bg(t.glass_card_bg())
                                             .border_1()
-                                            .border_color(t.border)
+                                            .border_color(t.glass_rim())
                                             .cursor_pointer()
-                                            .hover(|s| s.border_color(t.border_strong).bg(t.surface_1))
+                                            .hover(|s| {
+                                                s.border_color(t.glass_rim_strong())
+                                                    .bg(t.glass_card_hover_bg())
+                                            })
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 this.data.settings_cat = SettingsCategory::Mcp;
                                                 this.data.active_modal = ActiveModal::Settings;
@@ -195,13 +199,16 @@ impl VeloDbApp {
                                     .child(
                                         div()
                                             .id("empty-settings-card")
-                                            .p(px(12.0))
-                                            .rounded(px(9.0))
-                                            .bg(t.panel_bg)
+                                            .p(px(14.0))
+                                            .rounded(px(14.0))
+                                            .bg(t.glass_card_bg())
                                             .border_1()
-                                            .border_color(t.border)
+                                            .border_color(t.glass_rim())
                                             .cursor_pointer()
-                                            .hover(|s| s.border_color(t.border_strong).bg(t.surface_1))
+                                            .hover(|s| {
+                                                s.border_color(t.glass_rim_strong())
+                                                    .bg(t.glass_card_hover_bg())
+                                            })
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 this.data.settings_cat = SettingsCategory::General;
                                                 this.data.active_modal = ActiveModal::Settings;
@@ -421,25 +428,31 @@ impl VeloDbApp {
                           target: LauncherGroupFilter| {
             div()
                 .id(id)
-                .h(px(30.0))
+                .h(px(32.0))
                 .px(px(10.0))
-                .rounded(px(7.0))
+                .rounded(px(10.0))
+                .border_1()
+                .border_color(if is_active {
+                    t.glass_rim()
+                } else {
+                    gpui::transparent_black()
+                })
                 .flex()
                 .items_center()
                 .justify_between()
                 .gap(px(8.0))
                 .cursor_pointer()
                 .bg(if is_active {
-                    t.row_selected
+                    t.glass_active_pill()
                 } else {
                     gpui::transparent_black()
                 })
-                .text_color(if is_active { t.accent } else { t.text_1 })
+                .text_color(if is_active { t.text_1 } else { t.text_2 })
                 .hover(|s| {
                     if is_active {
                         s
                     } else {
-                        s.bg(t.row_hover)
+                        s.bg(t.glass_hover_pill()).text_color(t.text_1)
                     }
                 })
                 .on_click(cx.listener(move |this, _, _, cx| {
@@ -498,21 +511,33 @@ impl VeloDbApp {
                 div()
                     .id(("launcher-grp-item", gi))
                     .group(row_group.clone())
-                    .h(px(30.0))
+                    .h(px(32.0))
                     .px(px(10.0))
-                    .rounded(px(7.0))
+                    .rounded(px(10.0))
+                    .border_1()
+                    .border_color(if is_active {
+                        t.glass_rim()
+                    } else {
+                        gpui::transparent_black()
+                    })
                     .flex()
                     .items_center()
                     .justify_between()
                     .gap(px(6.0))
                     .cursor_pointer()
                     .bg(if is_active {
-                        t.row_selected
+                        t.glass_active_pill()
                     } else {
                         gpui::transparent_black()
                     })
-                    .text_color(if is_active { t.accent } else { t.text_1 })
-                    .hover(|s| if is_active { s } else { s.bg(t.row_hover) })
+                    .text_color(if is_active { t.text_1 } else { t.text_2 })
+                    .hover(|s| {
+                        if is_active {
+                            s
+                        } else {
+                            s.bg(t.glass_hover_pill()).text_color(t.text_1)
+                        }
+                    })
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.data.launcher_filter = LauncherGroupFilter::Group(grp_select.clone());
                         this.data.launcher_driver_filter = None;
@@ -616,187 +641,199 @@ impl VeloDbApp {
             .collect();
 
         div()
-            .w(px(224.0))
+            .w(px(236.0))
             .flex_shrink_0()
             .h_full()
-            .bg(t.sidebar_bg)
-            .border_r_1()
-            .border_color(t.border)
+            .pt(px(4.0))
+            .pl(px(8.0))
+            .pb(px(8.0))
             .flex()
-            .flex_col()
-            // Brand header
             .child(
                 div()
-                    .px(px(14.0))
-                    .pt(px(14.0))
-                    .pb(px(10.0))
+                    .size_full()
+                    .rounded(px(16.0))
+                    .bg(t.glass_island_bg())
+                    .border_1()
+                    .border_color(t.glass_rim())
+                    .overflow_hidden()
                     .flex()
-                    .items_center()
-                    .justify_between()
+                    .flex_col()
+                    // Brand header
                     .child(
                         div()
+                            .px(px(14.0))
+                            .pt(px(14.0))
+                            .pb(px(10.0))
                             .flex()
                             .items_center()
-                            .gap(px(9.0))
+                            .justify_between()
                             .child(
                                 div()
-                                    .w(px(24.0))
-                                    .h(px(24.0))
-                                    .rounded(px(6.0))
-                                    .overflow_hidden()
-                                    .shadow_sm()
-                                    .child(img(app_icon()).w(px(24.0)).h(px(24.0))),
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(9.0))
+                                    .child(
+                                        div()
+                                            .w(px(24.0))
+                                            .h(px(24.0))
+                                            .rounded(px(6.5))
+                                            .overflow_hidden()
+                                            .shadow_sm()
+                                            .child(img(app_icon()).w(px(24.0)).h(px(24.0))),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(t.fs_lg())
+                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                            .text_color(t.text_1)
+                                            .child("VeloDB"),
+                                    ),
                             )
                             .child(
                                 div()
-                                    .text_size(t.fs_lg())
-                                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .text_color(t.text_1)
-                                    .child("VeloDB"),
+                                    .px(px(7.0))
+                                    .py(px(1.5))
+                                    .rounded_full()
+                                    .bg(t.glass_capsule_bg())
+                                    .border_1()
+                                    .border_color(t.glass_rim())
+                                    .text_size(t.fs_xs())
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .text_color(t.text_2)
+                                    .child(format!("{total_count}")),
                             ),
                     )
+                    // Smart views
                     .child(
                         div()
-                            .px(px(6.0))
-                            .py(px(1.5))
-                            .rounded(px(999.0))
-                            .bg(t.surface_2)
-                            .text_size(t.fs_xs())
-                            .font_weight(gpui::FontWeight::MEDIUM)
-                            .text_color(t.text_2)
-                            .child(format!("{total_count}")),
-                    ),
-            )
-            // Smart views
-            .child(
-                div()
-                    .px(px(8.0))
-                    .pb(px(8.0))
-                    .flex()
-                    .flex_col()
-                    .gap(px(2.0))
-                    .child(smart_item(
-                        "launcher-nav-all",
-                        "layers",
-                        t.text_2,
-                        tr("全部连接", "All Connections"),
-                        total_count,
-                        *active_filter == LauncherGroupFilter::All,
-                        LauncherGroupFilter::All,
-                    ))
-                    .child(smart_item(
-                        "launcher-nav-pinned",
-                        if pinned_count > 0 { "star-filled" } else { "star" },
-                        if pinned_count > 0 { t.amber } else { t.text_3 },
-                        tr("星标置顶", "Pinned"),
-                        pinned_count,
-                        *active_filter == LauncherGroupFilter::Pinned,
-                        LauncherGroupFilter::Pinned,
-                    ))
-                    .child(smart_item(
-                        "launcher-nav-recent-quick",
-                        "clock",
-                        if recent_quick_count > 0 { t.cyan } else { t.text_3 },
-                        tr("最近连接", "Recent"),
-                        recent_quick_count,
-                        *active_filter == LauncherGroupFilter::RecentQuick,
-                        LauncherGroupFilter::RecentQuick,
-                    ))
-                    .child(smart_item(
-                        "launcher-nav-ungrouped",
-                        "inbox",
-                        t.text_3,
-                        tr("未分组", "Ungrouped"),
-                        ungrouped_count,
-                        *active_filter == LauncherGroupFilter::Ungrouped,
-                        LauncherGroupFilter::Ungrouped,
-                    )),
-            )
-            .child(div().mx(px(12.0)).h(px(1.0)).bg(t.border))
-            // Custom groups header
-            .child(
-                div()
-                    .px(px(14.0))
-                    .pt(px(10.0))
-                    .pb(px(4.0))
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .child(
-                        div()
-                            .text_size(t.fs_xs())
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_color(t.text_3)
-                            .child(tr("连接分组", "Groups")),
+                            .px(px(8.0))
+                            .pb(px(8.0))
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .child(smart_item(
+                                "launcher-nav-all",
+                                "layers",
+                                t.text_2,
+                                tr("全部连接", "All Connections"),
+                                total_count,
+                                *active_filter == LauncherGroupFilter::All,
+                                LauncherGroupFilter::All,
+                            ))
+                            .child(smart_item(
+                                "launcher-nav-pinned",
+                                if pinned_count > 0 { "star-filled" } else { "star" },
+                                if pinned_count > 0 { t.amber } else { t.text_3 },
+                                tr("星标置顶", "Pinned"),
+                                pinned_count,
+                                *active_filter == LauncherGroupFilter::Pinned,
+                                LauncherGroupFilter::Pinned,
+                            ))
+                            .child(smart_item(
+                                "launcher-nav-recent-quick",
+                                "clock",
+                                if recent_quick_count > 0 { t.cyan } else { t.text_3 },
+                                tr("最近连接", "Recent"),
+                                recent_quick_count,
+                                *active_filter == LauncherGroupFilter::RecentQuick,
+                                LauncherGroupFilter::RecentQuick,
+                            ))
+                            .child(smart_item(
+                                "launcher-nav-ungrouped",
+                                "inbox",
+                                t.text_3,
+                                tr("未分组", "Ungrouped"),
+                                ungrouped_count,
+                                *active_filter == LauncherGroupFilter::Ungrouped,
+                                LauncherGroupFilter::Ungrouped,
+                            )),
                     )
+                    .child(div().mx(px(12.0)).h(px(1.0)).bg(t.hairline()))
+                    // Custom groups header
                     .child(
                         div()
-                            .id("launcher-add-group-btn")
-                            .w(px(22.0))
-                            .h(px(22.0))
-                            .rounded(px(5.0))
+                            .px(px(14.0))
+                            .pt(px(10.0))
+                            .pb(px(4.0))
                             .flex()
                             .items_center()
-                            .justify_center()
-                            .cursor_pointer()
-                            .text_color(t.text_3)
-                            .hover(|s| s.bg(t.surface_2).text_color(t.text_1))
-                            .tooltip_show_delay(SIDEBAR_TOOLTIP_DELAY)
-                            .tooltip(move |window, cx| {
-                                build_sidebar_tooltip(
-                                    tr("新建分组", "New Group").to_string(),
-                                    new_group_tip_theme,
-                                    window,
-                                    cx,
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_size(t.fs_xs())
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(t.text_3)
+                                    .child(tr("连接分组", "Groups")),
+                            )
+                            .child(
+                                div()
+                                    .id("launcher-add-group-btn")
+                                    .size(px(22.0))
+                                    .rounded_full()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .cursor_pointer()
+                                    .text_color(t.text_3)
+                                    .hover(|s| s.bg(t.glass_hover_pill()).text_color(t.text_1))
+                                    .tooltip_show_delay(SIDEBAR_TOOLTIP_DELAY)
+                                    .tooltip(move |window, cx| {
+                                        build_sidebar_tooltip(
+                                            tr("新建分组", "New Group").to_string(),
+                                            new_group_tip_theme,
+                                            window,
+                                            cx,
+                                        )
+                                    })
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.open_new_group_modal(window, cx);
+                                    }))
+                                    .child(hgi("plus", 13.0, t.text_2)),
+                            ),
+                    )
+                    // Custom groups scrollable list
+                    .child(
+                        div()
+                            .id("launcher-groups-scroll")
+                            .flex_1()
+                            .min_h_0()
+                            .overflow_y_scrollbar()
+                            .px(px(8.0))
+                            .pb(px(10.0))
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .children(group_rows)
+                            .when(self.data.connection_groups.is_empty(), |d| {
+                                d.child(
+                                    div()
+                                        .id("launcher-empty-add-group")
+                                        .mt(px(4.0))
+                                        .px(px(10.0))
+                                        .py(px(8.0))
+                                        .rounded(px(10.0))
+                                        .border_1()
+                                        .border_color(t.glass_rim())
+                                        .bg(t.glass_capsule_bg())
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(7.0))
+                                        .cursor_pointer()
+                                        .text_size(t.fs_sm())
+                                        .text_color(t.text_3)
+                                        .hover(|s| {
+                                            s.bg(t.glass_hover_pill())
+                                                .border_color(t.glass_rim_strong())
+                                                .text_color(t.text_1)
+                                        })
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.open_new_group_modal(window, cx);
+                                        }))
+                                        .child(hgi("folder-plus", 13.0, t.text_3))
+                                        .child(tr("新建第一个分组", "Create First Group")),
                                 )
-                            })
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.open_new_group_modal(window, cx);
-                            }))
-                            .child(hgi("plus", 13.0, t.text_2)),
+                            }),
                     ),
-            )
-            // Custom groups scrollable list
-            .child(
-                div()
-                    .id("launcher-groups-scroll")
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_y_scrollbar()
-                    .px(px(8.0))
-                    .pb(px(10.0))
-                    .flex()
-                    .flex_col()
-                    .gap(px(2.0))
-                    .children(group_rows)
-                    .when(self.data.connection_groups.is_empty(), |d| {
-                        d.child(
-                            div()
-                                .id("launcher-empty-add-group")
-                                .mt(px(4.0))
-                                .px(px(10.0))
-                                .py(px(8.0))
-                                .rounded(px(7.0))
-                                .border_1()
-                                .border_color(t.border)
-                                .flex()
-                                .items_center()
-                                .gap(px(7.0))
-                                .cursor_pointer()
-                                .text_size(t.fs_sm())
-                                .text_color(t.text_3)
-                                .hover(|s| {
-                                    s.bg(t.row_hover)
-                                        .border_color(t.border_strong)
-                                        .text_color(t.text_2)
-                                })
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.open_new_group_modal(window, cx);
-                                }))
-                                .child(hgi("folder-plus", 13.0, t.text_3))
-                                .child(tr("新建第一个分组", "Create First Group")),
-                        )
-                    }),
             )
             .into_any_element()
     }

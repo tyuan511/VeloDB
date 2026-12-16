@@ -72,12 +72,12 @@ impl VeloDbApp {
         });
 
         div()
-            .h(px(26.0))
+            .h(px(28.0))
             .flex_shrink_0()
-            .bg(t.titlebar_bg)
+            .bg(t.chrome_bg)
             .border_t_1()
-            .border_color(t.border)
-            .px(px(10.0))
+            .border_color(t.hairline())
+            .px(px(12.0))
             .flex()
             .items_center()
             .justify_between()
@@ -97,13 +97,13 @@ impl VeloDbApp {
                             .child(div().w(px(6.0)).h(px(6.0)).rounded_full().bg(t.green))
                             .child(self.data.server_version.clone()),
                     )
-                    .child(div().w(px(1.0)).h(px(11.0)).bg(t.border_strong))
+                    .child(div().w(px(1.0)).h(px(11.0)).bg(t.hairline_strong()))
                     .child(
                         div()
                             .when(is_ssh, |d| {
-                                d.px(px(5.0))
+                                d.px(px(6.5))
                                     .py(px(1.0))
-                                    .rounded(px(4.0))
+                                    .rounded_full()
                                     .bg(t.cyan_soft)
                                     .text_color(t.cyan)
                                     .text_size(t.fs_xs())
@@ -114,9 +114,9 @@ impl VeloDbApp {
                     .when(is_ro, |d| {
                         d.child(
                             div()
-                                .px(px(5.0))
+                                .px(px(6.5))
                                 .py(px(1.0))
-                                .rounded(px(4.0))
+                                .rounded_full()
                                 .bg(t.amber_soft)
                                 .text_color(t.amber)
                                 .text_size(t.fs_xs())
@@ -124,10 +124,10 @@ impl VeloDbApp {
                                 .child(tr("只读", "Read-only")),
                         )
                     })
-                    .child(div().w(px(1.0)).h(px(11.0)).bg(t.border_strong))
+                    .child(div().w(px(1.0)).h(px(11.0)).bg(t.hairline_strong()))
                     .child(table_info)
                     .when_some(selection_info, |d, info| {
-                        d.child(div().w(px(1.0)).h(px(11.0)).bg(t.border_strong))
+                        d.child(div().w(px(1.0)).h(px(11.0)).bg(t.hairline_strong()))
                             .child(div().text_color(t.text_2).child(info))
                     }),
             )
@@ -135,32 +135,32 @@ impl VeloDbApp {
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(8.0))
+                    .gap(px(6.0))
                     .child(
                         div()
                             .id("statusbar-exec-log-btn")
-                            .px(px(6.0))
+                            .px(px(7.0))
                             .py(px(2.0))
-                            .rounded(px(4.0))
+                            .rounded_full()
                             .flex()
                             .items_center()
                             .gap(px(4.0))
                             .cursor_pointer()
                             .text_color(t.text_2)
-                            .hover(|s| s.bg(t.surface_2).text_color(t.text_1))
+                            .hover(|s| s.bg(t.glass_hover_pill()).text_color(t.text_1))
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.open_execution_log_modal(window, cx);
                             }))
                             .child(hgi("clock", 12.0, t.text_2))
                             .child(tr("执行日志", "Logs")),
                     )
-                    .child(div().w(px(1.0)).h(px(11.0)).bg(t.border_strong))
+                    .child(div().w(px(1.0)).h(px(11.0)).bg(t.hairline_strong()))
                     .child(
                         div()
                             .id("safe-mode-btn")
-                            .px(px(6.0))
+                            .px(px(7.0))
                             .py(px(2.0))
-                            .rounded(px(4.0))
+                            .rounded_full()
                             .flex()
                             .items_center()
                             .gap(px(4.0))
@@ -170,7 +170,7 @@ impl VeloDbApp {
                             } else {
                                 t.amber
                             })
-                            .hover(|s| s.bg(t.surface_2))
+                            .hover(|s| s.bg(t.glass_hover_pill()))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.data.settings.safe_mode = !this.data.settings.safe_mode;
                                 save_settings(&this.data.settings);
@@ -200,13 +200,13 @@ impl VeloDbApp {
                                 tr("直连模式", "Direct Mode")
                             }),
                     )
-                    .child(div().w(px(1.0)).h(px(11.0)).bg(t.border_strong))
+                    .child(div().w(px(1.0)).h(px(11.0)).bg(t.hairline_strong()))
                     .child(
                         div()
                             .id("mcp-status-btn")
-                            .px(px(6.0))
+                            .px(px(7.0))
                             .py(px(2.0))
-                            .rounded(px(4.0))
+                            .rounded_full()
                             .flex()
                             .items_center()
                             .gap(px(4.0))
@@ -216,7 +216,7 @@ impl VeloDbApp {
                             } else {
                                 t.text_3
                             })
-                            .hover(|s| s.bg(t.surface_2))
+                            .hover(|s| s.bg(t.glass_hover_pill()))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.open_mcp_settings(cx);
                             }))
@@ -231,7 +231,7 @@ impl VeloDbApp {
                             ))
                             .child(self.mcp_status_label(cx)),
                     )
-                    .child(div().w(px(1.0)).h(px(11.0)).bg(t.border_strong))
+                    .child(div().w(px(1.0)).h(px(11.0)).bg(t.hairline_strong()))
                     .child("UTF-8"),
             )
             .into_any_element()

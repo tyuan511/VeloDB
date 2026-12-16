@@ -38,30 +38,32 @@ impl VeloDbApp {
                     theme: *t,
                 };
                 let accent = t.accent;
-                let hover_bg = t.surface_2;
+                let hover_bg = t.glass_hover_pill();
                 let item_id = gpui::SharedString::from(format!("tab-item-{}", tab.id));
                 let close_btn_id = gpui::SharedString::from(format!("close-tab-{}", tab.id));
+                let tab_group = gpui::SharedString::from(format!("velo-tab-grp-{}", tab.id));
 
                 div()
                     .id(item_id)
-                    .h(t.control_h())
-                    .max_w(px(200.0))
+                    .group(tab_group.clone())
+                    .h_full()
+                    .max_w(px(210.0))
                     .flex_shrink_0()
-                    .px(px(10.0))
-                    .rounded(px(6.0))
+                    .px(px(11.0))
+                    .rounded_full()
                     .flex()
                     .items_center()
-                    .gap(px(7.0))
-                    .text_size(t.fs_md())
+                    .gap(px(6.5))
+                    .text_size(t.fs_sm())
                     .cursor_pointer()
                     .bg(if active {
-                        t.panel_bg
+                        t.glass_active_pill()
                     } else {
                         gpui::transparent_black()
                     })
                     .border_1()
                     .border_color(if active {
-                        t.border
+                        t.glass_rim_strong()
                     } else {
                         gpui::transparent_black()
                     })
@@ -71,7 +73,13 @@ impl VeloDbApp {
                     } else {
                         gpui::FontWeight::NORMAL
                     })
-                    .hover(|s| s.bg(t.surface_2).text_color(t.text_1))
+                    .hover(move |s| {
+                        if active {
+                            s
+                        } else {
+                            s.bg(hover_bg).text_color(t.text_1)
+                        }
+                    })
                     .tooltip_show_delay(SIDEBAR_TOOLTIP_DELAY)
                     .tooltip(move |window, cx| {
                         build_sidebar_tooltip(tip_title.clone(), tip_theme, window, cx)
@@ -155,16 +163,18 @@ impl VeloDbApp {
                             .flex_shrink_0()
                             .w(px(16.0))
                             .h(px(16.0))
-                            .rounded(px(4.0))
+                            .rounded_full()
                             .flex()
                             .items_center()
                             .justify_center()
-                            .hover(|s| s.bg(t.surface_3))
+                            .opacity(if active { 0.85 } else { 0.0 })
+                            .group_hover(tab_group, |s| s.opacity(1.0))
+                            .hover(|s| s.bg(t.glass_hover_pill()))
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 cx.stop_propagation();
                                 this.close_tab(&close_id, window, cx);
                             }))
-                            .child(hgi("cancel", 10.0, t.text_3)),
+                            .child(hgi("cancel", 9.5, t.text_3)),
                     )
                     .into_any_element()
             })
@@ -180,27 +190,30 @@ impl VeloDbApp {
             .flex()
             .items_center()
             .gap(px(6.0))
-            .px(px(10.0))
-            .border_b_1()
-            .border_color(t.border)
-            .bg(t.surface_1)
+            .px(px(8.0))
+            .py(px(4.0))
             .child(
                 div()
                     .id("tabbar-scroll")
                     .flex_1()
                     .min_w_0()
-                    .h_full()
+                    .h(px(30.0))
+                    .p(px(2.0))
+                    .rounded_full()
+                    .bg(t.glass_capsule_bg())
+                    .border_1()
+                    .border_color(t.glass_rim())
                     .overflow_x_scroll()
                     .lock_scroll_axis()
                     .flex()
                     .items_center()
-                    .gap(px(4.0))
+                    .gap(px(2.0))
                     .children(tabs_els)
                     .when(can_drag, |d| {
                         d.child(
                             div()
                                 .id("tab-bar-empty-space")
-                                .h(t.control_h())
+                                .h_full()
                                 .flex_1()
                                 .min_w(px(24.0))
                                 .drag_over::<DraggedTab>(move |style, drag, _, _| {
@@ -220,18 +233,25 @@ impl VeloDbApp {
             .child(
                 div()
                     .id("new-sql-tab-btn")
-                    .h(t.control_h())
+                    .h(px(30.0))
                     .flex_shrink_0()
-                    .px(px(8.0))
-                    .rounded(px(6.0))
+                    .px(px(11.0))
+                    .rounded_full()
+                    .bg(t.glass_capsule_bg())
+                    .border_1()
+                    .border_color(t.glass_rim())
                     .flex()
                     .items_center()
-                    .gap(px(4.0))
+                    .gap(px(4.5))
                     .text_size(t.fs_sm())
                     .font_weight(gpui::FontWeight::MEDIUM)
                     .text_color(t.text_2)
                     .cursor_pointer()
-                    .hover(|s| s.bg(t.surface_2).text_color(t.text_1))
+                    .hover(|s| {
+                        s.bg(t.glass_hover_pill())
+                            .border_color(t.glass_rim_strong())
+                            .text_color(t.text_1)
+                    })
                     .tooltip_show_delay(SIDEBAR_TOOLTIP_DELAY)
                     .tooltip(move |window, cx| {
                         build_sidebar_tooltip(
@@ -244,7 +264,7 @@ impl VeloDbApp {
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.add_sql_tab(window, cx);
                     }))
-                    .child(hgi("plus", 13.0, t.text_2))
+                    .child(hgi("plus", 12.5, t.text_2))
                     .child(tr("新建 SQL", "New SQL")),
             )
             .into_any_element()

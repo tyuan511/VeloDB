@@ -20,6 +20,9 @@ use std::sync::Arc;
 pub const MIN_FONT_SIZE: u16 = 11;
 pub const MAX_FONT_SIZE: u16 = 16;
 pub const MAX_EDITOR_FONT_SIZE: u16 = 18;
+pub const MIN_WINDOW_OPACITY: u8 = 50;
+pub const MAX_WINDOW_OPACITY: u8 = 100;
+pub const DEFAULT_WINDOW_OPACITY: u8 = 84;
 pub const SYSTEM_UI_FONT: &str = ".SystemUIFont";
 
 const MONO_FONT_DEFAULTS: &[&str] = if cfg!(target_os = "macos") {
@@ -72,6 +75,10 @@ fn default_language() -> String {
     "system".to_string()
 }
 
+fn default_window_opacity() -> u8 {
+    DEFAULT_WINDOW_OPACITY
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppSettings {
@@ -90,6 +97,8 @@ pub struct AppSettings {
     pub grid_font_size: u16,
     pub row_density: String,  // "compact" | "comfortable" | "spacious"
     pub vibrancy: bool,
+    #[serde(default = "default_window_opacity")]
+    pub window_opacity: u8,
     #[serde(default = "default_sidebar_width")]
     pub sidebar_width: f32,
     #[serde(default = "default_inspector_width")]
@@ -130,6 +139,7 @@ impl Default for AppSettings {
             grid_font_size: default_font_size(),
             row_density: "comfortable".to_string(),
             vibrancy: true,
+            window_opacity: DEFAULT_WINDOW_OPACITY,
             sidebar_width: default_sidebar_width(),
             inspector_width: default_inspector_width(),
             sql_editor_height: default_sql_editor_height(),
@@ -156,6 +166,15 @@ impl Default for AppSettings {
 }
 
 impl AppSettings {
+    pub fn effective_window_opacity(&self) -> u8 {
+        if self.vibrancy {
+            self.window_opacity
+                .clamp(MIN_WINDOW_OPACITY, MAX_WINDOW_OPACITY)
+        } else {
+            MAX_WINDOW_OPACITY
+        }
+    }
+
     pub fn effective_font_size(&self) -> f32 {
         self.font_size.clamp(MIN_FONT_SIZE, MAX_FONT_SIZE) as f32
     }
@@ -232,6 +251,7 @@ impl AppSettings {
              font_size = {}\n\
              row_density = \"{}\"\n\
              vibrancy = {}\n\
+             window_opacity = {}\n\
              grid_font_size = {}\n\n\
              [grid]\n\
              default_limit = {}\n\
@@ -264,6 +284,7 @@ impl AppSettings {
             self.font_size,
             self.row_density,
             self.vibrancy,
+            self.window_opacity,
             self.grid_font_size,
             self.default_limit,
             self.null_label,

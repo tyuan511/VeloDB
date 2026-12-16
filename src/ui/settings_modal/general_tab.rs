@@ -108,7 +108,7 @@ impl VeloDbApp {
                                     this.sync_component_theme(window, cx);
                                     save_settings(&this.data.settings);
                                     this.maybe_auto_push_sync(cx);
-                                    cx.notify();
+                                    this.notify_all_views(cx);
                                 }))
                                 .child(
                                     div()
@@ -165,29 +165,110 @@ impl VeloDbApp {
                     ),
             );
 
+        let eff_opacity = s.effective_window_opacity();
+        let opacity_row = div()
+            .px(px(18.0))
+            .py(px(14.0))
+            .flex()
+            .flex_col()
+            .gap(px(12.0))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(16.0))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap(px(3.0))
+                            .child(
+                                div()
+                                    .text_size(t.fs_md())
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(t.text_1)
+                                    .child(tr("窗口不透明度", "Window Opacity")),
+                            )
+                            .child(
+                                div()
+                                    .text_size(t.fs_sm())
+                                    .text_color(t.text_3)
+                                    .child(tr(
+                                        "滑动调节主窗口与玻璃面板不透明度，低于 100% 时自动启用原生高斯模糊（50%–100%）",
+                                        "Slide to adjust window & glass opacity; values below 100% enable native Gaussian blur (50%–100%)",
+                                    )),
+                            ),
+                    )
+                    .child(settings_pill_badge(
+                        format!("{eff_opacity}%"),
+                        t.accent_soft,
+                        t.accent,
+                        t,
+                    )),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(10.0))
+                    .child(
+                        div()
+                            .w(px(34.0))
+                            .text_size(t.fs_xs())
+                            .text_color(t.text_3)
+                            .child("50%"),
+                    )
+                    .child(div().flex_1().child(Slider::new(&self.opacity_slider)))
+                    .child(
+                        div()
+                            .w(px(34.0))
+                            .text_right()
+                            .text_size(t.fs_xs())
+                            .text_color(t.text_3)
+                            .child("100%"),
+                    ),
+            );
+
         let appearance_section = settings_section(
             tr("外观与材质", "APPEARANCE & MATERIAL"),
-            settings_card(p, t).child(theme_cards).child(settings_row(
-                tr("macOS 毛玻璃透明效果", "macOS Vibrancy"),
-                tr(
-                    "为主窗口与侧边栏启用半透明磨砂质感",
-                    "Enable translucent vibrancy for windows and sidebars",
-                ),
-                self.toggle_pill(
-                    "set-vibrancy",
-                    s.vibrancy,
+            settings_card(p, t)
+                .child(theme_cards)
+                .child(settings_row(
+                    tr("macOS 液态玻璃效果", "macOS Liquid Glass"),
+                    tr(
+                        "使用原生 WindowServer 高斯模糊与半透明玻璃材质",
+                        "Enable native macOS behind-window Gaussian blur and Liquid Glass surfaces",
+                    ),
+                    self.toggle_pill(
+                        "set-vibrancy",
+                        s.vibrancy,
+                        t,
+                        cx.listener(|this, _, window, cx| {
+                            this.data.settings.vibrancy = !this.data.settings.vibrancy;
+                            if this.data.settings.vibrancy
+                                && this.data.settings.window_opacity >= 100
+                            {
+                                this.data.settings.window_opacity =
+                                    crate::config::DEFAULT_WINDOW_OPACITY;
+                            }
+                            let eff = this.data.settings.effective_window_opacity();
+                            this.opacity_slider.update(cx, |slider, cx| {
+                                slider.set_value(f32::from(eff), window, cx);
+                            });
+                            this.sync_component_theme(window, cx);
+                            save_settings(&this.data.settings);
+                            this.maybe_auto_push_sync(cx);
+                            this.notify_all_views(cx);
+                        }),
+                    ),
+                    false,
+                    p,
                     t,
-                    cx.listener(|this, _, _, cx| {
-                        this.data.settings.vibrancy = !this.data.settings.vibrancy;
-                        save_settings(&this.data.settings);
-                        this.maybe_auto_push_sync(cx);
-                        cx.notify();
-                    }),
-                ),
-                true,
-                p,
-                t,
-            )),
+                ))
+                .child(opacity_row),
             t,
         );
 

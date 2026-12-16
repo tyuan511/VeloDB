@@ -215,7 +215,6 @@ impl VeloDbApp {
         conn: &ConnectionConfig,
         c_color: Hsla,
         stripe_color: Hsla,
-        hover_border: Hsla,
         is_saved: bool,
         group_badge: Option<String>,
         footer_time: Option<String>,
@@ -229,15 +228,19 @@ impl VeloDbApp {
             .id(id)
             .group(card_group)
             .min_w_0()
-            .rounded(px(10.0))
-            .bg(t.panel_bg)
+            .rounded(px(14.0))
+            .bg(t.glass_card_bg())
             .border_1()
-            .border_color(t.border)
+            .border_color(t.glass_rim())
             .overflow_hidden()
             .flex()
             .flex_row()
             .cursor_pointer()
-            .hover(move |s| s.border_color(hover_border).bg(t.surface_1))
+            .hover(move |s| {
+                s.border_color(t.glass_rim_strong())
+                    .bg(t.glass_card_hover_bg())
+                    .shadow_sm()
+            })
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.connect_with_config(cfg_connect.clone(), cx);
             }))
@@ -296,7 +299,7 @@ impl VeloDbApp {
                         div()
                             .pt(px(7.0))
                             .border_t_1()
-                            .border_color(t.border)
+                            .border_color(t.hairline())
                             .flex()
                             .items_center()
                             .justify_between()
@@ -586,7 +589,6 @@ impl VeloDbApp {
             conn,
             c_color,
             with_alpha(if is_saved { c_color } else { t.cyan }, 0.8),
-            if is_saved { t.accent } else { t.cyan },
             is_saved,
             group_badge,
             Some(rel_time),
@@ -770,7 +772,6 @@ impl VeloDbApp {
             conn,
             c_color,
             with_alpha(c_color, 0.85),
-            t.accent,
             true,
             group_badge,
             None,

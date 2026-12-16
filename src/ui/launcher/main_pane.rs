@@ -67,15 +67,15 @@ impl VeloDbApp {
             .min_h_0()
             .flex()
             .flex_col()
-            .bg(t.window_bg)
+            .bg(t.content_bg)
             // Header & Toolbar
             .child(
                 div()
                     .px(px(20.0))
-                    .pt(px(14.0))
+                    .pt(px(12.0))
                     .pb(px(12.0))
                     .border_b_1()
-                    .border_color(t.border)
+                    .border_color(t.hairline())
                     .flex()
                     .flex_col()
                     .gap(px(10.0))
@@ -176,19 +176,22 @@ impl VeloDbApp {
                                         div()
                                             .id("launcher-quick-uri-btn")
                                             .h(px(30.0))
-                                            .px(px(10.0))
-                                            .rounded(px(7.0))
-                                            .bg(t.panel_bg)
+                                            .px(px(12.0))
+                                            .rounded_full()
+                                            .bg(t.glass_capsule_bg())
                                             .border_1()
-                                            .border_color(t.border_strong)
-                                            .text_size(t.fs_md())
+                                            .border_color(t.glass_rim())
+                                            .text_size(t.fs_sm())
                                             .font_weight(gpui::FontWeight::MEDIUM)
                                             .text_color(t.text_1)
                                             .flex()
                                             .items_center()
                                             .gap(px(5.0))
                                             .cursor_pointer()
-                                            .hover(|s| s.bg(t.surface_2))
+                                            .hover(|s| {
+                                                s.bg(t.glass_hover_pill())
+                                                    .border_color(t.glass_rim_strong())
+                                            })
                                             .on_click(cx.listener(|this, _, window, cx| {
                                                 this.open_quick_uri_modal(window, cx);
                                             }))
@@ -205,11 +208,11 @@ impl VeloDbApp {
                                         div()
                                             .id("launcher-new-conn-btn")
                                             .h(px(30.0))
-                                            .px(px(12.0))
-                                            .rounded(px(7.0))
+                                            .px(px(13.0))
+                                            .rounded_full()
                                             .bg(t.accent)
                                             .text_color(gpui::white())
-                                            .text_size(t.fs_md())
+                                            .text_size(t.fs_sm())
                                             .font_weight(gpui::FontWeight::MEDIUM)
                                             .flex()
                                             .items_center()
@@ -235,11 +238,11 @@ impl VeloDbApp {
                                     .flex_1()
                                     .min_w_0()
                                     .h(px(30.0))
-                                    .px(px(10.0))
-                                    .rounded(px(7.0))
-                                    .bg(t.panel_bg)
+                                    .px(px(12.0))
+                                    .rounded_full()
+                                    .bg(t.glass_capsule_bg())
                                     .border_1()
-                                    .border_color(t.border)
+                                    .border_color(t.glass_rim())
                                     .flex()
                                     .items_center()
                                     .gap(px(7.0))
@@ -286,11 +289,11 @@ impl VeloDbApp {
                                 div()
                                     .flex_shrink_0()
                                     .h(px(30.0))
-                                    .p(px(2.0))
-                                    .rounded(px(7.0))
-                                    .bg(t.surface_1)
+                                    .p(px(2.5))
+                                    .rounded_full()
+                                    .bg(t.glass_capsule_bg())
                                     .border_1()
-                                    .border_color(t.border)
+                                    .border_color(t.glass_rim())
                                     .flex()
                                     .items_center()
                                     .gap(px(2.0))
@@ -299,18 +302,21 @@ impl VeloDbApp {
                                             .id("launcher-view-grid")
                                             .w(px(28.0))
                                             .h_full()
-                                            .rounded(px(5.0))
+                                            .rounded_full()
+                                            .border_1()
+                                            .border_color(if view_mode == LauncherViewMode::Grid {
+                                                t.glass_rim()
+                                            } else {
+                                                gpui::transparent_black()
+                                            })
                                             .flex()
                                             .items_center()
                                             .justify_center()
                                             .cursor_pointer()
                                             .bg(if view_mode == LauncherViewMode::Grid {
-                                                t.panel_bg
+                                                t.glass_active_pill()
                                             } else {
                                                 gpui::transparent_black()
-                                            })
-                                            .when(view_mode == LauncherViewMode::Grid, |d| {
-                                                d.shadow_sm()
                                             })
                                             .tooltip_show_delay(SIDEBAR_TOOLTIP_DELAY)
                                             .tooltip(move |window, cx| {
@@ -331,7 +337,7 @@ impl VeloDbApp {
                                                 "grid",
                                                 13.0,
                                                 if view_mode == LauncherViewMode::Grid {
-                                                    t.accent
+                                                    t.text_1
                                                 } else {
                                                     t.text_3
                                                 },
@@ -342,18 +348,21 @@ impl VeloDbApp {
                                             .id("launcher-view-list")
                                             .w(px(28.0))
                                             .h_full()
-                                            .rounded(px(5.0))
+                                            .rounded_full()
+                                            .border_1()
+                                            .border_color(if view_mode == LauncherViewMode::List {
+                                                t.glass_rim()
+                                            } else {
+                                                gpui::transparent_black()
+                                            })
                                             .flex()
                                             .items_center()
                                             .justify_center()
                                             .cursor_pointer()
                                             .bg(if view_mode == LauncherViewMode::List {
-                                                t.panel_bg
+                                                t.glass_active_pill()
                                             } else {
                                                 gpui::transparent_black()
-                                            })
-                                            .when(view_mode == LauncherViewMode::List, |d| {
-                                                d.shadow_sm()
                                             })
                                             .tooltip_show_delay(SIDEBAR_TOOLTIP_DELAY)
                                             .tooltip(move |window, cx| {
@@ -374,7 +383,7 @@ impl VeloDbApp {
                                                 "list",
                                                 13.0,
                                                 if view_mode == LauncherViewMode::List {
-                                                    t.accent
+                                                    t.text_1
                                                 } else {
                                                     t.text_3
                                                 },
@@ -394,29 +403,29 @@ impl VeloDbApp {
                                 .child(
                                     div()
                                         .id("launcher-drv-all")
-                                        .px(px(8.0))
-                                        .py(px(2.5))
-                                        .rounded(px(6.0))
+                                        .px(px(10.0))
+                                        .py(px(3.0))
+                                        .rounded_full()
                                         .border_1()
                                         .border_color(if active_drv.is_none() {
-                                            t.accent
+                                            t.glass_rim_strong()
                                         } else {
-                                            t.border
+                                            t.glass_rim()
                                         })
                                         .bg(if active_drv.is_none() {
-                                            t.accent_soft
+                                            t.glass_active_pill()
                                         } else {
-                                            t.surface_1
+                                            t.glass_capsule_bg()
                                         })
                                         .text_color(if active_drv.is_none() {
-                                            t.accent
+                                            t.text_1
                                         } else {
                                             t.text_2
                                         })
                                         .text_size(t.fs_xs())
                                         .font_weight(gpui::FontWeight::MEDIUM)
                                         .cursor_pointer()
-                                        .hover(|s| s.border_color(t.accent))
+                                        .hover(|s| s.bg(t.glass_hover_pill()).border_color(t.glass_rim_strong()))
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.data.launcher_driver_filter = None;
                                             cx.notify();
@@ -428,17 +437,28 @@ impl VeloDbApp {
                                         let active = active_drv == Some(drv);
                                         div()
                                             .id(("launcher-drv-chip", di))
-                                            .px(px(8.0))
-                                            .py(px(2.5))
-                                            .rounded(px(6.0))
+                                            .px(px(10.0))
+                                            .py(px(3.0))
+                                            .rounded_full()
                                             .border_1()
-                                            .border_color(if active { t.accent } else { t.border })
-                                            .bg(if active { t.accent_soft } else { t.surface_1 })
-                                            .text_color(if active { t.accent } else { t.text_2 })
+                                            .border_color(if active {
+                                                t.glass_rim_strong()
+                                            } else {
+                                                t.glass_rim()
+                                            })
+                                            .bg(if active {
+                                                t.glass_active_pill()
+                                            } else {
+                                                t.glass_capsule_bg()
+                                            })
+                                            .text_color(if active { t.text_1 } else { t.text_2 })
                                             .text_size(t.fs_xs())
                                             .font_weight(gpui::FontWeight::MEDIUM)
                                             .cursor_pointer()
-                                            .hover(|s| s.border_color(t.accent))
+                                            .hover(|s| {
+                                                s.bg(t.glass_hover_pill())
+                                                    .border_color(t.glass_rim_strong())
+                                            })
                                             .on_click(cx.listener(move |this, _, _, cx| {
                                                 this.data.launcher_driver_filter = if active {
                                                     None
@@ -536,17 +556,20 @@ impl VeloDbApp {
                         let grp = target_group.clone();
                         div()
                             .id((id_prefix, i))
-                            .h(px(40.0))
+                            .h(px(42.0))
                             .px(px(10.0))
-                            .rounded(px(8.0))
-                            .bg(t.panel_bg)
+                            .rounded(px(12.0))
+                            .bg(t.glass_card_bg())
                             .border_1()
-                            .border_color(t.border)
+                            .border_color(t.glass_rim())
                             .flex()
                             .items_center()
                             .gap(px(8.0))
                             .cursor_pointer()
-                            .hover(|s| s.border_color(t.accent).bg(t.accent_soft))
+                            .hover(|s| {
+                                s.border_color(t.glass_rim_strong())
+                                    .bg(t.glass_card_hover_bg())
+                            })
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.open_new_connection_modal_for_driver(
                                     drv,

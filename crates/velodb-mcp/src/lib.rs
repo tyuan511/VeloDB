@@ -1,7 +1,12 @@
+pub mod approval;
 mod session;
 #[cfg(test)]
 mod tests;
 
+pub use approval::{
+    default_approval_socket_path, request_write_approval, ApprovalOutcome, McpApprovalEvent,
+    McpApprovalMonitor, McpApprovalRequest, APPROVAL_TIMEOUT_SECS,
+};
 use session::McpSession;
 use velodb_core::DatabaseAdapter;
 use velodb_drivers::create_adapter_async;
@@ -82,12 +87,23 @@ pub async fn stdio_main() -> anyhow::Result<()> {
         );
         let mut config = config.clone();
         config.read_only |= read_only;
-        run_stdio_mcp(create_adapter_async(config).await?, read_only).await?;
+        run_session(McpSession {
+            active: Some(create_adapter_async(config).await?),
+            pinned: true,
+            read_only,
+            check_settings_read_only: !read_only,
+            client_name: None,
+            approval_socket: approval::default_approval_socket_path(),
+        })
+        .await?;
     } else {
         run_session(McpSession {
             active: None,
             pinned: false,
             read_only,
+            check_settings_read_only: true,
+            client_name: None,
+            approval_socket: approval::default_approval_socket_path(),
         })
         .await?;
     }
@@ -103,6 +119,9 @@ pub async fn run_stdio_mcp(
         active: Some(adapter),
         pinned: true,
         read_only,
+        check_settings_read_only: false,
+        client_name: None,
+        approval_socket: approval::default_approval_socket_path(),
     })
     .await
 }
@@ -230,7 +249,18 @@ fn tool_catalog() -> Value {
             },
             {
                 "name": "run_read_query",
-                "description": "Execute SQL, or a serialized JSON query for document, key-value, search, graph and wide-column drivers. JSON supports collection, filter, limit and offset.",
+                "description": "Execute a read-only SQL query, or a read-only serialized JSON query for document, key-value, search, graph and wide-column drivers. JSON supports collection, filter, limit and offset.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "sql": { "type": "string" }
+                    },
+                    "required": ["sql"]
+                }
+            },
+            {
+                "name": "run_write_query",
+                "description": "Execute a write or DDL SQL/mutation query (INSERT, UPDATE, DELETE, CREATE, ALTER, DROP, etc.). Requires 'Allow Writes' enabled in VeloDB MCP settings and manual user confirmation in the VeloDB desktop app.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -261,19 +291,31 @@ async fn handle_request(
     params: Option<Value>,
 ) -> JsonRpcResponse {
     match method {
-        "initialize" => JsonRpcResponse {
-            jsonrpc: "2.0",
-            id,
-            result: Some(json!({
-                "protocolVersion": "2024-11-05",
-                "capabilities": { "tools": {} },
-                "serverInfo": {
-                    "name": "velodb-mcp",
-                    "version": env!("CARGO_PKG_VERSION")
-                }
-            })),
-            error: None,
-        },
+        "initialize" => {
+            if let Some(name) = params
+                .as_ref()
+                .and_then(|p| p.get("clientInfo"))
+                .and_then(|c| c.get("name"))
+                .and_then(|n| n.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                session.client_name = Some(name.to_owned());
+            }
+            JsonRpcResponse {
+                jsonrpc: "2.0",
+                id,
+                result: Some(json!({
+                    "protocolVersion": "2024-11-05",
+                    "capabilities": { "tools": {} },
+                    "serverInfo": {
+                        "name": "velodb-mcp",
+                        "version": env!("CARGO_PKG_VERSION")
+                    }
+                })),
+                error: None,
+            }
+        }
         "tools/list" => JsonRpcResponse {
             jsonrpc: "2.0",
             id,

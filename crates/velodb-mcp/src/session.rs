@@ -1,11 +1,19 @@
+use crate::approval::{request_write_approval, ApprovalOutcome, McpApprovalRequest};
 use crate::RpcError;
-use anyhow::{ensure, Context as _};
+use anyhow::{bail, ensure, Context as _};
 use serde::Deserialize;
 use serde_json::{json, Value};
+use std::path::PathBuf;
 use std::sync::Arc;
-use velodb_config::{append_execution_log, load_connections, now_execution_timestamp, ExecutionLogEntry, ExecutionLogSource};
-use velodb_core::{ConnectionConfig, DatabaseAdapter, DbDriver, TableDataQuery};
-use velodb_drivers::create_adapter_async;
+use velodb_config::{
+    append_execution_log, load_connections, load_settings, now_execution_timestamp,
+    ExecutionLogEntry, ExecutionLogSource,
+};
+use velodb_core::{
+    strip_sql_leading_comments, AdapterError, ConnectionConfig, DatabaseAdapter, DbDriver,
+    TableDataQuery,
+};
+use velodb_drivers::{create_adapter_async, is_query_read_only};
 
 #[derive(Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -19,6 +27,7 @@ pub(crate) enum Tool {
     SampleTableRows,
     GetServerHealth,
     RunReadQuery,
+    RunWriteQuery,
     ExplainQuery,
 }
 
@@ -97,6 +106,9 @@ pub(crate) struct McpSession {
     pub(crate) active: Option<Arc<dyn DatabaseAdapter>>,
     pub(crate) pinned: bool,
     pub(crate) read_only: bool,
+    pub(crate) check_settings_read_only: bool,
+    pub(crate) client_name: Option<String>,
+    pub(crate) approval_socket: PathBuf,
 }
 
 pub(crate) fn filter_mcp_connections(conns: Vec<ConnectionConfig>) -> Vec<ConnectionConfig> {
@@ -107,6 +119,10 @@ pub(crate) fn filter_mcp_connections(conns: Vec<ConnectionConfig>) -> Vec<Connec
 }
 
 impl McpSession {
+    fn effective_read_only(&self) -> bool {
+        self.read_only || (self.check_settings_read_only && load_settings().mcp_read_only)
+    }
+
     fn connections(&self) -> Vec<ConnectionConfig> {
         if self.pinned {
             return self.active.iter().map(|a| a.config().clone()).collect();
@@ -146,13 +162,14 @@ impl McpSession {
     pub(crate) async fn call(&mut self, tool: Tool, args: &Value) -> anyhow::Result<Value> {
         match tool {
             Tool::ListConnections => {
+                let effective_ro = self.effective_read_only();
                 let connections = self
                     .connections()
                     .into_iter()
                     .map(|c| {
                         json!({
                             "connection_id": c.id, "name": c.name, "driver": c.driver,
-                            "database": c.database, "read_only": c.read_only || self.read_only
+                            "database": c.database, "read_only": c.read_only || effective_ro
                         })
                     })
                     .collect::<Vec<_>>();
@@ -181,7 +198,7 @@ impl McpSession {
                     config.database = database.to_owned();
                 }
                 let result = json!({"connection_id": config.id, "database": config.database,
-                                    "read_only": self.read_only || config.read_only});
+                                    "read_only": self.effective_read_only() || config.read_only});
                 config.read_only |= self.read_only;
                 let next = create_adapter_async(config).await?;
                 next.test_connection().await?;
@@ -348,29 +365,12 @@ impl McpSession {
                 Ok(json!(adapter.get_server_metrics().await?))
             }
             Tool::RunReadQuery => {
-                let adapter = self.selected()?;
                 let sql = required_string(args, "sql")?;
-                velodb_core::crash::record_sql(Some(adapter.driver()), sql);
-                let started = std::time::Instant::now();
-                let res = adapter.execute_sql(sql, self.read_only).await;
-                let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
-                let cfg = adapter.config();
-                let entry = ExecutionLogEntry {
-                    timestamp: now_execution_timestamp(),
-                    elapsed_ms: format!("{elapsed_ms:.1} ms"),
-                    sql: std::sync::Arc::from(sql),
-                    source: ExecutionLogSource::Mcp,
-                    conn_id: Some(cfg.id.clone()),
-                    conn_name: Some(cfg.name.clone()),
-                    driver: Some(adapter.driver().display_name().to_string()),
-                    database: (!cfg.database.is_empty()).then(|| cfg.database.clone()),
-                    affected_rows: res.as_ref().ok().and_then(|r| (r.affected_rows > 0).then_some(r.affected_rows)),
-                    row_count: res.as_ref().ok().map(|r| r.rows.len()),
-                    is_error: res.is_err(),
-                    error_message: res.as_ref().err().map(|e| e.to_string()),
-                };
-                let _ = append_execution_log(entry);
-                Ok(json!(res?))
+                self.execute_query_tool("run_read_query", sql).await
+            }
+            Tool::RunWriteQuery => {
+                let sql = required_string(args, "sql")?;
+                self.execute_query_tool("run_write_query", sql).await
             }
             Tool::ExplainQuery => {
                 let adapter = self.selected()?;
@@ -399,6 +399,96 @@ impl McpSession {
             }
         }
     }
+
+    async fn execute_query_tool(&self, tool_name: &str, sql: &str) -> anyhow::Result<Value> {
+        let adapter = self.selected()?;
+        let driver = adapter.driver();
+        let cfg = adapter.config().clone();
+        velodb_core::crash::record_sql(Some(driver), sql);
+
+        let is_read = is_query_read_only(driver, sql);
+        let started = std::time::Instant::now();
+
+        let res = if is_read {
+            adapter.execute_sql(sql, true).await
+        } else if cfg.read_only {
+            Err(AdapterError::ReadOnlyViolation)
+        } else if self.effective_read_only() {
+            Err(AdapterError::Query(
+                "MCP is in read-only mode. Enable 'Allow Writes' in VeloDB Settings -> MCP (and remove --read-only from client config) to request write execution."
+                    .into(),
+            ))
+        } else {
+            let approval_req = McpApprovalRequest {
+                id: 0,
+                client: self
+                    .client_name
+                    .clone()
+                    .unwrap_or_else(|| "MCP Client".to_string()),
+                conn_id: cfg.id.clone(),
+                conn_name: cfg.name.clone(),
+                driver: driver.display_name().to_string(),
+                database: cfg.database.clone(),
+                tool: tool_name.to_string(),
+                sql: sql.to_string(),
+                summary: summarize_write_query(sql),
+                time: now_execution_timestamp(),
+            };
+            let socket_path = self.approval_socket.clone();
+            let outcome = tokio::task::spawn_blocking(move || {
+                request_write_approval(&socket_path, &approval_req)
+            })
+            .await
+            .map_err(|e| anyhow::anyhow!("Approval task failed: {e}"))?;
+
+            match outcome {
+                Ok(ApprovalOutcome::Approved) => adapter.execute_sql(sql, false).await,
+                Ok(ApprovalOutcome::Denied) => Err(AdapterError::Query(
+                    "Write query was denied by the user in VeloDB.".into(),
+                )),
+                Ok(ApprovalOutcome::TimedOut) => Err(AdapterError::Query(
+                    "Write query approval timed out waiting for confirmation in VeloDB.".into(),
+                )),
+                Err(err) => Err(AdapterError::Query(format!(
+                    "Write approval required, but the VeloDB desktop app is unavailable ({err}). Open VeloDB and retry."
+                ))),
+            }
+        };
+
+        let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
+        let entry = ExecutionLogEntry {
+            timestamp: now_execution_timestamp(),
+            elapsed_ms: format!("{elapsed_ms:.1} ms"),
+            sql: std::sync::Arc::from(sql),
+            source: ExecutionLogSource::Mcp,
+            conn_id: Some(cfg.id),
+            conn_name: Some(cfg.name),
+            driver: Some(driver.display_name().to_string()),
+            database: (!cfg.database.is_empty()).then_some(cfg.database),
+            affected_rows: res
+                .as_ref()
+                .ok()
+                .and_then(|r| (r.affected_rows > 0).then_some(r.affected_rows)),
+            row_count: res.as_ref().ok().map(|r| r.rows.len()),
+            is_error: res.is_err(),
+            error_message: res.as_ref().err().map(|e| e.to_string()),
+        };
+        let _ = append_execution_log(entry);
+        match res {
+            Ok(val) => Ok(json!(val)),
+            Err(err) => bail!("{err}"),
+        }
+    }
+}
+
+fn summarize_write_query(sql: &str) -> String {
+    let stripped = strip_sql_leading_comments(sql).trim();
+    let verb = stripped
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+        .find(|s| !s.is_empty())
+        .unwrap_or("WRITE")
+        .to_ascii_uppercase();
+    format!("{verb} statement requires manual approval")
 }
 
 pub(crate) fn required_string<'a>(args: &'a Value, key: &str) -> anyhow::Result<&'a str> {

@@ -1,6 +1,7 @@
 pub mod catalog;
 pub mod crash;
 pub mod i18n;
+pub mod lexer;
 pub mod row_store;
 pub mod sql_dialect;
 pub mod types;
@@ -12,8 +13,9 @@ pub use sql_dialect::{
     export_rows_for_driver, format_dump_ddl, format_dump_inserts, format_qualified_table,
     format_sql, generate_mysql_staged_sql, generate_staged_sql, generate_staged_sql_for_driver,
     is_explainable_read_only_sql, is_mysql_read_only_sql, is_orderable_column_type,
-    is_postgres_read_only_sql, mysql_quote_ident, mysql_sql_literal, postgres_quote_ident,
-    postgres_sql_literal, strip_explain_prefix, strip_sql_leading_comments,
+    is_postgres_read_only_sql, is_sql_read_only_for_dialect, mysql_quote_ident, mysql_sql_literal,
+    postgres_quote_ident, postgres_sql_literal, strip_explain_prefix, strip_sql_leading_comments,
+    SqlReadDialect,
 };
 pub use types::*;
 

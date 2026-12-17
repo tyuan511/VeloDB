@@ -39,6 +39,9 @@ impl VeloDbApp {
                 table,
             } => self.modal_confirm_table_action(*action, schema, table, t, cx),
             ActiveModal::ConfirmDangerousSql => self.modal_confirm_dangerous_sql(t, cx),
+            ActiveModal::McpApprovalPreview { id } => {
+                self.modal_mcp_approval_preview(*id, t, cx)
+            }
             ActiveModal::SqlParameters => self.modal_sql_parameters(t, cx),
             ActiveModal::CreateTable => self.modal_create_table(t, cx),
             ActiveModal::AlterStructure => self.modal_alter_structure(t, cx),

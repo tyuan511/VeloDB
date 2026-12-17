@@ -13,6 +13,7 @@ pub mod icons;
 pub mod inspector;
 pub(crate) mod kit;
 pub mod launcher;
+pub mod mcp_approval;
 mod mcp_settings;
 pub mod menus;
 pub mod modals;

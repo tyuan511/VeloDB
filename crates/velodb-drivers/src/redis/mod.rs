@@ -376,6 +376,44 @@ impl RedisAdapter {
     }
 }
 
+pub(crate) fn is_redis_read_only_query(sql: &str) -> bool {
+    let trimmed = sql.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    let effective = strip_redis_leading_comments(trimmed);
+    let check_argv = |argv: &[Value]| -> bool {
+        let Some(first) = argv.first() else {
+            return false;
+        };
+        let cmd_name = match first {
+            Value::String(s) => s.to_ascii_uppercase(),
+            Value::Number(n) => n.to_string(),
+            Value::Bool(b) => b.to_string(),
+            _ => return false,
+        };
+        is_read_only_redis_cmd(&cmd_name)
+    };
+    if !effective.starts_with('{') {
+        let Ok(cmds) = parse_redis_cli_commands(trimmed) else {
+            return false;
+        };
+        return cmds.iter().all(|argv| check_argv(argv));
+    }
+    let Ok(val) = serde_json::from_str::<Value>(effective) else {
+        return true;
+    };
+    if let Some(cmd) = val.get("command").and_then(Value::as_array) {
+        return check_argv(cmd);
+    }
+    if let Some(cmds) = val.get("commands").and_then(Value::as_array) {
+        return cmds
+            .iter()
+            .all(|item| item.as_array().is_some_and(|argv| check_argv(argv)));
+    }
+    true
+}
+
 fn is_read_only_redis_cmd(name: &str) -> bool {
     const READ_ONLY_CMDS: &[&str] = &[
         "GET", "MGET", "TYPE", "TTL", "PTTL", "EXISTS", "STRLEN", "HGET", "HMGET", "HGETALL",

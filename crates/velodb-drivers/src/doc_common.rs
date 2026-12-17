@@ -206,32 +206,22 @@ pub(crate) fn build_doc_query_result(docs: Vec<String>, elapsed_ms: f64) -> Quer
 }
 
 /// Checks whether a SQL query is read-only. Blocks writes/DDL when `read_only` is true.
-pub(crate) fn ensure_read_only_sql(sql: &str, read_only: bool) -> AdapterResult<()> {
+pub(crate) fn ensure_read_only_sql(
+    sql: &str,
+    read_only: bool,
+    dialect: velodb_core::SqlReadDialect,
+) -> AdapterResult<()> {
     if !read_only {
         return Ok(());
     }
-    let stripped = strip_leading_sql_comments(sql);
-    let first_word = stripped
-        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
-        .next()
-        .unwrap_or("")
-        .to_ascii_uppercase();
-    let allowed = matches!(
-        first_word.as_str(),
-        "SELECT" | "WITH" | "SHOW" | "DESCRIBE" | "DESC" | "EXPLAIN" | "VALUES" | "TABLE"
-    );
-    if !allowed {
-        return Err(AdapterError::ReadOnlyViolation);
-    }
-    // Also reject multi-statement batches in read-only mode.
-    if has_multiple_statements(stripped) {
+    if !velodb_core::is_sql_read_only_for_dialect(sql, dialect) {
         return Err(AdapterError::ReadOnlyViolation);
     }
     Ok(())
 }
 
 pub(crate) fn is_select_like_sql(sql: &str) -> bool {
-    let stripped = strip_leading_sql_comments(sql);
+    let stripped = strip_sql_leading_comments(sql);
     let first_word = stripped
         .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
         .next()
@@ -241,55 +231,6 @@ pub(crate) fn is_select_like_sql(sql: &str) -> bool {
         first_word.as_str(),
         "SELECT" | "WITH" | "SHOW" | "DESCRIBE" | "DESC" | "EXPLAIN" | "VALUES" | "TABLE" | "EXISTS"
     )
-}
-
-fn strip_leading_sql_comments(mut sql: &str) -> &str {
-    loop {
-        sql = sql.trim_start();
-        if let Some(rest) = sql.strip_prefix("--") {
-            sql = rest.split_once('\n').map_or("", |(_, tail)| tail);
-        } else if let Some(rest) = sql.strip_prefix("/*") {
-            sql = rest.split_once("*/").map_or("", |(_, tail)| tail);
-        } else {
-            return sql;
-        }
-    }
-}
-
-fn has_multiple_statements(sql: &str) -> bool {
-    let mut in_single = false;
-    let mut in_double = false;
-    let mut chars = sql.chars().peekable();
-    let mut found_semi = false;
-    while let Some(c) = chars.next() {
-        if found_semi {
-            if !c.is_whitespace() {
-                return true;
-            }
-            continue;
-        }
-        match c {
-            '\'' if !in_double => {
-                if in_single && chars.peek() == Some(&'\'') {
-                    chars.next();
-                } else {
-                    in_single = !in_single;
-                }
-            }
-            '"' if !in_single => {
-                if in_double && chars.peek() == Some(&'"') {
-                    chars.next();
-                } else {
-                    in_double = !in_double;
-                }
-            }
-            ';' if !in_single && !in_double => {
-                found_semi = true;
-            }
-            _ => {}
-        }
-    }
-    false
 }
 
 pub(crate) fn json_value_to_cell(v: &Value) -> Option<String> {

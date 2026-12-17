@@ -758,6 +758,34 @@ fn json_value_to_bson_doc(val: &Value) -> Result<Document, String> {
     Document::try_from(map.clone()).map_err(|e| e.to_string())
 }
 
+pub(crate) fn is_mongo_read_only_query(sql: &str) -> bool {
+    let Ok(val) = serde_json::from_str::<Value>(sql) else {
+        return true;
+    };
+    if let Some(agg_val) = val
+        .get("aggregate")
+        .filter(|v| v.is_array() && val.get("op").is_none())
+    {
+        return parse_mongo_aggregate_pipeline(agg_val)
+            .map(|(_, is_write)| !is_write)
+            .unwrap_or(false);
+    }
+    if let Some(op) = val.get("op").and_then(Value::as_str) {
+        if !matches!(op, "find_one" | "count" | "countDocuments" | "aggregate") {
+            return false;
+        }
+        if op == "aggregate" {
+            let Some(pipeline_val) = val.get("pipeline").or_else(|| val.get("aggregate")) else {
+                return false;
+            };
+            return parse_mongo_aggregate_pipeline(pipeline_val)
+                .map(|(_, is_write)| !is_write)
+                .unwrap_or(false);
+        }
+    }
+    true
+}
+
 fn parse_mongo_aggregate_pipeline(val: &Value) -> AdapterResult<(Vec<Document>, bool)> {
     let arr = val.as_array().ok_or_else(|| {
         AdapterError::Query(

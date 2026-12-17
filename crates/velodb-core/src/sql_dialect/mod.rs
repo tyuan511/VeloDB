@@ -488,48 +488,16 @@ pub fn contains_write_sql_keyword(sql: &str) -> bool {
 }
 
 pub fn is_postgres_read_only_sql(sql: &str) -> bool {
-    let stripped = strip_sql_leading_comments(sql);
-    let tok_end = stripped
-        .find(|c: char| !c.is_ascii_alphanumeric() && c != '_')
-        .unwrap_or(stripped.len());
-    let first = stripped[..tok_end].to_ascii_uppercase();
-    match first.as_str() {
-        "SELECT" | "SHOW" | "VALUES" | "TABLE" => true,
-        "WITH" | "EXPLAIN" => !contains_write_sql_keyword(stripped),
-        _ => false,
-    }
+    is_sql_read_only_for_dialect(sql, SqlReadDialect::Postgres)
 }
 
 pub fn is_mysql_read_only_sql(sql: &str) -> bool {
-    let trimmed = sql.trim_start();
-    let upper = trimmed
-        .lines()
-        .filter(|l| {
-            let t = l.trim_start();
-            !t.starts_with("--") && !t.starts_with('#')
-        })
-        .collect::<Vec<_>>()
-        .join(" ")
-        .trim_start()
-        .to_uppercase();
-    upper.starts_with("SELECT")
-        || upper.starts_with("WITH")
-        || upper.starts_with("EXPLAIN")
-        || upper.starts_with("SHOW")
-        || upper.starts_with("DESCRIBE")
-        || upper.starts_with("DESC ")
-        || upper.starts_with("VALUES")
+    is_sql_read_only_for_dialect(sql, SqlReadDialect::Mysql)
 }
 
 /// Returns true when `sql` is a read-only statement that can safely be passed to `EXPLAIN (ANALYZE, ...)`.
 pub fn is_explainable_read_only_sql(sql: &str) -> bool {
-    let inner = strip_explain_prefix(sql);
-    let tok_end = inner
-        .find(|c: char| !c.is_ascii_alphanumeric() && c != '_')
-        .unwrap_or(inner.len());
-    let first = inner[..tok_end].to_ascii_uppercase();
-    matches!(first.as_str(), "SELECT" | "VALUES" | "TABLE" | "WITH")
-        && !contains_write_sql_keyword(inner)
+    is_explainable_read_only_sql_ast(sql)
 }
 
 /// Escape a cell value for GitHub-Flavored Markdown table output without breaking `\|` sequences.
@@ -571,4 +539,8 @@ pub fn escape_markdown_cell(s: &str) -> String {
 }
 
 mod analysis;
+mod readonly;
 pub use analysis::*;
+pub use readonly::{
+    is_explainable_read_only_sql_ast, is_sql_read_only_for_dialect, SqlReadDialect,
+};

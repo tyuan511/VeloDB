@@ -477,6 +477,9 @@ pub enum ActiveModal {
         table: String,
     },
     ConfirmDangerousSql,
+    McpApprovalPreview {
+        id: u64,
+    },
     SqlParameters,
     CreateTable,
     AlterStructure,

@@ -484,6 +484,7 @@ impl VeloDbApp {
                                         .child(label),
                                 )
                             })
+                            .child(self.render_titlebar_mcp_approvals_menu(t, cx))
                             .child(
                                 // Portus-inspired unified Liquid Glass right-side control capsule
                                 div()
@@ -631,6 +632,168 @@ impl VeloDbApp {
                             ),
                     ),
             )
+            .into_any_element()
+    }
+
+    pub(in crate::ui) fn render_titlebar_mcp_approvals_menu(
+        &self,
+        t: &VeloTheme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        const APPROVALS_DROPDOWN_ID: &str = "titlebar-mcp-approvals";
+        let pending = self.pending_mcp_approvals(cx);
+        if pending.is_empty() {
+            return div().into_any_element();
+        }
+        let is_open = self.data.open_dropdown == Some(APPROVALS_DROPDOWN_ID);
+        let count = pending.len();
+
+        div()
+            .relative()
+            .flex_shrink_0()
+            .child(
+                div()
+                    .id("titlebar-mcp-approvals-btn")
+                    .h(px(28.0))
+                    .px(px(10.0))
+                    .rounded_full()
+                    .border_1()
+                    .border_color(with_alpha(t.amber, 0.45))
+                    .bg(if is_open {
+                        with_alpha(t.amber, 0.26)
+                    } else {
+                        t.amber_soft
+                    })
+                    .flex()
+                    .items_center()
+                    .gap(px(5.0))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(with_alpha(t.amber, 0.24)))
+                    .text_size(t.fs_xs())
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_color(t.amber)
+                    .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                        window.prevent_default();
+                        cx.stop_propagation();
+                    })
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.data.open_dropdown =
+                            if this.data.open_dropdown == Some(APPROVALS_DROPDOWN_ID) {
+                                None
+                            } else {
+                                Some(APPROVALS_DROPDOWN_ID)
+                            };
+                        cx.notify();
+                    }))
+                    .child(
+                        div()
+                            .w(px(6.5))
+                            .h(px(6.5))
+                            .rounded_full()
+                            .bg(t.amber),
+                    )
+                    .child(tf!("MCP 待审批 ({count})", "Approvals ({count})"))
+                    .child(hgi("arrow-down", 10.5, t.amber)),
+            )
+            .when(is_open, |d| {
+                d.child(
+                    deferred(
+                        div()
+                            .id("titlebar-mcp-approvals-menu")
+                            .absolute()
+                            .top(px(34.0))
+                            .right_0()
+                            .w(px(340.0))
+                            .occlude()
+                            .rounded(px(14.0))
+                            .bg(t.popover_bg())
+                            .border_1()
+                            .border_color(t.glass_rim_strong())
+                            .shadow(t.glass_shadow())
+                            .p(px(8.0))
+                            .flex()
+                            .flex_col()
+                            .gap(px(4.0))
+                            .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                                window.prevent_default();
+                                cx.stop_propagation();
+                            })
+                            .child(
+                                div()
+                                    .px(px(6.0))
+                                    .py(px(4.0))
+                                    .text_size(t.fs_xs())
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(t.text_3)
+                                    .child(tr(
+                                        "点击以下待审批请求预览完整 SQL",
+                                        "Click a pending request to preview full SQL",
+                                    )),
+                            )
+                            .children(pending.into_iter().map(|req| {
+                                let req_id = req.id;
+                                let preview =
+                                    crate::ui::mcp_approval::truncate_single_line(&req.sql, 72);
+                                let target = if req.database.is_empty() {
+                                    req.conn_name.clone()
+                                } else {
+                                    format!("{} · {}", req.conn_name, req.database)
+                                };
+                                div()
+                                    .id(("titlebar-mcp-approval-item", req_id as usize))
+                                    .px(px(10.0))
+                                    .py(px(8.0))
+                                    .rounded(px(9.0))
+                                    .bg(t.surface_1)
+                                    .border_1()
+                                    .border_color(t.border)
+                                    .cursor_pointer()
+                                    .hover(|s| {
+                                        s.bg(t.glass_hover_pill())
+                                            .border_color(with_alpha(t.amber, 0.5))
+                                    })
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(4.0))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.open_mcp_approval_preview(req_id, cx);
+                                    }))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap(px(6.0))
+                                            .child(
+                                                div()
+                                                    .text_size(t.fs_sm())
+                                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                    .text_color(t.text_1)
+                                                    .truncate()
+                                                    .child(format!("{} → {target}", req.client)),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(t.fs_xs())
+                                                    .text_color(t.amber)
+                                                    .child(tr("预览", "Review")),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .font_family(cx.theme().mono_font_family.clone())
+                                            .text_size(t.fs_xs())
+                                            .text_color(t.text_2)
+                                            .truncate()
+                                            .child(preview),
+                                    )
+                            })),
+                    )
+                    .with_priority(22),
+                )
+            })
             .into_any_element()
     }
 

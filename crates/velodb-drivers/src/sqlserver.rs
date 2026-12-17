@@ -490,7 +490,11 @@ impl DatabaseAdapter for SqlServerAdapter {
         read_only_override: bool,
     ) -> AdapterResult<QueryResult> {
         let start = Instant::now();
-        ensure_read_only_sql(sql, read_only_override || self.config.read_only)?;
+        ensure_read_only_sql(
+            sql,
+            read_only_override || self.config.read_only,
+            velodb_core::SqlReadDialect::Sqlserver,
+        )?;
         // User SQL can alter session state (USE / BEGIN TRAN / SET ROWCOUNT / #temp),
         // so execute on a dedicated fresh connection and do not return it to the shared pool.
         let mut client = self.connect_fresh().await?;

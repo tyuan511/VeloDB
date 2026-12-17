@@ -345,6 +345,225 @@ impl VeloDbApp {
         )
     }
 
+    pub(super) fn modal_mcp_approval_preview(
+        &self,
+        id: u64,
+        t: &VeloTheme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let pending = crate::ui::mcp_approval::McpApprovalGlobal::monitor(cx)
+            .and_then(|m| m.get_pending(id));
+        let Some(req) = pending else {
+            let body = div()
+                .p(px(16.0))
+                .text_size(t.fs_md())
+                .text_color(t.text_2)
+                .child(tr(
+                    "该 MCP 写入审批请求已处理或已超时。",
+                    "This MCP write approval request has already been resolved or timed out.",
+                ))
+                .into_any_element();
+            let footer = div()
+                .w_full()
+                .flex()
+                .justify_end()
+                .child(
+                    dialog_button("mcp-approval-closed-ok", tr("关闭", "Close"), true, t).on_click(
+                        cx.listener(|this, _, _, cx| {
+                            this.data.active_modal = ActiveModal::None;
+                            cx.notify();
+                        }),
+                    ),
+                )
+                .into_any_element();
+            return self.modal_shell(
+                "mcp-approval-modal",
+                520.0,
+                tr("MCP 写入 SQL 审批", "MCP Write SQL Approval").into(),
+                body,
+                Some(footer),
+                t,
+                cx,
+            );
+        };
+
+        let target_desc = if req.database.is_empty() {
+            format!("{} ({})", req.conn_name, req.driver)
+        } else {
+            format!("{} · {} ({})", req.conn_name, req.database, req.driver)
+        };
+        let sql_copy = req.sql.clone();
+
+        let body = div()
+            .p(px(16.0))
+            .flex()
+            .flex_col()
+            .gap(px(12.0))
+            .child(
+                div()
+                    .px(px(12.0))
+                    .py(px(10.0))
+                    .rounded(px(8.0))
+                    .bg(t.amber_soft)
+                    .border_1()
+                    .border_color(with_alpha(t.amber, 0.4))
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.0))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .child(hgi("alert", 14.0, t.amber))
+                                    .child(
+                                        div()
+                                            .text_size(t.fs_md())
+                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                            .text_color(t.text_1)
+                                            .child(tf!(
+                                                "{} 请求执行写入 SQL",
+                                                "{} requested a write SQL execution",
+                                                req.client
+                                            )),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .text_size(t.fs_xs())
+                                    .text_color(t.text_3)
+                                    .child(req.time.clone()),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_size(t.fs_sm())
+                            .text_color(t.text_2)
+                            .child(tf!(
+                                "目标连接：{target_desc} · 工具：{}",
+                                "Target: {target_desc} · Tool: {}",
+                                req.tool
+                            )),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_size(t.fs_xs())
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(t.text_3)
+                                    .child(tr("待执行 SQL 预览", "SQL Statement Preview")),
+                            )
+                            .child(
+                                small_action_btn(
+                                    "mcp-approval-copy-sql",
+                                    tr("复制 SQL", "Copy SQL"),
+                                    t,
+                                )
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(
+                                        sql_copy.clone(),
+                                    ));
+                                    this.show_toast(tr("已复制 SQL", "SQL copied"), cx);
+                                })),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("mcp-approval-sql-preview")
+                            .max_h(px(260.0))
+                            .overflow_y_scrollbar()
+                            .p(px(12.0))
+                            .rounded(px(8.0))
+                            .bg(t.surface_1)
+                            .border_1()
+                            .border_color(t.border)
+                            .font_family(cx.theme().mono_font_family.clone())
+                            .text_size(t.fs_sm())
+                            .text_color(t.text_1)
+                            .child(highlight_sql_styled_text(
+                                req.sql.clone(),
+                                cx.theme().highlight_theme.as_ref(),
+                            )),
+                    ),
+            )
+            .child(
+                div()
+                    .text_size(t.fs_xs())
+                    .text_color(t.text_3)
+                    .child(tr(
+                        "请仔细核对上方 SQL 语句。只有点击「确认执行」后，该语句才会发送至数据库执行。",
+                        "Review the SQL carefully. It will only run against the database after you click \"Confirm & Execute\".",
+                    )),
+            )
+            .into_any_element();
+
+        let footer = div()
+            .w_full()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(8.0))
+            .child(
+                dialog_button("mcp-approval-later", tr("稍后处理", "Decide Later"), false, t)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.data.active_modal = ActiveModal::None;
+                        cx.notify();
+                    })),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(
+                        danger_soft_btn("mcp-approval-deny", tr("拒绝", "Deny"), t).on_click(
+                            cx.listener(move |this, _, _, cx| {
+                                this.resolve_mcp_approval(id, false, cx);
+                            }),
+                        ),
+                    )
+                    .child(
+                        dialog_button(
+                            "mcp-approval-confirm",
+                            tr("确认执行", "Confirm & Execute"),
+                            true,
+                            t,
+                        )
+                        .min_w(px(108.0))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.resolve_mcp_approval(id, true, cx);
+                        })),
+                    ),
+            )
+            .into_any_element();
+
+        self.modal_shell(
+            "mcp-approval-modal",
+            600.0,
+            tr("MCP 写入 SQL 审批预览", "MCP Write SQL Approval Preview").into(),
+            body,
+            Some(footer),
+            t,
+            cx,
+        )
+    }
+
     pub(super) fn modal_preview_sql(&self, t: &VeloTheme, cx: &mut Context<Self>) -> AnyElement {
         let sql_text = if self.active_driver().is_mysql_family() {
             generate_mysql_staged_sql(&self.data.staged_changes)

@@ -252,7 +252,7 @@ impl VeloDbApp {
                             if read_only {
                                 tr("只读模式", "Read-Only")
                             } else {
-                                tr("可写模式", "Read / Write")
+                                tr("可写 · 需审批", "Write · Approval")
                             },
                             if read_only { t.accent_soft } else { t.amber_soft },
                             if read_only { t.accent } else { t.amber },
@@ -556,14 +556,14 @@ impl VeloDbApp {
                     t,
                 ))
                 .child(settings_row(
-                    tr("只读访问", "Read-Only Access"),
+                    tr("允许写入（需手动审批）", "Allow Writes (Approval Required)"),
                     tr(
-                        "写入生成的配置。更改后需重新复制配置并在客户端重启 MCP 服务",
-                        "Included in generated config. Re-copy config and restart client MCP server after changing",
+                        "开启后，MCP 提交写入/DDL SQL 时会弹出全局通知，须您预览 SQL 并手动确认后才会执行。更改后需重新复制配置并在客户端重启 MCP 服务",
+                        "When enabled, MCP write/DDL queries trigger a global notification where you must preview and confirm the SQL before execution. Re-copy config and restart client MCP server after changing",
                     ),
                     self.toggle_pill(
-                        "mcp-readonly",
-                        self.data.settings.mcp_read_only,
+                        "mcp-allow-write",
+                        !self.data.settings.mcp_read_only,
                         t,
                         cx.listener(|this, _, _, cx| {
                             this.data.settings.mcp_read_only = !this.data.settings.mcp_read_only;
@@ -636,8 +636,15 @@ impl VeloDbApp {
             (
                 "run_read_query",
                 tr(
-                    "执行 SQL 并返回行与列。只读配置会启用查询语句检查。",
-                    "Execute SQL and return rows and columns. Read-only mode enforces query validation.",
+                    "执行只读 SQL 并返回行与列；在允许写入模式下若提交写语句也会触发人工审批。",
+                    "Execute read-only SQL and return rows and columns; write queries trigger manual approval when writes are enabled.",
+                ),
+            ),
+            (
+                "run_write_query",
+                tr(
+                    "执行写入或 DDL SQL（INSERT / UPDATE / DELETE / CREATE / ALTER / DROP 等）。需开启「允许写入」并在桌面端预览 SQL 确认后才会执行。",
+                    "Execute write or DDL SQL (INSERT, UPDATE, DELETE, CREATE, ALTER, DROP, etc.). Requires Allow Writes and manual SQL preview approval in VeloDB.",
                 ),
             ),
             (
@@ -650,7 +657,7 @@ impl VeloDbApp {
         ];
         let total = tools.len();
         let catalog = settings_section(
-            tr("可用 MCP 工具（10 项）", "AVAILABLE MCP TOOLS (10)"),
+            tr("可用 MCP 工具（11 项）", "AVAILABLE MCP TOOLS (11)"),
             settings_card(p, t).children(tools.into_iter().enumerate().map(|(i, (name, desc))| {
                 let is_last = i + 1 == total;
                 div()

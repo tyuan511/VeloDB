@@ -48,6 +48,7 @@ fn main() -> anyhow::Result<()> {
         let initial_settings = velodb::config::load_settings();
         velodb::i18n::init(&initial_settings.language);
         gpui_component::init(cx);
+        velodb::ui::mcp_approval::init_mcp_approval_monitor(cx);
         velodb::bench::record_startup_stage("components_ready");
         let menu_rt = rt_handle.clone();
         let new_win_rt = rt_handle.clone();

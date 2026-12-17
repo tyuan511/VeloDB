@@ -171,3 +171,74 @@ pub fn apply_window_style(
         }
     });
 }
+
+/// Returns whether VeloDB is currently the active (foreground) OS application.
+#[cfg(target_os = "macos")]
+pub fn is_app_active() -> bool {
+    use objc2::MainThreadMarker;
+    use objc2_app_kit::NSApplication;
+
+    let Some(mtm) = MainThreadMarker::new() else {
+        return true;
+    };
+    NSApplication::sharedApplication(mtm).isActive()
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn is_app_active() -> bool {
+    true
+}
+
+/// Requests macOS Dock attention when VeloDB is not currently the active foreground app.
+#[cfg(target_os = "macos")]
+pub fn request_user_attention() {
+    use objc2::{msg_send, runtime::AnyObject, MainThreadMarker};
+    use objc2_app_kit::NSApplication;
+
+    const NS_INFORMATIONAL_REQUEST: isize = 10;
+    let Some(mtm) = MainThreadMarker::new() else {
+        return;
+    };
+    let app = NSApplication::sharedApplication(mtm);
+    if !app.isActive() {
+        let obj: &AnyObject = &app;
+        let _: isize = unsafe { msg_send![obj, requestUserAttention: NS_INFORMATIONAL_REQUEST] };
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn request_user_attention() {}
+
+/// Sends a non-blocking macOS desktop notification via `osascript` so it works
+/// reliably in both `.app` bundles and `cargo run` dev sessions.
+#[cfg(target_os = "macos")]
+pub fn send_os_notification_with_sound(title: &str, body: &str, sound: &str) {
+    fn escape_applescript(input: &str) -> String {
+        input
+            .replace('\\', "\\\\")
+            .replace('"', "\\\"")
+            .replace(['\r', '\n'], " ")
+    }
+    let title = escape_applescript(title.trim());
+    let body = escape_applescript(body.trim());
+    if body.is_empty() && title.is_empty() {
+        return;
+    }
+    let mut script = if title.is_empty() {
+        format!("display notification \"{body}\" with title \"VeloDB\"")
+    } else {
+        format!("display notification \"{body}\" with title \"{title}\"")
+    };
+    if !sound.trim().is_empty() {
+        script.push_str(&format!(" sound name \"{}\"", escape_applescript(sound)));
+    }
+    std::thread::spawn(move || {
+        let _ = std::process::Command::new("osascript")
+            .arg("-e")
+            .arg(script)
+            .status();
+    });
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn send_os_notification_with_sound(_title: &str, _body: &str, _sound: &str) {}

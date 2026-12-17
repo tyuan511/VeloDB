@@ -13,6 +13,9 @@ use velodb_drivers::create_adapter;
             active: Some(create_adapter(config).unwrap()),
             pinned: true,
             read_only: true,
+            check_settings_read_only: false,
+            client_name: None,
+            approval_socket: crate::approval::default_approval_socket_path(),
         };
         let listed = session
             .call(Tool::ListConnections, &json!({}))
@@ -44,7 +47,14 @@ use velodb_drivers::create_adapter;
         rusqlite::Connection::open(file.path())?.execute("CREATE TABLE notes(id INTEGER PRIMARY KEY)", [])?;
         let cfg = ConnectionConfig::from_uri(&format!("sqlite://{}", file.path().display()))?;
         let id = cfg.id.clone();
-        let mut session = McpSession { active: Some(create_adapter(cfg)?), pinned: true, read_only: true };
+        let mut session = McpSession {
+            active: Some(create_adapter(cfg)?),
+            pinned: true,
+            read_only: true,
+            check_settings_read_only: false,
+            client_name: None,
+            approval_socket: crate::approval::default_approval_socket_path(),
+        };
         session.call(Tool::ConnectDatabase, &json!({"connection_id": id})).await?;
         assert_eq!(session.call(Tool::ListSchemas, &json!({})).await?, json!(["main"]));
         assert_eq!(session.call(Tool::DescribeTable, &json!({"table":"notes"})).await?["schema"], "main");
@@ -63,6 +73,9 @@ use velodb_drivers::create_adapter;
             active: None,
             pinned: false,
             read_only: true,
+            check_settings_read_only: false,
+            client_name: None,
+            approval_socket: crate::approval::default_approval_socket_path(),
         };
         let response = handle_request(&mut session, json!(1), "tools/list", None).await;
         let tools = response.result.unwrap()["tools"]
@@ -115,6 +128,9 @@ use velodb_drivers::create_adapter;
             active: Some(create_adapter(cfg)?),
             pinned: true,
             read_only: true,
+            check_settings_read_only: false,
+            client_name: None,
+            approval_socket: crate::approval::default_approval_socket_path(),
         };
         let sampled = session
             .call(
@@ -129,5 +145,93 @@ use velodb_drivers::create_adapter;
         assert_eq!(row[2], "138****5678");
         assert_eq!(row[3], "[REDACTED]");
         assert!(row[4].as_str().unwrap().contains("[truncated, 300 bytes total]"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn write_queries_require_manual_approval_and_reads_bypass_prompt() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let db_path = dir.path().join("approval.db");
+        rusqlite::Connection::open(&db_path)?
+            .execute("CREATE TABLE items(id INTEGER PRIMARY KEY, name TEXT)", [])?;
+        let cfg = ConnectionConfig::from_uri(&format!("sqlite://{}", db_path.display()))?;
+
+        let sock_path = dir.path().join("mcp-approval-test.sock");
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let monitor = crate::approval::McpApprovalMonitor::new(Some(tx));
+        let srv = Arc::clone(&monitor);
+        let sock_srv = sock_path.clone();
+        std::thread::spawn(move || srv.serve(&sock_srv));
+        for _ in 0..40 {
+            if sock_path.exists() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+
+        let mut session = McpSession {
+            active: Some(create_adapter(cfg)?),
+            pinned: true,
+            read_only: false,
+            check_settings_read_only: false,
+            client_name: Some("Claude Code".to_string()),
+            approval_socket: sock_path,
+        };
+
+        // Read queries never prompt for approval.
+        let count_res = session
+            .call(Tool::RunReadQuery, &json!({"sql": "SELECT count(*) FROM items"}))
+            .await?;
+        assert_eq!(count_res["rows"], json!([["0"]]));
+        assert!(rx.try_recv().is_err());
+
+        // Deny path: write is NOT executed.
+        let mon_deny = Arc::clone(&monitor);
+        let deny_task = tokio::spawn(async move {
+            while let Some(ev) = rx.recv().await {
+                if let crate::approval::McpApprovalEvent::Requested(req) = ev {
+                    assert_eq!(req.client, "Claude Code");
+                    assert!(req.sql.contains("INSERT INTO items"));
+                    mon_deny.resolve_approval(req.id, false);
+                    return Some((rx, req.id));
+                }
+            }
+            None
+        });
+        let deny_err = session
+            .call(
+                Tool::RunWriteQuery,
+                &json!({"sql": "INSERT INTO items(id, name) VALUES (1, 'denied')"}),
+            )
+            .await
+            .unwrap_err();
+        assert!(deny_err.to_string().contains("denied"));
+        let (mut rx, _) = deny_task.await?.unwrap();
+        let after_deny = session
+            .call(Tool::RunReadQuery, &json!({"sql": "SELECT count(*) FROM items"}))
+            .await?;
+        assert_eq!(after_deny["rows"], json!([["0"]]));
+
+        // Approve path: write executes only after approval.
+        let mon_approve = Arc::clone(&monitor);
+        let approve_task = tokio::spawn(async move {
+            while let Some(ev) = rx.recv().await {
+                if let crate::approval::McpApprovalEvent::Requested(req) = ev {
+                    mon_approve.resolve_approval(req.id, true);
+                    break;
+                }
+            }
+        });
+        session
+            .call(
+                Tool::RunWriteQuery,
+                &json!({"sql": "INSERT INTO items(id, name) VALUES (1, 'approved')"}),
+            )
+            .await?;
+        approve_task.await?;
+        let after_approve = session
+            .call(Tool::RunReadQuery, &json!({"sql": "SELECT name FROM items WHERE id = 1"}))
+            .await?;
+        assert_eq!(after_approve["rows"], json!([["approved"]]));
         Ok(())
     }

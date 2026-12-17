@@ -25,6 +25,31 @@ pub(crate) fn switch_database_via_factory(
     create_adapter(cfg)
 }
 
+pub fn is_query_read_only(driver: DbDriver, sql: &str) -> bool {
+    match driver {
+        DbDriver::Postgres | DbDriver::Supabase | DbDriver::Cockroachdb => {
+            is_sql_read_only_for_dialect(sql, SqlReadDialect::Postgres)
+        }
+        DbDriver::Mysql | DbDriver::Mariadb => {
+            is_sql_read_only_for_dialect(sql, SqlReadDialect::Mysql)
+        }
+        DbDriver::Clickhouse => is_sql_read_only_for_dialect(sql, SqlReadDialect::Clickhouse),
+        DbDriver::Sqlserver => is_sql_read_only_for_dialect(sql, SqlReadDialect::Sqlserver),
+        DbDriver::Sqlite => is_sql_read_only_for_dialect(sql, SqlReadDialect::Sqlite),
+        DbDriver::Mongodb => mongo::is_mongo_read_only_query(sql),
+        DbDriver::Redis | DbDriver::Valkey => redis::is_redis_read_only_query(sql),
+        DbDriver::Neo4j => {
+            let trimmed = strip_sql_leading_comments(sql).trim();
+            trimmed.starts_with('{') || !neo4j::is_cypher_write_query(trimmed)
+        }
+        DbDriver::Cassandra => {
+            let trimmed = strip_sql_leading_comments(sql).trim();
+            trimmed.starts_with('{') || !cassandra::is_cql_write_query(trimmed)
+        }
+        DbDriver::Elasticsearch | DbDriver::Opensearch => true,
+    }
+}
+
 /// Factory function creating the appropriate `DatabaseAdapter` for the given `ConnectionConfig`.
 pub fn create_adapter(config: ConnectionConfig) -> AdapterResult<Arc<dyn DatabaseAdapter>> {
     match config.driver {

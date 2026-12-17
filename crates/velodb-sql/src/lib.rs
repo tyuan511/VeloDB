@@ -1,5 +1,5 @@
 pub mod er_graph;
-pub mod lexer;
+pub use velodb_core::lexer;
 pub mod schema_diff;
 pub mod transfer;
 pub mod types;

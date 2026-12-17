@@ -516,7 +516,7 @@ impl DatabaseAdapter for ClickHouseAdapter {
     ) -> AdapterResult<QueryResult> {
         let start = Instant::now();
         let read_only = read_only_override || self.config.read_only;
-        ensure_read_only_sql(sql, read_only)?;
+        ensure_read_only_sql(sql, read_only, velodb_core::SqlReadDialect::Clickhouse)?;
         let trimmed = sql.trim();
         if is_select_like_sql(trimmed) && !trimmed.to_ascii_uppercase().contains(" FORMAT ") {
             let (columns, column_types, rows) = self.query_json(trimmed, None, read_only).await?;

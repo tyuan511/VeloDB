@@ -124,6 +124,13 @@ fn apply_settings_to_component_theme(
         c.slider_thumb = gpui::white();
         c.caret = velo_theme.accent;
         c.selection = velo_theme.accent_soft;
+        ct.notification.placement = gpui::Anchor::TopRight;
+        ct.notification.width = px(360.0);
+        ct.notification.max_items = 4;
+        ct.notification.margins.top = px(48.0);
+        ct.notification.margins.right = px(14.0);
+        ct.notification.margins.bottom = px(14.0);
+        ct.notification.margins.left = px(14.0);
         if let Some(blink) = blink {
             ct.cursor_blink = blink;
         }
@@ -314,6 +321,15 @@ pub fn open_workspace_window(
         if let Some(bench) = crate::bench::bench_config() {
             install_bench_driver(bench, app_view.clone(), window, cx);
         }
+        let app_weak = app_view.downgrade();
+        crate::ui::mcp_approval::McpApprovalGlobal::register_window(
+            window.window_handle(),
+            app_weak.clone(),
+            cx,
+        );
+        window.defer(cx, move |window, cx| {
+            crate::ui::mcp_approval::push_pending_approvals_to_window(app_weak, window, cx);
+        });
         let root_view = cx.new(|cx| {
             let mut root = gpui_component::Root::new(app_view, window, cx);
             root.style().background = Some(gpui::transparent_black().into());

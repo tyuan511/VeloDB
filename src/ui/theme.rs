@@ -156,24 +156,19 @@ impl VeloTheme {
             } else {
                 1.0
             };
-            let title_a = if is_glass {
-                let s = f32::from(eff_opacity.clamp(50, 100) - 50) / 50.0;
-                0.48 + s * (1.0 - 0.48)
-            } else {
-                1.0
-            };
+            let header_a = if is_glass { 0.94 } else { 1.0 };
             let panel_a = if is_glass { 0.93 } else { 1.0 };
 
             Self {
                 is_dark: true,
                 font_size: base_fs,
                 opacity: eff_opacity,
-                // Translucent chrome canvas for areas outside islands/content
-                window_bg: rgb_alpha(CHROME, title_a),
+                // Unified translucent base canvas for titlebar, shell gutters, and launcher
+                window_bg: rgb_alpha(BG, content_a),
                 content_bg: rgb_alpha(BG, content_a),
-                chrome_bg: rgb_alpha(CHROME, title_a),
+                chrome_bg: rgb_alpha(CHROME, content_a),
                 sidebar_bg: rgb_alpha(PANEL, island_a),
-                titlebar_bg: rgb_alpha(CHROME, title_a),
+                titlebar_bg: rgb_alpha(PANEL, header_a),
                 panel_bg: rgb_alpha(PANEL, panel_a),
                 surface_1: hsla(0.0, 0.0, 1.0, 0.045),
                 surface_2: hsla(0.0, 0.0, 1.0, 0.08),
@@ -200,40 +195,36 @@ impl VeloTheme {
                 zebra_row: hsla(0.0, 0.0, 1.0, 0.018),
             }
         } else {
-            // Portus Paper light palette — luminous frosted macOS glass
+            // Portus Paper light palette — luminous frosted macOS glass that stays
+            // bright and legible even when a dark window sits behind part of it.
             const BG: u32 = 0xffffff;
-            const PANEL: u32 = 0xeeeff3;
-            const CHROME: u32 = 0xf4f5f7;
+            const PANEL: u32 = 0xf4f5f8;
+            const CHROME: u32 = 0xf7f8fb;
 
             let island_a = if is_glass {
                 let s = f32::from(eff_opacity.clamp(50, 100) - 50) / 50.0;
-                0.36 + s * (1.0 - 0.36)
+                0.62 + s * (1.0 - 0.62)
             } else {
                 1.0
             };
             let content_a = if is_glass {
                 let s = f32::from(eff_opacity.clamp(50, 100) - 50) / 50.0;
-                0.42 + s * (1.0 - 0.42)
+                0.68 + s * (1.0 - 0.68)
             } else {
                 1.0
             };
-            let title_a = if is_glass {
-                let s = f32::from(eff_opacity.clamp(50, 100) - 50) / 50.0;
-                0.28 + s * (1.0 - 0.28)
-            } else {
-                1.0
-            };
-            let panel_a = if is_glass { 0.94 } else { 1.0 };
+            let header_a = if is_glass { 0.96 } else { 1.0 };
+            let panel_a = if is_glass { 0.95 } else { 1.0 };
 
             Self {
                 is_dark: false,
                 font_size: base_fs,
                 opacity: eff_opacity,
-                window_bg: rgb_alpha(CHROME, title_a),
-                content_bg: rgb_alpha(BG, content_a),
-                chrome_bg: rgb_alpha(CHROME, title_a),
+                window_bg: rgb_alpha(CHROME, content_a),
+                content_bg: rgb_alpha(CHROME, content_a),
+                chrome_bg: rgb_alpha(CHROME, content_a),
                 sidebar_bg: rgb_alpha(PANEL, island_a),
-                titlebar_bg: rgb_alpha(CHROME, title_a),
+                titlebar_bg: rgb_alpha(PANEL, header_a),
                 panel_bg: rgb_alpha(BG, panel_a),
                 surface_1: hsla(0.0, 0.0, 0.0, 0.032),
                 surface_2: hsla(0.0, 0.0, 0.0, 0.058),
@@ -241,8 +232,8 @@ impl VeloTheme {
                 border: hsla(0.0, 0.0, 0.0, 0.085),
                 border_strong: hsla(0.0, 0.0, 0.0, 0.14),
                 text_1: rgb(0x1d1f24).into(),
-                text_2: rgb(0x5a5e69).into(),
-                text_3: rgb(0x8b909c).into(),
+                text_2: rgb(0x4b505c).into(),
+                text_3: rgb(0x767c8a).into(),
                 accent: rgb(0x007aff).into(),
                 accent_soft: rgb_alpha(0x007aff, 0.12),
                 green: rgb(0x248a3d).into(),
@@ -286,9 +277,36 @@ impl VeloTheme {
         }
     }
 
-    /// Floating Liquid Glass island surface (sidebar, launcher rail, inspector dock).
+    /// Floating Liquid Glass island surface layered over `content_bg` / `chrome_bg`
+    /// (sidebar, launcher rail, settings nav). Uses a bright frosted wash in
+    /// light mode so dark windows behind the sidebar never turn it muddy gray.
     pub fn glass_island_bg(&self) -> Hsla {
-        self.sidebar_bg
+        if self.is_dark {
+            if self.is_glass() {
+                hsla(0.0, 0.0, 1.0, 0.055)
+            } else {
+                rgb(0x1c1d21).into()
+            }
+        } else if self.is_glass() {
+            hsla(0.0, 0.0, 1.0, 0.56)
+        } else {
+            rgb(0xf4f5f8).into()
+        }
+    }
+
+    /// Workspace main data/SQL card surface layered inside `chrome_bg`.
+    pub fn workspace_card_bg(&self) -> Hsla {
+        if self.is_dark {
+            if self.is_glass() {
+                hsla(222.0 / 360.0, 0.16, 0.08, 0.34)
+            } else {
+                rgb(0x141518).into()
+            }
+        } else if self.is_glass() {
+            hsla(0.0, 0.0, 1.0, 0.62)
+        } else {
+            rgb(0xffffff).into()
+        }
     }
 
     /// Translucent glass capsule container (titlebar pill groups, tab rail, segmented controls).
@@ -345,7 +363,7 @@ impl VeloTheme {
                 rgb(0x1f2025).into()
             }
         } else if self.is_glass() {
-            hsla(0.0, 0.0, 1.0, 0.68)
+            hsla(0.0, 0.0, 1.0, 0.78)
         } else {
             rgb(0xffffff).into()
         }
@@ -359,7 +377,7 @@ impl VeloTheme {
                 rgb(0x272930).into()
             }
         } else if self.is_glass() {
-            hsla(0.0, 0.0, 1.0, 0.84)
+            hsla(0.0, 0.0, 1.0, 0.92)
         } else {
             rgb(0xf8f9fb).into()
         }
@@ -405,7 +423,27 @@ impl VeloTheme {
         self.border_strong
     }
 
-    /// Subtle macOS glass elevation shadow for floating islands and popovers.
+    /// Soft elevation shadow for floating sidebar islands over the frosted window plane.
+    pub fn island_shadow(&self) -> Vec<BoxShadow> {
+        vec![
+            BoxShadow {
+                color: hsla(0.0, 0.0, 0.0, if self.is_dark { 0.22 } else { 0.055 }),
+                offset: point(px(0.0), px(4.0)),
+                blur_radius: px(16.0),
+                spread_radius: px(-2.0),
+                inset: false,
+            },
+            BoxShadow {
+                color: hsla(0.0, 0.0, 0.0, if self.is_dark { 0.14 } else { 0.03 }),
+                offset: point(px(0.0), px(1.0)),
+                blur_radius: px(3.0),
+                spread_radius: px(0.0),
+                inset: false,
+            },
+        ]
+    }
+
+    /// Subtle macOS glass elevation shadow for floating popovers and menus.
     pub fn glass_shadow(&self) -> Vec<BoxShadow> {
         vec![
             BoxShadow {
@@ -568,13 +606,16 @@ mod tests {
         assert!(dark_glass.is_glass());
         assert_eq!(dark_glass.opacity, 84);
         assert!(dark_glass.root_bg().a == 0.0);
-        assert!(dark_glass.glass_island_bg().a < dark_glass.content_bg.a);
+        assert!(dark_glass.sidebar_bg.a < dark_glass.content_bg.a);
         assert!(dark_glass.content_bg.a < 1.0);
+        assert!(dark_glass.glass_island_bg().a < 0.2);
 
         let light_glass = VeloTheme::from_settings_mode(false, true, 84, None, 13.0);
         assert!(light_glass.is_glass());
         assert!(light_glass.root_bg().a == 0.0);
-        assert!(light_glass.glass_island_bg().a < light_glass.content_bg.a);
+        assert!(light_glass.sidebar_bg.a < light_glass.content_bg.a);
+        assert!(light_glass.content_bg.a < 1.0);
+        assert!(light_glass.glass_island_bg().a > 0.4);
     }
 
     #[test]
@@ -589,13 +630,34 @@ mod tests {
         );
         let eff_island = mix_rgb(
             bright_hud_backdrop,
-            hsla_to_hex(theme.glass_island_bg()),
-            theme.glass_island_bg().a,
+            hsla_to_hex(theme.sidebar_bg),
+            theme.sidebar_bg.a,
         );
 
         assert!(contrast_ratio(hsla_to_hex(theme.text_1), eff_content) >= 6.0);
         assert!(contrast_ratio(hsla_to_hex(theme.text_2), eff_content) >= 4.5);
         assert!(contrast_ratio(hsla_to_hex(theme.text_3), eff_content) >= 3.0);
         assert!(contrast_ratio(hsla_to_hex(theme.text_2), eff_island) >= 3.5);
+    }
+
+    #[test]
+    fn light_glass_remains_luminous_over_dark_backdrop() {
+        let dark_window_behind = 0x18191d;
+        let theme = VeloTheme::from_settings_mode(false, true, 70, None, 13.0);
+        let eff_base = mix_rgb(
+            dark_window_behind,
+            hsla_to_hex(theme.content_bg),
+            theme.content_bg.a,
+        );
+        let eff_island = mix_rgb(
+            eff_base,
+            hsla_to_hex(theme.glass_island_bg()),
+            theme.glass_island_bg().a,
+        );
+
+        assert!(relative_luminance(eff_base) >= 0.55);
+        assert!(relative_luminance(eff_island) >= 0.72);
+        assert!(contrast_ratio(hsla_to_hex(theme.text_1), eff_island) >= 9.0);
+        assert!(contrast_ratio(hsla_to_hex(theme.text_2), eff_island) >= 4.5);
     }
 }

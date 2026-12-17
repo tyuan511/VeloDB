@@ -67,7 +67,6 @@ impl VeloDbApp {
             .min_h_0()
             .flex()
             .flex_col()
-            .bg(t.content_bg)
             // Header & Toolbar
             .child(
                 div()

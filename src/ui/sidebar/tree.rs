@@ -319,10 +319,11 @@ impl VeloDbApp {
             .rounded(px(9.0))
             .border_1()
             .border_color(if is_active {
-                t.glass_rim()
+                t.glass_rim_strong()
             } else {
                 gpui::transparent_black()
             })
+            .when(is_active && !t.is_dark, |d| d.shadow_sm())
             .cursor_pointer()
             .bg(if is_active {
                 t.glass_active_pill()

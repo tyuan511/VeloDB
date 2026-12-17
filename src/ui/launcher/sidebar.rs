@@ -382,6 +382,7 @@ impl VeloDbApp {
         div()
             .flex_1()
             .min_h_0()
+            .bg(t.content_bg)
             .flex()
             .flex_row()
             .overflow_hidden()
@@ -433,10 +434,11 @@ impl VeloDbApp {
                 .rounded(px(10.0))
                 .border_1()
                 .border_color(if is_active {
-                    t.glass_rim()
+                    t.glass_rim_strong()
                 } else {
                     gpui::transparent_black()
                 })
+                .when(is_active && !t.is_dark, |d| d.shadow_sm())
                 .flex()
                 .items_center()
                 .justify_between()
@@ -516,10 +518,11 @@ impl VeloDbApp {
                     .rounded(px(10.0))
                     .border_1()
                     .border_color(if is_active {
-                        t.glass_rim()
+                        t.glass_rim_strong()
                     } else {
                         gpui::transparent_black()
                     })
+                    .when(is_active && !t.is_dark, |d| d.shadow_sm())
                     .flex()
                     .items_center()
                     .justify_between()
@@ -655,6 +658,7 @@ impl VeloDbApp {
                     .bg(t.glass_island_bg())
                     .border_1()
                     .border_color(t.glass_rim())
+                    .shadow(t.island_shadow())
                     .overflow_hidden()
                     .flex()
                     .flex_col()

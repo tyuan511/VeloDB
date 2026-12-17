@@ -220,9 +220,14 @@ impl VeloDbApp {
             .map(|c| format!("{} · {}", c.name, c.display_host()))
             .unwrap_or_else(|| tr("切换或管理连接", "Switch or Manage Connections").to_string());
 
+        let bar_bg = if self.data.is_connected {
+            t.chrome_bg
+        } else {
+            t.content_bg
+        };
         TitleBar::new()
             .h(px(42.0))
-            .bg(t.titlebar_bg)
+            .bg(bar_bg)
             .border_b_0()
             .pl(px(78.0)) // Space for macOS native traffic lights
             .pr(px(10.0))

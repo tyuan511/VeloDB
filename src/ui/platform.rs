@@ -127,7 +127,7 @@ fn sync_macos_window_vibrancy(window: &Window, opacity: u8, forced_dark: Option<
         0
     } else {
         let delta = i32::from(100u8.saturating_sub(opacity.clamp(50, 100)));
-        ((delta * 30) / 16).clamp(1, 30)
+        ((delta * 38) / 16).clamp(1, 44)
     };
     set_macos_window_blur_radius(window_number, blur_radius);
 }

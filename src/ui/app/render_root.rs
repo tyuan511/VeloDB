@@ -27,6 +27,7 @@ impl Render for VeloDbApp {
                 .flex()
                 .min_h_0()
                 .relative()
+                .bg(t.chrome_bg)
                 .when(self.data.sidebar_open, |d| {
                     d.child(
                         div()
@@ -65,7 +66,7 @@ impl Render for VeloDbApp {
                                         .min_w_0()
                                         .min_h_0()
                                         .rounded(px(14.0))
-                                        .bg(t.content_bg)
+                                        .bg(t.workspace_card_bg())
                                         .border_1()
                                         .border_color(t.glass_rim())
                                         .overflow_hidden()

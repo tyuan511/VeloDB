@@ -53,6 +53,7 @@ impl VeloDbApp {
             .bg(t.glass_island_bg())
             .border_1()
             .border_color(t.glass_rim())
+            .shadow(t.island_shadow())
             .overflow_hidden()
             .flex()
             .flex_col()

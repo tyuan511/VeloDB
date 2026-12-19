@@ -1,3 +1,5 @@
+#![allow(clippy::type_complexity, clippy::too_many_arguments)]
+
 use std::time::Instant;
 use velodb::adapter::sqlite::SqliteAdapter;
 use velodb::adapter::{ConnectionConfig, RowStore};

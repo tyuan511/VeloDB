@@ -279,7 +279,7 @@ mod tests {
                 .to_image_data(renderer.clone())
                 .unwrap_or_else(|error| panic!("{driver:?} icon: {error}"));
             let pixels = frame.as_bytes(0).expect("missing first frame");
-            assert!(pixels.chunks_exact(4).any(|p| p[3] > 0), "{driver:?} icon is empty");
+            assert!(pixels.as_chunks::<4>().0.iter().any(|p| p[3] > 0), "{driver:?} icon is empty");
         }
     }
 }

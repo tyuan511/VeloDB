@@ -26,6 +26,8 @@ pub struct McpApprovalRequest {
     pub time: String,
 }
 
+// One request per user action; boxing the payload would add an allocation for no memory win.
+#[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug)]
 pub enum McpApprovalEvent {
     Requested(McpApprovalRequest),

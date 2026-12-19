@@ -165,7 +165,7 @@ impl VeloDbApp {
                     if matches!(ev, InputEvent::Change) {
                         let force_json =
                             redis_type_requires_json(&this.redis_browser.selected_type);
-                        sync_json_editor(&ed, force_json, cx);
+                        sync_json_editor(ed, force_json, cx);
                     }
                 })
                 .detach();

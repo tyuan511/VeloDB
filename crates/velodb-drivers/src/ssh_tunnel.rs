@@ -88,11 +88,10 @@ pub fn parse_ssh_config(content: &str) -> Vec<SshConfigHostEntry> {
                         blk.user = Some(unquote(val));
                     }
                 }
-                "identityfile" => {
-                    if blk.identity_file.is_none() {
+                "identityfile"
+                    if blk.identity_file.is_none() => {
                         blk.identity_file = Some(unquote(val));
                     }
-                }
                 _ => {}
             }
         }

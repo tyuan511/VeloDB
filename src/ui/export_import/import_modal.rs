@@ -656,8 +656,7 @@ impl VeloDbApp {
             tf!(
                 "导入 CSV / JSON 到 {table_label}",
                 "Import CSV / JSON to {table_label}"
-            )
-            .into(),
+            ),
             body,
             Some(footer),
             t,

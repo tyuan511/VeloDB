@@ -43,11 +43,7 @@ fn parse_optional_col(rest: &str) -> Option<usize> {
         s
     } else if let Some(s) = trimmed.strip_prefix("character") {
         s
-    } else if let Some(s) = trimmed.strip_prefix("position") {
-        s
-    } else {
-        return None;
-    };
+    } else { trimmed.strip_prefix("position")? };
     let s = after_kw.trim_start_matches(|c: char| c.is_ascii_whitespace() || c == ':');
     let num_end = s
         .bytes()

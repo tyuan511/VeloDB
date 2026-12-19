@@ -79,7 +79,7 @@ fn main() -> anyhow::Result<()> {
                 // the next event-loop turn rather than before the initial draw.
                 window.on_next_frame(|_, cx| {
                     cx.spawn(async |cx| {
-                        let _ = cx.update(menus::refresh_menus);
+                        cx.update(menus::refresh_menus);
                     })
                     .detach();
                 });

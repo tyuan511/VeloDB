@@ -277,7 +277,7 @@ impl VeloDbApp {
                 tr("基准", "Source")
             };
             let tbl_opts: Vec<_> = if self.data.open_dropdown == Some(tbl_id_dd) {
-                filter_tables(&side.tables, &search_query)
+                filter_tables(&side.tables, search_query)
                     .into_iter()
                     .map(|tbl| {
                         let active = side.selected_table.as_ref() == Some(&tbl);

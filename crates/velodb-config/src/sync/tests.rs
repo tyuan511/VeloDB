@@ -221,9 +221,11 @@ use reqwest::Method;
     async fn end_to_end_s3_and_webdav_roundtrip() {
         let (base_url, handle) = spawn_mock_server().await;
 
-        let mut settings = AppSettings::default();
-        settings.theme = "dark".into();
-        settings.default_limit = 500;
+        let settings = AppSettings {
+            theme: "dark".into(),
+            default_limit: 500,
+            ..AppSettings::default()
+        };
         let conns = vec![sample_conn("c1", "prod_pg", "db.example.com")];
         let mut favs = HashSet::new();
         favs.insert("c1::postgres::public::users".to_string());

@@ -41,7 +41,7 @@ impl VeloDbApp {
         );
         cx.subscribe_in(&editor, window, |_this, ed, ev: &InputEvent, _, cx| {
             if matches!(ev, InputEvent::Change) {
-                sync_json_editor(&ed, true, cx);
+                sync_json_editor(ed, true, cx);
             }
         })
         .detach();
@@ -86,7 +86,7 @@ impl VeloDbApp {
         );
         cx.subscribe_in(&editor, window, |_this, ed, ev: &InputEvent, _, cx| {
             if matches!(ev, InputEvent::Change) {
-                sync_json_editor(&ed, true, cx);
+                sync_json_editor(ed, true, cx);
             }
         })
         .detach();
@@ -192,7 +192,7 @@ impl VeloDbApp {
         );
         cx.subscribe_in(&editor, window, |_this, ed, ev: &InputEvent, _, cx| {
             if matches!(ev, InputEvent::Change) {
-                sync_json_editor(&ed, true, cx);
+                sync_json_editor(ed, true, cx);
             }
         })
         .detach();

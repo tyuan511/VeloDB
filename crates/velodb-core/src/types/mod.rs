@@ -35,18 +35,15 @@ pub type AdapterResult<T> = Result<T, AdapterError>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
+#[derive(Default)]
 pub enum SslMode {
     Disable,
+    #[default]
     Prefer,
     Require,
     VerifyFull,
 }
 
-impl Default for SslMode {
-    fn default() -> Self {
-        SslMode::Prefer
-    }
-}
 
 impl SslMode {
     pub fn as_str(&self) -> &'static str {
@@ -591,6 +588,10 @@ pub struct ExplainPlan {
     pub raw_json: String,
 }
 
+/// Identifies the row a staged change applies to: the key column and value plus any
+/// additional composite-key columns.
+pub type RowPrimaryKey = (String, Option<String>, Vec<(String, Option<String>)>);
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum StagedChangeKind {
     Update {
@@ -636,7 +637,7 @@ impl StagedChange {
         table: &str,
         row_idx: usize,
         prior_changes: &[StagedChange],
-    ) -> Option<(String, Option<String>, Vec<(String, Option<String>)>)> {
+    ) -> Option<RowPrimaryKey> {
         let pk_indices: Vec<usize> = columns
             .iter()
             .enumerate()

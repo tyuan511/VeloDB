@@ -82,11 +82,10 @@ impl VeloDbApp {
                 InputEvent::PressEnter { .. } => {
                     this.commit_inline_cell_edit(window, cx);
                 }
-                InputEvent::Blur => {
-                    if !input.focus_handle(cx).is_focused(window) {
+                InputEvent::Blur
+                    if !input.focus_handle(cx).is_focused(window) => {
                         this.commit_inline_cell_edit_inner(false, window, cx);
                     }
-                }
                 _ => {}
             }
         })
@@ -408,11 +407,10 @@ impl VeloDbApp {
                     this.data.cmd_selected_idx = 0;
                     this.notify_modal(cx);
                 }
-                InputEvent::PressEnter { .. } => {
-                    if this.data.active_modal == ActiveModal::CommandPalette {
+                InputEvent::PressEnter { .. }
+                    if this.data.active_modal == ActiveModal::CommandPalette => {
                         this.execute_selected_cmd(window, cx);
                     }
-                }
                 _ => {}
             }
         })

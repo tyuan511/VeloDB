@@ -82,14 +82,14 @@ fn read_text(path: &Path) -> std::io::Result<String> {
     let data = std::fs::read(path)?;
     if data.starts_with(&[0xff, 0xfe]) || data.starts_with(&[0xfe, 0xff]) {
         let little = data[0] == 0xff;
-        let words = data[2..].chunks_exact(2);
-        if !words.remainder().is_empty() {
+        let (words, remainder) = data[2..].as_chunks::<2>();
+        if !remainder.is_empty() {
             return Err(Error::new(
                 ErrorKind::InvalidData,
                 tr("UTF-16 文件不完整", "Incomplete UTF-16 file"),
             ));
         }
-        let words = words.map(|p| {
+        let words = words.iter().map(|p| {
             if little {
                 u16::from_le_bytes([p[0], p[1]])
             } else {

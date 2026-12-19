@@ -264,7 +264,7 @@ impl RowStore {
         let span_base = self.spans.len();
         if arena_base
             .checked_add(other.arena.len())
-            .is_some_and(|total| total <= u32::MAX as usize - 1)
+            .is_some_and(|total| total < u32::MAX as usize)
             && span_base
                 .checked_add(other.spans.len())
                 .is_some_and(|total| total <= u32::MAX as usize)

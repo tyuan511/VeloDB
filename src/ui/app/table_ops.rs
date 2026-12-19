@@ -437,7 +437,7 @@ impl VeloDbApp {
                 ts.rows
                     .get(ts.selected_row)
                     .and_then(|r| r.get(ts.selected_col_idx))
-                    .map(|v| v.as_deref().unwrap_or("NULL").to_string())
+                    .map(|v| v.unwrap_or("NULL").to_string())
             }),
             Some(tab) if tab.kind == TabKind::Sql => tab.sql_state.as_ref().and_then(|ss| {
                 let r = ss.selected_row?;
@@ -445,7 +445,7 @@ impl VeloDbApp {
                 ss.active_result()
                     .and_then(|res| res.rows.get(r))
                     .and_then(|row| row.get(c))
-                    .map(|v| v.as_deref().unwrap_or("NULL").to_string())
+                    .map(|v| v.unwrap_or("NULL").to_string())
             }),
             _ => None,
         };

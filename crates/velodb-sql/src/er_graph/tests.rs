@@ -111,7 +111,7 @@ fn zoom_at_point_preserves_world_coordinate_under_cursor_and_fits_view() {
         },
     ];
     let (fz, fpx, fpy) = compute_fit_transform(&nodes, &[0, 1], 1000.0, 600.0).unwrap();
-    assert!(fz < 1.0 && fz >= ER_MIN_ZOOM);
+    assert!((ER_MIN_ZOOM..1.0).contains(&fz));
     // Leftmost card is inside viewport horizontally
     assert!(nodes[0].x * fz + fpx >= 0.0);
     // Rightmost card fits within viewport horizontally

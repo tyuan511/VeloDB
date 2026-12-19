@@ -341,14 +341,13 @@ fn find_first_paren_block(stmt: &str) -> Option<(usize, usize)> {
                 }
                 depth += 1;
             }
-            b')' => {
-                if depth > 0 {
+            b')'
+                if depth > 0 => {
                     depth -= 1;
                     if depth == 0 {
                         return open_idx.map(|o| (o, i));
                     }
                 }
-            }
             _ => {}
         }
         i += 1;

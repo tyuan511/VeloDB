@@ -751,7 +751,7 @@ impl VeloDbApp {
         self.modal_shell(
             "alter-structure-modal",
             560.0,
-            title.into(),
+            title,
             body,
             Some(footer),
             t,

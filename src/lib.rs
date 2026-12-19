@@ -1,3 +1,7 @@
+// GPUI render helpers and adapter entry points thread window/context values through positional
+// parameters; the two signature lints below would add indirection without clarifying anything.
+#![allow(clippy::type_complexity, clippy::too_many_arguments)]
+
 pub mod adapter {
     pub use velodb_core::catalog::*;
     pub use velodb_core::row_store::*;

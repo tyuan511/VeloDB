@@ -244,9 +244,10 @@ fn strip_cypher_comments_and_strings(cypher: &str) -> String {
             let quote = bytes[i];
             i += 1;
             while i < bytes.len() {
-                if quote != b'`' && bytes[i] == b'\\' && i + 1 < bytes.len() {
-                    i += 2;
-                } else if quote == b'`' && bytes[i] == b'`' && i + 1 < bytes.len() && bytes[i + 1] == b'`' {
+                let escaped = i + 1 < bytes.len()
+                    && ((quote != b'`' && bytes[i] == b'\\')
+                        || (quote == b'`' && bytes[i] == b'`' && bytes[i + 1] == b'`'));
+                if escaped {
                     i += 2;
                 } else if bytes[i] == quote {
                     i += 1;

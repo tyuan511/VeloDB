@@ -300,14 +300,13 @@ fn find_column_ci<'a>(columns: &'a [ColumnDef], name: &str) -> Option<&'a Column
 
 fn strip_any_ident_quotes(s: &str) -> String {
     let t = s.trim();
-    if t.len() >= 2 {
-        if (t.starts_with('`') && t.ends_with('`'))
+    if t.len() >= 2
+        && ((t.starts_with('`') && t.ends_with('`'))
             || (t.starts_with('"') && t.ends_with('"'))
-            || (t.starts_with('[') && t.ends_with(']'))
+            || (t.starts_with('[') && t.ends_with(']')))
         {
             return t[1..t.len() - 1].to_string();
         }
-    }
     t.to_string()
 }
 
@@ -585,20 +584,19 @@ fn parse_dot_json_shorthand(
 
     let trail = &before[prefix_start..];
     // Case A: quoted column right before `.`, e.g. `` `hardware`.gp ``
-    let (col_start, col_name, path_prefix) = if trail.starts_with('.') {
+    let (col_start, col_name, path_prefix) = if let Some(rest) = trail.strip_prefix('.') {
         let dot_abs = prefix_start;
         let (q_start, ident) = trailing_ident(&before[..dot_abs])?;
-        (q_start, ident, trail[1..].to_string())
-    } else if let Some(dot_rel) = trail.find('.') {
+        (q_start, ident, rest.to_string())
+    } else {
+        let dot_rel = trail.find('.')?;
         // Case B: unquoted `hardware.gp` or `hardware.`
         let ident = &trail[..dot_rel];
-        let path_prefix = &trail[dot_rel + 1..];
+        let path_prefix = trail.strip_prefix(ident).and_then(|r| r.strip_prefix('.'))?;
         if ident.is_empty() || ident.starts_with(|c: char| c.is_ascii_digit()) {
             return None;
         }
         (prefix_start, ident.to_string(), path_prefix.to_string())
-    } else {
-        return None;
     };
 
     if !json_cols.contains(&col_name.to_ascii_lowercase()) {
@@ -1037,7 +1035,7 @@ fn build_json_path_completions(
                         detail: hint.value_type.to_string(),
                         doc: Some(target.column.name.clone()),
                         column: None,
-                        match_range: mr.and_then(|_| None),
+                        match_range: mr.and(None),
                     },
                 ));
             }

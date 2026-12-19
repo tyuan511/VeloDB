@@ -338,12 +338,12 @@ impl DatabaseAdapter for SqliteAdapter {
     }
     async fn list_schemas(&self) -> AdapterResult<Vec<String>> {
         self.run(false, |db| {
-            Ok(collect(
+            collect(
                 db,
                 "SELECT name FROM pragma_database_list WHERE name='main'",
                 [],
                 |r| r.get(0),
-            ).sq()?)
+            ).sq()
         })
         .await
     }
@@ -484,7 +484,7 @@ impl DatabaseAdapter for SqliteAdapter {
                 if read_only && !stmt.readonly() {
                     return Err(AdapterError::ReadOnlyViolation);
                 }
-                let columns: Vec<_> = stmt.column_names().into_iter().map(str::to_owned).collect();
+                let columns: Vec<_> = stmt.column_names().map(str::to_owned).collect();
                 let column_types = stmt
                     .columns()
                     .map(|c| c.decl_type().unwrap_or("").to_owned())

@@ -534,11 +534,9 @@ impl VeloDbApp {
             && self.data.is_connected
             && self.data.active_modal == ActiveModal::None
             && !self.is_any_text_input_focused(window, cx)
-        {
-            if self.paste_tsv_into_staged_rows(cx) {
+            && self.paste_tsv_into_staged_rows(cx) {
                 return;
             }
-        }
 
         if ks.modifiers.platform
             && ks.key == "f"

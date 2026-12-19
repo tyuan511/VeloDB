@@ -592,6 +592,9 @@ pub fn auto_map_columns(
         .collect()
 }
 
+// Batch builder takes the table, column plan and dialect knobs positionally; a struct would
+// only move the same nine values one hop further away from its two callers.
+#[allow(clippy::too_many_arguments)]
 pub fn build_import_insert_batches(
     driver: DbDriver,
     schema: &str,

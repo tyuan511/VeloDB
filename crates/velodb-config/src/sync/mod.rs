@@ -19,16 +19,13 @@ pub const SYNC_SCHEMA_VERSION: u32 = 1;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
+#[derive(Default)]
 pub enum SyncProvider {
+    #[default]
     S3,
     WebDav,
 }
 
-impl Default for SyncProvider {
-    fn default() -> Self {
-        Self::S3
-    }
-}
 
 impl SyncProvider {
     pub fn display_name(&self) -> &'static str {
@@ -41,16 +38,13 @@ impl SyncProvider {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
+#[derive(Default)]
 pub enum SyncPullStrategy {
+    #[default]
     Merge,
     Overwrite,
 }
 
-impl Default for SyncPullStrategy {
-    fn default() -> Self {
-        Self::Merge
-    }
-}
 
 impl SyncPullStrategy {
     pub fn display_name(&self) -> &'static str {

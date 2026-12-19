@@ -29,7 +29,7 @@ impl VeloDbApp {
                     .redis_key_state
                     .as_ref()
                     .is_some_and(|st| redis_type_requires_json(&st.key_type));
-                sync_json_editor(&ed, force_json, cx);
+                sync_json_editor(ed, force_json, cx);
             }
         })
         .detach();
@@ -88,7 +88,7 @@ impl VeloDbApp {
                     .redis_key_state
                     .as_ref()
                     .is_some_and(|st| redis_type_requires_json(&st.key_type));
-                sync_json_editor(&ed, force_json, cx);
+                sync_json_editor(ed, force_json, cx);
             }
         })
         .detach();

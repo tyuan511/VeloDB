@@ -58,7 +58,7 @@ pub fn init_mcp_approval_monitor(cx: &mut App) {
 
     cx.spawn(async move |cx| {
         while let Some(ev) = rx.recv().await {
-            let _ = cx.update(|cx| handle_approval_event(ev, cx));
+            cx.update(|cx| handle_approval_event(ev, cx));
         }
     })
     .detach();

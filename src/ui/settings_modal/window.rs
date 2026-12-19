@@ -149,15 +149,15 @@ impl VeloDbApp {
                     cx.refresh_windows();
                 });
                 if alive.is_ok() {
-                    let _ = app_entity.update(cx, |_, cx| cx.notify());
+                    app_entity.update(cx, |_, cx| cx.notify());
                     return;
                 }
-                let _ = app_entity.update(cx, |app, _| {
+                app_entity.update(cx, |app, _| {
                     app.settings_window = None;
                 });
             }
 
-            let _ = app_entity.update(cx, |app, _| {
+            app_entity.update(cx, |app, _| {
                 app.sync_inputs = None;
             });
 
@@ -217,7 +217,7 @@ impl VeloDbApp {
                         v
                     });
                     let this_handle = window.window_handle();
-                    let _ = app_entity_for_open.update(cx, |app, app_cx| {
+                    app_entity_for_open.update(cx, |app, app_cx| {
                         app.settings_window = Some(this_handle);
                         app.font_search_input = new_font_search.clone();
                         app.opacity_slider = new_opacity_slider.clone();
@@ -296,7 +296,7 @@ impl VeloDbApp {
                     });
                 }
                 Err(err) => {
-                    let _ = app_entity.update(cx, |app, cx| {
+                    app_entity.update(cx, |app, cx| {
                         app.show_toast(
                             tf!("无法打开设置窗口：{err}", "Could not open Settings: {err}"),
                             cx,

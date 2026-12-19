@@ -259,7 +259,9 @@ B1、B2 为 P0（数据正确性 / 可诊断性），其余 P1。全部为 S 级
 
 实测（Apple M4，`--release --locked`）：`velodb` 37.53 → 24.54 MiB（−34.6%），`velodb-mcp` 25.73 → 12.65 MiB（−50.8%）；macOS DMG 15.22 → 14.08 MB（ULFO 对语法表压缩率极高，下载体积收益有限，**真实收益在安装体积与每键延迟**）。
 
-护栏：CI 对 macOS arm64 二进制设 28 MiB 预算；引入依赖前先量后合，数字写进 commit（见 `AGENTS.md`）。
+护栏：CI 对四个平台的 release 二进制设预算（arm64 28 / macOS x86_64 33 / Windows 35 / Linux 50 MiB，均为实测 +15% 余量）；引入依赖前先量后合，数字写进 commit（见 `AGENTS.md`）。
+
+遗留：Linux x86_64 二进制 43 MiB，比 macOS arm64 的 24 MiB 多出近一倍（对应 Linux tar.gz 24 MB vs DMG 14 MB）。需要在 Linux 上跑 `cargo bloat` 定位（候选：x11rb / wayland 生成代码、glibc 目标的 `std` backtrace、`ring` 汇编），排进下一轮。
 
 ### D3 · "常驻 21 MB"口径修正：85–105 MB 里一半是窗口像素缓冲（2026-12-19）
 

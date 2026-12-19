@@ -5,7 +5,7 @@
 
 ## 1. 不可妥协的五条
 
-1. **体积预算**。macOS arm64 的 release 二进制 ≤ 28 MiB，CI 用 `scripts/check-size.sh` 强制。引入任何新依赖前先量后合：`cargo bloat --release --crates -n 30`（或 link map），把前后数字写进 commit message。
+1. **体积预算**。release 二进制上限（CI 用 `scripts/check-size.sh` 强制）：macOS arm64 ≤ 28 MiB、macOS x86_64 ≤ 33 MiB、Windows ≤ 35 MiB、Linux ≤ 50 MiB。引入任何新依赖前先量后合：`cargo bloat --release --crates -n 30`（或 link map），把前后数字写进 commit message。
    教训：一个 tree-sitter 语法表 = 12.7 MiB，曾占二进制的 34.5%（v0.8.0 删过、v0.9.6/0.9.9 又加回、再删见 ROADMAP §D2）。
 2. **不加"一票否决"之外的功能**。`docs/ROADMAP.md` §2 的"明确不做"不再讨论；新功能先按 §4 的 R/F/D/C 打分再动手，S 级（一天内）优先。
 3. **安全默认**。数据与结构变更一律走暂存区 → 预览 SQL → 提交；MCP 默认只读；只读守卫（`crates/velodb-core/src/sql_dialect/readonly.rs`）的任何改动都必须带对抗测试，宁可误拦不可漏放。

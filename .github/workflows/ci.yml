@@ -156,13 +156,16 @@ jobs:
         shell: bash
         run: cargo +stable build --locked --release --target "${{ matrix.target }}" ${{ matrix.bins_flag }}
 
-      # Size budget (ROADMAP §D2): the macOS arm64 binary is the reference target, measured
-      # locally and enforced; other targets are only reported until their budgets are calibrated.
+      # Size budget (ROADMAP §D2): measured on main after dropping tree-sitter-sequel plus
+      # ~15% headroom. Raise a budget only together with a measured reason in the commit.
       - name: Check binary size budget
         shell: bash
         run: |
-          if [[ "${{ matrix.target }}" == "aarch64-apple-darwin" ]]; then
-            ./scripts/check-size.sh "target/${{ matrix.target }}/release/velodb" 28
-          else
-            ./scripts/check-size.sh "target/${{ matrix.target }}/release/velodb" 4096
-          fi
+          case "${{ matrix.target }}" in
+            aarch64-apple-darwin) budget=28 ;;
+            x86_64-apple-darwin) budget=33 ;;
+            x86_64-pc-windows-msvc) budget=35 ;;
+            x86_64-unknown-linux-gnu) budget=50 ;;
+            *) budget=4096 ;;
+          esac
+          ./scripts/check-size.sh "target/${{ matrix.target }}/release/velodb" "$budget"

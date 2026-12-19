@@ -1,7 +1,5 @@
-use crate::lexer::{tokenize_sql, Token, TokenKind};
+use crate::lexer::{scan_significant_with_tokens, tokenize_sql, Sig, Token, TokenKind};
 use crate::sql_dialect::strip_explain_prefix;
-use std::cell::RefCell;
-use tree_sitter::{Node, Parser};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SqlReadDialect {
@@ -12,28 +10,16 @@ pub enum SqlReadDialect {
     Sqlite,
 }
 
-thread_local! {
-    static SQL_READONLY_PARSER: RefCell<Parser> = {
-        let mut parser = Parser::new();
-        let lang: tree_sitter::Language = tree_sitter_sequel::LANGUAGE.into();
-        parser
-            .set_language(&lang)
-            .expect("failed to load tree-sitter-sequel grammar");
-        RefCell::new(parser)
-    };
-}
-
 /// Returns true when `sql` is a single read-only SQL statement for `dialect`.
 ///
-/// Validation strategy:
+/// Validation is a strict comment/string-aware token scan (no parser grammar in the binary):
 /// 1. Tokenize with `velodb-core::lexer::tokenize_sql` to strip `--`, `#`, and nested `/* */`
 ///    comments and enforce single-statement execution (`;` outside strings/comments).
 /// 2. Unwrap outer `EXPLAIN ...` options (`EXPLAIN (ANALYZE)`, `EXPLAIN FORMAT=JSON`, etc.)
 ///    and validate the inner statement.
-/// 3. Parse with `tree-sitter-sequel` CST; when error-free, inspect the AST directly.
-/// 4. When dialect-specific read-only syntax (e.g. `SHOW DATABASES`, `DESCRIBE`, `VALUES`,
-///    `EXISTS TABLE`, `SELECT ... FORMAT JSON`, `SELECT TOP ...`) produces a CST error node,
-///    fall back to a strict comment/string-aware token scanner for that dialect.
+/// 3. Require the first word to be a read verb for the dialect, then reject any write verb in a
+///    statement-initial position (statement start, after `(`, or after a set operation), writable
+///    CTEs (`WITH ... ) DELETE c`), `SELECT ... INTO ...`, and `SELECT ... FOR UPDATE`.
 pub fn is_sql_read_only_for_dialect(sql: &str, dialect: SqlReadDialect) -> bool {
     is_single_read_only_sql(sql, dialect, true)
 }
@@ -93,17 +79,6 @@ fn is_single_read_only_sql(sql: &str, dialect: SqlReadDialect, allow_explain: bo
         return is_single_read_only_sql(inner, dialect, false);
     }
 
-    // Replace `# ...` line comments with spaces so `tree-sitter-sequel` doesn't choke on them.
-    let normalized = blank_hash_comments(stmt_sql, &stmt_tokens);
-    let tree = SQL_READONLY_PARSER.with(|parser| parser.borrow_mut().parse(&normalized, None));
-    if let Some(tree) = tree {
-        let root = tree.root_node();
-        if !root.has_error() {
-            return check_cst_read_only(root);
-        }
-    }
-
-    // Fallback for valid dialect-specific read-only syntax that `tree-sitter-sequel` doesn't cover.
     check_tokens_read_only(stmt_sql, &stmt_tokens, dialect, &first_upper)
 }
 
@@ -156,26 +131,6 @@ fn has_non_comment_content(sql: &str, tokens: &[Token], start: usize, end: usize
     false
 }
 
-fn blank_hash_comments(sql: &str, tokens: &[Token]) -> String {
-    let has_hash = tokens.iter().any(|t| {
-        t.kind == TokenKind::Comment && sql.as_bytes().get(t.start as usize) == Some(&b'#')
-    });
-    if !has_hash {
-        return sql.to_string();
-    }
-    let mut bytes = sql.as_bytes().to_vec();
-    for t in tokens {
-        if t.kind == TokenKind::Comment && bytes.get(t.start as usize) == Some(&b'#') {
-            for b in &mut bytes[t.start as usize..t.end as usize] {
-                if *b != b'\n' && *b != b'\r' {
-                    *b = b' ';
-                }
-            }
-        }
-    }
-    String::from_utf8(bytes).unwrap_or_else(|_| sql.to_string())
-}
-
 /// Returns the first non-comment, non-`(` ASCII identifier/keyword in `stmt_sql`.
 fn first_statement_word<'a>(stmt_sql: &'a str, tokens: &[Token]) -> Option<&'a str> {
     let bytes = stmt_sql.as_bytes();
@@ -212,109 +167,8 @@ fn first_statement_word<'a>(stmt_sql: &'a str, tokens: &[Token]) -> Option<&'a s
     None
 }
 
-fn check_cst_read_only(root: Node<'_>) -> bool {
-    let mut top_stmts: Vec<Node<'_>> = Vec::new();
-    let mut cursor = root.walk();
-    for child in root.children(&mut cursor) {
-        let kind = child.kind();
-        if kind == "comment" || kind == "marginalia" || kind == ";" {
-            continue;
-        }
-        top_stmts.push(child);
-    }
-    if top_stmts.len() != 1 || top_stmts[0].kind() != "statement" {
-        return false;
-    }
-
-    let stmt = top_stmts[0];
-    let is_show_stmt = {
-        let mut c = stmt.walk();
-        let found = stmt
-            .children(&mut c)
-            .find(|ch| !matches!(ch.kind(), "comment" | "marginalia" | "("))
-            .is_some_and(|ch| ch.kind() == "keyword_show");
-        found
-    };
-
-    let mut has_read_root = false;
-    let mut stack = vec![stmt];
-    while let Some(node) = stack.pop() {
-        let kind = node.kind();
-        if matches!(kind, "select" | "set_operation" | "keyword_show") {
-            has_read_root = true;
-        }
-        if is_show_stmt && kind == "keyword_create" {
-            // `SHOW CREATE TABLE/VIEW/...` is read-only metadata inspection.
-        } else if is_disallowed_cst_node(kind) {
-            return false;
-        }
-        let mut child_cursor = node.walk();
-        for child in node.children(&mut child_cursor) {
-            stack.push(child);
-        }
-    }
-    has_read_root
-}
-
-fn is_disallowed_cst_node(kind: &str) -> bool {
-    if kind.starts_with("create_") || kind.starts_with("alter_") || kind.starts_with("drop_") {
-        return true;
-    }
-    matches!(
-        kind,
-        "insert"
-            | "update"
-            | "delete"
-            | "transaction"
-            | "block"
-            | "while_statement"
-            | "grant_statement"
-            | "revoke_statement"
-            | "comment_statement"
-            | "set_statement"
-            | "reset_statement"
-            | "set_configuration"
-            | "set_schema"
-            | "keyword_insert"
-            | "keyword_replace"
-            | "keyword_update"
-            | "keyword_delete"
-            | "keyword_truncate"
-            | "keyword_copy"
-            | "keyword_create"
-            | "keyword_alter"
-            | "keyword_drop"
-            | "keyword_rename"
-            | "keyword_merge"
-            | "keyword_grant"
-            | "keyword_revoke"
-            | "keyword_into"
-            | "keyword_unload"
-            | "keyword_vacuum"
-            | "keyword_refresh"
-            | "keyword_optimize"
-            | "keyword_execute"
-            | "keyword_call"
-            | "keyword_do"
-    )
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum ScanWordKind {
-    Word,
-    Dot,
-    As,
-    CloseParen,
-    Other,
-}
-
-fn check_tokens_read_only(
-    stmt_sql: &str,
-    tokens: &[Token],
-    dialect: SqlReadDialect,
-    first_upper: &str,
-) -> bool {
-    let allowed_start = match dialect {
+fn allowed_start(dialect: SqlReadDialect, first_upper: &str) -> bool {
+    match dialect {
         SqlReadDialect::Postgres => {
             matches!(first_upper, "SELECT" | "WITH" | "SHOW" | "VALUES" | "TABLE")
         }
@@ -330,264 +184,492 @@ fn check_tokens_read_only(
             matches!(first_upper, "SELECT" | "WITH" | "SHOW" | "VALUES")
         }
         SqlReadDialect::Sqlite => matches!(first_upper, "SELECT" | "WITH" | "VALUES"),
-    };
-    if !allowed_start {
-        return false;
     }
-
-    // Scan unquoted words in `stmt_sql` while skipping Comments, Strings, and Quoted Identifiers (`Property`).
-    // Also track `.`, `AS`, and `)` so column names like `t.update` or `SELECT x AS delete` aren't flagged
-    // while `WITH c AS (...) DELETE c` IS caught.
-    let bytes = stmt_sql.as_bytes();
-    let n = bytes.len();
-    let mut i = 0usize;
-    let mut tok_idx = 0usize;
-    let mut prev_kind = ScanWordKind::Other;
-    let mut words: Vec<(String, ScanWordKind)> = Vec::new();
-
-    while i < n {
-        while tok_idx < tokens.len() && (tokens[tok_idx].end as usize) <= i {
-            tok_idx += 1;
-        }
-        if tok_idx < tokens.len() {
-            let t = tokens[tok_idx];
-            if (t.start as usize) <= i
-                && i < (t.end as usize)
-                && matches!(
-                    t.kind,
-                    TokenKind::Comment | TokenKind::String | TokenKind::Property
-                )
-            {
-                i = t.end as usize;
-                prev_kind = ScanWordKind::Other;
-                continue;
-            }
-        }
-
-        let b = bytes[i];
-        if b.is_ascii_whitespace() {
-            i += 1;
-            continue;
-        }
-        if b == b'.' {
-            prev_kind = ScanWordKind::Dot;
-            i += 1;
-            continue;
-        }
-        if b == b')' {
-            prev_kind = ScanWordKind::CloseParen;
-            i += 1;
-            continue;
-        }
-        if b.is_ascii_alphabetic() || b == b'_' {
-            let start = i;
-            i += 1;
-            while i < n && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
-                i += 1;
-            }
-            let upper = stmt_sql[start..i].to_ascii_uppercase();
-            let this_kind = if upper == "AS" {
-                ScanWordKind::As
-            } else {
-                ScanWordKind::Word
-            };
-            words.push((upper, prev_kind));
-            prev_kind = this_kind;
-            continue;
-        }
-        prev_kind = ScanWordKind::Other;
-        i += 1;
-    }
-
-    for idx in 0..words.len() {
-        let (ref word, prev) = words[idx];
-        // Member access (`t.update`) or explicit alias (`AS delete`) is an identifier, not a statement keyword.
-        if matches!(prev, ScanWordKind::Dot | ScanWordKind::As) {
-            continue;
-        }
-        let next_word = words.get(idx + 1).map(|(w, _)| w.as_str());
-        if matches!(
-            word.as_str(),
-            "INSERT"
-                | "UPDATE"
-                | "DELETE"
-                | "MERGE"
-                | "CREATE"
-                | "ALTER"
-                | "DROP"
-                | "TRUNCATE"
-                | "COPY"
-                | "GRANT"
-                | "REVOKE"
-                | "CALL"
-                | "DO"
-                | "EXEC"
-                | "EXECUTE"
-                | "ATTACH"
-                | "DETACH"
-                | "UNLOAD"
-                | "OUTFILE"
-                | "DUMPFILE"
-        ) {
-            // Allow benign `SHOW CREATE ...` / `SHOW GRANTS` etc. when statement starts with `SHOW`.
-            if first_upper == "SHOW"
-                && idx == 1
-                && matches!(word.as_str(), "CREATE" | "GRANTS")
-            {
-                continue;
-            }
-            if first_upper == "SELECT"
-                && matches!(
-                    word.as_str(),
-                    "INSERT"
-                        | "UPDATE"
-                        | "DELETE"
-                        | "MERGE"
-                        | "CREATE"
-                        | "ALTER"
-                        | "DROP"
-                        | "TRUNCATE"
-                        | "COPY"
-                        | "GRANT"
-                        | "REVOKE"
-                        | "DO"
-                        | "ATTACH"
-                        | "DETACH"
-                )
-            {
-                continue;
-            }
-            if first_upper == "WITH"
-                && prev != ScanWordKind::CloseParen
-                && !looks_like_write_clause(word, next_word)
-            {
-                continue;
-            }
-            return false;
-        }
-        // Catch `SELECT ... INTO new_table` / `SELECT ... INTO OUTFILE` / `SELECT ... INTO DUMPFILE`
-        if word == "INTO" && matches!(first_upper, "SELECT" | "WITH") {
-            return false;
-        }
-    }
-
-    true
 }
 
-fn looks_like_write_clause(word: &str, next: Option<&str>) -> bool {
-    match word {
-        "DELETE" => matches!(next, Some("FROM") | Some("ONLY")),
-        "INSERT" => matches!(next, Some("INTO") | Some("OVERWRITE") | Some("IGNORE")),
-        "TRUNCATE" => next.is_some(),
-        "MERGE" => matches!(next, Some("INTO")) || next.is_some(),
-        "CREATE" | "ALTER" | "DROP" => matches!(
-            next,
-            Some(
-                "TABLE"
-                    | "VIEW"
-                    | "INDEX"
-                    | "DATABASE"
-                    | "SCHEMA"
-                    | "FUNCTION"
-                    | "PROCEDURE"
-                    | "TRIGGER"
-                    | "TYPE"
-                    | "ROLE"
-                    | "USER"
-                    | "EXTENSION"
-                    | "SEQUENCE"
-                    | "POLICY"
-                    | "TEMP"
-                    | "TEMPORARY"
-                    | "OR"
-                    | "UNIQUE"
-                    | "MATERIALIZED"
-                    | "IF"
-            )
-        ),
-        "UPDATE" => !matches!(
-            next,
-            None | Some("FROM" | "WHERE" | "AS" | "AND" | "OR" | "ON" | "GROUP" | "ORDER" | "LIMIT")
-        ),
-        _ => true,
+fn is_set_operation(word: &str) -> bool {
+    matches!(word, "UNION" | "EXCEPT" | "INTERSECT" | "MINUS")
+}
+
+/// Verbs that open a statement which changes data, schema, or session state. Any of these in a
+/// statement-initial position is a write; elsewhere they are plain identifiers (`call`, `do`).
+fn is_write_verb(word: &str) -> bool {
+    matches!(
+        word,
+        "INSERT"
+            | "UPDATE"
+            | "DELETE"
+            | "MERGE"
+            | "UPSERT"
+            | "REPLACE"
+            | "CREATE"
+            | "ALTER"
+            | "DROP"
+            | "TRUNCATE"
+            | "RENAME"
+            | "COPY"
+            | "GRANT"
+            | "REVOKE"
+            | "CALL"
+            | "DO"
+            | "EXEC"
+            | "EXECUTE"
+            | "PREPARE"
+            | "DEALLOCATE"
+            | "ATTACH"
+            | "DETACH"
+            | "LOAD"
+            | "UNLOAD"
+            | "IMPORT"
+            | "BULK"
+            | "VACUUM"
+            | "ANALYZE"
+            | "REINDEX"
+            | "CLUSTER"
+            | "CHECKPOINT"
+            | "REFRESH"
+            | "OPTIMIZE"
+            | "SYSTEM"
+            | "COMMENT"
+            | "LOCK"
+            | "BEGIN"
+            | "START"
+            | "COMMIT"
+            | "ROLLBACK"
+            | "ABORT"
+            | "SAVEPOINT"
+            | "RELEASE"
+            | "SET"
+            | "RESET"
+            | "PRAGMA"
+            | "USE"
+            | "FLUSH"
+            | "KILL"
+            | "HANDLER"
+            | "INSTALL"
+            | "UNINSTALL"
+    )
+}
+
+/// Verbs that may open the main statement of a `WITH` clause.
+fn is_cte_main_read_verb(word: &str) -> bool {
+    matches!(word, "SELECT" | "VALUES" | "TABLE")
+}
+
+/// What precedes the current word, which decides whether it is a keyword or an identifier.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Prev {
+    /// Statement start, `(`, or `;`: the word is in statement-initial position.
+    Boundary,
+    /// `UNION` / `EXCEPT` / `INTERSECT` optionally followed by `ALL` / `DISTINCT`.
+    SetOperation,
+    /// Another unquoted word (`x.delete`, `FOR UPDATE`, `SHOW CREATE`).
+    Word,
+    /// Member access (`t.update`): always an identifier.
+    Dot,
+    /// Explicit alias (`AS delete`): always an identifier.
+    As,
+    CloseParen,
+    Comma,
+    Other,
+}
+
+/// One nesting level of a statement: the top-level statement plus one per unclosed `(`.
+#[derive(Default)]
+struct Frame {
+    /// A `WITH` statement opened at this level.
+    is_with: bool,
+    /// A `)` just closed a CTE body, so the next word is the main statement verb.
+    await_main_verb: bool,
+    main_verb_seen: bool,
+    /// This `(` directly follows `AS` / `MATERIALIZED` / `NOT`, i.e. it opens a CTE body
+    /// (`AS (…)`) rather than a column list (`t(…)`) or an expression.
+    is_cte_body: bool,
+}
+
+fn check_tokens_read_only(
+    stmt_sql: &str,
+    tokens: &[Token],
+    dialect: SqlReadDialect,
+    first_upper: &str,
+) -> bool {
+    if !allowed_start(dialect, first_upper) {
+        return false;
     }
+    let sigs = scan_significant_with_tokens(stmt_sql, tokens, dialect == SqlReadDialect::Sqlserver);
+    let mut frames = vec![Frame::default()];
+    let mut prev = Prev::Boundary;
+    let mut prev_word = "";
+
+    for sig in sigs {
+        match sig {
+            Sig::LParen => {
+                let is_cte_body = matches!(prev_word, "AS" | "MATERIALIZED" | "NOT");
+                frames.push(Frame {
+                    is_cte_body,
+                    ..Frame::default()
+                });
+                prev = Prev::Boundary;
+            }
+            Sig::RParen => {
+                if frames.len() > 1 {
+                    let closed = frames.pop().unwrap();
+                    let parent = frames.last_mut().unwrap();
+                    if closed.is_cte_body && parent.is_with && !parent.main_verb_seen {
+                        parent.await_main_verb = true;
+                    }
+                }
+                prev = Prev::CloseParen;
+            }
+            Sig::Comma => {
+                frames.last_mut().unwrap().await_main_verb = false;
+                prev = Prev::Comma;
+            }
+            Sig::Semi => prev = Prev::Boundary,
+            Sig::Dot => prev = Prev::Dot,
+            Sig::Quoted(_) => prev = Prev::Word,
+            Sig::Other => prev = Prev::Other,
+            Sig::Word(word) => {
+                let upper = word.to_ascii_uppercase();
+                let frame = frames.last_mut().unwrap();
+                if frame.await_main_verb {
+                    frame.await_main_verb = false;
+                    frame.main_verb_seen = true;
+                    if !is_cte_main_read_verb(&upper) {
+                        return false;
+                    }
+                }
+                if !matches!(prev, Prev::Dot | Prev::As) {
+                    match prev {
+                        // The top-level verb was already validated by `allowed_start`; nested
+                        // statements (`WITH d AS (DELETE …)`, `UNION DELETE`) must not be writes.
+                        Prev::Boundary | Prev::SetOperation if is_write_verb(&upper) => {
+                            return false;
+                        }
+                        Prev::Boundary | Prev::SetOperation => {}
+                        _ => {
+                            // `SELECT … INTO new_table` / `INTO OUTFILE` / `INTO DUMPFILE`.
+                            if upper == "INTO" && matches!(first_upper, "SELECT" | "WITH") {
+                                return false;
+                            }
+                            // Row locks (`SELECT … FOR UPDATE`) are writes for our purposes.
+                            if upper == "UPDATE" && prev_word == "FOR" {
+                                return false;
+                            }
+                        }
+                    }
+                }
+                if upper == "WITH" && prev == Prev::Boundary {
+                    // `WITH` opening a statement (not a `WITH (NOLOCK)` table hint).
+                    let frame = frames.last_mut().unwrap();
+                    frame.is_with = true;
+                    frame.await_main_verb = false;
+                    frame.main_verb_seen = false;
+                }
+                prev = match upper.as_str() {
+                    "AS" => Prev::As,
+                    u if is_set_operation(u) => Prev::SetOperation,
+                    "ALL" | "DISTINCT" if prev == Prev::SetOperation => Prev::SetOperation,
+                    _ => Prev::Word,
+                };
+                prev_word = word;
+            }
+        }
+    }
+    true
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    const PG: SqlReadDialect = SqlReadDialect::Postgres;
+    const MY: SqlReadDialect = SqlReadDialect::Mysql;
+    const CH: SqlReadDialect = SqlReadDialect::Clickhouse;
+    const MS: SqlReadDialect = SqlReadDialect::Sqlserver;
+    const LI: SqlReadDialect = SqlReadDialect::Sqlite;
+
     #[test]
-    fn ast_and_fallback_readonly_handles_comments_cte_and_dialects() {
+    fn readonly_scan_handles_comments_cte_and_dialects() {
         // Basic & commented read queries
-        assert!(is_sql_read_only_for_dialect("SELECT 1", SqlReadDialect::Postgres));
-        assert!(is_sql_read_only_for_dialect("/* leading comment */ SELECT 1;", SqlReadDialect::Postgres));
-        assert!(is_sql_read_only_for_dialect("/* leading comment */ SELECT * FROM users", SqlReadDialect::Mysql));
-        assert!(is_sql_read_only_for_dialect("# hash comment\nSELECT * FROM users", SqlReadDialect::Mysql));
-        assert!(is_sql_read_only_for_dialect("(SELECT 1) UNION (SELECT 2)", SqlReadDialect::Postgres));
-        assert!(is_sql_read_only_for_dialect("SELECT REPLACE('abc', 'a', 'b')", SqlReadDialect::Mysql));
+        assert!(is_sql_read_only_for_dialect("SELECT 1", PG));
+        assert!(is_sql_read_only_for_dialect("/* leading comment */ SELECT 1;", PG));
+        assert!(is_sql_read_only_for_dialect("/* leading comment */ SELECT * FROM users", MY));
+        assert!(is_sql_read_only_for_dialect("# hash comment\nSELECT * FROM users", MY));
+        assert!(is_sql_read_only_for_dialect("(SELECT 1) UNION (SELECT 2)", PG));
+        assert!(is_sql_read_only_for_dialect("SELECT REPLACE('abc', 'a', 'b')", MY));
 
         // CTE with column names matching write keywords must NOT false-positive
         assert!(is_sql_read_only_for_dialect(
             "WITH t AS (SELECT update_at, call, delete_flag FROM logs) SELECT * FROM t",
-            SqlReadDialect::Postgres
+            PG
         ));
         assert!(is_sql_read_only_for_dialect(
             "WITH t AS (SELECT t.update, t.call AS delete FROM logs t) SELECT * FROM t",
-            SqlReadDialect::Postgres
+            PG
         ));
 
         // Semicolons inside comments/strings must NOT trigger multi-statement rejection
         assert!(is_sql_read_only_for_dialect(
             "SELECT 'a;b' /* ; DROP TABLE x */ FROM users; -- done",
-            SqlReadDialect::Clickhouse
+            CH
         ));
 
         // Dialect-specific read-only statements
-        assert!(is_sql_read_only_for_dialect("SHOW DATABASES", SqlReadDialect::Mysql));
-        assert!(is_sql_read_only_for_dialect("SHOW CREATE TABLE users", SqlReadDialect::Mysql));
-        assert!(is_sql_read_only_for_dialect("SHOW CREATE VIEW active_users", SqlReadDialect::Mysql));
-        assert!(is_sql_read_only_for_dialect("SHOW TABLES", SqlReadDialect::Mysql));
-        assert!(is_sql_read_only_for_dialect("SHOW search_path", SqlReadDialect::Postgres));
-        assert!(is_sql_read_only_for_dialect("DESCRIBE users", SqlReadDialect::Mysql));
-        assert!(is_sql_read_only_for_dialect("DESC\nusers", SqlReadDialect::Mysql));
-        assert!(is_sql_read_only_for_dialect("EXISTS TABLE users", SqlReadDialect::Clickhouse));
-        assert!(is_sql_read_only_for_dialect("SELECT TOP 10 * FROM users", SqlReadDialect::Sqlserver));
-        assert!(is_sql_read_only_for_dialect("EXPLAIN (ANALYZE, BUFFERS) SELECT 1", SqlReadDialect::Postgres));
-        assert!(is_sql_read_only_for_dialect("EXPLAIN FORMAT=JSON SELECT 1", SqlReadDialect::Mysql));
+        assert!(is_sql_read_only_for_dialect("SHOW DATABASES", MY));
+        assert!(is_sql_read_only_for_dialect("SHOW CREATE TABLE users", MY));
+        assert!(is_sql_read_only_for_dialect("SHOW CREATE VIEW active_users", MY));
+        assert!(is_sql_read_only_for_dialect("SHOW TABLES", MY));
+        assert!(is_sql_read_only_for_dialect("SHOW search_path", PG));
+        assert!(is_sql_read_only_for_dialect("DESCRIBE users", MY));
+        assert!(is_sql_read_only_for_dialect("DESC\nusers", MY));
+        assert!(is_sql_read_only_for_dialect("EXISTS TABLE users", CH));
+        assert!(is_sql_read_only_for_dialect("SELECT TOP 10 * FROM users", MS));
+        assert!(is_sql_read_only_for_dialect("EXPLAIN (ANALYZE, BUFFERS) SELECT 1", PG));
+        assert!(is_sql_read_only_for_dialect("EXPLAIN FORMAT=JSON SELECT 1", MY));
 
         // Writable CTEs & SELECT INTO & multi-statements MUST be blocked
         assert!(!is_sql_read_only_for_dialect(
             "WITH d AS (DELETE FROM users RETURNING *) SELECT * FROM d",
-            SqlReadDialect::Postgres
+            PG
         ));
         assert!(!is_sql_read_only_for_dialect(
             "WITH c AS (SELECT 1 AS id) DELETE FROM users WHERE id IN (SELECT id FROM c)",
-            SqlReadDialect::Sqlserver
+            MS
         ));
         assert!(!is_sql_read_only_for_dialect(
             "WITH c AS (SELECT TOP 10 id FROM users) DELETE c",
-            SqlReadDialect::Sqlserver
+            MS
         ));
         assert!(!is_sql_read_only_for_dialect(
             "SELECT * INTO new_users FROM users",
-            SqlReadDialect::Sqlserver
+            MS
         ));
         assert!(!is_sql_read_only_for_dialect(
             "SELECT * FROM users INTO OUTFILE '/tmp/u.csv'",
-            SqlReadDialect::Mysql
+            MY
         ));
         assert!(!is_sql_read_only_for_dialect(
             "SELECT 1; DROP TABLE users",
-            SqlReadDialect::Postgres
+            PG
         ));
         assert!(!is_sql_read_only_for_dialect(
             "OPTIMIZE TABLE users",
-            SqlReadDialect::Clickhouse
+            CH
         ));
         assert!(!is_sql_read_only_for_dialect(
             "EXPLAIN ANALYZE DELETE FROM users",
-            SqlReadDialect::Postgres
+            PG
         ));
     }
+
+    #[test]
+    fn readonly_scan_blocks_every_write_verb_in_statement_initial_position() {
+        for sql in [
+            "INSERT INTO t VALUES (1)",
+            "INSERT INTO t SELECT * FROM u",
+            "UPDATE t SET a = 1",
+            "UPDATE t SET a = 1 WHERE id = 1",
+            "DELETE FROM t",
+            "DELETE t FROM t JOIN u ON t.id = u.id",
+            "TRUNCATE TABLE t",
+            "TRUNCATE t",
+            "CREATE TABLE t (id int)",
+            "CREATE TEMP TABLE t AS SELECT 1",
+            "ALTER TABLE t ADD COLUMN c int",
+            "DROP TABLE t",
+            "DROP TABLE IF EXISTS t",
+            "REPLACE INTO t VALUES (1)",
+            "MERGE INTO t USING s ON t.id = s.id WHEN MATCHED THEN UPDATE SET a = 1",
+            "GRANT SELECT ON t TO u",
+            "REVOKE SELECT ON t FROM u",
+            "CALL p(1)",
+            "DO $$ BEGIN END $$",
+            "EXEC p",
+            "EXECUTE stmt",
+            "COPY t TO '/tmp/t.csv'",
+            "COPY (SELECT 1) TO '/tmp/t.csv'",
+            "VACUUM t",
+            "ANALYZE t",
+            "REINDEX TABLE t",
+            "CLUSTER t",
+            "CHECKPOINT",
+            "REFRESH MATERIALIZED VIEW v",
+            "COMMENT ON TABLE t IS 'x'",
+            "LOCK TABLE t",
+            "LOAD DATA INFILE '/x' INTO TABLE t",
+            "BEGIN",
+            "START TRANSACTION",
+            "COMMIT",
+            "ROLLBACK",
+            "ABORT",
+            "SET search_path TO public",
+            "SET @v = 1",
+            "RESET search_path",
+            "PREPARE p AS SELECT 1",
+            "PRAGMA table_info(t)",
+            "ATTACH DATABASE 'x' AS y",
+            "SYSTEM RELOAD DICTIONARIES",
+            "BULK INSERT t FROM 'x'",
+            "KILL QUERY 1",
+            "FLUSH TABLES",
+            "USE db",
+        ] {
+            assert!(
+                !is_sql_read_only_for_dialect(sql, PG) && !is_sql_read_only_for_dialect(sql, MY),
+                "must be blocked: {sql}"
+            );
+        }
+    }
+
+    #[test]
+    fn readonly_scan_blocks_nested_and_disguised_writes() {
+        // Writable CTE bodies and main verbs
+        let blocked = [
+            "WITH d AS (DELETE FROM users RETURNING *) SELECT * FROM d",
+            "WITH d AS (UPDATE users SET a = 1 RETURNING *) SELECT * FROM d",
+            "WITH d AS (INSERT INTO users VALUES (1) RETURNING *) SELECT * FROM d",
+            "WITH x AS (SELECT 1), d AS (DELETE FROM users RETURNING *) SELECT * FROM d",
+            "WITH c AS (SELECT 1) DELETE FROM users",
+            "WITH c AS (SELECT 1) UPDATE users SET a = 1",
+            "WITH c AS (SELECT 1) INSERT INTO t SELECT * FROM c",
+            "WITH c AS (SELECT 1) TRUNCATE t",
+            "WITH c AS (SELECT 1) MERGE INTO t USING c ON t.id = c.id WHEN MATCHED THEN UPDATE SET a = 1",
+            "WITH RECURSIVE t(n) AS (VALUES (1) UNION ALL SELECT n + 1 FROM t WHERE n < 10) DELETE FROM t",
+            "SELECT * FROM (DELETE FROM users RETURNING *) d",
+            "SELECT * FROM t WHERE NOT EXISTS (DELETE FROM u)",
+            "SELECT 1 UNION DELETE FROM t",
+            "SELECT 1 UNION ALL INSERT INTO t VALUES (1)",
+            "SELECT 1 EXCEPT UPDATE t SET a = 1",
+            "SELECT 1 INTERSECT DROP TABLE t",
+            "SELECT 1; SELECT 2",
+            "WITH c AS (SELECT 1) cte2 AS (SELECT 2) SELECT 3",
+        ];
+        for sql in blocked {
+            assert!(!is_sql_read_only_for_dialect(sql, PG), "must be blocked: {sql}");
+            assert!(!is_sql_read_only_for_dialect(sql, MS), "must be blocked (mssql): {sql}");
+        }
+
+        // SELECT INTO / OUTFILE / FOR UPDATE
+        assert!(!is_sql_read_only_for_dialect("SELECT * FROM t INTO new_t", PG));
+        assert!(!is_sql_read_only_for_dialect("SELECT * INTO TEMP TABLE t2 FROM t", PG));
+        assert!(!is_sql_read_only_for_dialect("SELECT * FROM t INTO OUTFILE '/tmp/x'", MY));
+        assert!(!is_sql_read_only_for_dialect("SELECT * FROM t INTO DUMPFILE '/tmp/x'", MY));
+        assert!(!is_sql_read_only_for_dialect("SELECT * FROM t INTO @v", MY));
+        assert!(!is_sql_read_only_for_dialect("SELECT * FROM t INTO OUTFILE '/tmp/x'", CH));
+        assert!(!is_sql_read_only_for_dialect("WITH c AS (SELECT 1) SELECT * INTO t2 FROM c", MS));
+        assert!(!is_sql_read_only_for_dialect("SELECT * FROM t WHERE id = 1 FOR UPDATE", PG));
+        assert!(!is_sql_read_only_for_dialect("SELECT * FROM t FOR UPDATE OF t NOWAIT", PG));
+        assert!(!is_sql_read_only_for_dialect("SELECT * FROM t WHERE id = 1 FOR UPDATE", MY));
+
+        // Comments and quoted text must not smuggle statements past the single-statement check
+        assert!(!is_sql_read_only_for_dialect("SELECT 1 /* ; */; UPDATE t SET a = 1 -- x", PG));
+        assert!(!is_sql_read_only_for_dialect("SELECT 1 -- x\n; DROP TABLE t", PG));
+        assert!(!is_sql_read_only_for_dialect("WITH d AS (/* c */ DELETE FROM t RETURNING *) SELECT * FROM d", PG));
+
+        // Dialect-specific blocked statements
+        assert!(!is_sql_read_only_for_dialect("SELECT load_extension('x') ; SELECT 1", LI));
+        assert!(!is_sql_read_only_for_dialect("SELECT * FROM sqlite_master; ATTACH DATABASE 'x' AS y", LI));
+        assert!(!is_sql_read_only_for_dialect("PRAGMA table_info(t)", LI));
+        assert!(!is_sql_read_only_for_dialect("SELECT TOP 10 * INTO t2 FROM t", MS));
+        // Lock hints and bracket identifiers keep working as reads
+        assert!(is_sql_read_only_for_dialect("SELECT * FROM t WITH (UPDLOCK)", MS));
+        assert!(!is_sql_read_only_for_dialect("SELECT * FROM t INTO OUTFILE 'x'", CH));
+        assert!(!is_sql_read_only_for_dialect("INSERT INTO t SELECT * FROM u", CH));
+        assert!(!is_sql_read_only_for_dialect("SYSTEM FLUSH LOGS", CH));
+    }
+
+    #[test]
+    fn readonly_scan_allows_reads_that_merely_mention_write_keywords() {
+        let allowed = [
+            "SELECT call, do, update_at, delete_flag FROM t",
+            "SELECT t.call, t.do FROM t",
+            "SELECT a AS delete, b AS update FROM t",
+            "SELECT \"delete\", `update` FROM t",
+            "SELECT REPLACE('abc', 'a', 'b'), call_count FROM t",
+            "SELECT * FROM t WHERE call = 'x' AND do = 1",
+            "SELECT 'DROP TABLE x; DELETE FROM y' AS s",
+            "SELECT * FROM t WHERE name = 'it''s; fine'",
+            "SELECT E'\\x', B'1010', X'FF', N'n' FROM t",
+            "SELECT $$ DELETE FROM t; $$::text",
+            "SELECT 1 AS \"into\" FROM t",
+            "WITH delete AS (SELECT 1) SELECT * FROM delete",
+            "WITH c AS (SELECT 1) SELECT * FROM c",
+            "WITH c AS (SELECT 1), d AS (SELECT 2) SELECT * FROM c, d",
+            "WITH RECURSIVE t(n) AS (VALUES (1) UNION ALL SELECT n + 1 FROM t WHERE n < 10) SELECT sum(n) FROM t",
+            "WITH x AS (SELECT 1) SELECT * FROM (SELECT 2) sub",
+            "WITH x AS (SELECT 1) TABLE x",
+            "WITH x AS (SELECT 1) VALUES (2)",
+            "SELECT * FROM (SELECT 1) x",
+            "SELECT * FROM (SELECT 1) AS x JOIN (VALUES (2)) v ON true",
+            "SELECT * FROM (WITH y AS (SELECT 1) SELECT * FROM y) z",
+            "SELECT count((SELECT max(id) FROM u)) FROM t",
+            "SELECT * FROM t WHERE id IN (1, 2, 3)",
+            "SELECT * FROM t WHERE id IN (SELECT id FROM u)",
+            "SELECT (a + b) * 2 FROM t",
+            "SELECT * FROM t WHERE created_at > '2020-01-01' -- comment\n",
+            "SELECT * FROM t WHERE x = 1 AND y = 2 OR z = 3",
+            "SELECT * FROM t ORDER BY id DESC LIMIT 10 OFFSET 5",
+            "SELECT * FROM t GROUP BY a HAVING count(*) > 1",
+            "SELECT DISTINCT a FROM t UNION ALL SELECT b FROM u",
+            "SELECT 1 UNION SELECT 2 ORDER BY 1",
+            "SELECT CASE WHEN a THEN 1 ELSE 2 END FROM t",
+            "SELECT * FROM t WHERE EXISTS (SELECT 1 FROM u WHERE u.id = t.id)",
+            "SELECT * FROM t TABLESAMPLE SYSTEM (10)",
+            "SELECT * FROM ONLY t",
+            "SELECT * FROM t WHERE id = ANY(ARRAY[1, 2])",
+            "SELECT * FROM t WHERE id = $1 OR name = :name OR flag = @v OR x = ?",
+            "SHOW search_path",
+            "SHOW ALL",
+            "SHOW CREATE TABLE t",
+            "SHOW FULL PROCESSLIST",
+            "EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) SELECT * FROM t",
+            "EXPLAIN ANALYZE WITH c AS (SELECT 1) SELECT * FROM c",
+            "EXPLAIN VERBOSE SELECT 1",
+            "EXPLAIN (COSTS OFF) SELECT 1",
+        ];
+        for sql in allowed {
+            assert!(is_sql_read_only_for_dialect(sql, PG), "must be allowed: {sql}");
+            assert!(is_sql_read_only_for_dialect(sql, MY), "must be allowed (mysql): {sql}");
+        }
+
+        // Dialect-specific reads
+        assert!(is_sql_read_only_for_dialect("SHOW CREATE VIEW v", MY));
+        assert!(is_sql_read_only_for_dialect("SHOW GRANTS FOR u", MY));
+        assert!(is_sql_read_only_for_dialect("DESCRIBE t", MY));
+        assert!(is_sql_read_only_for_dialect("DESC t", MY));
+        assert!(is_sql_read_only_for_dialect("SELECT TOP 10 * FROM t", MS));
+        assert!(is_sql_read_only_for_dialect("SELECT * FROM t WITH (NOLOCK)", MS));
+        assert!(is_sql_read_only_for_dialect("SELECT [delete], [update] FROM [t]", MS));
+        assert!(is_sql_read_only_for_dialect("SELECT * FROM [select] WHERE [into] = 1", MS));
+        assert!(is_sql_read_only_for_dialect("WITH c AS (SELECT TOP 1 id FROM t) SELECT * FROM c", MS));
+        assert!(is_sql_read_only_for_dialect("SELECT * FROM t FINAL WHERE x = 1", CH));
+        assert!(is_sql_read_only_for_dialect("SELECT * FROM t FORMAT JSON", CH));
+        assert!(is_sql_read_only_for_dialect("DESCRIBE TABLE t", CH));
+        assert!(is_sql_read_only_for_dialect("EXISTS TABLE t", CH));
+        assert!(is_sql_read_only_for_dialect("SELECT * FROM sqlite_master", LI));
+        assert!(is_sql_read_only_for_dialect("SELECT * FROM t WHERE x GLOB 'a*'", LI));
+        assert!(is_sql_read_only_for_dialect("SELECT REPLACE('abc', 'a', 'b') FROM t", CH));
+
+        // Brackets are only identifier quotes on SQL Server; elsewhere they are plain punctuation
+        assert!(!is_sql_read_only_for_dialect("SELECT [delete] FROM t; DELETE FROM t", PG));
+    }
+
+    #[test]
+    fn explainable_read_only_requires_a_query_statement() {
+        assert!(is_explainable_read_only_sql_ast("SELECT 1"));
+        assert!(is_explainable_read_only_sql_ast("WITH cte AS (SELECT 1) SELECT * FROM cte"));
+        assert!(is_explainable_read_only_sql_ast("TABLE t"));
+        assert!(is_explainable_read_only_sql_ast("VALUES (1)"));
+        assert!(is_explainable_read_only_sql_ast("EXPLAIN ANALYZE SELECT 1"));
+        assert!(!is_explainable_read_only_sql_ast("SHOW search_path"));
+        assert!(!is_explainable_read_only_sql_ast("DELETE FROM t"));
+        assert!(!is_explainable_read_only_sql_ast("SELECT * INTO t2 FROM t"));
+        assert!(!is_explainable_read_only_sql_ast("SELECT * FROM t FOR UPDATE"));
+        assert!(!is_explainable_read_only_sql_ast("EXPLAIN EXPLAIN SELECT 1"));
+        assert!(!is_explainable_read_only_sql_ast("EXPLAIN"));
+        assert!(!is_explainable_read_only_sql_ast(""));
+        assert!(!is_explainable_read_only_sql_ast("   -- nothing"));
+    }
 }
+

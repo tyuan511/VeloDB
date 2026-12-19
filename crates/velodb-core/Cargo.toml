@@ -6,7 +6,6 @@ license = "MIT"
 description = "Core database types, traits, RowStore, SQL dialect helpers, i18n, and crash context for VeloDB"
 
 [dependencies]
-anyhow = "1"
 async-trait = "0.1"
 chrono = { version = "0.4", features = ["serde"] }
 dirs = "5"
@@ -15,8 +14,6 @@ serde_json = "1"
 sqlformat = "0.3"
 sys-locale = "0.3"
 thiserror = "2"
-tree-sitter = "0.27"
-tree-sitter-sequel = "0.3.13"
 url = "2"
 uuid = { version = "1", features = ["v4", "serde"] }
 

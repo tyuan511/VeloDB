@@ -336,3 +336,62 @@ fn does_not_suggest_table_names_after_from_table_name() {
         vec!["SELECT"]
     );
 }
+
+#[test]
+fn detects_clause_context_from_token_structure_without_a_grammar() {
+    let ctx = |sql: &str, prefix: &str| detect_sql_clause(sql, prefix);
+    // Table positions
+    assert_eq!(ctx("select * from ", ""), SqlClauseContext::ExpectTable);
+    assert_eq!(ctx("select * from user join ", ""), SqlClauseContext::ExpectTable);
+    assert_eq!(ctx("select * from user left join ", ""), SqlClauseContext::ExpectTable);
+    assert_eq!(ctx("select * from user, ", ""), SqlClauseContext::ExpectTable);
+    assert_eq!(ctx("delete from ", ""), SqlClauseContext::ExpectTable);
+    assert_eq!(ctx("update ", ""), SqlClauseContext::ExpectTable);
+    assert_eq!(ctx("insert into ", ""), SqlClauseContext::ExpectTable);
+    assert_eq!(ctx("drop table ", ""), SqlClauseContext::ExpectTable);
+    assert_eq!(ctx("select * from (select * from ", ""), SqlClauseContext::ExpectTable);
+    assert_eq!(ctx("select * from user, (", ""), SqlClauseContext::StatementStart);
+    assert_eq!(ctx("select * from (", ""), SqlClauseContext::StatementStart);
+
+    // After a relation: keywords only, even through aliases and subqueries
+    assert_eq!(ctx("select * from user ", ""), SqlClauseContext::AfterTable);
+    assert_eq!(ctx("select * from \"user\" ", ""), SqlClauseContext::AfterTable);
+    assert_eq!(ctx("select * from user u ", ""), SqlClauseContext::AfterTable);
+    assert_eq!(ctx("select * from (select 1) u ", ""), SqlClauseContext::AfterTable);
+    assert_eq!(ctx("select * from (select 1) as u ", ""), SqlClauseContext::AfterTable);
+    assert_eq!(ctx("select * from user join orders ", ""), SqlClauseContext::AfterTable);
+    assert_eq!(ctx("select 1 limit ", ""), SqlClauseContext::AfterTable);
+
+    // Alias and expression positions
+    assert_eq!(ctx("select * from user as ", ""), SqlClauseContext::ExpectAlias);
+    assert_eq!(ctx("select count(*) as ", ""), SqlClauseContext::ExpectAlias);
+    assert_eq!(ctx("create table ", ""), SqlClauseContext::ExpectAlias);
+    assert_eq!(ctx("select ", ""), SqlClauseContext::ColumnExpr);
+    assert_eq!(ctx("select a, ", ""), SqlClauseContext::ColumnExpr);
+    assert_eq!(ctx("select * from user where ", ""), SqlClauseContext::ColumnExpr);
+    assert_eq!(ctx("select * from user where id in (", ""), SqlClauseContext::ColumnExpr);
+    assert_eq!(ctx("select * from user where exists (", ""), SqlClauseContext::StatementStart);
+    assert_eq!(ctx("select * from user where exists (select 1) ", ""), SqlClauseContext::ColumnExpr);
+    assert_eq!(ctx("select count(", ""), SqlClauseContext::ColumnExpr);
+    assert_eq!(ctx("select * from user group by id, ", ""), SqlClauseContext::ColumnExpr);
+    assert_eq!(ctx("update user set a = 1, ", ""), SqlClauseContext::ColumnExpr);
+    assert_eq!(ctx("insert into t (a, ", ""), SqlClauseContext::ColumnExpr);
+    assert_eq!(ctx("select * from user where case when ", ""), SqlClauseContext::ColumnExpr);
+
+    // JOIN ... ON keeps suggesting join conditions until the next clause
+    assert_eq!(ctx("select * from user join orders on ", ""), SqlClauseContext::OnClause);
+    assert_eq!(ctx("select * from user join orders on orders.user_id = ", ""), SqlClauseContext::OnClause);
+    assert_eq!(ctx("select * from user join orders on (", ""), SqlClauseContext::ColumnExpr);
+    assert_eq!(ctx("select * from user join orders on orders.user_id = user.id where ", ""), SqlClauseContext::ColumnExpr);
+
+    // Statement boundaries
+    assert_eq!(ctx("", ""), SqlClauseContext::StatementStart);
+    assert_eq!(ctx("select 1; ", ""), SqlClauseContext::StatementStart);
+    assert_eq!(ctx("select 1 union ", ""), SqlClauseContext::StatementStart);
+    assert_eq!(ctx("with cte as (select 1) ", ""), SqlClauseContext::StatementStart);
+    assert_eq!(ctx("with cte as (select 1), other as (select 2) ", ""), SqlClauseContext::StatementStart);
+    assert_eq!(ctx("with cte (a) as (select 1) ", ""), SqlClauseContext::StatementStart);
+    assert_eq!(ctx("explain ", ""), SqlClauseContext::StatementStart);
+    assert_eq!(ctx("select * from user -- comment\n", ""), SqlClauseContext::AfterTable);
+    assert_eq!(ctx("select 'from ' || ", ""), SqlClauseContext::ColumnExpr);
+}

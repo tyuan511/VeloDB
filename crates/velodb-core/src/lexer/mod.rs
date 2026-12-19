@@ -87,6 +87,8 @@ pub(super) fn dedup_folds(folds: &mut Vec<LexFoldRange>) {
 }
 
 mod json_lex;
+mod significant;
 mod sql_lex;
 pub use json_lex::tokenize_json;
+pub use significant::{scan_significant, scan_significant_with_tokens, Sig};
 pub use sql_lex::tokenize_sql;

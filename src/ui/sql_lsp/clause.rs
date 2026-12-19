@@ -115,17 +115,6 @@ pub(super) enum SqlClauseContext {
     StatementStart,
 }
 
-thread_local! {
-    static SQL_PARSER: std::cell::RefCell<tree_sitter::Parser> = {
-        let mut parser = tree_sitter::Parser::new();
-        let lang: tree_sitter::Language = tree_sitter_sequel::LANGUAGE.into();
-        parser
-            .set_language(&lang)
-            .expect("failed to load tree-sitter-sequel grammar");
-        std::cell::RefCell::new(parser)
-    };
-}
-
 pub(super) fn strip_trailing_prefix<'a>(sql_before_cursor: &'a str, prefix: &str) -> &'a str {
     if prefix.is_empty() {
         return sql_before_cursor;
@@ -149,243 +138,157 @@ pub(super) fn strip_trailing_prefix<'a>(sql_before_cursor: &'a str, prefix: &str
     }
 }
 
-fn is_ignorable_leaf(node: tree_sitter::Node<'_>) -> bool {
-    if node.kind() == "comment" || node.is_missing() {
-        return true;
-    }
-    if node.start_byte() == node.end_byte()
-        && (node.kind().starts_with("keyword_") || matches!(node.kind(), ")" | ";"))
-    {
-        return true;
-    }
-    false
+/// Coarse clause of the statement at one nesting level, which decides how `,` and `(` behave.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Section {
+    None,
+    Select,
+    From,
+    On,
+    Other,
 }
 
-fn rightmost_leaf(node: tree_sitter::Node<'_>) -> Option<tree_sitter::Node<'_>> {
-    let count = node.child_count();
-    if count == 0 {
-        return (!is_ignorable_leaf(node)).then_some(node);
+#[derive(Clone, Copy)]
+struct Frame {
+    state: SqlClauseContext,
+    section: Section,
+    /// State to restore when this `(` closes.
+    resume: SqlClauseContext,
+}
+
+impl Frame {
+    fn new() -> Self {
+        Self {
+            state: SqlClauseContext::StatementStart,
+            section: Section::None,
+            resume: SqlClauseContext::StatementStart,
+        }
     }
-    for i in (0..count).rev() {
-        if let Some(child) = node.child(i) {
-            if is_ignorable_leaf(child) {
-                continue;
-            }
-            if let Some(found) = rightmost_leaf(child) {
-                return Some(found);
+
+    fn set(&mut self, section: Section, state: SqlClauseContext) {
+        self.section = section;
+        self.state = state;
+    }
+}
+
+/// `(` after `FROM` / `JOIN` / `AS` / a set operation opens a nested statement; anywhere else
+/// (`count(`, `IN (`, `t (`) it is an expression or argument list that keeps the current clause.
+fn open_paren(stack: &mut Vec<Frame>, prev_word: &str) {
+    let outer = stack.last().copied().unwrap_or_else(Frame::new);
+    let (state, resume) = match prev_word {
+        "AS" => (SqlClauseContext::StatementStart, SqlClauseContext::StatementStart),
+        "FROM" | "JOIN" | "STRAIGHT_JOIN" | "LATERAL" => {
+            (SqlClauseContext::StatementStart, SqlClauseContext::AfterTable)
+        }
+        "EXISTS" | "UNION" | "EXCEPT" | "INTERSECT" | "MINUS" | "ALL" | "DISTINCT" | "WITH" => {
+            (SqlClauseContext::StatementStart, outer.state)
+        }
+        _ if outer.state == SqlClauseContext::ExpectTable => {
+            (SqlClauseContext::StatementStart, SqlClauseContext::AfterTable)
+        }
+        _ => (SqlClauseContext::ColumnExpr, outer.state),
+    };
+    stack.push(Frame {
+        state,
+        section: Section::None,
+        resume,
+    });
+}
+
+fn apply_word(frame: &mut Frame, upper: &str, prev_word: &str) {
+    use SqlClauseContext::*;
+    match upper {
+        "SELECT" => frame.set(Section::Select, ColumnExpr),
+        "FROM" | "JOIN" | "STRAIGHT_JOIN" => frame.set(Section::From, ExpectTable),
+        "INNER" | "LEFT" | "RIGHT" | "FULL" | "OUTER" | "CROSS" | "NATURAL" | "LATERAL" => {
+            frame.set(Section::From, AfterTable)
+        }
+        "ON" => frame.set(Section::On, OnClause),
+        "UPDATE" | "DELETE" | "INSERT" | "INTO" | "DROP" | "TRUNCATE" => {
+            frame.set(Section::From, ExpectTable)
+        }
+        "WHERE" | "HAVING" | "PREWHERE" | "QUALIFY" | "GROUP" | "ORDER" | "BY" | "WINDOW"
+        | "SET" | "RETURNING" | "USING" => frame.set(Section::Other, ColumnExpr),
+        "LIMIT" | "OFFSET" | "FETCH" => frame.set(Section::Other, AfterTable),
+        "AS" => frame.state = ExpectAlias,
+        "UNION" | "EXCEPT" | "INTERSECT" | "MINUS" => frame.set(Section::None, StatementStart),
+        "CREATE" | "ALTER" | "SHOW" | "DESCRIBE" | "DESC" | "EXPLAIN" => {
+            frame.set(Section::None, StatementStart)
+        }
+        "TABLE" => {
+            frame.section = Section::From;
+            frame.state = if prev_word == "CREATE" {
+                ExpectAlias
+            } else {
+                ExpectTable
+            };
+        }
+        "AND" | "OR" | "NOT" | "IN" | "IS" | "LIKE" | "ILIKE" | "RLIKE" | "BETWEEN" | "EXISTS"
+        | "CASE" | "WHEN" | "THEN" | "ELSE" | "END" | "VALUES" | "DISTINCT" | "ALL" | "OVER"
+        | "FOR" | "TOP" => frame.state = ColumnExpr,
+        "WITH" if frame.state == StatementStart => {}
+        _ => {
+            // Identifier (or quoted identifier): completes a pending table name or alias.
+            if matches!(frame.state, ExpectTable | ExpectAlias) {
+                frame.state = AfterTable;
             }
         }
     }
-    None
 }
 
-fn prev_meaningful_sibling(node: tree_sitter::Node<'_>) -> Option<tree_sitter::Node<'_>> {
-    let mut cur = node.prev_sibling();
-    while let Some(s) = cur {
-        if !is_ignorable_leaf(s) {
-            return Some(s);
-        }
-        cur = s.prev_sibling();
-    }
-    None
-}
-
-fn from_ends_with_relation(node: tree_sitter::Node<'_>) -> bool {
-    node.kind() == "from"
-        && node
-            .children(&mut node.walk())
-            .last()
-            .is_some_and(|c| c.kind() == "relation")
-}
-
-fn classify_error_node(err: tree_sitter::Node<'_>) -> Option<SqlClauseContext> {
-    let count = err.child_count();
-    for i in (0..count).rev() {
-        let Some(c) = err.child(i) else { continue };
-        if is_ignorable_leaf(c) {
-            continue;
-        }
-        match c.kind() {
-            "keyword_on" => return Some(SqlClauseContext::OnClause),
-            "keyword_where" | "keyword_having" | "keyword_select" | "keyword_set"
-            | "keyword_values" | "keyword_returning" | "keyword_and" | "keyword_or" => {
-                return Some(SqlClauseContext::ColumnExpr);
-            }
-            "keyword_from" | "keyword_join" | "keyword_into" | "keyword_update"
-            | "keyword_table" | "keyword_truncate" => {
-                return Some(SqlClauseContext::ExpectTable);
-            }
-            "relation" | "object_reference" | "identifier" => {
-                return Some(SqlClauseContext::AfterTable);
-            }
-            _ => {}
-        }
-    }
-    None
-}
-
+/// Classifies what the user is expected to type at the cursor from the SQL before it, with the
+/// typed `prefix` removed. A linear token walk keeps this allocation-light and grammar-free.
 pub(super) fn detect_sql_clause(sql_before_cursor: &str, prefix: &str) -> SqlClauseContext {
+    use velodb_core::lexer::Sig::*;
     let before_prefix = strip_trailing_prefix(sql_before_cursor, prefix);
     if before_prefix.trim().is_empty() {
         return SqlClauseContext::StatementStart;
     }
-    let tree = SQL_PARSER.with(|parser| parser.borrow_mut().parse(before_prefix, None));
-    let Some(tree) = tree else {
-        return SqlClauseContext::StatementStart;
-    };
-    let Some(leaf) = rightmost_leaf(tree.root_node()) else {
-        return SqlClauseContext::StatementStart;
-    };
-
-    match leaf.kind() {
-        ";" => return SqlClauseContext::StatementStart,
-        "keyword_as" => return SqlClauseContext::ExpectAlias,
-        "keyword_from" | "keyword_join" | "keyword_into" | "keyword_update"
-        | "keyword_truncate" => return SqlClauseContext::ExpectTable,
-        "keyword_table" => {
-            if prev_meaningful_sibling(leaf).is_some_and(|s| s.kind() == "keyword_create") {
-                return SqlClauseContext::ExpectAlias;
-            }
-            return SqlClauseContext::ExpectTable;
-        }
-        "keyword_exists" => {
-            if prev_meaningful_sibling(leaf).is_some_and(|s| s.kind() == "keyword_if") {
-                return SqlClauseContext::ExpectTable;
-            }
-            return SqlClauseContext::StatementStart;
-        }
-        "keyword_on" => return SqlClauseContext::OnClause,
-        "keyword_select" | "keyword_where" | "keyword_having" | "keyword_set"
-        | "keyword_by" | "keyword_and" | "keyword_or" | "keyword_not" | "keyword_in"
-        | "keyword_like" | "keyword_between" | "keyword_values" | "keyword_returning"
-        | "keyword_using" | "keyword_case" | "keyword_when" | "keyword_then"
-        | "keyword_else" => return SqlClauseContext::ColumnExpr,
-        "keyword_union" | "keyword_except" | "keyword_intersect" => {
-            return SqlClauseContext::StatementStart;
-        }
-        "keyword_all" => {
-            if prev_meaningful_sibling(leaf).is_some_and(|s| s.kind() == "keyword_union") {
-                return SqlClauseContext::StatementStart;
-            }
-            return SqlClauseContext::ColumnExpr;
-        }
-        "," => {
-            let parent_kind = leaf.parent().map(|p| p.kind());
-            if matches!(parent_kind, Some("from" | "join" | "cross_join")) {
-                return SqlClauseContext::ExpectTable;
-            }
-            if parent_kind == Some("ERROR") {
-                if let Some(prev) = leaf.parent().and_then(prev_meaningful_sibling) {
-                    if from_ends_with_relation(prev) {
-                        return SqlClauseContext::ExpectTable;
-                    }
-                    if prev.kind() == "statement"
-                        && prev
-                            .children(&mut prev.walk())
-                            .last()
-                            .is_some_and(from_ends_with_relation)
-                    {
-                        return SqlClauseContext::ExpectTable;
-                    }
-                }
-            }
-            return SqlClauseContext::ColumnExpr;
-        }
-        "(" => {
-            if let Some(prev) = prev_meaningful_sibling(leaf) {
-                if matches!(
-                    prev.kind(),
-                    "keyword_from"
-                        | "keyword_join"
-                        | "keyword_as"
-                        | "keyword_exists"
-                        | "keyword_union"
-                        | "keyword_all"
-                        | "keyword_with"
-                ) {
-                    return SqlClauseContext::StatementStart;
-                }
-            }
-            if leaf
-                .parent()
-                .and_then(prev_meaningful_sibling)
-                .is_some_and(|s| {
-                    matches!(
-                        s.kind(),
-                        "keyword_from" | "keyword_join" | "keyword_as" | "keyword_exists"
-                    )
-                })
-            {
-                return SqlClauseContext::StatementStart;
-            }
-            return SqlClauseContext::ColumnExpr;
-        }
-        ")" => {
-            if let Some(p) = leaf.parent() {
-                match p.kind() {
-                    "cte" => return SqlClauseContext::StatementStart,
-                    "subquery" => {
-                        if p.parent().is_some_and(|gp| gp.kind() == "relation") {
-                            return SqlClauseContext::AfterTable;
-                        }
-                    }
-                    "list" => {
-                        if p.parent()
-                            .is_some_and(|gp| matches!(gp.kind(), "join" | "ERROR"))
-                        {
-                            return SqlClauseContext::AfterTable;
-                        }
-                    }
-                    _ => {}
-                }
-            }
-        }
-        _ => {}
-    }
-
-    let mut cur = Some(leaf);
-    while let Some(node) = cur {
-        match node.kind() {
-            "object_reference" => {
-                let pkind = node.parent().map(|p| p.kind());
-                if matches!(
-                    pkind,
-                    Some("relation" | "from" | "drop_table" | "truncate" | "ERROR")
-                ) {
-                    if node.start_byte() == node.end_byte() {
-                        return SqlClauseContext::ExpectTable;
-                    } else {
-                        return SqlClauseContext::AfterTable;
-                    }
-                }
-            }
-            "relation" => return SqlClauseContext::AfterTable,
-            "ERROR" => {
-                if let Some(c) = classify_error_node(node) {
-                    return c;
-                }
-            }
-            "join" | "cross_join" | "lateral_join" => {
-                let has_on = node
-                    .children(&mut node.walk())
-                    .any(|c| c.kind() == "keyword_on");
-                if has_on {
-                    return SqlClauseContext::OnClause;
+    let sigs = velodb_core::lexer::scan_significant(before_prefix, false);
+    let mut stack = vec![Frame::new()];
+    let mut prev_word = String::new();
+    for sig in sigs {
+        match sig {
+            LParen => open_paren(&mut stack, &prev_word),
+            RParen => {
+                let resume = if stack.len() > 1 {
+                    stack.pop().map(|f| f.resume)
                 } else {
-                    return SqlClauseContext::AfterTable;
+                    Some(SqlClauseContext::AfterTable)
+                };
+                if let Some(resume) = resume {
+                    stack.last_mut().unwrap().state = resume;
                 }
             }
-            "where" | "select" | "select_expression" | "group_by" | "order_by"
-            | "having" | "assignment" | "returning" | "values" | "column" | "list" => {
-                return SqlClauseContext::ColumnExpr;
+            Comma => {
+                let top = stack.last_mut().unwrap();
+                top.state = match top.section {
+                    Section::From => SqlClauseContext::ExpectTable,
+                    _ if top.state == SqlClauseContext::StatementStart => {
+                        SqlClauseContext::StatementStart
+                    }
+                    _ => SqlClauseContext::ColumnExpr,
+                };
             }
-            "from" | "limit" => return SqlClauseContext::AfterTable,
-            _ => {}
+            Semi => {
+                stack.clear();
+                stack.push(Frame::new());
+                prev_word.clear();
+            }
+            Word(word) => {
+                let upper = word.to_ascii_uppercase();
+                let frame = stack.last_mut().unwrap();
+                apply_word(frame, &upper, &prev_word);
+                prev_word = upper;
+            }
+            Quoted(_) => {
+                let frame = stack.last_mut().unwrap();
+                apply_word(frame, "", "");
+            }
+            Dot | Other => {}
         }
-        cur = node.parent();
     }
-
-    SqlClauseContext::StatementStart
+    stack.last().map(|f| f.state).unwrap_or(SqlClauseContext::StatementStart)
 }
 
 pub(super) fn strip_ident_quotes(s: &str) -> String {

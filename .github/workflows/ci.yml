@@ -63,6 +63,20 @@ jobs:
           prefix-key: v1-rust
           shared-key: ci-test-linux
 
+      - name: Check version consistency (Cargo.toml / Cargo.lock / Info.plist)
+        run: |
+          cargo_version=$(sed -nE 's/^version = "([0-9.]+)"$/\1/p' Cargo.toml | head -1)
+          lock_version=$(awk '/^name = "velodb"$/{getline; sub(/.*version = "/, ""); sub(/".*/, ""); print; exit}' Cargo.lock)
+          plist_version=$(awk '/CFBundleShortVersionString/{getline; gsub(/.*<string>|<\/string>.*/, ""); print; exit}' macos/Info.plist)
+          echo "Cargo.toml=${cargo_version} Cargo.lock=${lock_version} Info.plist=${plist_version}"
+          if [[ -z "$cargo_version" || "$cargo_version" != "$lock_version" || "$cargo_version" != "$plist_version" ]]; then
+            echo "::error::version numbers disagree"
+            exit 1
+          fi
+
+      - name: Lint (clippy, warnings are errors)
+        run: cargo +stable clippy --workspace --all-targets --locked -- -D warnings
+
       - name: Run locked tests and bin check
         run: |
           cargo +stable test --locked
@@ -141,3 +155,14 @@ jobs:
         if: runner.os != 'Linux'
         shell: bash
         run: cargo +stable build --locked --release --target "${{ matrix.target }}" ${{ matrix.bins_flag }}
+
+      # Size budget (ROADMAP §D2): the macOS arm64 binary is the reference target, measured
+      # locally and enforced; other targets are only reported until their budgets are calibrated.
+      - name: Check binary size budget
+        shell: bash
+        run: |
+          if [[ "${{ matrix.target }}" == "aarch64-apple-darwin" ]]; then
+            ./scripts/check-size.sh "target/${{ matrix.target }}/release/velodb" 28
+          else
+            ./scripts/check-size.sh "target/${{ matrix.target }}/release/velodb" 4096
+          fi

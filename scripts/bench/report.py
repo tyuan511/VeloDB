@@ -176,6 +176,13 @@ def main():
         lines.append(
             f"| Idle Workspace ({memory['sample_seconds']}s) | {memory['idle_rss_mb_avg']:.1f} | {memory['idle_rss_mb_max']:.1f} | {fp_idle} | {memory['idle_cpu_pct_avg']:.2f}% | {memory['idle_cpu_pct_max']:.2f}% | {th_idle} |"
         )
+        if memory.get("idle_app_heap_mb") is not None and memory.get("idle_gpu_surfaces_mb") is not None:
+            lines.append("")
+            lines.append(
+                f"- **Idle footprint split**: app heap **{memory['idle_app_heap_mb']:.1f} MB** · "
+                f"window/GPU pixel buffers **{memory['idle_gpu_surfaces_mb']:.1f} MB** "
+                f"(scales with window size × display scale; the README memory claim refers to the app heap)"
+            )
         if grid and not grid.get("skipped"):
             fp_act = f"{grid['active_phys_footprint_mb']:.1f}" if grid.get("active_phys_footprint_mb") is not None else "-"
             rss_avg = f"{grid['active_rss_mb_avg']:.1f}" if grid.get("active_rss_mb_avg") is not None else "-"

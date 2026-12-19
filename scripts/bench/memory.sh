@@ -92,6 +92,9 @@ try:
         time.sleep(0.5)
 
     footprint_mb = None
+    # Dirty bytes by category from `footprint`, so the headline number can be split into the
+    # app heap and the window's GPU pixel buffers (which scale with window size × Retina scale).
+    breakdown = {}
     if platform.system() == "Darwin" and shutil.which("footprint"):
         try:
             fp_out = subprocess.check_output(
@@ -100,20 +103,43 @@ try:
                 text=True,
                 timeout=10,
             )
-            m = re.search(r"phys_footprint:\s*([\d.]+)\s*([KMG]B)", fp_out, re.IGNORECASE)
-            if not m:
-                m = re.search(r"Footprint:\s*([\d.]+)\s*([KMG]B)", fp_out, re.IGNORECASE)
-            if m:
-                val = float(m.group(1))
-                unit = m.group(2).upper()
+
+            def to_mb(val, unit):
+                unit = unit.upper()
+                if unit == "B":
+                    return val / (1024.0 * 1024.0)
                 if unit == "KB":
-                    footprint_mb = val / 1024.0
-                elif unit == "MB":
-                    footprint_mb = val
-                elif unit == "GB":
-                    footprint_mb = val * 1024.0
+                    return val / 1024.0
+                if unit == "GB":
+                    return val * 1024.0
+                return val
+
+            m = re.search(r"phys_footprint:\s*([\d.]+)\s*([KMGT]?B)", fp_out, re.IGNORECASE)
+            if not m:
+                m = re.search(r"Footprint:\s*([\d.]+)\s*([KMGT]?B)", fp_out, re.IGNORECASE)
+            if m:
+                footprint_mb = to_mb(float(m.group(1)), m.group(2))
+            row = re.compile(
+                r"^\s*([\d.]+)\s(B|KB|MB|GB)\s+[\d.]+\s(B|KB|MB|GB)\s+[\d.]+\s(B|KB|MB|GB)\s+\d+\s+(.+?)\s*$"
+            )
+            for line in fp_out.splitlines():
+                rm = row.match(line)
+                if rm and "B" in rm.group(3):
+                    breakdown[rm.group(5).strip()] = round(to_mb(float(rm.group(1)), rm.group(2)), 1)
         except Exception:
             pass
+    gpu_mb = round(
+        sum(v for k, v in breakdown.items() if k.startswith("IOSurface") or k.startswith("IOAccelerator")),
+        1,
+    ) if breakdown else None
+    heap_mb = round(
+        sum(
+            v
+            for k, v in breakdown.items()
+            if k.startswith("Malloc") or k in ("__DATA", "__DATA_DIRTY", "__DATA_CONST", "__AUTH", "__TPRO_CONST")
+        ),
+        1,
+    ) if breakdown else None
 
     report = {
         "skipped": False,
@@ -123,6 +149,9 @@ try:
         "idle_rss_mb_max": max(rss_samples_mb),
         "idle_vsz_mb_avg": sum(vsz_samples_mb) / len(vsz_samples_mb),
         "idle_phys_footprint_mb": footprint_mb,
+        "idle_gpu_surfaces_mb": gpu_mb,
+        "idle_app_heap_mb": heap_mb,
+        "idle_footprint_breakdown_mb": breakdown,
         "idle_cpu_pct_avg": sum(cpu_samples_pct) / len(cpu_samples_pct),
         "idle_cpu_pct_max": max(cpu_samples_pct),
         "thread_count_avg": (sum(thread_counts) / len(thread_counts)) if thread_counts else None,
@@ -130,6 +159,8 @@ try:
     with open(out_json, "w") as f:
         json.dump(report, f, indent=2)
     fp_str = f" | footprint={footprint_mb:.1f} MB" if footprint_mb is not None else ""
+    if heap_mb is not None and gpu_mb is not None:
+        fp_str += f" (app heap {heap_mb:.1f} MB · window/GPU surfaces {gpu_mb:.1f} MB)"
     print(f"  Idle RSS={report['idle_rss_mb_avg']:.1f} MB (max {report['idle_rss_mb_max']:.1f} MB){fp_str} | CPU avg={report['idle_cpu_pct_avg']:.2f}% (max {report['idle_cpu_pct_max']:.2f}%)")
 finally:
     if proc.poll() is None:

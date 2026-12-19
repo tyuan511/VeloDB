@@ -102,6 +102,15 @@ impl PostgresAdapter {
             return Ok(SchemaObjects { schemas, groups });
         }
         let params: &[(&(dyn ToSql + Sync), Type)] = &[(&schema, Type::NAME)];
+        let functions_sql = format!(
+            "SELECT p.proname || '()'
+             FROM pg_proc p
+             JOIN pg_namespace n ON n.oid = p.pronamespace
+             WHERE n.nspname = $1 AND {}
+             ORDER BY p.proname
+             LIMIT 60",
+            regular_function_predicate(self.server_version_num(&client).await)
+        );
         let (table_rows, view_rows, func_rows, seq_rows, enum_rows, ext_rows) = tokio::join!(
             client.query_typed(
                 "SELECT c.relname,
@@ -121,15 +130,7 @@ impl PostgresAdapter {
                  ORDER BY c.relname",
                 params,
             ),
-            client.query_typed(
-                "SELECT p.proname || '()'
-                 FROM pg_proc p
-                 JOIN pg_namespace n ON n.oid = p.pronamespace
-                 WHERE n.nspname = $1 AND p.prokind = 'f'
-                 ORDER BY p.proname
-                 LIMIT 60",
-                params,
-            ),
+            client.query_typed(&functions_sql, params),
             client.query_typed(
                 "SELECT sequence_name FROM information_schema.sequences WHERE sequence_schema = $1 ORDER BY sequence_name",
                 params,
@@ -424,5 +425,30 @@ impl PostgresAdapter {
             constraints,
             ddl,
         })
+    }
+}
+
+/// `pg_proc.prokind` only exists on PostgreSQL 11+; older servers and the
+/// PostgreSQL-compatible forks built on ≤ 10 cores still expose `proisagg` /
+/// `proiswindow` instead, and referencing `prokind` there fails the whole listing.
+pub(super) fn regular_function_predicate(server_version_num: u32) -> &'static str {
+    if server_version_num >= 110_000 {
+        "p.prokind = 'f'"
+    } else {
+        "NOT p.proisagg AND NOT p.proiswindow"
+    }
+}
+
+#[cfg(test)]
+mod predicate_tests {
+    use super::regular_function_predicate;
+
+    #[test]
+    fn function_predicate_follows_the_server_catalog_generation() {
+        assert_eq!(regular_function_predicate(90_204), "NOT p.proisagg AND NOT p.proiswindow");
+        assert_eq!(regular_function_predicate(100_022), "NOT p.proisagg AND NOT p.proiswindow");
+        assert_eq!(regular_function_predicate(110_000), "p.prokind = 'f'");
+        assert_eq!(regular_function_predicate(160_004), "p.prokind = 'f'");
+        assert_eq!(regular_function_predicate(u32::MAX), "p.prokind = 'f'");
     }
 }

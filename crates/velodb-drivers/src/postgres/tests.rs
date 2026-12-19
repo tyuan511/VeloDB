@@ -235,3 +235,60 @@ use velodb_core::sql_dialect::{
         assert_eq!(strip_explain_prefix("EXPLAIN QUERY PLAN SELECT 1;"), "SELECT 1");
         assert_eq!(strip_explain_prefix("EXPLAIN FORMAT=JSON SELECT 1"), "SELECT 1");
     }
+
+#[tokio::test]
+#[ignore = "requires VELODB_TEST_POSTGRES_URI with CREATE FUNCTION privileges in public"]
+async fn lists_regular_functions_on_every_catalog_generation() {
+    let uri = std::env::var("VELODB_TEST_POSTGRES_URI").unwrap();
+    let adapter = PostgresAdapter::new(ConnectionConfig::from_uri(&uri).unwrap()).unwrap();
+    let client = adapter.get_client().await.unwrap();
+    client
+        .batch_execute(
+            "DROP FUNCTION IF EXISTS public.velo_fn() CASCADE;
+             DROP FUNCTION IF EXISTS public.velo_win() CASCADE;
+             DROP AGGREGATE IF EXISTS public.velo_agg(int) CASCADE;
+             CREATE FUNCTION public.velo_fn() RETURNS int LANGUAGE sql AS 'SELECT 1';
+             CREATE FUNCTION public.velo_win() RETURNS int LANGUAGE sql WINDOW AS 'SELECT 1';
+             CREATE AGGREGATE public.velo_agg(int) (SFUNC = int4pl, STYPE = int);",
+        )
+        .await
+        .unwrap();
+    drop(client);
+
+    let objects = adapter.list_schema_objects("public").await.unwrap();
+    let functions: Vec<&str> = objects
+        .groups
+        .get("视图与函数")
+        .map(|objs| objs.iter().map(|o| o.name.as_str()).collect())
+        .unwrap_or_default();
+    assert!(
+        functions.contains(&"velo_fn()"),
+        "regular function missing from {functions:?}"
+    );
+    assert!(
+        !functions.contains(&"velo_win()") && !functions.contains(&"velo_agg()"),
+        "window/aggregate leaked into {functions:?}"
+    );
+
+    let client = adapter.get_client().await.unwrap();
+    client
+        .batch_execute(
+            "DROP FUNCTION public.velo_fn() CASCADE;
+             DROP FUNCTION public.velo_win() CASCADE;
+             DROP AGGREGATE public.velo_agg(int) CASCADE;",
+        )
+        .await
+        .unwrap();
+}
+
+#[test]
+fn bare_term_search_skips_binary_and_geometric_columns() {
+    assert!(is_text_searchable_type("text"));
+    assert!(is_text_searchable_type("varchar(255)"));
+    assert!(is_text_searchable_type("jsonb"));
+    assert!(is_text_searchable_type("integer"));
+    assert!(!is_text_searchable_type("bytea"));
+    assert!(!is_text_searchable_type("BYTEA"));
+    assert!(!is_text_searchable_type(" point "));
+    assert!(!is_text_searchable_type("_circle"));
+}

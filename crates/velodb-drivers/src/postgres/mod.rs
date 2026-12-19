@@ -29,6 +29,7 @@ pub struct PostgresAdapter {
     active_cancels: Arc<std::sync::Mutex<Vec<(u64, tokio_postgres::CancelToken)>>>,
     next_cancel_id: std::sync::atomic::AtomicU64,
     fallback_key_cache: std::sync::Mutex<std::collections::HashMap<(String, String), Vec<String>>>,
+    server_version_num: std::sync::OnceLock<u32>,
 }
 
 struct PgCancelGuard {
@@ -93,6 +94,7 @@ impl PostgresAdapter {
             active_cancels: Arc::new(std::sync::Mutex::new(Vec::new())),
             next_cancel_id: std::sync::atomic::AtomicU64::new(1),
             fallback_key_cache: std::sync::Mutex::new(std::collections::HashMap::new()),
+            server_version_num: std::sync::OnceLock::new(),
         })
     }
 
@@ -192,6 +194,28 @@ impl PostgresAdapter {
             .map_err(|e| AdapterError::Connection(e.to_string()))
     }
 
+    /// Numeric server version (`120007` for 12.7), fetched once per adapter.
+    /// PostgreSQL-compatible forks expose the same `SHOW` setting; when it cannot be
+    /// read we assume a modern catalog.
+    pub(super) async fn server_version_num(&self, client: &deadpool_postgres::Client) -> u32 {
+        if let Some(v) = self.server_version_num.get() {
+            return *v;
+        }
+        let parsed = client
+            .query_one("SHOW server_version_num", &[])
+            .await
+            .ok()
+            .and_then(|row| row.try_get::<_, String>(0).ok())
+            .and_then(|s| s.trim().parse::<u32>().ok());
+        match parsed {
+            Some(v) => {
+                let _ = self.server_version_num.set(v);
+                v
+            }
+            None => u32::MAX,
+        }
+    }
+
     /// Resolve result types before requesting any rows. A one-shot typed query
     /// can block fetching an unknown type behind its own pending data.
     async fn page_stream(
@@ -248,6 +272,35 @@ impl PostgresAdapter {
             result => result.map_err(query_error),
         }
     }
+}
+
+/// Columns worth scanning when a bare term is typed into the WHERE bar. Binary and geometric
+/// values cast to opaque text (hex, coordinate pairs) that only produces false matches while
+/// still costing a per-row cast.
+fn is_text_searchable_type(data_type: &str) -> bool {
+    !matches!(
+        data_type.trim().to_ascii_lowercase().as_str(),
+        "bytea"
+            | "bytea[]"
+            | "_bytea"
+            | "oid"
+            | "oid[]"
+            | "_oid"
+            | "oidvector"
+            | "point"
+            | "point[]"
+            | "_point"
+            | "lseg"
+            | "_lseg"
+            | "box"
+            | "_box"
+            | "path"
+            | "_path"
+            | "polygon"
+            | "_polygon"
+            | "circle"
+            | "_circle"
+    )
 }
 
 #[async_trait]
@@ -333,6 +386,7 @@ impl DatabaseAdapter for PostgresAdapter {
                     let esc = trimmed.replace('\'', "''");
                     let preds: Vec<String> = columns
                         .iter()
+                        .filter(|c| is_text_searchable_type(&c.data_type))
                         .map(|c| format!("{}::text ILIKE '%{esc}%'", quote_ident(&c.name)))
                         .collect();
                     if !preds.is_empty() {

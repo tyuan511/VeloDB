@@ -5,7 +5,6 @@ use keyring::{Entry, Error as KeyringError};
 use std::collections::BTreeMap;
 #[cfg(all(target_os = "macos", not(test)))]
 use std::io::Write;
-use std::path::PathBuf;
 
 /// Verify that `--keychain-helper` was spawned directly by the exact same
 /// VeloDB executable rather than an arbitrary local process trying to use the
@@ -29,7 +28,7 @@ fn verify_keychain_helper_parent() -> anyhow::Result<()> {
     if len <= 0 {
         return Err(anyhow::anyhow!("unable to verify keychain helper parent process"));
     }
-    let parent_raw = PathBuf::from(OsStr::from_bytes(&buf[..len as usize]));
+    let parent_raw = std::path::PathBuf::from(OsStr::from_bytes(&buf[..len as usize]));
     let self_raw = std::env::current_exe()
         .map_err(|e| anyhow::anyhow!("unable to resolve current executable: {e}"))?;
     let parent_canon = std::fs::canonicalize(&parent_raw).unwrap_or(parent_raw);

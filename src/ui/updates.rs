@@ -11,7 +11,7 @@ use crate::updater::{self, DownloadOutcome, PreparedUpdate, Progress, Release};
 use gpui::{div, img, prelude::*, px, AnyElement, Context, FontWeight};
 use gpui_component::{
     button::{Button, ButtonVariants},
-    Sizable,
+    Disableable, Sizable,
 };
 use std::path::PathBuf;
 use tokio::sync::{oneshot, watch};
@@ -56,33 +56,37 @@ impl VeloDbApp {
         self.data.active_modal = ActiveModal::Settings;
         self.data.settings_cat = SettingsCategory::Updates;
         self.data.open_dropdown = None;
+        self.check_updates(cx);
         cx.notify();
     }
 
     pub(super) fn check_updates(&mut self, cx: &mut Context<Self>) {
-        if !matches!(
+        if self.update_checking
+            || matches!(
+                self.update_state,
+                UpdateState::Downloading { .. } | UpdateState::Preparing | UpdateState::Restarting
+            )
+        {
+            return;
+        }
+        self.update_checking = true;
+        if matches!(
             self.update_state,
             UpdateState::Idle | UpdateState::Current | UpdateState::Failed(_)
         ) {
-            return;
+            self.update_state = UpdateState::Checking;
         }
-        self.update_state = UpdateState::Checking;
         let task = self.rt.spawn(updater::check());
         cx.spawn(async move |this, cx| {
             let result = task.await.map_err(anyhow::Error::from).and_then(|r| r);
             let _ = this.update(cx, |app, cx| {
-                app.update_state = match result {
-                    Ok(Some(release)) => UpdateState::Available {
-                        target: release
-                            .asset
-                            .as_ref()
-                            .and_then(|_| updater::installed_bundle()),
-                        release,
-                        error: None,
-                    },
-                    Ok(None) => UpdateState::Current,
-                    Err(error) => UpdateState::Failed(format!("{error:#}")),
-                };
+                app.update_checking = false;
+                let prev = std::mem::take(&mut app.update_state);
+                let (next, toast) = resolve_update_check(prev, result, updater::installed_bundle);
+                app.update_state = next;
+                if let Some(msg) = toast {
+                    app.show_toast(msg, cx);
+                }
                 cx.notify();
             });
         })
@@ -333,18 +337,54 @@ impl VeloDbApp {
                             ),
                     )
                     .when_some(action, |row, title| {
+                        let show_recheck = matches!(
+                            self.update_state,
+                            UpdateState::Available { .. } | UpdateState::Ready { .. }
+                        );
+                        let is_rechecking = self.update_checking;
                         row.child(
-                            Button::new("update-action")
-                                .accessibility_label(title)
-                                .small()
-                                .primary()
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(8.0))
+                                .flex_shrink_0()
+                                .when(show_recheck, |grp| {
+                                    grp.child(
+                                        Button::new("update-recheck")
+                                            .accessibility_label(tr("重新检查", "Check Again"))
+                                            .small()
+                                            .ghost()
+                                            .disabled(is_rechecking)
+                                            .child(
+                                                div()
+                                                    .text_size(t.fs_md())
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .child(if is_rechecking {
+                                                        tr("检查中…", "Checking…")
+                                                    } else {
+                                                        tr("重新检查", "Check Again")
+                                                    }),
+                                            )
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.check_updates(cx)
+                                            })),
+                                    )
+                                })
                                 .child(
-                                    div()
-                                        .text_size(t.fs_md())
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .child(title),
-                                )
-                                .on_click(cx.listener(|this, _, _, cx| this.update_action(cx))),
+                                    Button::new("update-action")
+                                        .accessibility_label(title)
+                                        .small()
+                                        .primary()
+                                        .child(
+                                            div()
+                                                .text_size(t.fs_md())
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .child(title),
+                                        )
+                                        .on_click(
+                                            cx.listener(|this, _, _, cx| this.update_action(cx)),
+                                        ),
+                                ),
                         )
                     }),
             )
@@ -367,5 +407,154 @@ impl VeloDbApp {
                 )
             })
             .into_any_element()
+    }
+}
+
+fn resolve_update_check(
+    prev: UpdateState,
+    result: anyhow::Result<Option<Release>>,
+    bundle: impl FnOnce() -> Option<PathBuf>,
+) -> (UpdateState, Option<String>) {
+    match prev {
+        // Never interrupt an active download, staging, or restart.
+        s @ (UpdateState::Downloading { .. } | UpdateState::Preparing | UpdateState::Restarting) => {
+            (s, None)
+        }
+        UpdateState::Available {
+            release: existing,
+            target: existing_target,
+            error: existing_error,
+        } => match result {
+            Ok(Some(fetched)) if fetched.version > existing.version => {
+                let new_ver = fetched.version.clone();
+                let next = UpdateState::Available {
+                    target: fetched.asset.as_ref().and_then(|_| bundle()),
+                    release: fetched,
+                    error: None,
+                };
+                let toast = tf!(
+                    "发现更新版本 v{new_ver}（已替换旧提示）",
+                    "Newer version v{new_ver} found"
+                );
+                (next, Some(toast))
+            }
+            Ok(Some(fetched)) if fetched.version == existing.version => (
+                UpdateState::Available {
+                    target: fetched.asset.as_ref().and_then(|_| bundle()),
+                    release: fetched,
+                    error: existing_error,
+                },
+                None,
+            ),
+            // Keep existing Available when a stale mirror returns an older version or check fails.
+            Ok(Some(_)) | Err(_) => (
+                UpdateState::Available {
+                    release: existing,
+                    target: existing_target,
+                    error: existing_error,
+                },
+                None,
+            ),
+            Ok(None) => (UpdateState::Current, None),
+        },
+        UpdateState::Ready { version, update } => match result {
+            Ok(Some(fetched))
+                if semver::Version::parse(&version)
+                    .is_ok_and(|cur| fetched.version > cur) =>
+            {
+                let new_ver = fetched.version.clone();
+                let next = UpdateState::Available {
+                    target: fetched.asset.as_ref().and_then(|_| bundle()),
+                    release: fetched,
+                    error: None,
+                };
+                let toast = tf!(
+                    "发现更新版本 v{new_ver}，请重新下载安装",
+                    "Newer version v{new_ver} is available; please download it"
+                );
+                (next, Some(toast))
+            }
+            _ => (UpdateState::Ready { version, update }, None),
+        },
+        UpdateState::Idle | UpdateState::Checking | UpdateState::Current | UpdateState::Failed(_) => {
+            match result {
+                Ok(Some(release)) => (
+                    UpdateState::Available {
+                        target: release.asset.as_ref().and_then(|_| bundle()),
+                        release,
+                        error: None,
+                    },
+                    None,
+                ),
+                Ok(None) => (UpdateState::Current, None),
+                Err(error) => (UpdateState::Failed(format!("{error:#}")), None),
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recheck_upgrades_available_to_newer_version() {
+        let prev = UpdateState::Available {
+            release: Release::for_test("0.9.8"),
+            target: None,
+            error: Some("old err".into()),
+        };
+        let (next, toast) =
+            resolve_update_check(prev, Ok(Some(Release::for_test("0.9.10"))), || None);
+        match next {
+            UpdateState::Available { release, error, .. } => {
+                assert_eq!(release.version.to_string(), "0.9.10");
+                assert!(error.is_none());
+            }
+            _ => panic!("expected Available state"),
+        }
+        assert!(toast.is_some());
+    }
+
+    #[test]
+    fn recheck_keeps_higher_available_on_stale_mirror_or_error() {
+        let prev = UpdateState::Available {
+            release: Release::for_test("0.9.10"),
+            target: None,
+            error: None,
+        };
+        let (after_stale, toast1) =
+            resolve_update_check(prev, Ok(Some(Release::for_test("0.9.8"))), || None);
+        match &after_stale {
+            UpdateState::Available { release, .. } => {
+                assert_eq!(release.version.to_string(), "0.9.10");
+            }
+            _ => panic!("expected Available state"),
+        }
+        assert!(toast1.is_none());
+
+        let (after_err, toast2) =
+            resolve_update_check(after_stale, Err(anyhow::anyhow!("timeout")), || None);
+        match after_err {
+            UpdateState::Available { release, .. } => {
+                assert_eq!(release.version.to_string(), "0.9.10");
+            }
+            _ => panic!("expected Available state"),
+        }
+        assert!(toast2.is_none());
+    }
+
+    #[test]
+    fn recheck_updates_current_and_idle_normally() {
+        let (next, _) =
+            resolve_update_check(UpdateState::Current, Ok(Some(Release::for_test("0.9.10"))), || None);
+        assert!(matches!(next, UpdateState::Available { .. }));
+
+        let (next_none, _) = resolve_update_check(UpdateState::Idle, Ok(None), || None);
+        assert!(matches!(next_none, UpdateState::Current));
+
+        let (next_err, _) =
+            resolve_update_check(UpdateState::Idle, Err(anyhow::anyhow!("offline")), || None);
+        assert!(matches!(next_err, UpdateState::Failed(_)));
     }
 }

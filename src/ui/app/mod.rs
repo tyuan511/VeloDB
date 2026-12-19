@@ -761,6 +761,7 @@ pub struct VeloDbApp {
     pub(super) export_task: Option<tokio::task::AbortHandle>,
     pub(super) recent_drivers: crate::config::recent_drivers::RecentDrivers,
     pub(super) update_state: super::updates::UpdateState,
+    pub(super) update_checking: bool,
     pub(super) crash_notice: Option<crate::crash::CrashNotice>,
     pub(super) mcp_page: super::mcp_settings::McpPage,
     pub(super) window_cx: gpui::AsyncWindowContext,

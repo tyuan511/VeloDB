@@ -133,20 +133,20 @@ fn apply_mirror_routes_orders_candidates_correctly() {
         }),
     };
 
-    // Direct reachable + auto mirrors: direct stays primary, mirrors are backups.
-    let mut direct_auto = base_release.clone();
-    apply_mirror_routes(&mut direct_auto, None, true);
-    let candidates = direct_auto
+    // Default auto mirrors: mirrors are preferred first, direct GitHub is final fallback.
+    let mut default_auto = base_release.clone();
+    apply_mirror_routes(&mut default_auto, None, true);
+    let candidates = default_auto
         .asset
         .as_ref()
         .unwrap()
-        .download_candidates(DEFAULT_REPOSITORY, &direct_auto.version);
+        .download_candidates(DEFAULT_REPOSITORY, &default_auto.version);
     assert_eq!(
         candidates,
         vec![
-            "https://github.com/tyuan511/VeloDB/releases/download/v0.6.0/VeloDB-v0.6.0-macos-arm64.dmg",
             "https://ghfast.top/https://github.com/tyuan511/VeloDB/releases/download/v0.6.0/VeloDB-v0.6.0-macos-arm64.dmg",
             "https://gh-proxy.com/https://github.com/tyuan511/VeloDB/releases/download/v0.6.0/VeloDB-v0.6.0-macos-arm64.dmg",
+            "https://github.com/tyuan511/VeloDB/releases/download/v0.6.0/VeloDB-v0.6.0-macos-arm64.dmg",
         ]
     );
 

@@ -552,6 +552,7 @@ impl VeloDbApp {
             export_task: None,
             recent_drivers: crate::config::recent_drivers::RecentDrivers::load(),
             update_state: Default::default(),
+            update_checking: false,
             crash_notice: crate::crash::take_pending_crash_notice(),
             rt,
             window_cx: window.to_async(cx),

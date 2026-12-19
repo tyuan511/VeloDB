@@ -229,6 +229,17 @@ fn newer_release_from_parts(
 }
 
 #[cfg(test)]
+impl Release {
+    pub(crate) fn for_test(version: &str) -> Self {
+        Self {
+            version: Version::parse(version).expect("valid semver"),
+            asset: None,
+            repository: DEFAULT_REPOSITORY.to_owned(),
+        }
+    }
+}
+
+#[cfg(test)]
 fn newer_release(
     release: GithubRelease,
     current: &Version,
@@ -362,8 +373,8 @@ fn apply_mirror_routes(
         }
     }
 
-    if preferred_mirror.is_some() && !ordered_mirrors.is_empty() {
-        // When GitHub connectivity is poor, try the working mirror first and keep direct as last fallback.
+    if allow_mirrors && !ordered_mirrors.is_empty() {
+        // Prefer mirrors first by default; keep direct GitHub as the final fallback.
         asset.browser_download_url = Some(ordered_mirrors.remove(0));
         ordered_mirrors.push(direct_url);
     } else {
@@ -381,7 +392,12 @@ async fn get_bytes(
     request_timeout: Duration,
 ) -> Result<(StatusCode, Vec<u8>)> {
     let client = build_client(connect_timeout)?;
-    let mut req = client.get(url).header("Accept", accept).timeout(request_timeout);
+    let mut req = client
+        .get(url)
+        .header("Accept", accept)
+        .header("Cache-Control", "no-cache")
+        .header("Pragma", "no-cache")
+        .timeout(request_timeout);
     if github_api {
         req = req.header("X-GitHub-Api-Version", "2022-11-28");
     }
@@ -456,6 +472,7 @@ async fn fetch_via_china_mirrors(
     platform_asset: Option<&str>,
 ) -> Result<Option<Release>> {
     let mut saw_404 = false;
+    let mut saw_ok_none = false;
     let mut working_mirror: Option<&str> = None;
 
     for &mirror in CHINA_GITHUB_MIRRORS {
@@ -471,10 +488,16 @@ async fn fetch_via_china_mirrors(
         .await
         {
             if status.is_success() {
-                return Ok(maybe_release.map(|mut r| {
+                if working_mirror.is_none() {
+                    working_mirror = Some(mirror);
+                }
+                if let Some(mut r) = maybe_release {
                     apply_mirror_routes(&mut r, Some(mirror), true);
-                    r
-                }));
+                    return Ok(Some(r));
+                }
+                // Don't stop early on `Ok(None)` in case this mirror serves a cached older manifest.
+                saw_ok_none = true;
+                continue;
             }
             if status == StatusCode::NOT_FOUND {
                 saw_404 = true;
@@ -497,11 +520,12 @@ async fn fetch_via_china_mirrors(
     )
     .await
     {
-        let mirror = working_mirror.unwrap_or(CHINA_GITHUB_MIRRORS[0]);
-        return Ok(parsed.map(|mut r| {
+        if let Some(mut r) = parsed {
+            let mirror = working_mirror.unwrap_or(CHINA_GITHUB_MIRRORS[0]);
             apply_mirror_routes(&mut r, Some(mirror), true);
-            r
-        }));
+            return Ok(Some(r));
+        }
+        saw_ok_none = true;
     }
 
     if let Ok((status, bytes)) = get_bytes(
@@ -515,16 +539,17 @@ async fn fetch_via_china_mirrors(
     {
         if status.is_success() {
             if let Ok(parsed) = parse_ungh_release_json(repo, &bytes, current, platform_asset) {
-                let mirror = working_mirror.unwrap_or(CHINA_GITHUB_MIRRORS[0]);
-                return Ok(parsed.map(|mut r| {
+                if let Some(mut r) = parsed {
+                    let mirror = working_mirror.unwrap_or(CHINA_GITHUB_MIRRORS[0]);
                     apply_mirror_routes(&mut r, Some(mirror), true);
-                    r
-                }));
+                    return Ok(Some(r));
+                }
+                saw_ok_none = true;
             }
         }
     }
 
-    if saw_404 {
+    if saw_ok_none || saw_404 {
         return Ok(None);
     }
     bail!(tr("无法连接 GitHub 或国内更新镜像", "Failed to connect to GitHub or update mirrors"))
@@ -588,9 +613,20 @@ pub(crate) async fn check() -> Result<Option<Release>> {
     }
 
     let allow_mirrors = pref == MirrorPreference::Auto;
-    let mut direct_github_reachable = false;
 
-    // Step 1: Probe direct GitHub quickly via latest.json (zero API rate limit).
+    // Step 1: When mirrors are allowed (default), prefer domestic mirrors first.
+    let mirror_result = if allow_mirrors {
+        match fetch_via_china_mirrors(&repo, &manifest_url, &current, platform_asset).await {
+            Ok(Some(r)) => return Ok(Some(r)),
+            other => Some(other),
+        }
+    } else {
+        None
+    };
+
+    // Step 2: Direct GitHub fallback (or primary when VELODB_UPDATE_MIRROR=direct).
+    // Even when metadata came from direct GitHub, downloads still prefer mirrors when allowed.
+    let mut direct_github_reachable = false;
     match get_bytes(
         &manifest_url,
         "application/json",
@@ -612,7 +648,6 @@ pub(crate) async fn check() -> Result<Option<Release>> {
             direct_github_reachable = true;
         }
         Ok((StatusCode::NOT_FOUND, _)) => {
-            // GitHub responded, just no latest.json on the current tag yet.
             direct_github_reachable = true;
         }
         _ => {}
@@ -640,12 +675,14 @@ pub(crate) async fn check() -> Result<Option<Release>> {
         }
     }
 
-    if !allow_mirrors {
-        bail!(tr("无法直连 GitHub，且已禁用更新镜像", "Cannot reach GitHub directly and update mirrors are disabled"));
+    if let Some(res) = mirror_result {
+        return res;
     }
 
-    // Step 2: Direct GitHub connectivity is poor or timed out; fall back to domestic mirrors.
-    fetch_via_china_mirrors(&repo, &manifest_url, &current, platform_asset).await
+    bail!(tr(
+        "无法直连 GitHub，且已禁用更新镜像",
+        "Cannot reach GitHub directly and update mirrors are disabled"
+    ));
 }
 
 /// The release-asset suffix for this Mac, or `None` on platforms without

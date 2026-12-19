@@ -129,7 +129,67 @@ impl VeloDbApp {
                     .when_some(selection_info, |d, info| {
                         d.child(div().w(px(1.0)).h(px(11.0)).bg(t.hairline_strong()))
                             .child(div().text_color(t.text_2).child(info))
-                    }),
+                    })
+                    .when_some(
+                        self.data
+                            .tabs
+                            .iter()
+                            .find(|tab| tab.sql_state.as_ref().is_some_and(|s| s.in_tx))
+                            .and_then(|tab| {
+                                tab.sql_state
+                                    .as_ref()
+                                    .map(|s| (tab.id.clone(), s.tx_stmt_count))
+                            }),
+                        |d, (tx_tab_id, tx_cnt)| {
+                            let c_id = tx_tab_id.clone();
+                            let r_id = tx_tab_id;
+                            d.child(div().w(px(1.0)).h(px(11.0)).bg(t.hairline_strong()))
+                                .child(
+                                    div()
+                                        .px(px(6.5))
+                                        .py(px(1.0))
+                                        .rounded_full()
+                                        .bg(t.amber_soft)
+                                        .text_color(t.amber)
+                                        .text_size(t.fs_xs())
+                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                        .child(tf!(
+                                            "未提交事务 ({tx_cnt})",
+                                            "Uncommitted Tx ({tx_cnt})"
+                                        )),
+                                )
+                                .child(
+                                    div()
+                                        .id("statusbar-tx-commit")
+                                        .px(px(5.0))
+                                        .py(px(1.0))
+                                        .rounded(px(4.0))
+                                        .cursor_pointer()
+                                        .text_size(t.fs_xs())
+                                        .text_color(t.green)
+                                        .hover(|s| s.bg(t.green_soft))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.commit_tab_tx(c_id.clone(), cx);
+                                        }))
+                                        .child(tr("提交", "Commit")),
+                                )
+                                .child(
+                                    div()
+                                        .id("statusbar-tx-rollback")
+                                        .px(px(5.0))
+                                        .py(px(1.0))
+                                        .rounded(px(4.0))
+                                        .cursor_pointer()
+                                        .text_size(t.fs_xs())
+                                        .text_color(t.red)
+                                        .hover(|s| s.bg(t.red_soft))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.rollback_tab_tx(r_id.clone(), cx);
+                                        }))
+                                        .child(tr("回滚", "Rollback")),
+                                )
+                        },
+                    ),
             )
             .child(
                 div()

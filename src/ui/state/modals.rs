@@ -477,6 +477,7 @@ pub enum ActiveModal {
         table: String,
     },
     ConfirmDangerousSql,
+    ConfirmUncommittedTx,
     McpApprovalPreview {
         id: u64,
     },

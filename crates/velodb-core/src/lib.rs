@@ -15,7 +15,7 @@ pub use sql_dialect::{
     is_explainable_read_only_sql, is_mysql_read_only_sql, is_orderable_column_type,
     is_postgres_read_only_sql, is_sql_read_only_for_dialect, mysql_quote_ident, mysql_sql_literal,
     postgres_quote_ident, postgres_sql_literal, strip_explain_prefix, strip_sql_leading_comments,
-    SqlReadDialect,
+    classify_tx_statement, SqlReadDialect, TxStatementKind,
 };
 pub use types::*;
 

@@ -71,12 +71,23 @@ impl VeloDbApp {
                 results: Vec::new(),
                 result_metas: Vec::new(),
                 active_result_idx: 0,
+                pinned_results: Vec::new(),
+                active_pinned_idx: None,
+                chart_config: crate::ui::state::SqlChartConfig::default(),
                 file_path,
                 explainable_sql: None,
                 explain: None,
                 messages: vec!["Ready.".to_string()],
+                last_error: None,
+                pane_maximize: crate::ui::state::SqlPaneMaximize::None,
+                sql_session: None,
+                manual_tx: false,
+                in_tx: false,
+                tx_stmt_count: 0,
+                tx_busy: false,
                 show_snippets_menu: false,
                 is_loading: false,
+                loading_started_at: None,
                 pending_query: None,
                 query_generation: 0,
                 selected_row: None,
@@ -328,6 +339,9 @@ impl VeloDbApp {
         }
         ss.result_tab = SqlResultTab::Explain;
         ss.is_loading = true;
+        ss.loading_started_at = Some(std::time::Instant::now());
+        ss.last_error = None;
+        self.start_sql_loading_timer(cx);
         cx.notify();
         let log_ctx = self.execution_log_context();
         let sql_log = format!("EXPLAIN {sql}");
@@ -346,6 +360,7 @@ impl VeloDbApp {
                 if let Some(t) = app.data.tabs.iter_mut().find(|t| t.id == tab_id) {
                     if let Some(ss) = t.sql_state.as_mut() {
                         ss.is_loading = false;
+                        ss.loading_started_at = None;
                     }
                 }
                 match res {
@@ -536,21 +551,280 @@ impl VeloDbApp {
         .detach();
     }
 
-    pub fn cancel_active_sql(&mut self, cx: &mut Context<Self>) {
-        let Some(ss) = self.active_tab_mut().and_then(|tab| tab.sql_state.as_mut()) else {
+    pub fn start_sql_loading_timer(&mut self, cx: &mut Context<Self>) {
+        if self.sql_progress_bar.is_none() {
+            self.sql_progress_bar = Some(cx.new(|_| ConnectionProgressBar { height: 2.0 }));
+        }
+        if self.sql_timer.is_some() {
+            return;
+        }
+        let session = self.session_generation;
+        self.sql_timer = Some(cx.spawn(async move |this, cx| loop {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(100))
+                .await;
+            let keep_going = this
+                .update(cx, |app, cx| {
+                    if app.session_generation != session {
+                        app.sql_timer = None;
+                        return false;
+                    }
+                    let any_loading = app
+                        .data
+                        .tabs
+                        .iter()
+                        .any(|t| t.sql_state.as_ref().is_some_and(|s| s.is_loading));
+                    if any_loading {
+                        app.notify_workspace(cx);
+                        true
+                    } else {
+                        app.sql_timer = None;
+                        false
+                    }
+                })
+                .unwrap_or(false);
+            if !keep_going {
+                break;
+            }
+        }));
+    }
+
+    pub fn toggle_sql_pane_maximize(
+        &mut self,
+        target: crate::ui::state::SqlPaneMaximize,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(ss) = self.active_tab_mut().and_then(|t| t.sql_state.as_mut()) {
+            ss.pane_maximize = if ss.pane_maximize == target {
+                crate::ui::state::SqlPaneMaximize::None
+            } else {
+                target
+            };
+            self.notify_workspace(cx);
+        }
+    }
+
+    pub fn toggle_manual_tx(&mut self, cx: &mut Context<Self>) {
+        if !self.active_driver().supports_manual_tx() {
+            return;
+        }
+        let read_only = self.data.active_conn.as_ref().is_some_and(|c| c.read_only);
+        if read_only {
+            self.show_toast(
+                tr("只读连接不支持手动事务", "Read-only connection cannot start a manual transaction"),
+                cx,
+            );
+            return;
+        }
+        let tab_id = self.data.active_tab_id.clone();
+        let (manual_tx, in_tx, existing_session, busy) = {
+            let Some(ss) = self.active_tab().and_then(|t| t.sql_state.as_ref()) else {
+                return;
+            };
+            (
+                ss.manual_tx,
+                ss.in_tx,
+                ss.sql_session.as_ref().map(|h| Arc::clone(&h.0)),
+                ss.is_loading || ss.tx_busy,
+            )
+        };
+        if busy {
+            return;
+        }
+        if !manual_tx {
+            // Turning ON manual tx: open a dedicated session & issue BEGIN right away for clear feedback.
+            let Some(adapter) = self.data.adapter.clone() else {
+                return;
+            };
+            if let Some(ss) = self.active_tab_mut().and_then(|t| t.sql_state.as_mut()) {
+                ss.tx_busy = true;
+            }
+            cx.notify();
+            let session_gen = self.session_generation;
+            let rt = self.rt.clone();
+            cx.spawn(async move |this, cx| {
+                let res = rt
+                    .spawn(async move {
+                        let s = match existing_session {
+                            Some(s) => s,
+                            None => adapter.open_sql_session().await?,
+                        };
+                        if !s.in_transaction() {
+                            s.begin_tx().await?;
+                        }
+                        Ok::<_, crate::adapter::AdapterError>(s)
+                    })
+                    .await;
+                let _ = this.update(cx, |app, cx| {
+                    if app.session_generation != session_gen {
+                        return;
+                    }
+                    if let Some(ss) = app
+                        .data
+                        .tabs
+                        .iter_mut()
+                        .find(|t| t.id == tab_id)
+                        .and_then(|t| t.sql_state.as_mut())
+                    {
+                        ss.tx_busy = false;
+                        match res {
+                            Ok(Ok(s)) => {
+                                ss.sql_session = Some(crate::ui::state::SqlSessionHandle(s));
+                                ss.manual_tx = true;
+                                ss.in_tx = true;
+                                ss.tx_stmt_count = 0;
+                                let ts_now = chrono::Local::now().format("%H:%M:%S").to_string();
+                                ss.messages.push(format!("[{ts_now}] ✓ BEGIN (Manual transaction started)"));
+                                app.show_toast(
+                                    tr("已开启手动事务（BEGIN）", "Manual transaction started (BEGIN)"),
+                                    cx,
+                                );
+                            }
+                            Ok(Err(e)) => {
+                                app.show_toast(tf!("开启事务失败: {e}", "Failed to begin transaction: {e}"), cx);
+                            }
+                            Err(e) => {
+                                app.show_toast(tf!("开启事务失败: {e}", "Failed to begin transaction: {e}"), cx);
+                            }
+                        }
+                    }
+                    cx.notify();
+                });
+            })
+            .detach();
+        } else if in_tx {
+            // Remind user to commit or rollback before returning to auto-commit.
+            self.show_toast(
+                tr(
+                    "请先 COMMIT 或 ROLLBACK 当前未提交事务",
+                    "Please COMMIT or ROLLBACK the open transaction first",
+                ),
+                cx,
+            );
+        } else {
+            if let Some(ss) = self.active_tab_mut().and_then(|t| t.sql_state.as_mut()) {
+                ss.manual_tx = false;
+            }
+            self.show_toast(tr("已切回自动提交模式", "Switched to Auto-commit mode"), cx);
+            cx.notify();
+        }
+    }
+
+    pub fn commit_tab_tx(&mut self, tab_id: String, cx: &mut Context<Self>) {
+        self.finish_tab_tx(tab_id, true, cx);
+    }
+
+    pub fn rollback_tab_tx(&mut self, tab_id: String, cx: &mut Context<Self>) {
+        self.finish_tab_tx(tab_id, false, cx);
+    }
+
+    pub(in crate::ui) fn finish_tab_tx(
+        &mut self,
+        tab_id: String,
+        commit: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(ss) = self
+            .data
+            .tabs
+            .iter_mut()
+            .find(|t| t.id == tab_id)
+            .and_then(|t| t.sql_state.as_mut())
+        else {
             return;
         };
-        if !ss.is_loading && ss.pending_query.is_none() {
+        if ss.is_loading || ss.tx_busy {
             return;
         }
-        ss.pending_query = None;
-        ss.is_loading = false;
-        ss.messages.push(tr("CANCELLED: 查询已取消", "CANCELLED: Query cancelled").to_string());
-        if ss.messages.len() > 500 {
-            let drain = ss.messages.len() - 500;
-            ss.messages.drain(0..drain);
+        let Some(handle) = ss.sql_session.as_ref().map(|h| Arc::clone(&h.0)) else {
+            ss.in_tx = false;
+            ss.tx_stmt_count = 0;
+            cx.notify();
+            return;
+        };
+        ss.tx_busy = true;
+        cx.notify();
+        let session_gen = self.session_generation;
+        let rt = self.rt.clone();
+        cx.spawn(async move |this, cx| {
+            let res = rt
+                .spawn(async move {
+                    if commit {
+                        handle.commit_tx().await
+                    } else {
+                        handle.rollback_tx().await
+                    }
+                })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                if app.session_generation != session_gen {
+                    return;
+                }
+                if let Some(ss) = app
+                    .data
+                    .tabs
+                    .iter_mut()
+                    .find(|t| t.id == tab_id)
+                    .and_then(|t| t.sql_state.as_mut())
+                {
+                    ss.tx_busy = false;
+                    match res {
+                        Ok(Ok(())) => {
+                            ss.in_tx = false;
+                            ss.tx_stmt_count = 0;
+                            let ts_now = chrono::Local::now().format("%H:%M:%S").to_string();
+                            if commit {
+                                ss.messages.push(format!("[{ts_now}] ✓ COMMIT"));
+                                app.show_toast(tr("事务已提交（COMMIT）", "Transaction committed"), cx);
+                            } else {
+                                ss.messages.push(format!("[{ts_now}] ✓ ROLLBACK"));
+                                app.show_toast(tr("事务已回滚（ROLLBACK）", "Transaction rolled back"), cx);
+                            }
+                        }
+                        Ok(Err(e)) => {
+                            let act = if commit { "COMMIT" } else { "ROLLBACK" };
+                            let ts_now = chrono::Local::now().format("%H:%M:%S").to_string();
+                            ss.messages.push(format!("[{ts_now}] ERROR: {act}: {e}"));
+                            app.show_toast(tf!("{act} 失败: {e}", "{act} failed: {e}"), cx);
+                        }
+                        Err(e) => {
+                            let act = if commit { "COMMIT" } else { "ROLLBACK" };
+                            app.show_toast(tf!("{act} 失败: {e}", "{act} failed: {e}"), cx);
+                        }
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn cancel_active_sql(&mut self, cx: &mut Context<Self>) {
+        let (session_opt, can_cancel) = {
+            let Some(ss) = self.active_tab_mut().and_then(|tab| tab.sql_state.as_mut()) else {
+                return;
+            };
+            if !ss.is_loading && ss.pending_query.is_none() {
+                return;
+            }
+            ss.pending_query = None;
+            ss.is_loading = false;
+            ss.loading_started_at = None;
+            ss.messages.push(tr("CANCELLED: 查询已取消", "CANCELLED: Query cancelled").to_string());
+            if ss.messages.len() > 500 {
+                let drain = ss.messages.len() - 500;
+                ss.messages.drain(0..drain);
+            }
+            (ss.sql_session.as_ref().map(|h| Arc::clone(&h.0)), true)
+        };
+        if !can_cancel {
+            return;
         }
-        if let Some(adapter) = self.data.adapter.clone() {
+        if let Some(session) = session_opt {
+            self.rt.spawn(async move {
+                let _ = session.cancel_active().await;
+            });
+        } else if let Some(adapter) = self.data.adapter.clone() {
             self.rt.spawn(async move {
                 let _ = adapter.cancel_active_queries().await;
             });

@@ -25,8 +25,24 @@ pub enum StructTab {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SqlResultTab {
     Result,
+    Chart,
     Explain,
     Messages,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum SqlChartType {
+    #[default]
+    Bar,
+    Line,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum SqlPaneMaximize {
+    #[default]
+    None,
+    Editor,
+    Results,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -193,9 +193,17 @@ impl Render for VeloDbApp {
                         cx.notify();
                     }
                 } else if let Some((start_y, start_h)) = this.data.sql_split_resizing {
-                    let new_h = (start_h + (f32::from(ev.position.y) - start_y)).clamp(120.0, 560.0);
+                    let max_h = (f32::from(window.viewport_size().height) * 0.78).max(400.0);
+                    let new_h = (start_h + (f32::from(ev.position.y) - start_y)).clamp(100.0, max_h);
                     if (new_h - this.data.settings.sql_editor_height).abs() > 0.5 {
                         this.data.settings.sql_editor_height = new_h;
+                        this.notify_workspace(cx);
+                    }
+                } else if let Some((start_x, start_w)) = this.data.sql_vsplit_resizing {
+                    let max_w = (f32::from(window.viewport_size().width) * 0.72).max(420.0);
+                    let new_w = (start_w + (f32::from(ev.position.x) - start_x)).clamp(240.0, max_w);
+                    if (new_w - this.data.settings.sql_editor_width).abs() > 0.5 {
+                        this.data.settings.sql_editor_width = new_w;
                         this.notify_workspace(cx);
                     }
                 } else if let Some(rs) = this.data.col_resizing.clone() {
@@ -217,17 +225,17 @@ impl Render for VeloDbApp {
                                 }
                             }
                         }
-                        crate::ui::state::ColResizeTarget::Sql { col_idx } => {
+                        crate::ui::state::ColResizeTarget::Sql { col_name } => {
                             if let Some(ss) =
                                 this.active_tab_mut().and_then(|t| t.sql_state.as_mut())
                             {
                                 let cur = ss
                                     .col_widths
-                                    .get(&col_idx)
+                                    .get(&col_name)
                                     .copied()
                                     .unwrap_or(rs.start_width);
                                 if (new_w - cur).abs() > 0.5 {
-                                    ss.col_widths.insert(col_idx, new_w);
+                                    ss.col_widths.insert(col_name, new_w);
                                     this.notify_workspace(cx);
                                 }
                             }

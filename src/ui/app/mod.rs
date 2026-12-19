@@ -769,6 +769,8 @@ pub struct VeloDbApp {
     pub(super) pending_connection: Option<ConnectionLoad>,
     toast_timer: Option<gpui::Task<()>>,
     monitor_timer: Option<gpui::Task<()>>,
+    sql_timer: Option<gpui::Task<()>>,
+    pub(in crate::ui) sql_progress_bar: Option<Entity<ConnectionProgressBar>>,
     monitor_refresh_in_flight: bool,
     monitor_req_id: u64,
     pub(super) session_generation: u64,

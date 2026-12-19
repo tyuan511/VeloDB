@@ -11,11 +11,17 @@ impl VeloDbApp {
         let is_loading = ss.is_loading;
         let result_sets_count = ss.results.len();
         let active_res_idx = ss.active_result_idx.min(result_sets_count.saturating_sub(1));
+        let active_pinned_idx = ss.active_pinned_idx;
+        let has_pins = !ss.pinned_results.is_empty();
         match ss.result_tab {
+            SqlResultTab::Chart => self.render_sql_chart_pane(ss, t, cx),
             SqlResultTab::Result => {
                 if let Some(res) = active_res {
-                    let multi_bar = (result_sets_count > 1).then(|| {
+                    let multi_bar = (result_sets_count > 1 || has_pins).then(|| {
+                        let live_row_count = ss.results.get(active_res_idx).map(|r| r.rows.len());
                         div()
+                            .w_full()
+                            .overflow_x_scrollbar()
                             .px(px(12.0))
                             .py(px(5.0))
                             .border_b_1()
@@ -25,16 +31,23 @@ impl VeloDbApp {
                             .items_center()
                             .gap(px(6.0))
                             .children(ss.results.iter().enumerate().map(|(idx, r)| {
-                                let is_cur = idx == active_res_idx;
+                                let is_cur = active_pinned_idx.is_none() && idx == active_res_idx;
                                 let num = idx + 1;
+                                let ms = r.elapsed_ms;
                                 let label = if r.columns.is_empty() {
-                                    tf!("语句 {num} (完成)", "Stmt {num} (OK)")
+                                    let aff = r.affected_rows;
+                                    if aff > 0 {
+                                        tf!("语句 {num} ({aff} 行 · {ms:.1}ms)", "Stmt {num} ({aff} rows · {ms:.1}ms)")
+                                    } else {
+                                        tf!("语句 {num} (OK · {ms:.1}ms)", "Stmt {num} (OK · {ms:.1}ms)")
+                                    }
                                 } else {
                                     let count = r.rows.len();
-                                    tf!("结果 {num} ({count} 行)", "Result {num} ({count} rows)")
+                                    tf!("结果 {num} ({count} 行 · {ms:.1}ms)", "Result {num} ({count} rows · {ms:.1}ms)")
                                 };
                                 div()
                                     .id(("sql-res-set", idx))
+                                    .flex_shrink_0()
                                     .px(px(8.0))
                                     .py(px(3.0))
                                     .rounded(px(5.0))
@@ -50,6 +63,7 @@ impl VeloDbApp {
                                         if let Some(ss) =
                                             this.active_tab_mut().and_then(|t| t.sql_state.as_mut())
                                         {
+                                            ss.active_pinned_idx = None;
                                             ss.active_result_idx = idx;
                                             ss.editing_cell = None;
                                             let (sel_row, sel_col) = ss
@@ -65,7 +79,6 @@ impl VeloDbApp {
                                             ss.selected_col_idx = sel_col;
                                             ss.col_summary_cache = None;
                                             ss.refresh_col_summary();
-                                            ss.col_widths.clear();
                                             ss.sort_col_idx = None;
                                             ss.sort_asc = true;
                                         }
@@ -73,6 +86,96 @@ impl VeloDbApp {
                                         cx.notify();
                                     }))
                                     .child(label)
+                            }))
+                            .children(ss.pinned_results.iter().enumerate().map(|(p_idx, pinned)| {
+                                let is_cur = active_pinned_idx == Some(p_idx);
+                                let p_rows = pinned.result.rows.len();
+                                let delta_suffix = live_row_count
+                                    .filter(|_| is_cur)
+                                    .map(|live| {
+                                        let diff = live as isize - p_rows as isize;
+                                        if diff == 0 {
+                                            tr(" · 与最新行数相同", " · same count").to_string()
+                                        } else if diff > 0 {
+                                            tf!(" · 最新 +{diff}", " · live +{diff}")
+                                        } else {
+                                            tf!(" · 最新 {diff}", " · live {diff}")
+                                        }
+                                    })
+                                    .unwrap_or_default();
+                                let tip_text = if pinned.sql_preview.is_empty() {
+                                    pinned.pinned_at.clone()
+                                } else {
+                                    format!("{}\n{}", pinned.pinned_at, pinned.sql_preview)
+                                };
+                                let tip_theme = *t;
+                                div()
+                                    .id(("sql-pin-set", p_idx))
+                                    .flex_shrink_0()
+                                    .px(px(8.0))
+                                    .py(px(3.0))
+                                    .rounded(px(5.0))
+                                    .text_size(t.fs_xs())
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .cursor_pointer()
+                                    .bg(if is_cur { t.amber_soft } else { t.surface_2 })
+                                    .border_1()
+                                    .border_color(if is_cur { t.amber } else { t.border })
+                                    .text_color(if is_cur { t.amber } else { t.text_2 })
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(5.0))
+                                    .tooltip_show_delay(SIDEBAR_TOOLTIP_DELAY)
+                                    .tooltip(move |window, cx| {
+                                        build_sidebar_tooltip(tip_text.clone(), tip_theme, window, cx)
+                                    })
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.commit_inline_cell_edit(window, cx);
+                                        if let Some(ss) =
+                                            this.active_tab_mut().and_then(|t| t.sql_state.as_mut())
+                                        {
+                                            ss.active_pinned_idx = Some(p_idx);
+                                            ss.editing_cell = None;
+                                            ss.sort_col_idx = None;
+                                            ss.sort_asc = true;
+                                            ss.col_summary_cache = None;
+                                            ss.refresh_col_summary();
+                                        }
+                                        this.sync_inspector_for_active_cell(window, cx);
+                                        cx.notify();
+                                    }))
+                                    .child(format!(
+                                        "{} ({p_rows} 行 · {}{delta_suffix})",
+                                        pinned.label, pinned.pinned_at
+                                    ))
+                                    .child(
+                                        div()
+                                            .id(("sql-pin-close", p_idx))
+                                            .px(px(3.0))
+                                            .rounded(px(3.0))
+                                            .hover(|s| s.bg(t.surface_3).text_color(t.text_1))
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                cx.stop_propagation();
+                                                if let Some(ss) = this
+                                                    .active_tab_mut()
+                                                    .and_then(|t| t.sql_state.as_mut())
+                                                {
+                                                    if p_idx < ss.pinned_results.len() {
+                                                        ss.pinned_results.remove(p_idx);
+                                                    }
+                                                    ss.active_pinned_idx = match ss.active_pinned_idx {
+                                                        Some(cur) if cur == p_idx => None,
+                                                        Some(cur) if cur > p_idx => Some(cur - 1),
+                                                        other => other,
+                                                    };
+                                                    ss.col_summary_cache = None;
+                                                    ss.refresh_col_summary();
+                                                }
+                                                this.sync_inspector_for_active_cell(window, cx);
+                                                cx.notify();
+                                            }))
+                                            .child("×"),
+                                    )
                             }))
                     });
                     let content = if res.columns.is_empty() {

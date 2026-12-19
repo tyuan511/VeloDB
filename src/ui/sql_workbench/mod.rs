@@ -12,7 +12,8 @@ use crate::ui::data_grid::{
 use crate::ui::icons::hgi;
 use crate::ui::sidebar::{build_sidebar_tooltip, SIDEBAR_TOOLTIP_DELAY};
 use crate::ui::state::{
-    ColResizeState, ColResizeTarget, DrawerTab, SqlResultTab, SqlResultTableMeta, SqlTabState,
+    ColResizeState, ColResizeTarget, DrawerTab, SqlPaneMaximize, SqlResultTab, SqlResultTableMeta,
+    SqlTabState,
 };
 use crate::ui::theme::VeloTheme;
 use gpui::{
@@ -25,13 +26,14 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 pub use velodb_sql::workbench::{
-    analyze_single_table_select, compute_sql_result_row_order, delete_lines, detect_dangerous_sql,
-    duplicate_line_or_selection, extract_sql_parameters, format_markdown_table, move_lines_down,
-    move_lines_up, select_line_range, select_sql_to_run, split_sql_statements,
-    split_sql_statements_with_escapes, sql_preview, statement_at_cursor,
-    substitute_sql_parameters, summarize_column, toggle_block_comment, toggle_case,
-    toggle_line_comments, EditorTextEdit, SelectColumnOrigin, SingleTableSelectInfo,
-    SqlStatementSpan,
+    analyze_single_table_select, classify_tx_statement, compute_sql_result_row_order,
+    default_chart_columns, delete_lines, detect_dangerous_sql, duplicate_line_or_selection,
+    extract_sql_parameters, format_elapsed_live, format_markdown_table, move_lines_down,
+    move_lines_up, parse_chart_number, parse_sql_error_location, select_line_range,
+    select_sql_to_run, split_sql_statements, split_sql_statements_with_escapes, sql_preview,
+    statement_at_cursor, substitute_sql_parameters, summarize_column, toggle_block_comment,
+    toggle_case, toggle_line_comments, EditorTextEdit, SelectColumnOrigin, SingleTableSelectInfo,
+    SqlStatementSpan, TxStatementKind,
 };
 
 fn find_table_column(columns: &[ColumnDef], name: &str) -> Option<ColumnDef> {
@@ -200,7 +202,7 @@ impl SqlTabState {
         let name = res.columns.get(column).map(String::as_str).unwrap_or("");
         let data_type = self.active_result_col_type(column).unwrap_or("");
         self.col_widths
-            .get(&column)
+            .get(name)
             .copied()
             .unwrap_or_else(|| default_column_width_for(name, data_type))
     }
@@ -494,10 +496,10 @@ impl VeloDbApp {
                 &self.data.col_resizing,
                 Some(ColResizeState {
                     target: ColResizeTarget::Sql {
-                        col_idx
+                        col_name: resizing_name
                     },
                     ..
-                }) if *col_idx == ci
+                }) if resizing_name == name
             );
             let sort_arrow = if sort_col_idx == Some(ci) {
                 if sort_asc { " ↑" } else { " ↓" }
@@ -600,7 +602,9 @@ impl VeloDbApp {
                                 .child(badge_label),
                         )
                     })
-                    .child(
+                    .child({
+                        let resize_name = name.clone();
+                        let reset_name = name.clone();
                         div()
                             .id(("sql-th-resize", ci))
                             .absolute()
@@ -620,11 +624,13 @@ impl VeloDbApp {
                                         if let Some(ss) =
                                             this.active_tab_mut().and_then(|t| t.sql_state.as_mut())
                                         {
-                                            ss.col_widths.remove(&ci);
+                                            ss.col_widths.remove(&reset_name);
                                         }
                                     } else {
                                         this.data.col_resizing = Some(ColResizeState {
-                                            target: ColResizeTarget::Sql { col_idx: ci },
+                                            target: ColResizeTarget::Sql {
+                                                col_name: resize_name.clone(),
+                                            },
                                             start_x: f32::from(ev.position.x),
                                             start_width: f32::from(width),
                                         });
@@ -642,8 +648,8 @@ impl VeloDbApp {
                                         gpui::transparent_black()
                                     })
                                     .hover(|s| s.bg(t.accent)),
-                            ),
-                    )
+                            )
+                    })
                     .into_any_element(),
             );
         }
@@ -951,5 +957,6 @@ impl VeloDbApp {
 
 }
 
+mod chart;
 mod result_pane;
 mod workbench;

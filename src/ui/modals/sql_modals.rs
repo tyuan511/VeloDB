@@ -345,6 +345,89 @@ impl VeloDbApp {
         )
     }
 
+    pub(super) fn modal_confirm_uncommitted_tx(
+        &self,
+        t: &VeloTheme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let Some(action) = self.data.pending_tx_action.as_ref() else {
+            return div().into_any_element();
+        };
+        let desc = match action {
+            crate::ui::state::PendingTxAction::Disconnect => tr(
+                "当前有 SQL 标签页存在未提交事务。断开连接前请选择提交或回滚：",
+                "One or more SQL tabs have an uncommitted transaction. Choose whether to commit or roll back before disconnecting:",
+            ),
+            _ => tr(
+                "即将关闭的 SQL 标签页存在未提交事务。请选择提交或回滚：",
+                "One or more closing SQL tabs have an uncommitted transaction. Choose whether to commit or roll back:",
+            ),
+        };
+        let body = div()
+            .p(px(16.0))
+            .child(
+                div()
+                    .px(px(12.0))
+                    .py(px(10.0))
+                    .rounded(px(8.0))
+                    .bg(t.amber_soft)
+                    .border_1()
+                    .border_color(with_alpha(t.amber, 0.4))
+                    .text_size(t.fs_md())
+                    .text_color(t.amber)
+                    .child(desc),
+            )
+            .into_any_element();
+
+        let footer = div()
+            .flex()
+            .items_center()
+            .justify_end()
+            .gap(px(8.0))
+            .child(
+                dialog_button("tx-confirm-cancel", tr("取消", "Cancel"), false, t).on_click(
+                    cx.listener(|this, _, _, cx| {
+                        this.data.pending_tx_action = None;
+                        this.data.active_modal = ActiveModal::None;
+                        cx.notify();
+                    }),
+                ),
+            )
+            .child(
+                dialog_button(
+                    "tx-confirm-rollback",
+                    tr("回滚并继续", "Rollback & Continue"),
+                    false,
+                    t,
+                )
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.resolve_uncommitted_tx_action(false, window, cx);
+                })),
+            )
+            .child(
+                dialog_button(
+                    "tx-confirm-commit",
+                    tr("提交并继续", "Commit & Continue"),
+                    true,
+                    t,
+                )
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.resolve_uncommitted_tx_action(true, window, cx);
+                })),
+            )
+            .into_any_element();
+
+        self.modal_shell(
+            "uncommitted-tx-modal",
+            520.0,
+            tr("存在未提交事务", "Uncommitted Transaction").into(),
+            body,
+            Some(footer),
+            t,
+            cx,
+        )
+    }
+
     pub(super) fn modal_mcp_approval_preview(
         &self,
         id: u64,

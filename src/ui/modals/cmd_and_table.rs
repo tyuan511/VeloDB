@@ -39,6 +39,7 @@ impl VeloDbApp {
                 table,
             } => self.modal_confirm_table_action(*action, schema, table, t, cx),
             ActiveModal::ConfirmDangerousSql => self.modal_confirm_dangerous_sql(t, cx),
+            ActiveModal::ConfirmUncommittedTx => self.modal_confirm_uncommitted_tx(t, cx),
             ActiveModal::McpApprovalPreview { id } => {
                 self.modal_mcp_approval_preview(*id, t, cx)
             }

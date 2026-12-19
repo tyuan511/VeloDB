@@ -209,7 +209,7 @@ impl VeloDbApp {
             self.data.current_db.clone()
         };
 
-        let (history_sql, run_gen) = {
+        let (history_sql, run_gen, existing_session, manual_tx) = {
             let Some(ss) = self
                 .data
                 .tabs
@@ -219,19 +219,29 @@ impl VeloDbApp {
             else {
                 return;
             };
-            if ss.is_loading {
+            if ss.is_loading || ss.tx_busy {
                 return;
             }
             let history_sql = statements.join(";\n");
             ss.query_generation = ss.query_generation.wrapping_add(1);
             let run_gen = ss.query_generation;
             ss.is_loading = true;
-            (history_sql, run_gen)
+            ss.loading_started_at = Some(std::time::Instant::now());
+            ss.last_error = None;
+            (
+                history_sql,
+                run_gen,
+                ss.sql_session.as_ref().map(|h| Arc::clone(&h.0)),
+                ss.manual_tx,
+            )
         };
+        self.start_sql_loading_timer(cx);
 
         let history_sql_for_err = Arc::<str>::from(history_sql.clone());
         crate::crash::record_sql(Some(adapter.driver()), &history_sql);
         let task_started = std::time::Instant::now();
+        let total_stmts = statements.len();
+        let supports_session = adapter.driver().supports_manual_tx();
         let task = rt.spawn(async move {
             let started = std::time::Instant::now();
             let mut structure_cache: std::collections::HashMap<
@@ -239,14 +249,62 @@ impl VeloDbApp {
                 Option<Arc<crate::adapter::TableStructure>>,
             > = std::collections::HashMap::new();
             let mut session_schema = default_schema;
+            let mut all_results: Vec<(
+                crate::adapter::QueryResult,
+                Option<crate::ui::state::SqlResultTableMeta>,
+            )> = Vec::new();
+            let mut msgs: Vec<String> = Vec::new();
+            let mut failed_stmt: Option<(usize, String, crate::adapter::AdapterError)> = None;
+            let mut used_session: Option<Arc<dyn crate::adapter::SqlSession>> = existing_session;
+            let mut executed_in_tx: usize = 0;
+            let mut in_tx_after = false;
+
             let batch_future = async {
-                let mut all_results = Vec::new();
-                let mut msgs = Vec::new();
-                for stmt in &statements {
+                if supports_session && used_session.is_none() {
+                    if let Ok(s) = adapter.open_sql_session().await {
+                        used_session = Some(s);
+                    }
+                }
+                if let Some(sess) = used_session.as_ref() {
+                    if manual_tx && !sess.in_transaction() && !read_only {
+                        let first_is_tx = statements
+                            .first()
+                            .and_then(|s| crate::ui::sql_workbench::classify_tx_statement(s))
+                            .is_some();
+                        if !first_is_tx {
+                            if let Err(e) = sess.begin_tx().await {
+                                failed_stmt = Some((0, "BEGIN".to_string(), e));
+                                return;
+                            }
+                        }
+                    }
+                }
+                for (idx, stmt) in statements.iter().enumerate() {
                     if let Some(db) = parse_use_database_stmt(stmt) {
                         session_schema = db;
                     }
-                    let res = adapter.execute_sql(stmt, read_only).await?;
+                    let tx_kind = crate::ui::sql_workbench::classify_tx_statement(stmt);
+                    let res = match used_session.as_ref() {
+                        Some(sess) => match sess.execute_sql(stmt, read_only).await {
+                            Ok(r) => {
+                                if sess.in_transaction() && tx_kind.is_none() {
+                                    executed_in_tx += 1;
+                                }
+                                r
+                            }
+                            Err(e) => {
+                                failed_stmt = Some((idx, stmt.clone(), e));
+                                break;
+                            }
+                        },
+                        None => match adapter.execute_sql(stmt, read_only).await {
+                            Ok(r) => r,
+                            Err(e) => {
+                                failed_stmt = Some((idx, stmt.clone(), e));
+                                break;
+                            }
+                        },
+                    };
                     msgs.push(res.message.clone());
                     let meta = if !res.columns.is_empty() && adapter.driver().supports_grid_edit() {
                         resolve_sql_result_table_meta(
@@ -262,43 +320,81 @@ impl VeloDbApp {
                     };
                     all_results.push((res, meta));
                 }
-                Ok::<_, crate::adapter::AdapterError>((all_results, msgs))
+                if let Some(sess) = used_session.as_ref() {
+                    in_tx_after = sess.in_transaction();
+                }
             };
-            let (mut all_results, msgs) = if timeout_secs > 0 {
+            let timed_out = if timeout_secs > 0 {
                 match tokio::time::timeout(std::time::Duration::from_secs(timeout_secs), batch_future)
                     .await
                 {
-                    Ok(res) => res?,
+                    Ok(()) => false,
                     Err(_) => {
-                        let _ = adapter.cancel_active_queries().await;
-                        return Err(crate::adapter::AdapterError::Query(tf!(
-                            "查询超时（超过 {timeout_secs} 秒）",
-                            "Query timed out (exceeded {timeout_secs}s)"
-                        )));
+                        if let Some(sess) = used_session.as_ref() {
+                            let _ = sess.cancel_active().await;
+                        } else {
+                            let _ = adapter.cancel_active_queries().await;
+                        }
+                        true
                     }
                 }
             } else {
-                batch_future.await?
+                batch_future.await;
+                false
             };
 
             let total_elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
-            // If multiple statements ran and some returned tabular results, prioritize tabular results.
-            if all_results.len() > 1 && all_results.iter().any(|(r, _)| !r.columns.is_empty()) {
-                all_results.retain(|(r, _)| !r.columns.is_empty());
-            } else if all_results.len() > 1 {
-                if let Some(last) = all_results.pop() {
-                    all_results = vec![last];
-                }
-            }
             let (results, result_metas): (Vec<_>, Vec<_>) = all_results.into_iter().unzip();
             let fetched_structures: Vec<Arc<crate::adapter::TableStructure>> = structure_cache
                 .into_values()
                 .flatten()
                 .collect();
-            let explainable = statements.len() == 1
+            if timed_out {
+                let msg = tf!(
+                    "查询超时（超过 {timeout_secs} 秒）",
+                    "Query timed out (exceeded {timeout_secs}s)"
+                );
+                return (
+                    results,
+                    result_metas,
+                    fetched_structures,
+                    msgs,
+                    total_elapsed_ms,
+                    Arc::<str>::from(history_sql),
+                    false,
+                    used_session,
+                    in_tx_after,
+                    executed_in_tx,
+                    Some((
+                        msg,
+                        statements.last().cloned().unwrap_or_default(),
+                        None,
+                        total_stmts,
+                    )),
+                );
+            }
+            if let Some((idx, stmt, err)) = failed_stmt {
+                if let Some(sess) = used_session.as_ref() {
+                    in_tx_after = sess.in_transaction();
+                }
+                return (
+                    results,
+                    result_metas,
+                    fetched_structures,
+                    msgs,
+                    total_elapsed_ms,
+                    Arc::<str>::from(history_sql),
+                    false,
+                    used_session,
+                    in_tx_after,
+                    executed_in_tx,
+                    Some((err.to_string(), stmt, Some(idx + 1), total_stmts)),
+                );
+            }
+            let explainable = total_stmts == 1
                 && adapter.driver().supports_explain()
                 && crate::adapter::postgres::is_explainable_read_only_sql(&history_sql);
-            Ok::<_, crate::adapter::AdapterError>((
+            (
                 results,
                 result_metas,
                 fetched_structures,
@@ -306,7 +402,11 @@ impl VeloDbApp {
                 total_elapsed_ms,
                 Arc::<str>::from(history_sql),
                 explainable,
-            ))
+                used_session,
+                in_tx_after,
+                executed_in_tx,
+                None,
+            )
         });
 
         if let Some(ss) = self
@@ -346,22 +446,26 @@ impl VeloDbApp {
                     if let Some(ss) = t.sql_state.as_mut() {
                         ss.pending_query = None;
                         ss.is_loading = false;
+                        ss.loading_started_at = None;
                     }
                 }
                 match res {
-                    Ok(Ok((results, result_metas, fetched_structures, msgs, total_elapsed_ms, sql, explainable))) => {
+                    Ok((results, result_metas, fetched_structures, msgs, total_elapsed_ms, sql, explainable, used_session, in_tx_after, executed_in_tx, err_opt)) => {
+                        if let Some(t) = app.data.tabs.iter_mut().find(|t| t.id == tab_id) {
+                            if let Some(ss) = t.sql_state.as_mut() {
+                                if let Some(s) = used_session {
+                                    ss.sql_session = Some(crate::ui::state::SqlSessionHandle(s));
+                                }
+                                ss.in_tx = in_tx_after;
+                                if in_tx_after {
+                                    ss.tx_stmt_count = ss.tx_stmt_count.saturating_add(executed_in_tx);
+                                } else {
+                                    ss.tx_stmt_count = 0;
+                                }
+                            }
+                        }
                         let ms_str = format!("{total_elapsed_ms:.1} ms");
                         let explainable_sql = explainable.then(|| Arc::clone(&sql));
-                        let total_rows: usize = results.iter().map(|r| r.rows.len()).sum();
-                        let total_affected: u64 = results.iter().map(|r| r.affected_rows).sum();
-                        app.record_execution_log(
-                            ExecutionLogSource::SqlWorkbench,
-                            sql,
-                            total_elapsed_ms,
-                            Some(total_rows),
-                            (total_affected > 0).then_some(total_affected),
-                            None,
-                        );
                         if !fetched_structures.is_empty() {
                             if let Ok(mut cat) = app.sql_lsp_catalog.write() {
                                 for st in fetched_structures {
@@ -373,87 +477,145 @@ impl VeloDbApp {
                                 }
                             }
                         }
-                        app.data.staged_changes.retain(|c| c.tab_id != tab_id);
-
-                        if let Some(t) = app.data.tabs.iter_mut().find(|t| t.id == tab_id) {
-                            if let Some(ss) = t.sql_state.as_mut() {
-                                let ts_now = chrono::Local::now().format("%H:%M:%S").to_string();
-                                for m in msgs {
-                                    ss.messages.push(format!("[{ts_now}] ✓ {m}"));
-                                }
-                                if ss.messages.len() > 500 {
-                                    let drain = ss.messages.len() - 500;
-                                    ss.messages.drain(0..drain);
-                                }
-                                ss.results = results;
-                                ss.result_metas = result_metas;
-                                ss.active_result_idx = 0;
-                                ss.editing_cell = None;
-                                ss.sort_col_idx = None;
-                                ss.sort_asc = true;
-                                ss.result_search_query.clear();
-                                let (sel_row, sel_col) = ss
-                                    .active_result()
-                                    .map(|first| {
-                                        (
-                                            (!first.rows.is_empty()).then_some(0),
-                                            (!first.columns.is_empty()).then_some(0),
-                                        )
-                                    })
-                                    .unwrap_or((None, None));
-                                ss.selected_row = sel_row;
-                                ss.selected_col_idx = sel_col;
-                                ss.col_summary_cache = None;
-                                ss.refresh_col_summary();
-                                ss.col_widths.clear();
-                                ss.explain = None;
-                                ss.explainable_sql = explainable_sql;
-                                ss.result_tab = SqlResultTab::Result;
-                            }
-                        }
-                        if app.data.active_tab_id == tab_id {
-                            app.sql_result_search_input
-                                .update(cx, |s, cx| s.set_value("", window, cx));
-                            app.sync_inspector_for_active_cell(window, cx);
-                        }
-                        app.show_toast(tf!("查询完成 ({ms_str})", "Query finished ({ms_str})"), cx);
-                    }
-                    Ok(Err(e)) => {
-                        let elapsed_ms = task_started.elapsed().as_secs_f64() * 1000.0;
-                        let err_msg = e.to_string();
-                        app.record_execution_log(
-                            ExecutionLogSource::SqlWorkbench,
-                            history_sql_for_err,
-                            elapsed_ms,
-                            None,
-                            None,
-                            Some(err_msg.clone()),
-                        );
-                        if let Some(t) = app.data.tabs.iter_mut().find(|t| t.id == tab_id) {
-                            if let Some(ss) = t.sql_state.as_mut() {
-                                let ts_now = chrono::Local::now().format("%H:%M:%S").to_string();
-                                ss.messages.push(format!("[{ts_now}] ERROR: {e}"));
-                                if ss.messages.len() > 500 {
-                                    let drain = ss.messages.len() - 500;
-                                    ss.messages.drain(0..drain);
-                                }
-                                ss.result_tab = SqlResultTab::Messages;
-                            }
-                        }
-                        if crate::adapter::ssh_tunnel::is_likely_disconnect_error(&err_msg) {
-                            app.show_toast(
-                                tr(
-                                    "连接似乎已断开，正在自动重建连接与隧道…",
-                                    "Connection dropped; automatically reconnecting…",
-                                ),
-                                cx,
+                        if let Some((err_msg, failed_sql, stmt_index, total_stmts)) = err_opt {
+                            let elapsed_ms = task_started.elapsed().as_secs_f64() * 1000.0;
+                            app.record_execution_log(
+                                ExecutionLogSource::SqlWorkbench,
+                                history_sql_for_err,
+                                elapsed_ms,
+                                None,
+                                None,
+                                Some(err_msg.clone()),
                             );
-                            app.reconnect_active_connection(cx);
+                            let line_col = crate::ui::sql_workbench::parse_sql_error_location(&err_msg);
+                            let sql_snippet = crate::ui::sql_workbench::sql_preview(&failed_sql);
+                            if let Some(t) = app.data.tabs.iter_mut().find(|t| t.id == tab_id) {
+                                if let Some(ss) = t.sql_state.as_mut() {
+                                    let ts_now = chrono::Local::now().format("%H:%M:%S").to_string();
+                                    for m in msgs {
+                                        ss.messages.push(format!("[{ts_now}] ✓ {m}"));
+                                    }
+                                    ss.messages.push(format!("[{ts_now}] ERROR: {err_msg}"));
+                                    if ss.messages.len() > 500 {
+                                        let drain = ss.messages.len() - 500;
+                                        ss.messages.drain(0..drain);
+                                    }
+                                    if !results.is_empty() {
+                                        let default_idx = results
+                                            .iter()
+                                            .position(|r| !r.columns.is_empty())
+                                            .unwrap_or(results.len() - 1);
+                                        ss.results = results;
+                                        ss.result_metas = result_metas;
+                                        ss.active_result_idx = default_idx;
+                                        ss.editing_cell = None;
+                                        ss.sort_col_idx = None;
+                                        ss.sort_asc = true;
+                                        let (sel_row, sel_col) = ss
+                                            .active_result()
+                                            .map(|r| {
+                                                (
+                                                    (!r.rows.is_empty()).then_some(0),
+                                                    (!r.columns.is_empty()).then_some(0),
+                                                )
+                                            })
+                                            .unwrap_or((None, None));
+                                        ss.selected_row = sel_row;
+                                        ss.selected_col_idx = sel_col;
+                                        ss.col_summary_cache = None;
+                                        ss.refresh_col_summary();
+                                    }
+                                    ss.last_error = Some(crate::ui::state::SqlQueryError {
+                                        message: err_msg.clone(),
+                                        sql_snippet,
+                                        stmt_index,
+                                        total_stmts,
+                                        line_col,
+                                        elapsed_ms,
+                                    });
+                                    if ss.results.is_empty() {
+                                        ss.result_tab = SqlResultTab::Messages;
+                                    }
+                                }
+                            }
+                            if crate::adapter::ssh_tunnel::is_likely_disconnect_error(&err_msg) {
+                                app.show_toast(
+                                    tr(
+                                        "连接似乎已断开，正在自动重建连接与隧道…",
+                                        "Connection dropped; automatically reconnecting…",
+                                    ),
+                                    cx,
+                                );
+                                app.reconnect_active_connection(cx);
+                            } else {
+                                app.show_toast(
+                                    tf!("SQL 执行失败: {err_msg}", "SQL execution failed: {err_msg}"),
+                                    cx,
+                                );
+                            }
                         } else {
-                            app.show_toast(
-                                tf!("SQL 执行失败: {err_msg}", "SQL execution failed: {err_msg}"),
-                                cx,
+                            let total_rows: usize = results.iter().map(|r| r.rows.len()).sum();
+                            let total_affected: u64 = results.iter().map(|r| r.affected_rows).sum();
+                            app.record_execution_log(
+                                ExecutionLogSource::SqlWorkbench,
+                                sql,
+                                total_elapsed_ms,
+                                Some(total_rows),
+                                (total_affected > 0).then_some(total_affected),
+                                None,
                             );
+                            app.data.staged_changes.retain(|c| c.tab_id != tab_id);
+
+                            let default_idx = results
+                                .iter()
+                                .position(|r| !r.columns.is_empty())
+                                .unwrap_or_else(|| results.len().saturating_sub(1));
+
+                            if let Some(t) = app.data.tabs.iter_mut().find(|t| t.id == tab_id) {
+                                if let Some(ss) = t.sql_state.as_mut() {
+                                    let ts_now = chrono::Local::now().format("%H:%M:%S").to_string();
+                                    for m in msgs {
+                                        ss.messages.push(format!("[{ts_now}] ✓ {m}"));
+                                    }
+                                    if ss.messages.len() > 500 {
+                                        let drain = ss.messages.len() - 500;
+                                        ss.messages.drain(0..drain);
+                                    }
+                                    ss.last_error = None;
+                                    ss.results = results;
+                                    ss.result_metas = result_metas;
+                                    ss.active_result_idx = default_idx;
+                                    ss.active_pinned_idx = None;
+                                    ss.chart_config.x_col = None;
+                                    ss.chart_config.y_col = None;
+                                    ss.editing_cell = None;
+                                    ss.sort_col_idx = None;
+                                    ss.sort_asc = true;
+                                    ss.result_search_query.clear();
+                                    let (sel_row, sel_col) = ss
+                                        .active_result()
+                                        .map(|first| {
+                                            (
+                                                (!first.rows.is_empty()).then_some(0),
+                                                (!first.columns.is_empty()).then_some(0),
+                                            )
+                                        })
+                                        .unwrap_or((None, None));
+                                    ss.selected_row = sel_row;
+                                    ss.selected_col_idx = sel_col;
+                                    ss.col_summary_cache = None;
+                                    ss.refresh_col_summary();
+                                    ss.explain = None;
+                                    ss.explainable_sql = explainable_sql;
+                                    ss.result_tab = SqlResultTab::Result;
+                                }
+                            }
+                            if app.data.active_tab_id == tab_id {
+                                app.sql_result_search_input
+                                    .update(cx, |s, cx| s.set_value("", window, cx));
+                                app.sync_inspector_for_active_cell(window, cx);
+                            }
+                            app.show_toast(tf!("查询完成 ({ms_str})", "Query finished ({ms_str})"), cx);
                         }
                     }
                     Err(e) if e.is_cancelled() => {}

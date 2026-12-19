@@ -79,6 +79,21 @@ impl VeloDbApp {
             );
             return;
         }
+        if self
+            .data
+            .tabs
+            .iter()
+            .any(|t| t.sql_state.as_ref().is_some_and(|s| s.in_tx))
+        {
+            self.show_toast(
+                tr(
+                    "请先 COMMIT 或 ROLLBACK 当前未提交事务",
+                    "Commit or roll back open transactions before switching",
+                ),
+                cx,
+            );
+            return;
+        }
         let (kind, label) = if switching {
             (
                 ConnectionLoadKind::SwitchDatabase {
@@ -154,6 +169,21 @@ impl VeloDbApp {
                     );
                     return;
                 }
+                if app
+                    .data
+                    .tabs
+                    .iter()
+                    .any(|t| t.sql_state.as_ref().is_some_and(|s| s.in_tx))
+                {
+                    app.show_toast(
+                        tr(
+                            "请先 COMMIT 或 ROLLBACK 当前未提交事务",
+                            "Commit or roll back open transactions before switching",
+                        ),
+                        cx,
+                    );
+                    return;
+                }
                 app.session_generation += 1;
                 let cfg = adapter.config();
                 let has_selected_db = !cfg.database.trim().is_empty();
@@ -196,7 +226,20 @@ impl VeloDbApp {
                         .iter_mut()
                         .filter_map(|tab| tab.sql_state.as_mut())
                     {
+                        sql.sql_session = None;
+                        sql.manual_tx = false;
+                        sql.in_tx = false;
+                        sql.tx_stmt_count = 0;
+                        sql.tx_busy = false;
                         sql.results.clear();
+                        sql.result_metas.clear();
+                        sql.pinned_results.clear();
+                        sql.active_pinned_idx = None;
+                        sql.chart_config.x_col = None;
+                        sql.chart_config.y_col = None;
+                        sql.last_error = None;
+                        sql.is_loading = false;
+                        sql.loading_started_at = None;
                         sql.active_result_idx = 0;
                         sql.sort_col_idx = None;
                         sql.sort_asc = true;
@@ -407,6 +450,21 @@ impl VeloDbApp {
     }
 
     pub fn disconnect(&mut self, cx: &mut Context<Self>) {
+        let has_tx = self
+            .data
+            .tabs
+            .iter()
+            .any(|t| t.sql_state.as_ref().is_some_and(|s| s.in_tx));
+        if has_tx {
+            self.data.pending_tx_action = Some(crate::ui::state::PendingTxAction::Disconnect);
+            self.data.active_modal = ActiveModal::ConfirmUncommittedTx;
+            cx.notify();
+            return;
+        }
+        self.disconnect_immediate(cx);
+    }
+
+    pub(in crate::ui) fn disconnect_immediate(&mut self, cx: &mut Context<Self>) {
         crate::crash::clear_driver();
         self.persist_sql_drafts(cx);
         self.pending_connection.take();
@@ -440,6 +498,7 @@ impl VeloDbApp {
         self.data.monitor_refresh_secs = None;
         self.data.monitor_armed_terminate_pid = None;
         self.monitor_timer = None;
+        self.sql_timer = None;
         self.er_diagram_state = None;
         self.data.current_db.clear();
         self.data.databases.clear();
@@ -495,6 +554,17 @@ impl VeloDbApp {
                         app.data.adapter = Some(Arc::clone(&adapter));
                         app.data.rtt_ms = info.rtt_ms;
                         app.data.server_version = info.server_version;
+                        for sql in app
+                            .data
+                            .tabs
+                            .iter_mut()
+                            .filter_map(|tab| tab.sql_state.as_mut())
+                        {
+                            sql.sql_session = None;
+                            sql.in_tx = false;
+                            sql.tx_stmt_count = 0;
+                            sql.tx_busy = false;
+                        }
                         if let Ok(mut cat) = app.sql_lsp_catalog.write() {
                             cat.set_runtime_adapter(
                                 Some(Arc::clone(&adapter)),

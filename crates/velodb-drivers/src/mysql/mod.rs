@@ -362,6 +362,18 @@ impl DatabaseAdapter for MySqlAdapter {
         collect_query_result(result, started).await
     }
 
+    async fn open_sql_session(&self) -> AdapterResult<Arc<dyn SqlSession>> {
+        let conn = self.get_conn().await?;
+        let id = conn.id();
+        Ok(Arc::new(MySqlSession {
+            config: self.config.clone(),
+            pool: self.pool.clone(),
+            conn: tokio::sync::Mutex::new(Some(conn)),
+            conn_id: Arc::new(std::sync::atomic::AtomicU32::new(id)),
+            in_tx: std::sync::atomic::AtomicBool::new(false),
+        }))
+    }
+
     async fn explain_sql(&self, sql: &str) -> AdapterResult<ExplainPlan> {
         let mut conn = self.get_conn().await?;
         let trimmed = velodb_core::strip_explain_prefix(sql);
@@ -603,5 +615,141 @@ impl MySqlAdapter {
             .await
             .map_err(|e| AdapterError::Query(e.to_string()))?;
         Ok(true)
+    }
+}
+
+pub struct MySqlSession {
+    config: ConnectionConfig,
+    pool: mysql_async::Pool,
+    conn: tokio::sync::Mutex<Option<mysql_async::Conn>>,
+    conn_id: Arc<std::sync::atomic::AtomicU32>,
+    in_tx: std::sync::atomic::AtomicBool,
+}
+
+impl Drop for MySqlSession {
+    fn drop(&mut self) {
+        if self.in_tx.load(std::sync::atomic::Ordering::Acquire) {
+            if let Ok(mut guard) = self.conn.try_lock() {
+                if let Some(mut conn) = guard.take() {
+                    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                        handle.spawn(async move {
+                            let _ = conn.query_drop("ROLLBACK").await;
+                            let _ = conn.disconnect().await;
+                        });
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[async_trait]
+impl SqlSession for MySqlSession {
+    async fn execute_sql(&self, sql: &str, read_only_override: bool) -> AdapterResult<QueryResult> {
+        let trimmed = sql.trim();
+        let tx_kind = velodb_core::classify_tx_statement(trimmed);
+        let enforce_ro = self.config.read_only || read_only_override;
+        let allow_ro_rollback = matches!(tx_kind, Some(velodb_core::TxStatementKind::Rollback))
+            && self.in_tx.load(std::sync::atomic::Ordering::Acquire);
+        if enforce_ro && !is_read_only_sql(trimmed) && !allow_ro_rollback {
+            return Err(AdapterError::ReadOnlyViolation);
+        }
+
+        let started = Instant::now();
+        let mut guard = self.conn.lock().await;
+        let conn = guard
+            .as_mut()
+            .ok_or_else(|| AdapterError::Connection("SQL session is closed".into()))?;
+        self.conn_id
+            .store(conn.id(), std::sync::atomic::Ordering::Release);
+
+        if let Some(kind) = tx_kind {
+            conn.query_drop(trimmed).await.map_err(mysql_query_error)?;
+            match kind {
+                velodb_core::TxStatementKind::Begin => {
+                    self.in_tx.store(true, std::sync::atomic::Ordering::Release);
+                }
+                velodb_core::TxStatementKind::Commit | velodb_core::TxStatementKind::Rollback => {
+                    self.in_tx.store(false, std::sync::atomic::Ordering::Release);
+                }
+            }
+            let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
+            return Ok(QueryResult {
+                columns: Vec::new(),
+                column_types: Vec::new(),
+                rows: RowStore::new(),
+                affected_rows: 0,
+                elapsed_ms,
+                message: format!("✓ {trimmed} ({elapsed_ms:.1} ms)"),
+            });
+        }
+
+        if enforce_ro && !self.in_tx.load(std::sync::atomic::Ordering::Acquire) {
+            let mut opts = TxOpts::default();
+            opts.with_readonly(true);
+            let mut tx = conn.start_transaction(opts).await.map_err(mysql_query_error)?;
+            let result = tx.exec_iter(trimmed, ()).await.map_err(mysql_query_error)?;
+            let rows = collect_query_result(result, started).await?;
+            tx.rollback().await.map_err(mysql_query_error)?;
+            return Ok(rows);
+        }
+
+        let result = conn.query_iter(trimmed).await.map_err(mysql_query_error)?;
+        collect_query_result(result, started).await
+    }
+
+    async fn begin_tx(&self) -> AdapterResult<()> {
+        if self.config.read_only {
+            return Err(AdapterError::ReadOnlyViolation);
+        }
+        let mut guard = self.conn.lock().await;
+        let conn = guard
+            .as_mut()
+            .ok_or_else(|| AdapterError::Connection("SQL session is closed".into()))?;
+        conn.query_drop("START TRANSACTION")
+            .await
+            .map_err(mysql_query_error)?;
+        self.in_tx.store(true, std::sync::atomic::Ordering::Release);
+        Ok(())
+    }
+
+    async fn commit_tx(&self) -> AdapterResult<()> {
+        let mut guard = self.conn.lock().await;
+        let conn = guard
+            .as_mut()
+            .ok_or_else(|| AdapterError::Connection("SQL session is closed".into()))?;
+        conn.query_drop("COMMIT").await.map_err(mysql_query_error)?;
+        self.in_tx.store(false, std::sync::atomic::Ordering::Release);
+        Ok(())
+    }
+
+    async fn rollback_tx(&self) -> AdapterResult<()> {
+        let mut guard = self.conn.lock().await;
+        let conn = guard
+            .as_mut()
+            .ok_or_else(|| AdapterError::Connection("SQL session is closed".into()))?;
+        conn.query_drop("ROLLBACK")
+            .await
+            .map_err(mysql_query_error)?;
+        self.in_tx.store(false, std::sync::atomic::Ordering::Release);
+        Ok(())
+    }
+
+    async fn cancel_active(&self) -> AdapterResult<bool> {
+        let id = self.conn_id.load(std::sync::atomic::Ordering::Acquire);
+        if id == 0 {
+            return Ok(false);
+        }
+        let mut killer = self
+            .pool
+            .get_conn()
+            .await
+            .map_err(|e| AdapterError::Connection(e.to_string()))?;
+        let stmt = format!("KILL QUERY {id}");
+        Ok(killer.query_drop(&stmt).await.is_ok())
+    }
+
+    fn in_transaction(&self) -> bool {
+        self.in_tx.load(std::sync::atomic::Ordering::Acquire)
     }
 }

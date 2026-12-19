@@ -77,6 +77,80 @@ use velodb_core::sql_dialect::{
         assert_eq!(empty.column_types, ["int4"]);
     }
 
+    #[tokio::test]
+    #[ignore = "requires VELODB_TEST_POSTGRES_URI with temporary table privileges"]
+    async fn dedicated_sql_session_and_manual_tx() {
+        let uri = std::env::var("VELODB_TEST_POSTGRES_URI").unwrap();
+        let adapter = PostgresAdapter::new(ConnectionConfig::from_uri(&uri).unwrap()).unwrap();
+        let session = adapter.open_sql_session().await.unwrap();
+        assert!(!session.in_transaction());
+
+        // Cross-statement session state (TEMP TABLE)
+        session
+            .execute_sql("CREATE TEMP TABLE velo_sess_test (id INT PRIMARY KEY, v TEXT)", false)
+            .await
+            .unwrap();
+        session
+            .execute_sql("INSERT INTO velo_sess_test VALUES (1, 'init')", false)
+            .await
+            .unwrap();
+
+        // Explicit begin_tx -> insert -> rollback_tx
+        session.begin_tx().await.unwrap();
+        assert!(session.in_transaction());
+        session
+            .execute_sql("INSERT INTO velo_sess_test VALUES (2, 'rolled_back')", false)
+            .await
+            .unwrap();
+        session.rollback_tx().await.unwrap();
+        assert!(!session.in_transaction());
+        let after_rb = session
+            .execute_sql("SELECT count(*)::int FROM velo_sess_test", false)
+            .await
+            .unwrap();
+        assert_eq!(after_rb.rows.cell(0, 0), Some("1"));
+
+        // Explicit begin_tx -> insert -> commit_tx
+        session.begin_tx().await.unwrap();
+        session
+            .execute_sql("INSERT INTO velo_sess_test VALUES (3, 'committed')", false)
+            .await
+            .unwrap();
+        session.commit_tx().await.unwrap();
+        assert!(!session.in_transaction());
+        let after_cm = session
+            .execute_sql("SELECT count(*)::int FROM velo_sess_test", false)
+            .await
+            .unwrap();
+        assert_eq!(after_cm.rows.cell(0, 0), Some("2"));
+
+        // Standalone BEGIN / error inside tx / ROLLBACK via execute_sql
+        session.execute_sql("BEGIN;", false).await.unwrap();
+        assert!(session.in_transaction());
+        assert!(session.execute_sql("SELECT * FROM nonexistent_table_xyz", false).await.is_err());
+        assert!(session.in_transaction());
+        // Read-only override should still allow ROLLBACK while in_tx
+        session.execute_sql("ROLLBACK;", true).await.unwrap();
+        assert!(!session.in_transaction());
+
+        // Read-only override blocks writes
+        assert!(session
+            .execute_sql("INSERT INTO velo_sess_test VALUES (4, 'blocked')", true)
+            .await
+            .is_err());
+
+        // Cancel active query without deadlocking
+        let sess_cancel = Arc::clone(&session);
+        let cancel_task = tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            sess_cancel.cancel_active().await.unwrap_or(false)
+        });
+        let qres = session.execute_sql("SELECT pg_sleep(5)", false).await;
+        let cancelled = cancel_task.await.unwrap();
+        assert!(cancelled, "cancel_active should succeed");
+        assert!(qres.is_err(), "sleeping query should abort when cancelled");
+    }
+
     #[test]
     fn test_uri_parsing_and_adapter_factory() {
         let cfg = ConnectionConfig::from_postgres_uri(

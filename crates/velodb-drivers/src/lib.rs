@@ -122,6 +122,10 @@ impl DatabaseAdapter for TunneledAdapter {
         self.inner.execute_sql(sql, read_only_override).await
     }
 
+    async fn open_sql_session(&self) -> AdapterResult<Arc<dyn SqlSession>> {
+        self.inner.open_sql_session().await
+    }
+
     async fn explain_sql(&self, sql: &str) -> AdapterResult<ExplainPlan> {
         self.inner.explain_sql(sql).await
     }

@@ -55,6 +55,18 @@ impl VeloDbApp {
     }
 
     pub fn close_tab(&mut self, tab_id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let has_tx = self
+            .data
+            .tabs
+            .iter()
+            .any(|t| t.id == tab_id && t.sql_state.as_ref().is_some_and(|s| s.in_tx));
+        if has_tx {
+            self.data.pending_tx_action =
+                Some(crate::ui::state::PendingTxAction::CloseTab(tab_id.to_string()));
+            self.data.active_modal = ActiveModal::ConfirmUncommittedTx;
+            cx.notify();
+            return;
+        }
         self.close_tab_inner(tab_id, true, window, cx);
     }
 
@@ -95,6 +107,27 @@ impl VeloDbApp {
     }
 
     pub fn close_other_tabs(&mut self, keep_id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let has_tx = self
+            .data
+            .tabs
+            .iter()
+            .any(|t| t.id != keep_id && t.sql_state.as_ref().is_some_and(|s| s.in_tx));
+        if has_tx {
+            self.data.pending_tx_action =
+                Some(crate::ui::state::PendingTxAction::CloseOtherTabs(keep_id.to_string()));
+            self.data.active_modal = ActiveModal::ConfirmUncommittedTx;
+            cx.notify();
+            return;
+        }
+        self.close_other_tabs_inner(keep_id, window, cx);
+    }
+
+    pub(in crate::ui) fn close_other_tabs_inner(
+        &mut self,
+        keep_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.save_active_tab_inputs(cx);
         self.data.tabs.retain(|t| t.id == keep_id);
         if !self.data.tabs.iter().any(|t| t.kind == TabKind::ErDiagram) {
@@ -121,6 +154,29 @@ impl VeloDbApp {
         let Some(pos) = self.data.tabs.iter().position(|t| t.id == pivot_id) else {
             return;
         };
+        let has_tx = self.data.tabs[pos + 1..]
+            .iter()
+            .any(|t| t.sql_state.as_ref().is_some_and(|s| s.in_tx));
+        if has_tx {
+            self.data.pending_tx_action = Some(
+                crate::ui::state::PendingTxAction::CloseTabsToRight(pivot_id.to_string()),
+            );
+            self.data.active_modal = ActiveModal::ConfirmUncommittedTx;
+            cx.notify();
+            return;
+        }
+        self.close_tabs_to_right_inner(pivot_id, window, cx);
+    }
+
+    pub(in crate::ui) fn close_tabs_to_right_inner(
+        &mut self,
+        pivot_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(pos) = self.data.tabs.iter().position(|t| t.id == pivot_id) else {
+            return;
+        };
         self.save_active_tab_inputs(cx);
         self.data.tabs.truncate(pos + 1);
         if !self.data.tabs.iter().any(|t| t.kind == TabKind::ErDiagram) {
@@ -138,6 +194,105 @@ impl VeloDbApp {
         }
         self.persist_sql_drafts(cx);
         cx.notify();
+    }
+
+    pub fn resolve_uncommitted_tx_action(
+        &mut self,
+        commit: bool,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(action) = self.data.pending_tx_action.take() else {
+            self.data.active_modal = ActiveModal::None;
+            cx.notify();
+            return;
+        };
+        self.data.active_modal = ActiveModal::None;
+
+        let sessions: Vec<std::sync::Arc<dyn crate::adapter::SqlSession>> = match &action {
+            crate::ui::state::PendingTxAction::CloseTab(id) => self
+                .data
+                .tabs
+                .iter()
+                .filter(|t| &t.id == id)
+                .filter_map(|t| t.sql_state.as_ref())
+                .filter(|s| s.in_tx)
+                .filter_map(|s| s.sql_session.as_ref().map(|h| std::sync::Arc::clone(&h.0)))
+                .collect(),
+            crate::ui::state::PendingTxAction::CloseOtherTabs(keep_id) => self
+                .data
+                .tabs
+                .iter()
+                .filter(|t| &t.id != keep_id)
+                .filter_map(|t| t.sql_state.as_ref())
+                .filter(|s| s.in_tx)
+                .filter_map(|s| s.sql_session.as_ref().map(|h| std::sync::Arc::clone(&h.0)))
+                .collect(),
+            crate::ui::state::PendingTxAction::CloseTabsToRight(pivot_id) => {
+                if let Some(pos) = self.data.tabs.iter().position(|t| &t.id == pivot_id) {
+                    self.data.tabs[pos + 1..]
+                        .iter()
+                        .filter_map(|t| t.sql_state.as_ref())
+                        .filter(|s| s.in_tx)
+                        .filter_map(|s| s.sql_session.as_ref().map(|h| std::sync::Arc::clone(&h.0)))
+                        .collect()
+                } else {
+                    Vec::new()
+                }
+            }
+            crate::ui::state::PendingTxAction::Disconnect => self
+                .data
+                .tabs
+                .iter()
+                .filter_map(|t| t.sql_state.as_ref())
+                .filter(|s| s.in_tx)
+                .filter_map(|s| s.sql_session.as_ref().map(|h| std::sync::Arc::clone(&h.0)))
+                .collect(),
+        };
+
+        let rt = self.rt.clone();
+        let this = cx.weak_entity();
+        cx.spawn(async move |_, cx| {
+            let err_opt = rt
+                .spawn(async move {
+                    for s in sessions {
+                        if commit {
+                            s.commit_tx().await?;
+                        } else {
+                            s.rollback_tx().await?;
+                        }
+                    }
+                    Ok::<(), crate::adapter::AdapterError>(())
+                })
+                .await
+                .map_err(|e| e.to_string())
+                .and_then(|r| r.map_err(|e| e.to_string()))
+                .err();
+
+            let _ = this.update_in(cx, |app, window, cx| {
+                if let Some(err) = err_opt {
+                    let verb = if commit { "COMMIT" } else { "ROLLBACK" };
+                    app.show_toast(tf!("{verb} 失败: {err}", "{verb} failed: {err}"), cx);
+                    cx.notify();
+                    return;
+                }
+                match action {
+                    crate::ui::state::PendingTxAction::CloseTab(id) => {
+                        app.close_tab_inner(&id, true, window, cx);
+                    }
+                    crate::ui::state::PendingTxAction::CloseOtherTabs(keep_id) => {
+                        app.close_other_tabs_inner(&keep_id, window, cx);
+                    }
+                    crate::ui::state::PendingTxAction::CloseTabsToRight(pivot_id) => {
+                        app.close_tabs_to_right_inner(&pivot_id, window, cx);
+                    }
+                    crate::ui::state::PendingTxAction::Disconnect => {
+                        app.disconnect_immediate(cx);
+                    }
+                }
+            });
+        })
+        .detach();
     }
 
     pub(in crate::ui) fn record_closed_tab(&mut self, tab: &TabItem, cx: &Context<Self>) {

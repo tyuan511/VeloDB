@@ -232,25 +232,80 @@ impl SqlResultTableMeta {
 }
 
 #[derive(Clone, Debug)]
+pub struct SqlQueryError {
+    pub message: String,
+    pub sql_snippet: String,
+    pub stmt_index: Option<usize>,
+    pub total_stmts: usize,
+    pub line_col: Option<(usize, Option<usize>)>,
+    pub elapsed_ms: f64,
+}
+
+#[derive(Clone)]
+pub(in crate::ui) struct SqlSessionHandle(pub Arc<dyn crate::adapter::SqlSession>);
+
+impl std::fmt::Debug for SqlSessionHandle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SqlSessionHandle")
+            .field("in_tx", &self.0.in_transaction())
+            .finish()
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PendingTxAction {
+    CloseTab(String),
+    CloseOtherTabs(String),
+    CloseTabsToRight(String),
+    Disconnect,
+}
+
+#[derive(Clone, Debug)]
+pub struct PinnedSqlResult {
+    pub label: String,
+    pub result: QueryResult,
+    pub pinned_at: String,
+    pub sql_preview: String,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct SqlChartConfig {
+    pub chart_type: SqlChartType,
+    pub x_col: Option<usize>,
+    pub y_col: Option<usize>,
+}
+
+#[derive(Clone, Debug)]
 pub struct SqlTabState {
     pub editor: gpui::Entity<gpui_component::input::EditorState>,
     pub result_tab: SqlResultTab,
     pub results: Vec<QueryResult>,
     pub result_metas: Vec<Option<SqlResultTableMeta>>,
     pub active_result_idx: usize,
+    pub pinned_results: Vec<PinnedSqlResult>,
+    pub active_pinned_idx: Option<usize>,
+    pub chart_config: SqlChartConfig,
     pub file_path: Option<std::path::PathBuf>,
     pub explainable_sql: Option<Arc<str>>,
     pub explain: Option<ExplainPlan>,
     pub messages: Vec<String>,
+    pub last_error: Option<SqlQueryError>,
+    pub pane_maximize: SqlPaneMaximize,
+    pub(in crate::ui) sql_session: Option<SqlSessionHandle>,
+    pub manual_tx: bool,
+    pub in_tx: bool,
+    pub tx_stmt_count: usize,
+    pub tx_busy: bool,
     pub show_snippets_menu: bool,
     pub is_loading: bool,
+    pub loading_started_at: Option<std::time::Instant>,
     pub(in crate::ui) pending_query: Option<std::rc::Rc<SqlExecution>>,
     pub(in crate::ui) query_generation: u64,
     pub selected_row: Option<usize>,
     pub selected_col_idx: Option<usize>,
     pub editing_cell: Option<(usize, usize)>,
     pub col_summary_cache: Option<(usize, usize, Option<String>)>,
-    pub col_widths: HashMap<usize, f32>,
+    pub col_widths: HashMap<String, f32>,
     pub sort_col_idx: Option<usize>,
     pub sort_asc: bool,
     pub result_search_query: String,
@@ -261,12 +316,20 @@ pub struct SqlTabState {
 
 impl SqlTabState {
     pub fn active_result(&self) -> Option<&QueryResult> {
+        if let Some(pin_idx) = self.active_pinned_idx {
+            if let Some(pinned) = self.pinned_results.get(pin_idx) {
+                return Some(&pinned.result);
+            }
+        }
         self.results
             .get(self.active_result_idx)
             .or_else(|| self.results.first())
     }
 
     pub fn active_result_mut(&mut self) -> Option<&mut QueryResult> {
+        if self.active_pinned_idx.is_some() {
+            return None;
+        }
         let idx = if self.active_result_idx < self.results.len() {
             self.active_result_idx
         } else {
@@ -276,6 +339,9 @@ impl SqlTabState {
     }
 
     pub fn active_result_meta(&self) -> Option<&SqlResultTableMeta> {
+        if self.active_pinned_idx.is_some() {
+            return None;
+        }
         let idx = if self.active_result_idx < self.results.len() {
             self.active_result_idx
         } else {
@@ -424,7 +490,7 @@ impl Default for NewConnForm {
 #[derive(Clone, Debug)]
 pub enum ColResizeTarget {
     Table { col_name: String },
-    Sql { col_idx: usize },
+    Sql { col_name: String },
 }
 
 #[derive(Clone, Debug)]
@@ -505,6 +571,7 @@ pub struct AppData {
     pub sidebar_resizing: bool,
     pub inspector_resizing: bool,
     pub sql_split_resizing: Option<(f32, f32)>,
+    pub sql_vsplit_resizing: Option<(f32, f32)>,
     pub col_resizing: Option<ColResizeState>,
     pub current_db: String,
     pub databases: Vec<String>,
@@ -550,6 +617,7 @@ pub struct AppData {
 
     pub active_modal: ActiveModal,
     pub pending_dangerous_sql: Option<PendingDangerousSql>,
+    pub pending_tx_action: Option<PendingTxAction>,
     pub open_dropdown: Option<&'static str>,
     pub cmd_query: String,
     pub cmd_selected_idx: usize,

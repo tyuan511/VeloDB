@@ -723,6 +723,20 @@ pub enum ExportFormat {
     SqlInsert,
 }
 
+/// Dedicated pinned SQL session bound to a single database connection.
+/// Supports cross-statement session state (`USE`, `SET @var`, temp tables) and manual transactions.
+#[async_trait]
+pub trait SqlSession: Send + Sync {
+    async fn execute_sql(&self, sql: &str, read_only_override: bool) -> AdapterResult<QueryResult>;
+    async fn begin_tx(&self) -> AdapterResult<()>;
+    async fn commit_tx(&self) -> AdapterResult<()>;
+    async fn rollback_tx(&self) -> AdapterResult<()>;
+    async fn cancel_active(&self) -> AdapterResult<bool> {
+        Ok(false)
+    }
+    fn in_transaction(&self) -> bool;
+}
+
 /// Unified Database Adapter abstraction layer.
 /// Shared by the native workspace and MCP sessions.
 #[async_trait]
@@ -752,6 +766,11 @@ pub trait DatabaseAdapter: Send + Sync {
         })
     }
     async fn execute_sql(&self, sql: &str, read_only_override: bool) -> AdapterResult<QueryResult>;
+    async fn open_sql_session(&self) -> AdapterResult<Arc<dyn SqlSession>> {
+        Err(AdapterError::Query(
+            "Dedicated SQL session is not supported for this driver".into(),
+        ))
+    }
     async fn explain_sql(&self, sql: &str) -> AdapterResult<ExplainPlan>;
     async fn commit_staged_changes(&self, changes: &[StagedChange]) -> AdapterResult<u64>;
     async fn get_server_metrics(&self) -> AdapterResult<ServerMetrics>;

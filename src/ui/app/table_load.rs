@@ -549,6 +549,19 @@ impl VeloDbApp {
     }
 
     pub fn open_execution_log_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_execution_log_with_source(ExecutionLogSourceFilter::All, window, cx);
+    }
+
+    pub fn open_sql_history_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_execution_log_with_source(ExecutionLogSourceFilter::SqlWorkbench, window, cx);
+    }
+
+    pub(in crate::ui) fn open_execution_log_with_source(
+        &mut self,
+        source_filter: ExecutionLogSourceFilter,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.data.execution_logs = load_execution_logs();
         self.data.exec_log_conn_filter = if self.data.is_connected {
             if let Some(conn) = &self.data.active_conn {
@@ -562,7 +575,7 @@ impl VeloDbApp {
         } else {
             ExecutionLogConnFilter::All
         };
-        self.data.exec_log_source_filter = ExecutionLogSourceFilter::All;
+        self.data.exec_log_source_filter = source_filter;
         self.data.exec_log_expanded_idx = None;
         self.data.open_dropdown = None;
         self.data.active_modal = ActiveModal::ExecutionLog;

@@ -67,6 +67,14 @@ fn default_sql_editor_height() -> f32 {
     260.0
 }
 
+fn default_sql_editor_width() -> f32 {
+    520.0
+}
+
+fn default_sql_split_layout() -> String {
+    "vertical".to_string()
+}
+
 fn default_launcher_view_mode() -> String {
     "grid".to_string()
 }
@@ -105,6 +113,10 @@ pub struct AppSettings {
     pub inspector_width: f32,
     #[serde(default = "default_sql_editor_height")]
     pub sql_editor_height: f32,
+    #[serde(default = "default_sql_editor_width")]
+    pub sql_editor_width: f32,
+    #[serde(default = "default_sql_split_layout")]
+    pub sql_split_layout: String, // "vertical" | "horizontal"
     pub default_limit: usize,
     pub null_label: String,
     pub timezone: String,     // "UTC" | "Local"
@@ -143,6 +155,8 @@ impl Default for AppSettings {
             sidebar_width: default_sidebar_width(),
             inspector_width: default_inspector_width(),
             sql_editor_height: default_sql_editor_height(),
+            sql_editor_width: default_sql_editor_width(),
+            sql_split_layout: default_sql_split_layout(),
             default_limit: 100,
             null_label: "NULL".to_string(),
             timezone: "UTC".to_string(),

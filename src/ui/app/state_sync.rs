@@ -33,6 +33,7 @@ impl VeloDbApp {
         self.data.sidebar_resizing
             || self.data.inspector_resizing
             || self.data.sql_split_resizing.is_some()
+            || self.data.sql_vsplit_resizing.is_some()
             || self.data.col_resizing.is_some()
     }
 
@@ -57,6 +58,11 @@ impl VeloDbApp {
         }
         if self.data.sql_split_resizing.is_some() {
             self.data.sql_split_resizing = None;
+            persist = true;
+            workspace_changed = true;
+        }
+        if self.data.sql_vsplit_resizing.is_some() {
+            self.data.sql_vsplit_resizing = None;
             persist = true;
             workspace_changed = true;
         }

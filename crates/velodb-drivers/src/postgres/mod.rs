@@ -465,6 +465,16 @@ impl DatabaseAdapter for PostgresAdapter {
         }
     }
 
+    async fn open_sql_session(&self) -> AdapterResult<Arc<dyn SqlSession>> {
+        let client = self.get_client().await?;
+        Ok(Arc::new(PgSqlSession {
+            config: self.config.clone(),
+            client: tokio::sync::Mutex::new(Some(client)),
+            in_tx: std::sync::atomic::AtomicBool::new(false),
+            active_cancel: Arc::new(std::sync::Mutex::new(None)),
+        }))
+    }
+
     async fn explain_sql(&self, sql: &str) -> AdapterResult<ExplainPlan> {
         let mut client = self.get_client().await?;
         let clean = sql.trim().trim_end_matches(';');
@@ -747,5 +757,174 @@ impl DatabaseAdapter for PostgresAdapter {
 
     async fn switch_database(&self, database: &str) -> AdapterResult<Arc<dyn DatabaseAdapter>> {
         crate::switch_database_via_factory(self, database)
+    }
+}
+
+struct PgSessionCancelClear(Arc<std::sync::Mutex<Option<tokio_postgres::CancelToken>>>);
+
+impl Drop for PgSessionCancelClear {
+    fn drop(&mut self) {
+        if let Ok(mut g) = self.0.lock() {
+            *g = None;
+        }
+    }
+}
+
+pub struct PgSqlSession {
+    config: ConnectionConfig,
+    client: tokio::sync::Mutex<Option<deadpool_postgres::Object>>,
+    in_tx: std::sync::atomic::AtomicBool,
+    active_cancel: Arc<std::sync::Mutex<Option<tokio_postgres::CancelToken>>>,
+}
+
+impl Drop for PgSqlSession {
+    fn drop(&mut self) {
+        // Never return a connection with an open transaction back to the pool.
+        if self.in_tx.load(std::sync::atomic::Ordering::Acquire) {
+            if let Ok(mut guard) = self.client.try_lock() {
+                if let Some(obj) = guard.take() {
+                    let _ = deadpool_postgres::Object::take(obj);
+                }
+            }
+        }
+    }
+}
+
+#[async_trait]
+impl SqlSession for PgSqlSession {
+    async fn execute_sql(&self, sql: &str, read_only_override: bool) -> AdapterResult<QueryResult> {
+        let trimmed = sql.trim();
+        let tx_kind = velodb_core::classify_tx_statement(trimmed);
+        let enforce_ro = self.config.read_only || read_only_override;
+        let is_ro_stmt = is_read_only_sql(trimmed);
+        let allow_ro_rollback = matches!(tx_kind, Some(velodb_core::TxStatementKind::Rollback))
+            && self.in_tx.load(std::sync::atomic::Ordering::Acquire);
+        if enforce_ro && !is_ro_stmt && !allow_ro_rollback {
+            return Err(AdapterError::ReadOnlyViolation);
+        }
+
+        let start = Instant::now();
+        let mut guard = self.client.lock().await;
+        let client = guard
+            .as_mut()
+            .ok_or_else(|| AdapterError::Connection("SQL session is closed".into()))?;
+        if let Ok(mut c) = self.active_cancel.lock() {
+            *c = Some(client.cancel_token());
+        }
+        let _clear = PgSessionCancelClear(Arc::clone(&self.active_cancel));
+
+        if let Some(kind) = tx_kind {
+            client.batch_execute(trimmed).await.map_err(query_error)?;
+            match kind {
+                velodb_core::TxStatementKind::Begin => {
+                    self.in_tx.store(true, std::sync::atomic::Ordering::Release);
+                }
+                velodb_core::TxStatementKind::Commit | velodb_core::TxStatementKind::Rollback => {
+                    self.in_tx.store(false, std::sync::atomic::Ordering::Release);
+                }
+            }
+            let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
+            return Ok(QueryResult {
+                columns: Vec::new(),
+                column_types: Vec::new(),
+                rows: RowStore::new(),
+                affected_rows: 0,
+                elapsed_ms,
+                message: format!("✓ {trimmed} ({elapsed_ms:.1} ms)"),
+            });
+        }
+
+        if is_ro_stmt {
+            if enforce_ro && !self.in_tx.load(std::sync::atomic::Ordering::Acquire) {
+                let tx = client
+                    .build_transaction()
+                    .read_only(true)
+                    .start()
+                    .await
+                    .map_err(query_error)?;
+                let result = query_rows(tx.client(), trimmed, start).await?;
+                tx.rollback().await.map_err(query_error)?;
+                return Ok(result);
+            }
+            query_rows(client, trimmed, start).await
+        } else {
+            let affected = client.execute(trimmed, &[]).await.map_err(query_error)?;
+            let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
+            Ok(QueryResult {
+                columns: Vec::new(),
+                column_types: Vec::new(),
+                rows: RowStore::new(),
+                affected_rows: affected,
+                elapsed_ms,
+                message: format!(
+                    "✓ Statement executed ({affected} rows affected) in {elapsed_ms:.1} ms."
+                ),
+            })
+        }
+    }
+
+    async fn begin_tx(&self) -> AdapterResult<()> {
+        if self.config.read_only {
+            return Err(AdapterError::ReadOnlyViolation);
+        }
+        let mut guard = self.client.lock().await;
+        let client = guard
+            .as_mut()
+            .ok_or_else(|| AdapterError::Connection("SQL session is closed".into()))?;
+        client.batch_execute("BEGIN").await.map_err(query_error)?;
+        self.in_tx.store(true, std::sync::atomic::Ordering::Release);
+        Ok(())
+    }
+
+    async fn commit_tx(&self) -> AdapterResult<()> {
+        let mut guard = self.client.lock().await;
+        let client = guard
+            .as_mut()
+            .ok_or_else(|| AdapterError::Connection("SQL session is closed".into()))?;
+        client.batch_execute("COMMIT").await.map_err(query_error)?;
+        self.in_tx.store(false, std::sync::atomic::Ordering::Release);
+        Ok(())
+    }
+
+    async fn rollback_tx(&self) -> AdapterResult<()> {
+        let mut guard = self.client.lock().await;
+        let client = guard
+            .as_mut()
+            .ok_or_else(|| AdapterError::Connection("SQL session is closed".into()))?;
+        client.batch_execute("ROLLBACK").await.map_err(query_error)?;
+        self.in_tx.store(false, std::sync::atomic::Ordering::Release);
+        Ok(())
+    }
+
+    async fn cancel_active(&self) -> AdapterResult<bool> {
+        let token = self.active_cancel.lock().ok().and_then(|g| g.clone());
+        let Some(token) = token else {
+            return Ok(false);
+        };
+        let res = match self.config.ssl_mode {
+            SslMode::Disable => token.cancel_query(NoTls).await,
+            SslMode::Prefer | SslMode::Require => {
+                if let Ok(tls) = TlsConnector::builder()
+                    .danger_accept_invalid_certs(true)
+                    .build()
+                {
+                    token.cancel_query(MakeTlsConnector::new(tls)).await
+                } else {
+                    token.cancel_query(NoTls).await
+                }
+            }
+            SslMode::VerifyFull => {
+                if let Ok(tls) = TlsConnector::builder().build() {
+                    token.cancel_query(MakeTlsConnector::new(tls)).await
+                } else {
+                    token.cancel_query(NoTls).await
+                }
+            }
+        };
+        Ok(res.is_ok())
+    }
+
+    fn in_transaction(&self) -> bool {
+        self.in_tx.load(std::sync::atomic::Ordering::Acquire)
     }
 }

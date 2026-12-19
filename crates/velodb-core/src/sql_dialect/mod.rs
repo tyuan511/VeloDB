@@ -540,7 +540,9 @@ pub fn escape_markdown_cell(s: &str) -> String {
 
 mod analysis;
 mod readonly;
+mod tx;
 pub use analysis::*;
+pub use tx::{classify_tx_statement, TxStatementKind};
 pub use readonly::{
     is_explainable_read_only_sql_ast, is_sql_read_only_for_dialect, SqlReadDialect,
 };

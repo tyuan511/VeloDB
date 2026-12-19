@@ -152,6 +152,10 @@ impl DbDriver {
     pub fn supports_explain(self) -> bool {
         !self.uses_json() && self != Self::Sqlserver
     }
+    /// Drivers that support dedicated pinned SQL sessions with manual transactions.
+    pub fn supports_manual_tx(self) -> bool {
+        self.is_postgres() || self.is_mysql_family()
+    }
     pub fn can_switch_database(self) -> bool {
         self.is_postgres()
             || self.is_mysql_family()

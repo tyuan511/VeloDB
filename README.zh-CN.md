@@ -15,7 +15,7 @@
   <a href="#从源码运行">从源码运行</a>
 </p>
 
-VeloDB 用 Rust 和 GPUI 构建（无 Electron、无 JVM，安装包约 15 MB）。你可以沿外键找到关联记录，在右侧逐层展开 JSON，或在修改数据后核对即将提交的事务 SQL。内置原生 MCP Server，支持 Claude Desktop、Cursor、Codex、Claude Code、Windsurf、Zed 等 AI 客户端直接复用已保存的数据库连接。
+VeloDB 用 Rust 和 GPUI 构建（无 Electron、无 JVM，安装包约 14 MB，空闲时应用堆内存约 22 MB）。你可以沿外键找到关联记录，在右侧逐层展开 JSON，或在修改数据后核对即将提交的事务 SQL。内置原生 MCP Server，支持 Claude Desktop、Cursor、Codex、Claude Code、Windsurf、Zed 等 AI 客户端直接复用已保存的数据库连接。
 
 ![VeloDB 数据浏览器，左侧为 PostgreSQL 数据库对象，中间为 orders 订单表，右侧为选中单元格的 JSONB 内容](docs/screenshots/data-browser.png)
 

@@ -20,6 +20,6 @@ size_mib=$((size / 1048576))
 echo "$binary: ${size_mib} MiB (budget ${budget_mib} MiB)"
 
 if ((size > budget_mib * 1048576)); then
-  echo "::error::$(basename "$binary") is ${size_mib} MiB, over the ${budget_mib} MiB budget. See AGENTS.md › Size budget."
+  echo "::error::$(basename "$binary") is ${size_mib} MiB, over the ${budget_mib} MiB budget. See AGENTS.md §1 (体积预算)."
   exit 1
 fi

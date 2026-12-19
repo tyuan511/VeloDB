@@ -15,7 +15,7 @@
   <a href="#build-from-source">Build from Source</a>
 </p>
 
-**VeloDB** is a fast, lightweight, GPU-accelerated desktop database client and SQL workbench for **macOS, Windows, and Linux**, written in **Rust** with **GPUI** — no Electron, no JVM, ~15 MB download, and ~21 MB resident memory.
+**VeloDB** is a fast, lightweight, GPU-accelerated desktop database client and SQL workbench for **macOS, Windows, and Linux**, written in **Rust** with **GPUI** — no Electron, no JVM, ~14 MB download, and a ~22 MB app heap at idle.
 
 Navigate relational data via foreign-key links, inspect nested JSONB trees, preview staged transactional SQL before committing, compare schemas with Schema Diff, visualize ER diagrams, or share your saved connections directly with AI coding agents via the built-in **Model Context Protocol (MCP)** server.
 
@@ -26,7 +26,7 @@ Navigate relational data via foreign-key links, inspect nested JSONB trees, prev
 ## Why VeloDB
 
 - **15 databases, zero driver downloads** — PostgreSQL, MySQL, MariaDB, SQL Server, CockroachDB, Supabase, SQLite, ClickHouse, MongoDB, Redis, Valkey, Elasticsearch, OpenSearch, Neo4j, and Apache Cassandra compiled directly into a single pure-Rust binary.
-- **Native speed & tiny footprint** — GPU-rendered GPUI interface, ~15 MB installer, ~21 MB idle memory, and 0.0% idle CPU. No Chromium or JRE overhead.
+- **Native speed & tiny footprint** — GPU-rendered GPUI interface, ~14 MB installer, ~22 MB idle app heap, and 0.0% idle CPU (85–105 MB total footprint on a Retina Mac, about half of it the window's GPU pixel buffers — reproduce with `scripts/bench/memory.sh`). No Chromium or JRE overhead.
 - **Built-in MCP server for AI agents** — Expose saved database connections to **Claude Desktop, Cursor, Codex, Claude Code, Windsurf, and Zed** over stdio with read-only guards and automatic PII masking (`sample_table_rows`).
 - **One-click migration** — Import existing connections from **TablePlus, DBeaver, DataGrip / JetBrains IDEs, Navicat, MySQL Workbench, pgAdmin 4, Sequel Ace, and Sequel Pro**.
 

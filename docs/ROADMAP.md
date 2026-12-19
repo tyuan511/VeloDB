@@ -127,6 +127,8 @@
 
 B1、B2 为 P0（数据正确性 / 可诊断性），其余 P1。全部为 S 级工作量。
 
+> **进度（2026-12-19，v0.9.13）**：B1、B2 已在 v0.9.0 完成；B4（提交期间冻结暂存 + 忙碌反馈，同时堵住双击重复提交）与 B5（按 `server_version_num` 选择 `prokind` / `proisagg` 谓词，PG 10.23 实测）已完成；B3 完成一半——裸词搜索跳过 `bytea`/几何列，"大表全表扫描提示"与"筛选超时"待做。
+
 **1. MSSQL 网格可写 + 会话监控 + EXPLAIN**（M）
 
 - 在 `sqlserver.rs` 实现 `commit_staged_changes`，按 `supports_grid_edit` 放开 MSSQL。
@@ -189,7 +191,7 @@ B1、B2 为 P0（数据正确性 / 可诊断性），其余 P1。全部为 S 级
 2. **公开基准**（第 6 项）——RustGrid 672 star 的一半来自「有数字可查」。
 3. **`AGENTS.md`**：写出驱动适配器契约、UI 模块边界、i18n 规则、测试约定，降低人和 AI 的贡献成本。
 4. **测试从 143 条提到 200+**：每个新驱动能力至少一条可离线跑的单测（用 `tempfile` + SQLite/DuckDB 式内存库，或 `#[ignore]` + env 的真库测试，参考 `postgres.rs` 现有做法）。
-5. **CI 必过**：`cargo fmt --check`、`clippy -D warnings`、`cargo test`、版本号一致性（`Cargo.toml` / `Cargo.lock` / `Info.plist`）。
+5. **CI 必过**：`clippy -D warnings`、`cargo test --locked`、版本号一致性（`Cargo.toml` / `Cargo.lock` / `Info.plist`）、macOS arm64 二进制 ≤ 28 MiB（`scripts/check-size.sh`）——v0.9.13 起全部强制。`cargo fmt --check` 暂不纳入：存量 1200+ 处未格式化，一次性格式化会让 `git blame` 全部失效；新文件手动 `rustfmt`。
 
 ---
 
@@ -246,6 +248,33 @@ B1、B2 为 P0（数据正确性 / 可诊断性），其余 P1。全部为 S 级
 **如果将来体积被压到 +8 MB 以内**（例如上游提供精简核心或可关的扩展集），再评估把它并回默认产物。
 
 ---
+
+### D2 · 再度移除 tree-sitter：语法表 12.7 MiB，占二进制 34.5%（2026-12-19）
+
+**结论：只读校验与子句补全改回词法实现，不再引入任何 parser 语法。**
+
+对 v0.9.12 release 二进制做 link map 审计：`tree_sitter_sequel` 占 12.72 MiB，而整个 VeloDB UI crate 只有 2.3 MiB，`mongodb` 1.5 MiB。v0.8.0 为此删过 tree-sitter-sql（−55.6%），v0.9.6（子句补全）与 v0.9.9（只读校验）又把 sequel 语法加回来，体积从 18.1 MiB 悄悄回到 37.5 MiB——比 D1 否决 DuckDB 的理由还充分，却没有任何记录。
+
+替代方案：`velodb_core::lexer::scan_significant` 把 SQL 折叠成结构 token（跳过注释/字符串/带引号标识符/参数），只读校验变成线性扫描（语句首位的写动词、可写 CTE 主体与主句动词、`SELECT … INTO`、`FOR UPDATE`），子句检测变成按嵌套层级的帧栈。两者都不再每键重新 parse。对抗测试从 1 组扩到 5 组（约 150 条语句），并修掉 `call`/`do` 等列名误拦、补上 SQL Server `[…]` 标识符。
+
+实测（Apple M4，`--release --locked`）：`velodb` 37.53 → 24.54 MiB（−34.6%），`velodb-mcp` 25.73 → 12.65 MiB（−50.8%）；macOS DMG 15.22 → 14.08 MB（ULFO 对语法表压缩率极高，下载体积收益有限，**真实收益在安装体积与每键延迟**）。
+
+护栏：CI 对 macOS arm64 二进制设 28 MiB 预算；引入依赖前先量后合，数字写进 commit（见 `AGENTS.md`）。
+
+### D3 · "常驻 21 MB"口径修正：85–105 MB 里一半是窗口像素缓冲（2026-12-19）
+
+README/官网沿用 v0.8.0 的"~21 MB 常驻内存"。用项目自带的 `scripts/bench/memory.sh` 实测当前版本（M4，Retina，默认 1440×900 窗口）：**RSS 105 MB、physical footprint 85–105 MB、空闲 CPU 0.00%**。`footprint` 拆分：
+
+| 类别 | 占用 | 说明 |
+| --- | --- | --- |
+| IOSurface（`CAMetalLayer Display Drawable` ×3，2880×1800） | 40–60 MB | 每个 drawable 就是一整屏像素缓冲，随窗口尺寸 × Retina 缩放 |
+| Malloc Small + `__DATA*` | ≈ 22–25 MB | 真正的应用堆——旧文案的"21 MB"对应的就是这一块 |
+| IOAccelerator（Metal 驱动/字形图集） | ≈ 8 MB | |
+| 其余（栈、页表、CoreUI…） | ≈ 12 MB | |
+
+尝试过 drawable 3 → 2：空闲 footprint **不变**（第三个 drawable 空闲时不脏），网格滚动 p50 帧时间 4.33 → 4.92 ms（+12%），已回退。结论：GPU 合成窗口的像素缓冲是固定成本，不随代码优化下降；文案改为"应用堆 ~22 MB（总 footprint 85–105 MB，约一半是窗口像素缓冲）"，`memory.sh` 现在直接输出这个拆分。
+
+顺带记录：Liquid Glass 改版（v0.9.7）后 5 万行网格滚动 p50 帧时间从 2.31 ms（v0.9.0）升至 ≈ 4.3 ms，仍 0 帧超 8.33 ms 预算；作为下一轮候选（玻璃层缓存），不在本轮处理。
 
 ## 附：本轮不做的理由（避免反复讨论）
 

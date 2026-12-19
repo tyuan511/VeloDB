@@ -7,7 +7,7 @@ use crate::ui::kit::badge_pill;
 use crate::ui::sidebar::{
     build_sidebar_tooltip, matches_search_query, search_match_rank, SIDEBAR_TOOLTIP_DELAY,
 };
-use crate::ui::state::{ActiveModal, LauncherGroupFilter, LauncherViewMode, SettingsCategory};
+use crate::ui::state::{LauncherGroupFilter, LauncherViewMode, SettingsCategory};
 use crate::ui::theme::{parse_hex, with_alpha, VeloTheme};
 use gpui::{
     div, img, prelude::*, px, Anchor, AnyElement, Context, ElementId, Hsla, InteractiveElement,

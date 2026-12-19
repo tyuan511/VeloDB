@@ -4,7 +4,7 @@ use super::settings_modal::{
     settings_card, settings_pill_badge, settings_row, settings_section, settings_segmented,
     SettingsPalette,
 };
-use super::state::{ActiveModal, SettingsCategory};
+use super::state::SettingsCategory;
 use super::theme::{with_alpha, VeloTheme};
 use crate::config::save_settings;
 use crate::i18n::tr;
@@ -187,10 +187,7 @@ impl VeloDbApp {
     }
 
     pub(super) fn open_mcp_settings(&mut self, cx: &mut Context<Self>) {
-        self.data.active_modal = ActiveModal::Settings;
-        self.data.settings_cat = SettingsCategory::Mcp;
-        self.data.open_dropdown = None;
-        cx.notify();
+        self.open_settings_window(Some(SettingsCategory::Mcp), cx);
     }
 
     pub(super) fn render_mcp_settings(&self, t: &VeloTheme, cx: &mut Context<Self>) -> AnyElement {

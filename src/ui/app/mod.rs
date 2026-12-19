@@ -49,7 +49,7 @@ pub(crate) fn installed_font_names(cx: &App) -> &'static [String] {
     NAMES.get_or_init(|| cx.text_system().all_font_names())
 }
 
-fn forced_dark_preference(theme: &str) -> Option<bool> {
+pub(in crate::ui) fn forced_dark_preference(theme: &str) -> Option<bool> {
     match theme {
         "dark" => Some(true),
         "light" => Some(false),
@@ -775,6 +775,8 @@ pub struct VeloDbApp {
     monitor_refresh_in_flight: bool,
     monitor_req_id: u64,
     pub(super) session_generation: u64,
+    pub(super) main_window: Option<gpui::AnyWindowHandle>,
+    pub(super) settings_window: Option<gpui::AnyWindowHandle>,
     pub rt: TokioHandle,
     pub focus_handle: FocusHandle,
     pub data: AppData,

@@ -168,9 +168,10 @@ impl VeloDbApp {
                                                     .bg(t.glass_card_hover_bg())
                                             })
                                             .on_click(cx.listener(|this, _, _, cx| {
-                                                this.data.settings_cat = SettingsCategory::Mcp;
-                                                this.data.active_modal = ActiveModal::Settings;
-                                                cx.notify();
+                                                this.open_settings_window(
+                                                    Some(SettingsCategory::Mcp),
+                                                    cx,
+                                                );
                                             }))
                                             .flex()
                                             .flex_col()
@@ -210,9 +211,10 @@ impl VeloDbApp {
                                                     .bg(t.glass_card_hover_bg())
                                             })
                                             .on_click(cx.listener(|this, _, _, cx| {
-                                                this.data.settings_cat = SettingsCategory::General;
-                                                this.data.active_modal = ActiveModal::Settings;
-                                                cx.notify();
+                                                this.open_settings_window(
+                                                    Some(SettingsCategory::General),
+                                                    cx,
+                                                );
                                             }))
                                             .flex()
                                             .flex_col()

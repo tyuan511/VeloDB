@@ -26,6 +26,7 @@ impl VeloDbApp {
         self.notify_workspace(cx);
         self.notify_inspector(cx);
         self.notify_modal(cx);
+        self.notify_settings_window(cx);
         cx.notify();
     }
 
@@ -164,6 +165,7 @@ impl VeloDbApp {
 
     pub fn sync_component_theme(&self, window: &Window, cx: &mut App) {
         apply_settings_to_component_theme(&self.data.settings, window, cx, None);
+        self.sync_other_window_surfaces(Some(window.window_handle()), cx);
     }
 
     pub fn theme(&self, window: &Window) -> VeloTheme {

@@ -469,7 +469,6 @@ pub enum ActiveModal {
     PreviewSql,
     ExportImport { is_import: bool },
     SnippetsManager,
-    Settings,
     RenameTable { schema: String, table: String },
     ConfirmTableAction {
         action: TableDangerAction,

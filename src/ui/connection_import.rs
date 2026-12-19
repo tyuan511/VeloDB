@@ -224,9 +224,6 @@ impl VeloDbApp {
         if self.data.active_modal == ActiveModal::MongoDocEditor {
             self.mongo_doc_state = None;
         }
-        if self.data.active_modal == ActiveModal::Settings {
-            self.sync_inputs = None;
-        }
         if matches!(self.data.active_modal, ActiveModal::NewConnection { .. }) {
             self.nc_inputs = None;
         }

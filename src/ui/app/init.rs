@@ -567,6 +567,8 @@ impl VeloDbApp {
             monitor_refresh_in_flight: false,
             monitor_req_id: 0,
             session_generation: 0,
+            main_window: Some(window.window_handle()),
+            settings_window: None,
             focus_handle: cx.focus_handle(),
             data,
             sql_lsp_catalog,

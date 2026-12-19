@@ -2,7 +2,7 @@ use super::{
     app::VeloDbApp,
     icons::app_icon,
     settings_modal::{settings_card, settings_pill_badge, SettingsPalette},
-    state::{ActiveModal, SettingsCategory},
+    state::SettingsCategory,
     theme::VeloTheme,
 };
 use crate::i18n::tr;
@@ -53,11 +53,8 @@ impl UpdateState {
 
 impl VeloDbApp {
     pub(super) fn open_updates(&mut self, cx: &mut Context<Self>) {
-        self.data.active_modal = ActiveModal::Settings;
-        self.data.settings_cat = SettingsCategory::Updates;
-        self.data.open_dropdown = None;
+        self.open_settings_window(Some(SettingsCategory::Updates), cx);
         self.check_updates(cx);
-        cx.notify();
     }
 
     pub(super) fn check_updates(&mut self, cx: &mut Context<Self>) {

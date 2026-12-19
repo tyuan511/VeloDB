@@ -7,11 +7,6 @@ impl VeloDbApp {
         window: &mut gpui::Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        if self.data.active_modal == ActiveModal::Settings
-            && self.data.settings_cat == SettingsCategory::Sync
-        {
-            let _ = self.ensure_sync_inputs(window, cx);
-        }
         if matches!(self.data.active_modal, ActiveModal::NewConnection { .. }) {
             let _ = self.ensure_nc_inputs(window, cx);
         }
@@ -29,7 +24,6 @@ impl VeloDbApp {
             ActiveModal::PreviewSql => self.modal_preview_sql(t, cx),
             ActiveModal::ExportImport { is_import } => self.modal_export_import(*is_import, t, cx),
             ActiveModal::SnippetsManager => self.modal_snippets(t, cx),
-            ActiveModal::Settings => self.modal_settings(t, window, cx),
             ActiveModal::RenameTable { schema, table } => {
                 self.modal_rename_table(schema, table, t, cx)
             }
@@ -59,7 +53,6 @@ impl VeloDbApp {
             ActiveModal::ExecutionLog => self.modal_execution_log(t, cx),
         };
 
-        let is_settings = self.data.active_modal == ActiveModal::Settings;
         div()
             .id("modal-backdrop")
             .absolute()
@@ -67,8 +60,8 @@ impl VeloDbApp {
             .occlude()
             .bg(t.overlay_backdrop())
             .flex()
-            .when(is_settings, |d| d.items_center())
-            .when(!is_settings, |d| d.items_start().pt(px(56.0)))
+            .items_start()
+            .pt(px(56.0))
             .justify_center()
             .on_mouse_down(
                 MouseButton::Left,
@@ -513,17 +506,14 @@ impl VeloDbApp {
             tr("打开偏好设置 (⌘,)", "Open Preferences (⌘,)").into(),
             tr("设置", "Settings"),
             Box::new(|app, _, cx| {
-                app.data.active_modal = ActiveModal::Settings;
-                cx.notify();
+                app.open_settings_window(None, cx);
             }),
         ));
         cmd_items.push((
             tr("云端配置同步 (S3 / WebDAV)", "Cloud Sync Settings (S3 / WebDAV)").into(),
             tr("同步", "Sync"),
             Box::new(|app, _, cx| {
-                app.data.settings_cat = SettingsCategory::Sync;
-                app.data.active_modal = ActiveModal::Settings;
-                cx.notify();
+                app.open_settings_window(Some(SettingsCategory::Sync), cx);
             }),
         ));
         cmd_items.push((

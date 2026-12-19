@@ -623,9 +623,7 @@ impl VeloDbApp {
                                             })
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 cx.stop_propagation();
-                                                this.data.open_dropdown = None;
-                                                this.data.active_modal = ActiveModal::Settings;
-                                                cx.notify();
+                                                this.open_settings_window(None, cx);
                                             }))
                                             .child(hgi("settings", 14.0, t.text_2))
                                     }),

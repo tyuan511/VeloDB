@@ -111,7 +111,6 @@ pub(super) struct SettingsPalette {
     pub kbd_border: Hsla,
     pub code_bg: Hsla,
     pub code_header_bg: Hsla,
-    pub outer_border: Hsla,
 }
 
 impl SettingsPalette {
@@ -134,7 +133,6 @@ impl SettingsPalette {
                 kbd_border: t.glass_rim(),
                 code_bg: hsla(0.0, 0.0, 0.0, 0.28),
                 code_header_bg: hsla(0.0, 0.0, 1.0, 0.04),
-                outer_border: t.glass_rim_strong(),
             }
         } else {
             Self {
@@ -154,7 +152,6 @@ impl SettingsPalette {
                 kbd_border: t.glass_rim(),
                 code_bg: hsla(0.0, 0.0, 0.0, 0.035),
                 code_header_bg: hsla(0.0, 0.0, 0.0, 0.05),
-                outer_border: t.glass_rim_strong(),
             }
         }
     }
@@ -504,3 +501,4 @@ mod font_picker;
 mod general_tab;
 mod layout_shell;
 mod sync_advanced;
+mod window;

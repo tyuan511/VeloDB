@@ -236,8 +236,7 @@ impl VeloDbApp {
         let root = root
             .on_action(cx.listener(|this, _: &Preferences, window, cx| {
                 this.focus_handle.focus(window, cx);
-                this.data.active_modal = ActiveModal::Settings;
-                cx.notify();
+                this.open_settings_window(None, cx);
             }))
             .on_action(cx.listener(|this, _: &CheckForUpdates, window, cx| {
                 this.focus_handle.focus(window, cx);

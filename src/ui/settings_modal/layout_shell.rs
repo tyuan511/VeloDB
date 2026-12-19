@@ -1,21 +1,24 @@
 use super::*;
 
 impl VeloDbApp {
-    pub(in crate::ui) fn modal_settings(
-        &self,
+    pub(in crate::ui) fn render_settings_window(
+        &mut self,
         t: &VeloTheme,
-        window: &Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let cat = self.data.settings_cat;
+        if cat == SettingsCategory::Sync {
+            let _ = self.ensure_sync_inputs(window, cx);
+        }
         let s = &self.data.settings;
         let p = SettingsPalette::from_theme(t);
         let mono_font = cx.theme().mono_font_family.to_string();
-
-        // Responsive dimensions that feel expansive on desktop while fitting the 900x620 min window.
-        let vp = window.viewport_size();
-        let modal_w = (f32::from(vp.width) - 48.0).clamp(780.0, 960.0);
-        let modal_h = (f32::from(vp.height) - 56.0).clamp(540.0, 690.0);
+        let top_safe = if cfg!(target_os = "macos") && !window.is_fullscreen() {
+            px(38.0)
+        } else {
+            px(12.0)
+        };
 
         let pane_body: AnyElement = match cat {
             SettingsCategory::General => self.render_settings_general(&p, t, cx),
@@ -119,15 +122,16 @@ impl VeloDbApp {
         let has_update_badge = self.update_state.badge().is_some();
 
         let sidebar = div()
-            .w(px(244.0))
+            .w(px(228.0))
+            .h_full()
             .flex_shrink_0()
-            .p(px(10.0))
+            .p(px(8.0))
             .pr_0()
             .flex()
             .child(
                 div()
                     .size_full()
-                    .rounded(px(14.0))
+                    .rounded(px(16.0))
                     .bg(p.nav_bg)
                     .border_1()
                     .border_color(p.card_border)
@@ -135,22 +139,35 @@ impl VeloDbApp {
                     .flex()
                     .flex_col()
                     .justify_between()
-            // Top Brand + Title
-            .child(
-                div()
-                    .flex_1()
-                    .min_h_0()
-                    .flex()
-                    .flex_col()
+                    // Draggable safe area clearing macOS traffic lights
                     .child(
                         div()
-                            .px(px(18.0))
-                            .pt(px(20.0))
-                            .pb(px(14.0))
+                            .h(top_safe)
+                            .w_full()
+                            .flex_shrink_0()
+                            .on_mouse_down(MouseButton::Left, |_, window, _| {
+                                window.start_window_move();
+                            }),
+                    )
+                    // Top Brand + Title
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_h_0()
                             .flex()
-                            .items_center()
-                            .justify_between()
+                            .flex_col()
                             .child(
+                                div()
+                                    .px(px(16.0))
+                                    .pt(px(2.0))
+                                    .pb(px(12.0))
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .on_mouse_down(MouseButton::Left, |_, window, _| {
+                                        window.start_window_move();
+                                    })
+                                    .child(
                                 div()
                                     .flex()
                                     .items_center()
@@ -359,18 +376,21 @@ impl VeloDbApp {
             .bg(p.canvas_bg)
             .flex()
             .flex_col()
-            // Editorial Category Header
+            // Editorial Category Header (acts as window drag bar)
             .child(
                 div()
-                    .px(px(30.0))
-                    .pt(px(22.0))
-                    .pb(px(18.0))
+                    .px(px(28.0))
+                    .pt(px(20.0))
+                    .pb(px(16.0))
                     .border_b_1()
                     .border_color(p.card_divider)
                     .flex()
                     .items_center()
                     .justify_between()
                     .gap(px(16.0))
+                    .on_mouse_down(MouseButton::Left, |_, window, _| {
+                        window.start_window_move();
+                    })
                     .child(
                         div()
                             .flex_1()
@@ -418,52 +438,32 @@ impl VeloDbApp {
                                             .child(cat.desc()),
                                     ),
                             ),
-                    )
-                    .child(
-                        div()
-                            .id("settings-close-x")
-                            .size(px(30.0))
-                            .rounded_full()
-                            .border_1()
-                            .border_color(gpui::transparent_black())
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .flex_shrink_0()
-                            .cursor_pointer()
-                            .hover(|s| {
-                                s.bg(p.nav_hover_bg)
-                                    .border_color(p.card_border)
-                            })
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.dismiss_active_modal(cx);
-                            }))
-                            .child(hgi("cancel", 15.0, t.text_2)),
                     ),
             )
             // Generous Scrollable Canvas
             .child(
                 div()
+                    .id("settings-content-scroll")
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scrollbar()
-                    .px(px(30.0))
-                    .py(px(22.0))
+                    .px(px(28.0))
+                    .py(px(20.0))
                     .child(pane_body),
             );
 
         div()
-            .id("settings-modal-card")
-            .w(px(modal_w))
-            .h(px(modal_h))
+            .id("settings-window-shell")
+            .size_full()
             .bg(p.canvas_bg)
-            .border_1()
-            .border_color(p.outer_border)
-            .rounded(px(20.0))
-            .shadow(t.modal_shadow())
-            .overflow_hidden()
             .flex()
-            .on_click(cx.listener(|_, _, _, cx| cx.stop_propagation()))
+            .overflow_hidden()
+            .on_click(cx.listener(|this, _, _, cx| {
+                if this.data.open_dropdown.is_some() {
+                    this.data.open_dropdown = None;
+                    cx.notify();
+                }
+            }))
             .child(sidebar)
             .child(content_pane)
             .into_any_element()

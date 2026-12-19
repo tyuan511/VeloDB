@@ -584,6 +584,32 @@ impl VeloDbApp {
         t: &VeloTheme,
         on_click: impl Fn(&gpui::ClickEvent, &mut gpui::Window, &mut gpui::App) + 'static,
     ) -> AnyElement {
+        self.toolbar_btn_base(id, label, t)
+            .cursor_pointer()
+            .hover(|s| s.bg(t.surface_3).border_color(t.border_strong))
+            .on_click(on_click)
+            .into_any_element()
+    }
+
+    /// Same look as [`Self::toolbar_btn`] but inert, for actions that must wait on a running task.
+    pub(in crate::ui) fn toolbar_btn_disabled(
+        &self,
+        id: &'static str,
+        label: &'static str,
+        t: &VeloTheme,
+    ) -> AnyElement {
+        self.toolbar_btn_base(id, label, t)
+            .cursor_default()
+            .opacity(0.45)
+            .into_any_element()
+    }
+
+    fn toolbar_btn_base(
+        &self,
+        id: &'static str,
+        label: &'static str,
+        t: &VeloTheme,
+    ) -> gpui::Stateful<gpui::Div> {
         div()
             .id(id)
             .h(t.control_h())
@@ -597,11 +623,7 @@ impl VeloDbApp {
             .font_weight(gpui::FontWeight::MEDIUM)
             .flex()
             .items_center()
-            .cursor_pointer()
-            .hover(|s| s.bg(t.surface_3).border_color(t.border_strong))
-            .on_click(on_click)
             .child(label)
-            .into_any_element()
     }
 
 }

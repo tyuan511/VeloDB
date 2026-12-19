@@ -773,6 +773,9 @@ pub struct VeloDbApp {
     sql_timer: Option<gpui::Task<()>>,
     pub(in crate::ui) sql_progress_bar: Option<Entity<ConnectionProgressBar>>,
     monitor_refresh_in_flight: bool,
+    /// A staged-change commit is running; staging is frozen until it finishes.
+    pub(in crate::ui) staged_commit_in_flight: bool,
+    pub(in crate::ui) staged_commit_spinner: Option<Entity<LoadingSpinner>>,
     monitor_req_id: u64,
     pub(super) session_generation: u64,
     pub(super) main_window: Option<gpui::AnyWindowHandle>,

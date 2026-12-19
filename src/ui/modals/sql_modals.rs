@@ -695,9 +695,11 @@ impl VeloDbApp {
             )
             .into_any_element();
 
+        let in_flight = self.staged_commit_in_flight;
         let footer = div()
             .flex()
             .gap(px(8.0))
+            .items_center()
             .child(
                 div()
                     .id("confirm-commit-btn")
@@ -710,13 +712,31 @@ impl VeloDbApp {
                     .font_weight(gpui::FontWeight::SEMIBOLD)
                     .flex()
                     .items_center()
-                    .cursor_pointer()
-                    .hover(|s| s.opacity(0.9))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.commit_staged_changes(cx);
-                    }))
-                    .child(tr("确认执行 COMMIT", "Commit Changes")),
+                    .gap(px(6.0))
+                    .when(in_flight, |d| d.opacity(0.75).cursor_default())
+                    .when(!in_flight, |d| {
+                        d.cursor_pointer().hover(|s| s.opacity(0.9))
+                    })
+                    .when(in_flight, |d| d.children(self.staged_commit_spinner.clone()))
+                    .when(!in_flight, |d| {
+                        d.on_click(cx.listener(|this, _, _, cx| {
+                            this.commit_staged_changes(cx);
+                        }))
+                    })
+                    .child(if in_flight {
+                        tr("提交中…", "Committing…")
+                    } else {
+                        tr("确认执行 COMMIT", "Commit Changes")
+                    }),
             )
+            .when(in_flight, |d| {
+                d.child(
+                    div()
+                        .text_size(t.fs_sm())
+                        .text_color(t.text_2)
+                        .child(tr("事务执行中，关闭窗口不会取消它", "Transaction in progress; closing this dialog will not cancel it")),
+                )
+            })
             .into_any_element();
 
         self.modal_shell(

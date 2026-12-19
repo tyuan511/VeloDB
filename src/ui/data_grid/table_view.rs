@@ -525,6 +525,9 @@ impl VeloDbApp {
                                 .items_center()
                                 .cursor_pointer()
                                 .on_click(cx.listener(|this, _, _, cx| {
+                                    if this.staged_commit_busy(cx) {
+                                        return;
+                                    }
                                     let staged_snapshot = this.data.staged_changes.clone();
                                     let tab_id = this.data.active_tab_id.clone();
                                     let Some(tab) = this.active_tab_mut() else {

@@ -717,6 +717,9 @@ impl VeloDbApp {
                             true,
                             Box::new(cx.listener(move |this, _, _, cx| {
                                 this.data.ctx_menu.open = false;
+                                if this.staged_commit_busy(cx) {
+                                    return;
+                                }
                                 let staged_snapshot = this.data.staged_changes.clone();
                                 let tab_id = this.data.active_tab_id.clone();
                                 if let Some(ts) =

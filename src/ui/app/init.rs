@@ -565,6 +565,8 @@ impl VeloDbApp {
             sql_timer: None,
             sql_progress_bar: None,
             monitor_refresh_in_flight: false,
+            staged_commit_in_flight: false,
+            staged_commit_spinner: None,
             monitor_req_id: 0,
             session_generation: 0,
             main_window: Some(window.window_handle()),

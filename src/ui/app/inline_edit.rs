@@ -24,6 +24,9 @@ impl VeloDbApp {
     }
 
     pub fn add_new_table_row(&mut self, window: &mut gpui::Window, cx: &mut Context<Self>) {
+        if self.staged_commit_busy(cx) {
+            return;
+        }
         if !self.is_grid_writable() {
             return;
         }

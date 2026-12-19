@@ -6,6 +6,7 @@ impl VeloDbApp {
         if count == 0 {
             return div().into_any_element();
         }
+        let in_flight = self.staged_commit_in_flight;
         let (summary_text, detail_text, locate_label) =
             format_staged_bar_labels(&self.data.staged_changes);
         let active_kind = self.active_tab().map(|tab| tab.kind);
@@ -86,24 +87,32 @@ impl VeloDbApp {
                     .flex_shrink_0()
                     .items_center()
                     .gap(px(8.0))
-                    .child(self.toolbar_btn(
-                        "preview-sql-btn",
-                        tr("预览 SQL", "Preview SQL"),
-                        t,
-                        cx.listener(|this, _, window, cx| {
-                            this.commit_inline_cell_edit(window, cx);
-                            this.data.active_modal = ActiveModal::PreviewSql;
-                            cx.notify();
-                        }),
-                    ))
-                    .child(self.toolbar_btn(
-                        "discard-staged-btn",
-                        tr("丢弃", "Discard"),
-                        t,
-                        cx.listener(|this, _, _, cx| {
-                            this.discard_staged_changes(cx);
-                        }),
-                    ))
+                    .child(if in_flight {
+                        self.toolbar_btn_disabled("preview-sql-btn", tr("预览 SQL", "Preview SQL"), t)
+                    } else {
+                        self.toolbar_btn(
+                            "preview-sql-btn",
+                            tr("预览 SQL", "Preview SQL"),
+                            t,
+                            cx.listener(|this, _, window, cx| {
+                                this.commit_inline_cell_edit(window, cx);
+                                this.data.active_modal = ActiveModal::PreviewSql;
+                                cx.notify();
+                            }),
+                        )
+                    })
+                    .child(if in_flight {
+                        self.toolbar_btn_disabled("discard-staged-btn", tr("丢弃", "Discard"), t)
+                    } else {
+                        self.toolbar_btn(
+                            "discard-staged-btn",
+                            tr("丢弃", "Discard"),
+                            t,
+                            cx.listener(|this, _, _, cx| {
+                                this.discard_staged_changes(cx);
+                            }),
+                        )
+                    })
                     .child(
                         div()
                             .id("commit-staged-btn")
@@ -116,24 +125,34 @@ impl VeloDbApp {
                             .font_weight(gpui::FontWeight::SEMIBOLD)
                             .flex()
                             .items_center()
-                            .cursor_pointer()
-                            .hover(|s| s.opacity(0.9))
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.commit_inline_cell_edit(window, cx);
-                                let is_prod = this
-                                    .data
-                                    .active_conn
-                                    .as_ref()
-                                    .map(|c| c.env == "prod")
-                                    .unwrap_or(false);
-                                if this.data.settings.safe_mode && is_prod {
-                                    this.data.active_modal = ActiveModal::PreviewSql;
-                                    cx.notify();
-                                } else {
-                                    this.commit_staged_changes(cx);
-                                }
-                            }))
-                            .child(tr("提交修改", "Commit")),
+                            .gap(px(6.0))
+                            .when(in_flight, |d| d.opacity(0.75).cursor_default())
+                            .when(!in_flight, |d| {
+                                d.cursor_pointer().hover(|s| s.opacity(0.9))
+                            })
+                            .when(in_flight, |d| d.children(self.staged_commit_spinner.clone()))
+                            .when(!in_flight, |d| {
+                                d.on_click(cx.listener(|this, _, window, cx| {
+                                    this.commit_inline_cell_edit(window, cx);
+                                    let is_prod = this
+                                        .data
+                                        .active_conn
+                                        .as_ref()
+                                        .map(|c| c.env == "prod")
+                                        .unwrap_or(false);
+                                    if this.data.settings.safe_mode && is_prod {
+                                        this.data.active_modal = ActiveModal::PreviewSql;
+                                        cx.notify();
+                                    } else {
+                                        this.commit_staged_changes(cx);
+                                    }
+                                }))
+                            })
+                            .child(if in_flight {
+                                tr("提交中…", "Committing…")
+                            } else {
+                                tr("提交修改", "Commit")
+                            }),
                     ),
             )
             .into_any_element()

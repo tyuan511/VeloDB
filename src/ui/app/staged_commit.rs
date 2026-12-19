@@ -1,7 +1,27 @@
 use super::*;
 
 impl VeloDbApp {
+    /// Staging is frozen while a commit is in flight: a second click must not re-send the same
+    /// batch (duplicate inserts on tables without a unique key), and a discard must not hide rows
+    /// that are already being written.
+    pub(in crate::ui) fn staged_commit_busy(&mut self, cx: &mut Context<Self>) -> bool {
+        if !self.staged_commit_in_flight {
+            return false;
+        }
+        self.show_toast(
+            tr(
+                "正在提交暂存修改，请稍候",
+                "Committing staged changes — please wait",
+            ),
+            cx,
+        );
+        true
+    }
+
     pub fn duplicate_table_row(&mut self, row_idx: usize, cx: &mut Context<Self>) {
+        if self.staged_commit_busy(cx) {
+            return;
+        }
         if !self.is_grid_writable() {
             self.show_toast(tr("当前连接为只读，无法克隆行", "Connection is read-only; cannot duplicate row"), cx);
             return;
@@ -62,6 +82,9 @@ impl VeloDbApp {
         new_val: Option<String>,
         cx: &mut Context<Self>,
     ) {
+        if self.staged_commit_busy(cx) {
+            return;
+        }
         if self.data.active_conn.as_ref().is_some_and(|c| c.read_only) {
             self.show_toast(
                 tr("当前连接为只读，无法编辑数据", "Connection is read-only; cannot edit data"),
@@ -271,6 +294,9 @@ impl VeloDbApp {
     }
 
     pub fn commit_staged_changes(&mut self, cx: &mut Context<Self>) {
+        if self.staged_commit_in_flight {
+            return;
+        }
         if self.data.active_conn.as_ref().is_some_and(|c| c.read_only) {
             self.show_toast(
                 tr("当前连接为只读，无法提交修改", "Connection is read-only; cannot commit changes"),
@@ -294,13 +320,20 @@ impl VeloDbApp {
         let started = std::time::Instant::now();
         let session = self.session_generation;
         let rt = self.rt.clone();
+        self.staged_commit_in_flight = true;
+        self.staged_commit_spinner =
+            Some(cx.new(|_| LoadingSpinner { size: px(12.0) }));
+        cx.notify();
         cx.spawn(async move |this, cx| {
             let res = rt
                 .spawn(async move { adapter.commit_staged_changes(&changes).await })
                 .await;
             let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
             let _ = this.update(cx, |app, cx| {
+                app.staged_commit_in_flight = false;
+                app.staged_commit_spinner = None;
                 if app.session_generation != session {
+                    cx.notify();
                     return;
                 }
                 match res {
@@ -382,6 +415,9 @@ impl VeloDbApp {
     }
 
     pub fn discard_staged_changes(&mut self, cx: &mut Context<Self>) {
+        if self.staged_commit_busy(cx) {
+            return;
+        }
         let changes_snapshot = std::mem::take(&mut self.data.staged_changes);
         let affected_tabs: std::collections::HashSet<String> =
             changes_snapshot.iter().map(|c| c.tab_id.clone()).collect();

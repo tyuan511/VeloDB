@@ -43,6 +43,49 @@ pub struct DataDiffReport {
     pub rows: Vec<DataDiffRow>,
 }
 
+/// Table-level status when running a full-database data diff.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DatabaseDataDiffStatus {
+    /// Table exists on both sides and has at least one differing row.
+    Diff,
+    /// Table exists on both sides and all compared rows match.
+    Same,
+    /// Table could not be compared (missing on one side, no common PK, or query error).
+    Skipped,
+}
+
+/// Matched source/target table pair for full-database data diff.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MatchedTablePair {
+    pub source_schema: String,
+    pub source_table: String,
+    pub target_schema: String,
+    pub target_table: String,
+    pub display_name: String,
+}
+
+/// Output of matching source and target table lists for full-database data diff.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DatabaseTableMatchPlan {
+    pub matched: Vec<MatchedTablePair>,
+    pub source_only: Vec<(String, String)>,
+    pub target_only: Vec<(String, String)>,
+}
+
+/// Per-table entry in a full-database data diff.
+#[derive(Debug, Clone)]
+pub struct DatabaseDataDiffEntry {
+    pub source_schema: String,
+    pub source_table: String,
+    pub target_schema: String,
+    pub target_table: String,
+    pub display_name: String,
+    pub status: DatabaseDataDiffStatus,
+    pub checked: bool,
+    pub report: Option<DataDiffReport>,
+    pub skip_reason: Option<String>,
+}
+
 fn hash_row_cells(cells: &[Option<&str>]) -> u64 {
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     for cell in cells {
@@ -414,6 +457,239 @@ pub fn generate_data_sync_script(
     lines.join("\n")
 }
 
+fn wrap_transactional_script(driver: DbDriver, body_lines: Vec<String>) -> String {
+    if body_lines.is_empty() {
+        return "-- No selected row differences to synchronize.".to_string();
+    }
+    if driver == DbDriver::Sqlserver {
+        let mut lines = Vec::with_capacity(body_lines.len() + 3);
+        lines.push("SET XACT_ABORT ON;".to_string());
+        lines.push("BEGIN TRANSACTION;".to_string());
+        lines.extend(body_lines);
+        lines.push("COMMIT TRANSACTION;".to_string());
+        return lines.join("\n");
+    }
+    let (begin, commit) = if driver.is_mysql_family() {
+        ("START TRANSACTION;", "COMMIT;")
+    } else {
+        ("BEGIN;", "COMMIT;")
+    };
+    let mut lines = Vec::with_capacity(body_lines.len() + 2);
+    lines.push(begin.to_string());
+    lines.extend(body_lines);
+    lines.push(commit.to_string());
+    lines.join("\n")
+}
+
+/// Matches source and target tables by exact `(schema, table)` first, then case-insensitive table name.
+pub fn match_database_tables(
+    source_tables: &[(String, String)],
+    target_tables: &[(String, String)],
+) -> DatabaseTableMatchPlan {
+    let mut target_used = vec![false; target_tables.len()];
+    let mut matched = Vec::new();
+    let mut source_only = Vec::new();
+
+    let multi_schema = source_tables
+        .first()
+        .is_some_and(|first| source_tables.iter().any(|(s, _)| s != &first.0));
+
+    for (s_sch, s_tbl) in source_tables {
+        let found = target_tables
+            .iter()
+            .enumerate()
+            .find(|(idx, (t_sch, t_tbl))| !target_used[*idx] && t_sch == s_sch && t_tbl == s_tbl)
+            .or_else(|| {
+                target_tables.iter().enumerate().find(|(idx, (_, t_tbl))| {
+                    !target_used[*idx] && t_tbl.eq_ignore_ascii_case(s_tbl)
+                })
+            });
+
+        if let Some((idx, (t_sch, t_tbl))) = found {
+            target_used[idx] = true;
+            let display_name = if multi_schema && !s_sch.is_empty() {
+                format!("{s_sch}.{s_tbl}")
+            } else {
+                s_tbl.clone()
+            };
+            matched.push(MatchedTablePair {
+                source_schema: s_sch.clone(),
+                source_table: s_tbl.clone(),
+                target_schema: t_sch.clone(),
+                target_table: t_tbl.clone(),
+                display_name,
+            });
+        } else {
+            source_only.push((s_sch.clone(), s_tbl.clone()));
+        }
+    }
+
+    let target_only = target_tables
+        .iter()
+        .enumerate()
+        .filter(|(idx, _)| !target_used[*idx])
+        .map(|(_, t)| t.clone())
+        .collect();
+
+    DatabaseTableMatchPlan {
+        matched,
+        source_only,
+        target_only,
+    }
+}
+
+/// Builds `Skipped` entries for tables that exist only on one side of a database diff.
+pub fn build_unmatched_table_entries(plan: &DatabaseTableMatchPlan) -> Vec<DatabaseDataDiffEntry> {
+    let mut entries = Vec::with_capacity(plan.source_only.len() + plan.target_only.len());
+    for (sch, tbl) in &plan.source_only {
+        let display_name = if sch.is_empty() {
+            tbl.clone()
+        } else {
+            format!("{sch}.{tbl}")
+        };
+        entries.push(DatabaseDataDiffEntry {
+            source_schema: sch.clone(),
+            source_table: tbl.clone(),
+            target_schema: String::new(),
+            target_table: String::new(),
+            display_name,
+            status: DatabaseDataDiffStatus::Skipped,
+            checked: false,
+            report: None,
+            skip_reason: Some(
+                tr(
+                    "目标库不存在此表（请先用结构对比同步表结构）",
+                    "Missing in target (sync schema first)",
+                )
+                .to_string(),
+            ),
+        });
+    }
+    for (sch, tbl) in &plan.target_only {
+        let display_name = if sch.is_empty() {
+            tbl.clone()
+        } else {
+            format!("{sch}.{tbl}")
+        };
+        entries.push(DatabaseDataDiffEntry {
+            source_schema: String::new(),
+            source_table: String::new(),
+            target_schema: sch.clone(),
+            target_table: tbl.clone(),
+            display_name,
+            status: DatabaseDataDiffStatus::Skipped,
+            checked: false,
+            report: None,
+            skip_reason: Some(tr("仅目标库存在此表", "Only exists in target").to_string()),
+        });
+    }
+    entries
+}
+
+/// Converts a matched table pair + its diff outcome into a [`DatabaseDataDiffEntry`].
+pub fn build_matched_table_entry(
+    pair: MatchedTablePair,
+    outcome: Result<DataDiffReport, String>,
+) -> DatabaseDataDiffEntry {
+    match outcome {
+        Ok(report) => {
+            let has_diff = !report.rows.is_empty();
+            DatabaseDataDiffEntry {
+                source_schema: pair.source_schema,
+                source_table: pair.source_table,
+                target_schema: pair.target_schema,
+                target_table: pair.target_table,
+                display_name: pair.display_name,
+                status: if has_diff {
+                    DatabaseDataDiffStatus::Diff
+                } else {
+                    DatabaseDataDiffStatus::Same
+                },
+                checked: has_diff,
+                report: Some(report),
+                skip_reason: None,
+            }
+        }
+        Err(reason) => DatabaseDataDiffEntry {
+            source_schema: pair.source_schema,
+            source_table: pair.source_table,
+            target_schema: pair.target_schema,
+            target_table: pair.target_table,
+            display_name: pair.display_name,
+            status: DatabaseDataDiffStatus::Skipped,
+            checked: false,
+            report: None,
+            skip_reason: Some(reason),
+        },
+    }
+}
+
+/// Sorts full-database diff entries: differing tables first, then skipped, then identical, by name.
+pub fn sort_database_diff_entries(entries: &mut [DatabaseDataDiffEntry]) {
+    entries.sort_by(|a, b| {
+        let rank = |s: DatabaseDataDiffStatus| match s {
+            DatabaseDataDiffStatus::Diff => 0u8,
+            DatabaseDataDiffStatus::Skipped => 1u8,
+            DatabaseDataDiffStatus::Same => 2u8,
+        };
+        rank(a.status).cmp(&rank(b.status)).then_with(|| {
+            a.display_name
+                .to_ascii_lowercase()
+                .cmp(&b.display_name.to_ascii_lowercase())
+        })
+    });
+}
+
+/// Generates all executable synchronization statements across checked tables in a full-database diff.
+pub fn generate_database_sync_statements(
+    driver: DbDriver,
+    entries: &[DatabaseDataDiffEntry],
+) -> Vec<String> {
+    let mut all = Vec::new();
+    for entry in entries {
+        if !entry.checked || entry.status != DatabaseDataDiffStatus::Diff {
+            continue;
+        }
+        let Some(report) = entry.report.as_ref() else {
+            continue;
+        };
+        all.extend(generate_data_sync_statements(
+            driver,
+            &entry.target_schema,
+            &entry.target_table,
+            report,
+        ));
+    }
+    all
+}
+
+/// Generates a single transactional synchronization script covering all checked tables and rows.
+pub fn generate_database_sync_script(
+    driver: DbDriver,
+    entries: &[DatabaseDataDiffEntry],
+) -> String {
+    let mut lines = Vec::new();
+    for entry in entries {
+        if !entry.checked || entry.status != DatabaseDataDiffStatus::Diff {
+            continue;
+        }
+        let Some(report) = entry.report.as_ref() else {
+            continue;
+        };
+        let stmts = generate_data_sync_statements(
+            driver,
+            &entry.target_schema,
+            &entry.target_table,
+            report,
+        );
+        if !stmts.is_empty() {
+            lines.push(format!("-- Table: {}", entry.display_name));
+            lines.extend(stmts);
+        }
+    }
+    wrap_transactional_script(driver, lines)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -454,5 +730,92 @@ mod tests {
         report.rows[0].selected = false;
         let partial = generate_data_sync_statements(DbDriver::Mysql, "shop", "accounts", &report);
         assert_eq!(partial.len(), 2);
+    }
+
+    #[test]
+    fn match_database_tables_prefers_exact_then_case_insensitive() {
+        let src = vec![
+            ("public".into(), "users".into()),
+            ("public".into(), "Orders".into()),
+            ("public".into(), "only_src".into()),
+        ];
+        let dst = vec![
+            ("public".into(), "users".into()),
+            ("app".into(), "orders".into()),
+            ("public".into(), "only_dst".into()),
+        ];
+        let plan = match_database_tables(&src, &dst);
+        assert_eq!(plan.matched.len(), 2);
+        assert_eq!(plan.matched[0].target_table, "users");
+        assert_eq!(plan.matched[1].source_table, "Orders");
+        assert_eq!(plan.matched[1].target_schema, "app");
+        assert_eq!(plan.matched[1].target_table, "orders");
+        assert_eq!(plan.source_only, vec![("public".into(), "only_src".into())]);
+        assert_eq!(plan.target_only, vec![("public".into(), "only_dst".into())]);
+    }
+
+    #[test]
+    fn database_sync_script_respects_checked_tables_and_truncation_guard() {
+        let cols = vec!["id".into(), "v".into()];
+        let r_users = compute_data_diff(
+            &cols,
+            &RowStore::from_vecs(vec![vec![Some("1".into()), Some("a".into())]]),
+            &cols,
+            &RowStore::from_vecs(vec![vec![Some("1".into()), Some("b".into())]]),
+            &["id".into()],
+        )
+        .unwrap();
+        let r_orders = compute_data_diff_with_truncation(
+            &cols,
+            &RowStore::from_vecs(vec![vec![Some("10".into()), Some("new".into())]]),
+            &cols,
+            &RowStore::from_vecs(vec![vec![Some("99".into()), Some("stale".into())]]),
+            &["id".into()],
+            true,
+        )
+        .unwrap();
+
+        let mut entries = vec![
+            build_matched_table_entry(
+                MatchedTablePair {
+                    source_schema: "public".into(),
+                    source_table: "users".into(),
+                    target_schema: "public".into(),
+                    target_table: "users".into(),
+                    display_name: "users".into(),
+                },
+                Ok(r_users),
+            ),
+            build_matched_table_entry(
+                MatchedTablePair {
+                    source_schema: "public".into(),
+                    source_table: "orders".into(),
+                    target_schema: "public".into(),
+                    target_table: "orders".into(),
+                    display_name: "orders".into(),
+                },
+                Ok(r_orders),
+            ),
+        ];
+        sort_database_diff_entries(&mut entries);
+
+        let full = generate_database_sync_script(DbDriver::Postgres, &entries);
+        assert!(full.starts_with("BEGIN;\n"));
+        assert!(full.contains("-- Table: users"));
+        assert!(full.contains("-- Table: orders"));
+        assert!(full.contains("INSERT INTO \"public\".\"orders\""));
+        // Truncated table must never emit DELETE even in full-db sync
+        assert!(!full.contains("DELETE FROM \"public\".\"orders\""));
+        assert!(full.ends_with("\nCOMMIT;"));
+
+        // Unchecking orders excludes it cleanly
+        for e in &mut entries {
+            if e.display_name == "orders" {
+                e.checked = false;
+            }
+        }
+        let stmts = generate_database_sync_statements(DbDriver::Postgres, &entries);
+        assert_eq!(stmts.len(), 1);
+        assert!(stmts[0].contains("\"users\""));
     }
 }

@@ -468,3 +468,31 @@ fn editor_actions_comment_duplicate_delete_move_select_and_case() {
     let tc2 = toggle_case("SELECT * FROM JOBS", 15, 15, false).unwrap();
     assert_eq!(apply("SELECT * FROM JOBS", tc2), "SELECT * FROM jobs");
 }
+
+#[test]
+fn cursor_statement_index_dangerous_target_and_bare_filter() {
+    let sql = "SELECT 1;\nSELECT 2;\nSELECT 3;";
+    assert_eq!(super::cursor_statement_index(sql, 2, false), Some((1, 3)));
+    assert_eq!(super::cursor_statement_index(sql, 12, false), Some((2, 3)));
+    assert_eq!(super::cursor_statement_index(sql, 22, false), Some((3, 3)));
+
+    assert_eq!(
+        super::extract_dangerous_target_table("DELETE FROM public.orders;"),
+        Some("public.orders".to_string())
+    );
+    assert_eq!(
+        super::extract_dangerous_target_table("UPDATE users SET a = 1"),
+        Some("users".to_string())
+    );
+    assert_eq!(
+        super::extract_dangerous_target_table("TRUNCATE TABLE audit_logs"),
+        Some("audit_logs".to_string())
+    );
+    assert_eq!(super::extract_dangerous_target_table("SELECT * FROM users"), None);
+
+    assert!(super::is_bare_term_filter("alice"));
+    assert!(!super::is_bare_term_filter(""));
+    assert!(!super::is_bare_term_filter("id = 123"));
+    assert!(!super::is_bare_term_filter("name ILIKE '%alice%'"));
+    assert!(!super::is_bare_term_filter("deleted_at IS NULL"));
+}

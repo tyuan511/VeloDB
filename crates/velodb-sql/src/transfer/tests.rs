@@ -153,3 +153,20 @@ fn xlsx_roundtrip_and_auto_type_inference_for_new_table() {
     assert!(ddl.contains("CREATE TABLE \"public\".\"sales_2026\""));
     assert!(ddl.contains("PRIMARY KEY (\"id\")"));
 }
+
+#[test]
+fn decodes_gb18030_csv_and_skips_leading_title_rows() {
+    let utf8_csv = "月度销售报表\n姓名,城市,金额\n张三,北京,128.5\n李四,上海,256\n";
+    let (gb_bytes, _, _) = encoding_rs::GB18030.encode(utf8_csv);
+    let (decoded, enc) = decode_import_text_bytes(&gb_bytes);
+    assert_eq!(enc, "GB18030");
+    let parsed = parse_import_text_with_skip("report.csv", &decoded, 1).unwrap();
+    assert_eq!(parsed.headers, vec!["姓名", "城市", "金额"]);
+    assert_eq!(parsed.rows.len(), 2);
+    assert_eq!(parsed.rows[0][0].as_deref(), Some("张三"));
+    assert_eq!(parsed.rows[1][1].as_deref(), Some("上海"));
+
+    let (utf8_out, enc2) = decode_import_text_bytes(b"id,name\n1,alice\n");
+    assert_eq!(enc2, "UTF-8");
+    assert!(utf8_out.contains("alice"));
+}

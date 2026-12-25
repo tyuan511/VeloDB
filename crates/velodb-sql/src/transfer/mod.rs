@@ -107,23 +107,40 @@ fn parse_json_import(text: &str) -> Result<ParsedImportData, String> {
     Ok(objects_to_table(objects))
 }
 
-fn parse_delimited_import(text: &str, delimiter: u8, fmt: ImportDataFormat) -> Result<ParsedImportData, String> {
+fn parse_delimited_import_with_skip(
+    text: &str,
+    delimiter: u8,
+    fmt: ImportDataFormat,
+    skip_rows: usize,
+) -> Result<ParsedImportData, String> {
     let mut reader = csv::ReaderBuilder::new()
         .delimiter(delimiter)
-        .has_headers(true)
+        .has_headers(false)
         .flexible(true)
         .from_reader(text.as_bytes());
-    let headers: Vec<String> = reader
-        .headers()
-        .map_err(|e| tf!("读取表头失败：{e}", "Failed to read header row: {e}"))?
+    let mut records = reader.records();
+    for _ in 0..skip_rows {
+        if records.next().is_none() {
+            return Err(tr(
+                "跳过指定行数后没有剩余内容",
+                "No remaining content after skipping header rows",
+            )
+            .into());
+        }
+    }
+    let header_rec = records
+        .next()
+        .ok_or_else(|| tr("文件缺少表头行", "File is missing a header row").to_string())?
+        .map_err(|e| tf!("读取表头失败：{e}", "Failed to read header row: {e}"))?;
+    let headers: Vec<String> = header_rec
         .iter()
         .map(|h| h.trim().to_string())
         .collect();
-    if headers.is_empty() {
+    if headers.is_empty() || headers.iter().all(|h| h.is_empty()) {
         return Err(tr("文件缺少表头行", "File is missing a header row").into());
     }
     let mut rows = Vec::new();
-    for record in reader.records() {
+    for record in records {
         let rec = record.map_err(|e| tf!("解析数据行失败：{e}", "Failed to parse row: {e}"))?;
         let row: Vec<Option<String>> = (0..headers.len())
             .map(|i| rec.get(i).map(|s| s.to_string()))
@@ -163,9 +180,40 @@ fn calamine_cell_to_option(cell: &Data) -> Option<String> {
     }
 }
 
+/// Decodes raw file bytes into UTF-8 text, supporting UTF-8 (with or without BOM),
+/// UTF-16LE/BE (BOM), and automatic GB18030 fallback for Chinese Excel CSV exports.
+pub fn decode_import_text_bytes(bytes: &[u8]) -> (String, &'static str) {
+    if let Some(rest) = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
+        if let Ok(s) = std::str::from_utf8(rest) {
+            return (s.to_string(), "UTF-8 BOM");
+        }
+    }
+    if bytes.starts_with(&[0xFF, 0xFE]) {
+        let (cow, _) = encoding_rs::UTF_16LE.decode_without_bom_handling(&bytes[2..]);
+        return (cow.into_owned(), "UTF-16LE");
+    }
+    if bytes.starts_with(&[0xFE, 0xFF]) {
+        let (cow, _) = encoding_rs::UTF_16BE.decode_without_bom_handling(&bytes[2..]);
+        return (cow.into_owned(), "UTF-16BE");
+    }
+    if let Ok(s) = std::str::from_utf8(bytes) {
+        return (s.to_string(), "UTF-8");
+    }
+    let (cow, _, _) = encoding_rs::GB18030.decode(bytes);
+    (cow.into_owned(), "GB18030")
+}
+
 pub fn parse_xlsx_file(
     path: &std::path::Path,
     sheet_idx: usize,
+) -> Result<(ParsedImportData, Vec<String>), String> {
+    parse_xlsx_file_with_skip(path, sheet_idx, 0)
+}
+
+pub fn parse_xlsx_file_with_skip(
+    path: &std::path::Path,
+    sheet_idx: usize,
+    skip_rows: usize,
 ) -> Result<(ParsedImportData, Vec<String>), String> {
     let mut workbook = calamine::open_workbook_auto(path)
         .map_err(|e| tf!("打开 Excel 工作簿失败：{e}", "Failed to open Excel workbook: {e}"))?;
@@ -185,7 +233,7 @@ pub fn parse_xlsx_file(
             "Failed to read sheet \"{sheet_name}\": {e}"
         )
     })?;
-    let mut iter = range.rows();
+    let mut iter = range.rows().skip(skip_rows);
     let Some(header_row) = iter.next() else {
         return Err(tf!(
             "工作表「{sheet_name}」为空",
@@ -545,27 +593,40 @@ pub fn build_create_table_sql_for_import(
 }
 
 pub fn parse_import_text(source_name: &str, raw: &str) -> Result<ParsedImportData, String> {
-    let text = raw.strip_prefix('\u{feff}').unwrap_or(raw).trim();
-    if text.is_empty() {
+    parse_import_text_with_skip(source_name, raw, 0)
+}
+
+pub fn parse_import_text_with_skip(
+    source_name: &str,
+    raw: &str,
+    skip_rows: usize,
+) -> Result<ParsedImportData, String> {
+    let no_bom = raw.strip_prefix('\u{feff}').unwrap_or(raw);
+    let trimmed = no_bom.trim();
+    if trimmed.is_empty() {
         return Err(tr("导入内容为空", "Import content is empty").into());
     }
     let lower_name = source_name.to_ascii_lowercase();
     let looks_json = lower_name.ends_with(".json")
         || lower_name.ends_with(".jsonl")
         || lower_name.ends_with(".ndjson")
-        || text.starts_with('[')
-        || text.starts_with('{');
+        || trimmed.starts_with('[')
+        || trimmed.starts_with('{');
     if looks_json {
-        parse_json_import(text)
-    } else if lower_name.ends_with(".tsv")
-        || text
-            .lines()
-            .next()
-            .is_some_and(|first| first.contains('\t') && !first.contains(','))
+        return parse_json_import(trimmed);
+    }
+    // Preserve leading newlines when `skip_rows > 0` so leading blank lines are counted accurately.
+    let delimited_input = if skip_rows > 0 { no_bom } else { trimmed };
+    let sample_header_line = delimited_input
+        .lines()
+        .nth(skip_rows)
+        .unwrap_or(trimmed.lines().next().unwrap_or(""));
+    if lower_name.ends_with(".tsv")
+        || (sample_header_line.contains('\t') && !sample_header_line.contains(','))
     {
-        parse_delimited_import(text, b'\t', ImportDataFormat::Tsv)
+        parse_delimited_import_with_skip(delimited_input, b'\t', ImportDataFormat::Tsv, skip_rows)
     } else {
-        parse_delimited_import(text, b',', ImportDataFormat::Csv)
+        parse_delimited_import_with_skip(delimited_input, b',', ImportDataFormat::Csv, skip_rows)
     }
 }
 

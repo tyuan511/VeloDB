@@ -466,3 +466,105 @@ pub fn select_sql_to_run(
     }
 }
 
+/// Returns `(1-based current statement index, total executable statements)` for the cursor position.
+pub fn cursor_statement_index(
+    text: &str,
+    cursor_byte: usize,
+    backslash_escapes: bool,
+) -> Option<(usize, usize)> {
+    let spans = split_sql_statements_with_escapes(text, backslash_escapes);
+    let total = spans.len();
+    if total == 0 {
+        return None;
+    }
+    let cursor = cursor_byte.min(text.len());
+    if let Some(pos) = spans.iter().position(|s| cursor >= s.start && cursor <= s.end) {
+        return Some((pos + 1, total));
+    }
+    if let Some(pos) = spans.iter().rposition(|s| s.end <= cursor) {
+        return Some((pos + 1, total));
+    }
+    Some((1, total))
+}
+
+/// Lexer-backed extraction of the target table identifier for destructive statements
+/// (`DELETE FROM [ONLY] tbl`, `UPDATE [ONLY] tbl`, `TRUNCATE [TABLE] [ONLY] tbl`) so
+/// the UI can safely run a read-only `SELECT COUNT(*)` impact estimate before confirmation.
+/// Returns `None` for multi-table targets (`TRUNCATE a, b`), subqueries, or invalid syntax.
+pub fn extract_dangerous_target_table(sql: &str) -> Option<String> {
+    use velodb_core::lexer::{scan_significant, Sig};
+    let sigs = scan_significant(sql, true);
+    let first = match sigs.first() {
+        Some(Sig::Word(w)) => w.to_ascii_uppercase(),
+        _ => return None,
+    };
+    let mut idx = match first.as_str() {
+        "DELETE" => {
+            if matches!(sigs.get(1), Some(Sig::Word(w)) if w.eq_ignore_ascii_case("FROM")) {
+                2
+            } else {
+                return None;
+            }
+        }
+        "UPDATE" => 1,
+        "TRUNCATE" => {
+            if matches!(sigs.get(1), Some(Sig::Word(w)) if w.eq_ignore_ascii_case("TABLE")) {
+                2
+            } else {
+                1
+            }
+        }
+        _ => return None,
+    };
+    if matches!(sigs.get(idx), Some(Sig::Word(w)) if w.eq_ignore_ascii_case("ONLY")) {
+        idx += 1;
+    }
+    let fmt_ident = |sig: &Sig<'_>| -> Option<String> {
+        match sig {
+            Sig::Word(w) => Some((*w).to_string()),
+            Sig::Quoted(q) if !q.is_empty() && !q.contains('\0') => {
+                Some(format!("\"{}\"", q.replace('"', "\"\"")))
+            }
+            _ => None,
+        }
+    };
+    let part1 = fmt_ident(sigs.get(idx)?)?;
+    idx += 1;
+    let target = if matches!(sigs.get(idx), Some(Sig::Dot)) {
+        idx += 1;
+        let part2 = fmt_ident(sigs.get(idx)?)?;
+        idx += 1;
+        format!("{part1}.{part2}")
+    } else {
+        part1
+    };
+    // Reject comma-separated multi-table targets (e.g. `TRUNCATE a, b` would become a Cartesian join).
+    if matches!(sigs.get(idx), Some(Sig::Comma)) {
+        return None;
+    }
+    Some(target)
+}
+
+/// Returns true when a table WHERE filter has no SQL comparison/logical operator
+/// and will therefore fall back to a full-table bare-term search across text columns.
+pub fn is_bare_term_filter(where_clause: &str) -> bool {
+    let trimmed = where_clause.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let has_op = trimmed.contains('=')
+        || trimmed.contains('>')
+        || trimmed.contains('<')
+        || trimmed.contains('!')
+        || lower.contains(" like ")
+        || lower.contains(" ilike ")
+        || lower.contains(" in ")
+        || lower.contains(" in(")
+        || lower.contains(" is ")
+        || lower.contains(" between ")
+        || lower.contains(" regexp ")
+        || lower.contains(" match ");
+    !has_op
+}
+

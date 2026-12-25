@@ -1,5 +1,6 @@
 pub mod connection_import;
 pub mod execution_log;
+pub mod mcp_audit;
 pub mod recent_drivers;
 pub mod secrets;
 pub mod sync;
@@ -9,6 +10,10 @@ pub use execution_log::{
     cap_execution_log_sql, clear_execution_logs, load_execution_logs, load_execution_logs_in,
     now_execution_timestamp, save_execution_logs, save_execution_logs_in, ExecutionLogEntry,
     ExecutionLogSource, MAX_EXECUTION_LOGS,
+};
+pub use mcp_audit::{
+    append_mcp_audit_entry, append_mcp_audit_entry_in, clear_mcp_audit_logs, load_mcp_audit_logs,
+    load_mcp_audit_logs_in, save_mcp_audit_logs_in, McpAuditEntry,
 };
 pub use velodb_core::config_dir;
 
@@ -135,8 +140,25 @@ pub struct AppSettings {
     pub keymap_preset: String, // "macos" | "datagrip"
     pub mcp_enabled: bool,
     pub mcp_read_only: bool,
+    /// Write tier policy: "read_only" | "safe_write_approval" | "dev_auto_safe"
+    #[serde(default = "default_mcp_write_policy")]
+    pub mcp_write_policy: String,
+    /// Always force production connections (`env == "prod"`) to stay strictly read-only for MCP.
+    #[serde(default = "default_mcp_prod_force_readonly")]
+    pub mcp_prod_force_readonly: bool,
+    /// Comma-separated custom column substrings to mask in MCP `sample_table_rows` (e.g. "salary,wechat").
+    #[serde(default)]
+    pub mcp_custom_mask_cols: String,
     #[serde(default = "default_launcher_view_mode")]
     pub launcher_view_mode: String, // "grid" | "list"
+}
+
+fn default_mcp_write_policy() -> String {
+    "read_only".to_string()
+}
+
+fn default_mcp_prod_force_readonly() -> bool {
+    true
 }
 
 impl Default for AppSettings {
@@ -174,6 +196,9 @@ impl Default for AppSettings {
             keymap_preset: "macos".to_string(),
             mcp_enabled: true,
             mcp_read_only: true,
+            mcp_write_policy: default_mcp_write_policy(),
+            mcp_prod_force_readonly: default_mcp_prod_force_readonly(),
+            mcp_custom_mask_cols: String::new(),
             launcher_view_mode: default_launcher_view_mode(),
         }
     }
@@ -288,7 +313,10 @@ impl AppSettings {
              preset = \"{}\"\n\n\
              [mcp]\n\
              enabled = {}\n\
-             read_only = {}\n\n\
+             read_only = {}\n\
+             write_policy = \"{}\"\n\
+             prod_force_readonly = {}\n\
+             custom_mask_cols = \"{}\"\n\n\
              [updates]\n\
              auto_check = {}\n",
             self.language,
@@ -317,9 +345,27 @@ impl AppSettings {
             self.keymap_preset,
             self.mcp_enabled,
             self.mcp_read_only,
+            self.mcp_write_policy,
+            self.mcp_prod_force_readonly,
+            escape_toml_basic_string(&self.mcp_custom_mask_cols),
             self.auto_check_updates,
         )
     }
+}
+
+fn escape_toml_basic_string(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c => out.push(c),
+        }
+    }
+    out
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -671,6 +717,76 @@ pub fn save_sql_drafts_for(conn_id: &str, drafts: &[SqlDraftTab]) {
     save_all_sql_drafts_in(&dir, &map);
 }
 
+
+fn default_sort_asc() -> bool {
+    true
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SavedTableTab {
+    #[serde(default)]
+    pub database: String,
+    pub schema: String,
+    pub table: String,
+    #[serde(default)]
+    pub where_clause: String,
+    #[serde(default)]
+    pub sort_col: Option<String>,
+    #[serde(default = "default_sort_asc")]
+    pub sort_asc: bool,
+    #[serde(default)]
+    pub frozen_cols: Vec<String>,
+}
+
+fn load_all_workspace_tabs_in(
+    dir: &std::path::Path,
+) -> std::collections::BTreeMap<String, Vec<SavedTableTab>> {
+    let path = dir.join("workspace_tabs.json");
+    fs::read_to_string(path)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default()
+}
+
+fn save_all_workspace_tabs_in(
+    dir: &std::path::Path,
+    map: &std::collections::BTreeMap<String, Vec<SavedTableTab>>,
+) {
+    let path = dir.join("workspace_tabs.json");
+    let _ = fs::write(
+        path,
+        serde_json::to_string_pretty(map).unwrap_or_default(),
+    );
+}
+
+pub fn load_workspace_tabs_for(conn_id: &str) -> Vec<SavedTableTab> {
+    if conn_id.trim().is_empty() {
+        return Vec::new();
+    }
+    load_all_workspace_tabs_in(&config_dir())
+        .remove(conn_id)
+        .unwrap_or_default()
+}
+
+pub fn save_workspace_tabs_for(conn_id: &str, tabs: &[SavedTableTab]) {
+    if conn_id.trim().is_empty() {
+        return;
+    }
+    let dir = config_dir();
+    let mut map = load_all_workspace_tabs_in(&dir);
+    let cleaned: Vec<SavedTableTab> = tabs
+        .iter()
+        .filter(|t| !t.table.trim().is_empty())
+        .take(10)
+        .cloned()
+        .collect();
+    if cleaned.is_empty() {
+        map.remove(conn_id);
+    } else {
+        map.insert(conn_id.to_string(), cleaned);
+    }
+    save_all_workspace_tabs_in(&dir, &map);
+}
 
 #[cfg(test)]
 mod tests;

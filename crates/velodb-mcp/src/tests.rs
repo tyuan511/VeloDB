@@ -235,3 +235,194 @@ use velodb_drivers::create_adapter;
         assert_eq!(after_approve["rows"], json!([["approved"]]));
         Ok(())
     }
+
+    #[tokio::test]
+    async fn mcp_v2_resources_table_stats_risk_classifier_and_http_transport() -> anyhow::Result<()> {
+        use crate::session::{
+            classify_write_risk, is_sensitive_col_name_with_custom, parse_db_resource_uri,
+            WriteRiskLevel,
+        };
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        // Risk classification (including adversarial bypass tests)
+        assert_eq!(
+            classify_write_risk("INSERT INTO logs(msg) VALUES ('ok')"),
+            WriteRiskLevel::SafeWrite
+        );
+        assert_eq!(
+            classify_write_risk("UPDATE users SET active = 1 WHERE id = 42"),
+            WriteRiskLevel::SafeWrite
+        );
+        assert_eq!(
+            classify_write_risk("UPDATE users SET active = 1"),
+            WriteRiskLevel::HighRiskWrite
+        );
+        assert_eq!(
+            classify_write_risk("DROP TABLE users"),
+            WriteRiskLevel::HighRiskWrite
+        );
+        // Multi-statement smuggling must always be HighRiskWrite
+        assert_eq!(
+            classify_write_risk("INSERT INTO logs VALUES (1); DROP TABLE users;"),
+            WriteRiskLevel::HighRiskWrite
+        );
+        assert_eq!(
+            classify_write_risk("UPDATE users SET a = 1 WHERE id = 1; TRUNCATE users;"),
+            WriteRiskLevel::HighRiskWrite
+        );
+        // Comment/string/identifier WHERE spoofing must be HighRiskWrite
+        assert_eq!(
+            classify_write_risk("UPDATE users SET bio = 'where'"),
+            WriteRiskLevel::HighRiskWrite
+        );
+        assert_eq!(
+            classify_write_risk("UPDATE users SET a = 1 -- WHERE id = 1"),
+            WriteRiskLevel::HighRiskWrite
+        );
+        assert_eq!(
+            classify_write_risk("UPDATE users SET \"where\" = 1"),
+            WriteRiskLevel::HighRiskWrite
+        );
+        // DELETE always requires desktop approval (HighRiskWrite)
+        assert_eq!(
+            classify_write_risk("DELETE FROM users WHERE id = 1"),
+            WriteRiskLevel::HighRiskWrite
+        );
+
+        // Custom masking
+        assert_eq!(
+            is_sensitive_col_name_with_custom("monthly_salary", "salary,wechat"),
+            Some("custom")
+        );
+        assert_eq!(
+            is_sensitive_col_name_with_custom("order_total", "salary,wechat"),
+            None
+        );
+
+        // Resource URI parsing
+        assert_eq!(
+            parse_db_resource_uri("db://conn-1/public/orders"),
+            Some(("conn-1".into(), "public".into(), "orders".into()))
+        );
+        assert_eq!(parse_db_resource_uri("http://invalid"), None);
+
+        // TableStats + resources/list + resources/read + Streamable HTTP roundtrip
+        let file = tempfile::NamedTempFile::new()?;
+        let conn = rusqlite::Connection::open(file.path())?;
+        conn.execute(
+            "CREATE TABLE products(id INTEGER PRIMARY KEY, sku TEXT, price REAL)",
+            [],
+        )?;
+        conn.execute("INSERT INTO products VALUES (1, 'SKU-1', 99.5)", [])?;
+        drop(conn);
+
+        let mut cfg = ConnectionConfig::from_uri(&format!("sqlite://{}", file.path().display()))?;
+        cfg.id = "sqlite-test".to_string();
+        let adapter = create_adapter_async(cfg).await?;
+        let mut session = McpSession {
+            active: Some(adapter),
+            pinned: true,
+            read_only: false,
+            check_settings_read_only: false,
+            client_name: Some("TestAgent".into()),
+            approval_socket: crate::approval::default_approval_socket_path(),
+        };
+
+        // run_read_query must refuse write statements even when session is writable
+        let read_write_err = session
+            .call(
+                Tool::RunReadQuery,
+                &json!({"sql": "INSERT INTO products VALUES (2, 'SKU-2', 1.0)"}),
+            )
+            .await;
+        assert!(read_write_err.is_err());
+
+        let stats = session
+            .call(Tool::TableStats, &json!({"table": "products"}))
+            .await?;
+        assert_eq!(stats["column_count"], json!(3));
+        assert_eq!(stats["primary_keys"], json!(["id"]));
+
+        let res_list = handle_request(&mut session, json!(2), "resources/list", None).await;
+        let uris = res_list.result.unwrap()["resources"].as_array().unwrap().clone();
+        assert!(uris.iter().any(|r| r["uri"] == "db://sqlite-test/main/products"));
+
+        let res_read = handle_request(
+            &mut session,
+            json!(3),
+            "resources/read",
+            Some(json!({"uri": "db://sqlite-test/main/products"})),
+        )
+        .await;
+        let read_text = res_read.result.unwrap()["contents"][0]["text"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert!(read_text.contains("products"));
+
+        // Streamable HTTP transport over loopback with Bearer auth + Origin/Host protection
+        let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await?;
+        let bound_addr = listener.local_addr()?;
+        let port = bound_addr.port();
+        let shared = Arc::new(tokio::sync::Mutex::new(session));
+        let token = "test-secret-token";
+        let server_sess = Arc::clone(&shared);
+        tokio::spawn(async move {
+            for _ in 0..3 {
+                if let Ok((stream, _)) = listener.accept().await {
+                    let s = Arc::clone(&server_sess);
+                    tokio::spawn(async move {
+                        let _ = crate::http::handle_http_connection(stream, s, bound_addr, token).await;
+                    });
+                }
+            }
+        });
+        let body = r#"{"jsonrpc":"2.0","id":10,"method":"tools/list","params":{}}"#;
+        // 1. Missing Bearer token -> 401
+        let mut c1 = tokio::net::TcpStream::connect(("127.0.0.1", port)).await?;
+        c1.write_all(
+            format!(
+                "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                body.len(),
+                body
+            )
+            .as_bytes(),
+        )
+        .await?;
+        let mut r1 = String::new();
+        c1.read_to_string(&mut r1).await?;
+        assert!(r1.contains("401 Unauthorized"));
+
+        // 2. Cross-origin browser request -> 403
+        let mut c2 = tokio::net::TcpStream::connect(("127.0.0.1", port)).await?;
+        c2.write_all(
+            format!(
+                "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: https://evil.example\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                body.len(),
+                body
+            )
+            .as_bytes(),
+        )
+        .await?;
+        let mut r2 = String::new();
+        c2.read_to_string(&mut r2).await?;
+        assert!(r2.contains("403 Forbidden"));
+
+        // 3. Valid loopback + Bearer token -> 200 OK
+        let mut c3 = tokio::net::TcpStream::connect(("127.0.0.1", port)).await?;
+        c3.write_all(
+            format!(
+                "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                body.len(),
+                body
+            )
+            .as_bytes(),
+        )
+        .await?;
+        let mut r3 = String::new();
+        c3.read_to_string(&mut r3).await?;
+        assert!(r3.contains("200 OK"));
+        assert!(r3.contains("table_stats"));
+        assert!(!r3.contains("Access-Control-Allow-Origin: *"));
+        Ok(())
+    }

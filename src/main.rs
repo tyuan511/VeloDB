@@ -2,15 +2,17 @@ use velodb::ui::{app::open_workspace_window, icons::VeloAssetSource, menus};
 
 fn main() -> anyhow::Result<()> {
     velodb::bench::record_process_start();
-    if let Some(arg1) = std::env::args_os().nth(1) {
-        #[cfg(target_os = "macos")]
-        if arg1 == "--keychain-helper" {
-            return velodb::config::secrets::keychain_helper_main();
-        }
-        if arg1 == "--mcp-stdio" {
-            velodb::crash::install_panic_hook(false);
-            return velodb::mcp::stdio_main();
-        }
+    let cli_args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+    #[cfg(target_os = "macos")]
+    if cli_args.first().is_some_and(|a| a == "--keychain-helper") {
+        return velodb::config::secrets::keychain_helper_main();
+    }
+    if cli_args
+        .iter()
+        .any(|a| a == "--mcp-stdio" || a == "--mcp-http" || a == "--http")
+    {
+        velodb::crash::install_panic_hook(false);
+        return velodb::mcp::stdio_main();
     }
     velodb::crash::install_panic_hook(true);
 

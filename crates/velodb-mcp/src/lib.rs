@@ -1,4 +1,5 @@
 pub mod approval;
+pub mod http;
 mod session;
 #[cfg(test)]
 mod tests;
@@ -7,6 +8,7 @@ pub use approval::{
     default_approval_socket_path, request_write_approval, ApprovalOutcome, McpApprovalEvent,
     McpApprovalMonitor, McpApprovalRequest, APPROVAL_TIMEOUT_SECS,
 };
+use http::run_http_mcp;
 use session::McpSession;
 use velodb_core::DatabaseAdapter;
 use velodb_drivers::create_adapter_async;
@@ -63,17 +65,30 @@ pub async fn stdio_main() -> anyhow::Result<()> {
         load_settings().mcp_enabled,
         "MCP access is disabled in VeloDB preferences"
     );
-    let mut args = std::env::args().skip(1);
+    let mut args = std::env::args().skip(1).peekable();
     let mut target = None;
     let mut read_only = false;
+    let mut http_bind: Option<String> = None;
+    let mut http_token: Option<String> = None;
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--connection" => target = Some(args.next().context("Missing connection name or ID")?),
             "--read-only" => read_only = true,
+            "--token" => http_token = Some(args.next().context("Missing bearer token for --token")?),
+            "--http" | "--mcp-http" => {
+                let next_addr = args
+                    .peek()
+                    .filter(|s| !s.starts_with('-'))
+                    .cloned();
+                if next_addr.is_some() {
+                    let _ = args.next();
+                }
+                http_bind = Some(next_addr.unwrap_or_else(|| "127.0.0.1:7432".to_string()));
+            }
             _ => {}
         }
     }
-    if let Some(key) = target {
+    let session = if let Some(key) = target {
         let saved = load_connections();
         let config = saved
             .iter()
@@ -87,25 +102,28 @@ pub async fn stdio_main() -> anyhow::Result<()> {
         );
         let mut config = config.clone();
         config.read_only |= read_only;
-        run_session(McpSession {
+        McpSession {
             active: Some(create_adapter_async(config).await?),
             pinned: true,
             read_only,
             check_settings_read_only: !read_only,
             client_name: None,
             approval_socket: approval::default_approval_socket_path(),
-        })
-        .await?;
+        }
     } else {
-        run_session(McpSession {
+        McpSession {
             active: None,
             pinned: false,
             read_only,
             check_settings_read_only: true,
             client_name: None,
             approval_socket: approval::default_approval_socket_path(),
-        })
-        .await?;
+        }
+    };
+    if let Some(addr) = http_bind {
+        run_http_mcp(&addr, session, http_token).await?;
+    } else {
+        run_session(session).await?;
     }
     Ok(())
 }
@@ -279,6 +297,18 @@ fn tool_catalog() -> Value {
                     },
                     "required": ["sql"]
                 }
+            },
+            {
+                "name": "table_stats",
+                "description": "Return estimated row count, column count, primary/foreign keys, and index summary for a table to help plan efficient queries.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "schema": { "type": "string", "description": "Optional schema name" },
+                        "table": { "type": "string", "description": "Table or collection name" }
+                    },
+                    "required": ["table"]
+                }
             }
         ]
     })
@@ -307,7 +337,10 @@ async fn handle_request(
                 id,
                 result: Some(json!({
                     "protocolVersion": "2024-11-05",
-                    "capabilities": { "tools": {} },
+                    "capabilities": {
+                        "tools": {},
+                        "resources": {}
+                    },
                     "serverInfo": {
                         "name": "velodb-mcp",
                         "version": env!("CARGO_PKG_VERSION")
@@ -322,6 +355,50 @@ async fn handle_request(
             result: Some(tool_catalog()),
             error: None,
         },
+        "resources/templates/list" => JsonRpcResponse {
+            jsonrpc: "2.0",
+            id,
+            result: Some(json!({
+                "resourceTemplates": [
+                    {
+                        "uriTemplate": "db://{connection_id}/{schema}/{table}",
+                        "name": "Table Schema & DDL",
+                        "description": "Inspect columns, primary/foreign keys, indexes, and DDL for a table in a saved VeloDB connection.",
+                        "mimeType": "application/json"
+                    }
+                ]
+            })),
+            error: None,
+        },
+        "resources/list" => {
+            let (result, error) = match session.list_resources().await {
+                Ok(val) => (Some(val), None),
+                Err(err) => (None, Some(err.into_value())),
+            };
+            JsonRpcResponse {
+                jsonrpc: "2.0",
+                id,
+                result,
+                error,
+            }
+        }
+        "resources/read" => {
+            let uri = params
+                .as_ref()
+                .and_then(|p| p.get("uri"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let (result, error) = match session.read_resource(uri).await {
+                Ok(val) => (Some(val), None),
+                Err(err) => (None, Some(err.into_value())),
+            };
+            JsonRpcResponse {
+                jsonrpc: "2.0",
+                id,
+                result,
+                error,
+            }
+        }
         "tools/call" => {
             let params = params.unwrap_or(Value::Null);
             let name = params.get("name").and_then(|v| v.as_str()).unwrap_or("");

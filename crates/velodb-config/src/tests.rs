@@ -221,4 +221,55 @@ fn app_settings_font_resolution_and_legacy_defaults() {
         custom.effective_editor_font_size(),
         MAX_EDITOR_FONT_SIZE as f32
     );
+
+    let toml = custom.to_toml_string();
+    assert!(toml.contains("write_policy = \"read_only\""));
+    assert!(toml.contains("prod_force_readonly = true"));
+    assert!(toml.contains("custom_mask_cols = \"\""));
+}
+
+#[test]
+fn mcp_audit_and_workspace_tabs_roundtrip_on_disk() {
+    let dir = tempfile::tempdir().unwrap();
+    let entry = McpAuditEntry::new(
+        "Claude Code",
+        "prod-pg",
+        "prod",
+        "orders_db",
+        "run_write_query",
+        "DELETE FROM orders",
+        "blocked_prod",
+        vec![],
+        1.2,
+    );
+    let list = append_mcp_audit_entry_in(dir.path(), entry.clone());
+    assert_eq!(list.len(), 1);
+    assert_eq!(load_mcp_audit_logs_in(dir.path())[0], entry);
+
+    let mut map = std::collections::BTreeMap::new();
+    map.insert(
+        "c1".to_string(),
+        vec![SavedTableTab {
+            database: "app".into(),
+            schema: "public".into(),
+            table: "orders".into(),
+            where_clause: "status = 'paid'".into(),
+            sort_col: Some("created_at".into()),
+            sort_asc: false,
+            frozen_cols: vec!["id".into()],
+        }],
+    );
+    save_all_workspace_tabs_in(dir.path(), &map);
+    let reloaded = load_all_workspace_tabs_in(dir.path());
+    assert_eq!(reloaded["c1"][0].database, "app");
+    assert_eq!(reloaded["c1"][0].frozen_cols, vec!["id"]);
+    assert!(!reloaded["c1"][0].sort_asc);
+
+    // Verify TOML basic string escaping handles backslashes and newlines cleanly
+    let s = AppSettings {
+        mcp_custom_mask_cols: "a\\b,\"c\"\nd".to_string(),
+        ..Default::default()
+    };
+    let toml_out = s.to_toml_string();
+    assert!(toml_out.contains("custom_mask_cols = \"a\\\\b,\\\"c\\\"\\nd\""));
 }

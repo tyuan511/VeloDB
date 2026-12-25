@@ -6,7 +6,28 @@ use super::settings_modal::{
 };
 use super::state::SettingsCategory;
 use super::theme::{with_alpha, VeloTheme};
-use crate::config::save_settings;
+use crate::config::{clear_mcp_audit_logs, load_mcp_audit_logs, save_settings, McpAuditEntry};
+use std::time::{Duration, Instant};
+
+fn cached_mcp_audit_logs(force_reload: bool) -> Vec<McpAuditEntry> {
+    thread_local! {
+        static CACHE: std::cell::RefCell<Option<(Instant, Vec<McpAuditEntry>)>> =
+            const { std::cell::RefCell::new(None) };
+    }
+    CACHE.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        if !force_reload {
+            if let Some((at, entries)) = slot.as_ref() {
+                if at.elapsed() < Duration::from_secs(2) {
+                    return entries.clone();
+                }
+            }
+        }
+        let fresh = load_mcp_audit_logs();
+        *slot = Some((Instant::now(), fresh.clone()));
+        fresh
+    })
+}
 use crate::i18n::tr;
 use crate::tf;
 use gpui::{
@@ -564,13 +585,276 @@ impl VeloDbApp {
                         t,
                         cx.listener(|this, _, _, cx| {
                             this.data.settings.mcp_read_only = !this.data.settings.mcp_read_only;
+                            if this.data.settings.mcp_read_only {
+                                this.data.settings.mcp_write_policy = "read_only".to_string();
+                            } else if this.data.settings.mcp_write_policy == "read_only" {
+                                this.data.settings.mcp_write_policy =
+                                    "safe_write_approval".to_string();
+                            }
                             this.save_mcp_settings(cx);
                         }),
                     ),
+                    false,
+                    p,
+                    t,
+                ))
+                .child(settings_row(
+                    tr("生产环境强制只读护栏", "Force Production Read-Only"),
+                    tr(
+                        "开启后，即使允许 MCP 写入，标记为「生产 (prod)」的连接也绝对禁止 AI 执行任何写操作",
+                        "Even when writes are enabled, connections tagged as production (prod) remain strictly read-only for AI agents",
+                    ),
+                    self.toggle_pill(
+                        "mcp-prod-force-ro",
+                        self.data.settings.mcp_prod_force_readonly,
+                        t,
+                        cx.listener(|this, _, _, cx| {
+                            this.data.settings.mcp_prod_force_readonly =
+                                !this.data.settings.mcp_prod_force_readonly;
+                            this.save_mcp_settings(cx);
+                        }),
+                    ),
+                    false,
+                    p,
+                    t,
+                ))
+                .child(settings_row(
+                    tr("开发环境安全写自动放行", "Auto-Allow Safe Writes on Local/Dev"),
+                    tr(
+                        "开启后，仅对 local/dev 连接的 INSERT 与带 WHERE 条件的 UPDATE 自动放行；高危 DDL/DELETE 与 staging 仍强制弹窗审批",
+                        "Auto-approve INSERT and WHERE-scoped UPDATE on local/dev connections only; DDL/DELETE and staging still require desktop approval",
+                    ),
+                    self.toggle_pill(
+                        "mcp-dev-auto-safe",
+                        self.data.settings.mcp_write_policy == "dev_auto_safe",
+                        t,
+                        cx.listener(|this, _, _, cx| {
+                            if this.data.settings.mcp_write_policy == "dev_auto_safe" {
+                                this.data.settings.mcp_write_policy = if this.data.settings.mcp_read_only {
+                                    "read_only".to_string()
+                                } else {
+                                    "safe_write_approval".to_string()
+                                };
+                            } else {
+                                this.data.settings.mcp_read_only = false;
+                                this.data.settings.mcp_write_policy = "dev_auto_safe".to_string();
+                            }
+                            this.save_mcp_settings(cx);
+                        }),
+                    ),
+                    false,
+                    p,
+                    t,
+                ))
+                .child(settings_row(
+                    tr("自定义敏感脱敏列", "Custom Masked Columns"),
+                    tr(
+                        "采样表数据时对列名包含以下关键词（逗号分隔）的值自动打码脱敏",
+                        "Mask sampled column values whose name contains any of these comma-separated patterns",
+                    ),
+                    div()
+                        .flex()
+                        .items_center()
+                        .flex_wrap()
+                        .gap(px(5.0))
+                        .children(["salary", "wechat", "id_no", "address"].into_iter().enumerate().map(|(kw_i, kw)| {
+                            let active = self
+                                .data
+                                .settings
+                                .mcp_custom_mask_cols
+                                .split(',')
+                                .map(str::trim)
+                                .any(|s| s.eq_ignore_ascii_case(kw));
+                            div()
+                                .id(("mcp-mask-kw", kw_i))
+                                .px(px(7.0))
+                                .py(px(2.0))
+                                .rounded(px(5.0))
+                                .cursor_pointer()
+                                .text_size(t.fs_xs())
+                                .bg(if active { t.accent_soft } else { p.track_bg })
+                                .border_1()
+                                .border_color(if active {
+                                    with_alpha(t.accent, 0.45)
+                                } else {
+                                    p.card_border
+                                })
+                                .text_color(if active { t.accent } else { t.text_2 })
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    let mut items: Vec<String> = this
+                                        .data
+                                        .settings
+                                        .mcp_custom_mask_cols
+                                        .split(',')
+                                        .map(str::trim)
+                                        .filter(|s| !s.is_empty())
+                                        .map(str::to_string)
+                                        .collect();
+                                    if let Some(pos) =
+                                        items.iter().position(|s| s.eq_ignore_ascii_case(kw))
+                                    {
+                                        items.remove(pos);
+                                    } else {
+                                        items.push(kw.to_string());
+                                    }
+                                    this.data.settings.mcp_custom_mask_cols = items.join(",");
+                                    this.save_mcp_settings(cx);
+                                }))
+                                .child(if active {
+                                    format!("✓ {kw}")
+                                } else {
+                                    format!("+ {kw}")
+                                })
+                        }))
+                        .into_any_element(),
                     true,
                     p,
                     t,
                 )),
+            t,
+        );
+        // Cache audit log disk reads with a short TTL so hover/scroll frames never do sync disk I/O.
+        let audit_entries = cached_mcp_audit_logs(false);
+        let audit_count = audit_entries.len();
+        let audit_section = settings_section(
+            tr("实时 Agent 活动与审计日志 (LIVE ACTIVITY)", "LIVE AGENT ACTIVITY & AUDIT LOG"),
+            settings_card(p, t)
+                .child(
+                    div()
+                        .px(px(16.0))
+                        .py(px(10.0))
+                        .border_b_1()
+                        .border_color(p.card_divider)
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .text_size(t.fs_xs())
+                                .text_color(t.text_2)
+                                .child(tf!(
+                                    "最近记录：{audit_count} 条（支持 stdio 与 --mcp-http Streamable HTTP，暴露 db:// Resources）",
+                                    "Recent events: {audit_count} (supports stdio & --mcp-http Streamable HTTP + db:// Resources)"
+                                )),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.0))
+                                .child(
+                                    div()
+                                        .id("mcp-audit-refresh")
+                                        .px(px(8.0))
+                                        .py(px(3.0))
+                                        .rounded(px(5.0))
+                                        .bg(p.track_bg)
+                                        .border_1()
+                                        .border_color(p.card_border)
+                                        .text_size(t.fs_xs())
+                                        .text_color(t.text_2)
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(|_, _, _, cx| {
+                                            let _ = cached_mcp_audit_logs(true);
+                                            cx.notify();
+                                        }))
+                                        .child(tr("刷新", "Refresh")),
+                                )
+                                .child(
+                                    div()
+                                        .id("mcp-audit-clear")
+                                        .px(px(8.0))
+                                        .py(px(3.0))
+                                        .rounded(px(5.0))
+                                        .bg(t.red_soft)
+                                        .text_size(t.fs_xs())
+                                        .text_color(t.red)
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            let _ = clear_mcp_audit_logs();
+                                            let _ = cached_mcp_audit_logs(true);
+                                            this.show_toast(
+                                                tr("已清空 MCP 审计日志", "Cleared MCP audit log"),
+                                                cx,
+                                            );
+                                            cx.notify();
+                                        }))
+                                        .child(tr("清空", "Clear")),
+                                ),
+                        ),
+                )
+                .when(audit_entries.is_empty(), |c| {
+                    c.child(
+                        div()
+                            .px(px(16.0))
+                            .py(px(14.0))
+                            .text_size(t.fs_xs())
+                            .text_color(t.text_3)
+                            .child(tr(
+                                "暂无 Agent 调用记录。当 Claude Code / Cursor / Codex 通过 MCP 查询或申请写入时，会实时记录于此。",
+                                "No agent activity yet. Queries, PII masking, and write approvals from Claude Code / Cursor / Codex appear here.",
+                            )),
+                    )
+                })
+                .children(audit_entries.into_iter().take(15).enumerate().map(|(idx, e)| {
+                    let (badge_bg, badge_fg) = match e.decision.as_str() {
+                        "allowed" | "approved" => (t.green_soft, t.green),
+                        "denied" | "blocked_prod" | "blocked_readonly" => (t.amber_soft, t.amber),
+                        _ => (t.red_soft, t.red),
+                    };
+                    div()
+                        .id(("mcp-audit-row", idx))
+                        .px(px(16.0))
+                        .py(px(8.0))
+                        .border_b_1()
+                        .border_color(p.card_divider)
+                        .flex()
+                        .flex_col()
+                        .gap(px(3.0))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(8.0))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(6.0))
+                                        .text_size(t.fs_xs())
+                                        .child(
+                                            div()
+                                                .px(px(5.0))
+                                                .py(px(1.0))
+                                                .rounded(px(4.0))
+                                                .bg(badge_bg)
+                                                .text_color(badge_fg)
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .child(e.decision),
+                                        )
+                                        .child(div().text_color(t.accent).child(e.tool))
+                                        .child(
+                                            div()
+                                                .text_color(t.text_2)
+                                                .child(format!("{} · {}", e.client, e.conn_name)),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(t.fs_xs())
+                                        .text_color(t.text_3)
+                                        .child(format!("{} · {}", e.elapsed_ms, e.timestamp)),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .text_size(t.fs_xs())
+                                .text_color(t.text_2)
+                                .truncate()
+                                .child(e.summary),
+                        )
+                })),
             t,
         );
         let tools = [
@@ -651,10 +935,17 @@ impl VeloDbApp {
                     "Inspect the database execution plan. PostgreSQL runs EXPLAIN ANALYZE.",
                 ),
             ),
+            (
+                "table_stats",
+                tr(
+                    "获取表的估算行数、主键/外键关系、索引列表与约束统计，帮助 Agent 规避全表扫描。",
+                    "Inspect estimated rows, PK/FK topology, indexes, and constraint counts so agents avoid full table scans.",
+                ),
+            ),
         ];
         let total = tools.len();
         let catalog = settings_section(
-            tr("可用 MCP 工具（11 项）", "AVAILABLE MCP TOOLS (11)"),
+            tr("可用 MCP 工具（12 项）", "AVAILABLE MCP TOOLS (12)"),
             settings_card(p, t).children(tools.into_iter().enumerate().map(|(i, (name, desc))| {
                 let is_last = i + 1 == total;
                 div()
@@ -692,6 +983,7 @@ impl VeloDbApp {
             .flex_col()
             .gap(px(20.0))
             .child(controls)
+            .child(audit_section)
             .child(catalog)
             .into_any_element()
     }

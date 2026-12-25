@@ -20,15 +20,17 @@ jobs:
   macos:
     name: macOS ${{ matrix.arch }}
     if: ${{ !github.event.deleted }}
-    runs-on: macos-15
-    timeout-minutes: 25
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 35
     strategy:
       fail-fast: false
       matrix:
         include:
           - arch: arm64
+            os: macos-15
             target: aarch64-apple-darwin
           - arch: x86_64
+            os: macos-15-intel
             target: x86_64-apple-darwin
     env:
       RUST_TARGET: ${{ matrix.target }}

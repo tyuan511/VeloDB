@@ -333,7 +333,7 @@ impl VeloDbApp {
                 .pending_dangerous_sql
                 .as_ref()
                 .and_then(|p| p.confirm_input.as_ref())
-                .is_some_and(&focused)
+                .is_some_and(focused)
             || self.create_table_state.as_ref().is_some_and(|st| {
                 focused(&st.table_input) || st.columns.iter().any(|c| focused(&c.name_input) || focused(&c.type_input) || focused(&c.default_input))
             })

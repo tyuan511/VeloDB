@@ -623,6 +623,7 @@ impl VeloDbApp {
                                                 && matches!(c.kind, StagedChangeKind::Insert { .. }))
                                         });
                                     }
+                                    this.staged_redo_stack.clear();
                                     this.data.staged_changes.extend(new_changes);
                                     if deleted_count > 0 && !cancelled_inserts.is_empty() {
                                         let cancelled = cancelled_inserts.len();
@@ -784,6 +785,34 @@ impl VeloDbApp {
             .when(ts.is_loading(), |d| {
                 d.child(div().w_full().h(px(2.0)).bg(t.accent_soft).child(div().w(px(140.0)).h_full().bg(t.accent)))
             })
+            .when(
+                is_data
+                    && !driver.uses_json()
+                    && ts.total_estimate >= 50_000
+                    && crate::ui::sql_workbench::is_bare_term_filter(&ts.applied_where_clause),
+                |d| {
+                    let est = ts.total_estimate;
+                    d.child(
+                        div()
+                            .w_full()
+                            .px(px(12.0))
+                            .py(px(5.0))
+                            .bg(t.amber_soft)
+                            .border_b_1()
+                            .border_color(with_alpha(t.amber, 0.35))
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .text_size(t.fs_xs())
+                            .text_color(t.amber)
+                            .child(hgi("alert", 12.0, t.amber))
+                            .child(tf!(
+                                "性能提示：当前表约 {est} 行，裸词搜索会对所有文本列做模糊全表扫描，建议指定索引列条件（如 id = 123）",
+                                "Performance tip: table has ~{est} rows; bare-term search scans all text columns. Prefer an indexed predicate (e.g. id = 123)"
+                            )),
+                    )
+                },
+            )
             .when_some(ts.load_error(), |d, error| {
                 d.child(
                     div()

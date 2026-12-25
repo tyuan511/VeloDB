@@ -41,24 +41,38 @@ impl VeloDbApp {
                 .unwrap_or_else(|| tr("未执行", "Not run").into())
         };
         let error_banner = ss.last_error.as_ref().map(|err| {
+            let ai_sql = if err.full_sql.is_empty() {
+                err.sql_snippet.as_str()
+            } else {
+                err.full_sql.as_str()
+            };
+            let ai_prompt_text = format!(
+                "Database: {} ({})\n\nSQL:\n```sql\n{}\n```\n\nError:\n```\n{}\n```\n\nPlease diagnose this SQL error and suggest a corrected query.",
+                self.active_driver().display_name(),
+                self.data.current_db,
+                ai_sql,
+                err.message
+            );
             let copy_text = if err.sql_snippet.is_empty() {
                 err.message.clone()
             } else {
                 format!("{}\n\nSQL: {}", err.message, err.sql_snippet)
             };
             let total = err.total_stmts;
+            let err_loc = err.line_col;
+            let stmt_start_line = err.stmt_start_line;
             let meta_badge = match (err.stmt_index, err.total_stmts > 1, err.line_col) {
                 (Some(i), true, Some((ln, Some(col)))) => {
-                    Some(tf!("语句 {i}/{total} · L{ln}:C{col}", "Stmt {i}/{total} · L{ln}:C{col}"))
+                    Some(tf!("语句 {i}/{total} · L{ln}:C{col} ↗", "Stmt {i}/{total} · L{ln}:C{col} ↗"))
                 }
                 (Some(i), true, Some((ln, None))) => {
-                    Some(tf!("语句 {i}/{total} · L{ln}", "Stmt {i}/{total} · L{ln}"))
+                    Some(tf!("语句 {i}/{total} · L{ln} ↗", "Stmt {i}/{total} · L{ln} ↗"))
                 }
                 (Some(i), true, None) => {
                     Some(tf!("语句 {i}/{total}", "Stmt {i}/{total}"))
                 }
-                (_, false, Some((ln, Some(col)))) => Some(format!("L{ln}:C{col}")),
-                (_, false, Some((ln, None))) => Some(format!("L{ln}")),
+                (_, false, Some((ln, Some(col)))) => Some(format!("L{ln}:C{col} ↗")),
+                (_, false, Some((ln, None))) => Some(format!("L{ln} ↗")),
                 _ => None,
             };
             div()
@@ -87,6 +101,7 @@ impl VeloDbApp {
                                 .when_some(meta_badge, |d, badge| {
                                     d.child(
                                         div()
+                                            .id("sql-err-jump-loc")
                                             .flex_shrink_0()
                                             .px(px(6.0))
                                             .py(px(1.0))
@@ -97,6 +112,27 @@ impl VeloDbApp {
                                             .text_size(t.fs_xs())
                                             .font_weight(gpui::FontWeight::SEMIBOLD)
                                             .text_color(t.red)
+                                            .when(err_loc.is_some(), |b| {
+                                                b.cursor_pointer()
+                                                    .hover(|s| s.bg(t.red).text_color(gpui::white()))
+                                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                                        if let Some((ln, col_opt)) = err_loc {
+                                                            if let Some(ed) = this.active_sql_editor() {
+                                                                let abs_line = stmt_start_line
+                                                                    .saturating_add(ln.saturating_sub(1))
+                                                                    as u32;
+                                                                let pos = gpui_component::input::Position::new(
+                                                                    abs_line,
+                                                                    col_opt.unwrap_or(1).saturating_sub(1) as u32,
+                                                                );
+                                                                ed.update(cx, |state, cx| {
+                                                                    state.set_cursor_position(pos, window, cx);
+                                                                });
+                                                                ed.focus_handle(cx).focus(window, cx);
+                                                            }
+                                                        }
+                                                    }))
+                                            })
                                             .child(badge),
                                     )
                                 })
@@ -126,6 +162,30 @@ impl VeloDbApp {
                         .flex_shrink_0()
                         .items_center()
                         .gap(px(5.0))
+                        .child(
+                            div()
+                                .id("sql-err-copy-ai-btn")
+                                .px(px(7.0))
+                                .py(px(3.0))
+                                .rounded(px(5.0))
+                                .bg(t.accent_soft)
+                                .border_1()
+                                .border_color(with_alpha(t.accent, 0.35))
+                                .text_size(t.fs_xs())
+                                .text_color(t.accent)
+                                .cursor_pointer()
+                                .hover(|s| s.bg(t.accent).text_color(gpui::white()))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(
+                                        ai_prompt_text.clone(),
+                                    ));
+                                    this.show_toast(
+                                        tr("已复制报错上下文（可直接粘贴给 AI Agent）", "Copied error context for AI Agent"),
+                                        cx,
+                                    );
+                                }))
+                                .child(tr("发给 AI", "Copy for AI")),
+                        )
                         .child(
                             div()
                                 .id("sql-err-copy-btn")
@@ -317,6 +377,60 @@ impl VeloDbApp {
                             )
                             .when(!self.active_driver().uses_json(), |d| {
                                 let is_stmt = self.data.settings.run_behavior == "statement";
+                                let stmt_pos = {
+                                    let ed = ss.editor.read(cx);
+                                    let rope = ed.text();
+                                    let text_len = rope.len();
+                                    let cursor = ed.cursor();
+                                    let bs_esc = self.active_driver().uses_backslash_escapes();
+                                    // Lightweight cache so hover/scroll frames don't re-clone and re-lex large SQL scripts.
+                                    thread_local! {
+                                        static STMT_POS_CACHE: std::cell::RefCell<
+                                            Option<(usize, usize, bool, u64, Option<(usize, usize)>)>,
+                                        > = const { std::cell::RefCell::new(None) };
+                                    }
+                                    let sample_hash = {
+                                        use std::hash::{Hash as _, Hasher as _};
+                                        let mut h = std::collections::hash_map::DefaultHasher::new();
+                                        if let Some(first) = rope.chunks().next() {
+                                            first.as_bytes()[..first.len().min(64)].hash(&mut h);
+                                        }
+                                        if let Some(last) = rope.chunks().last() {
+                                            let start = last.len().saturating_sub(64);
+                                            last.as_bytes()[start..].hash(&mut h);
+                                        }
+                                        h.finish()
+                                    };
+                                    STMT_POS_CACHE.with(|cache| {
+                                        let mut slot = cache.borrow_mut();
+                                        if let Some((clen, ccur, cbs, chash, cpos)) = *slot {
+                                            if clen == text_len
+                                                && ccur == cursor
+                                                && cbs == bs_esc
+                                                && chash == sample_hash
+                                            {
+                                                return cpos;
+                                            }
+                                        }
+                                        let computed = cursor_statement_index(
+                                            &rope.to_string(),
+                                            cursor,
+                                            bs_esc,
+                                        );
+                                        *slot = Some((text_len, cursor, bs_esc, sample_hash, computed));
+                                        computed
+                                    })
+                                };
+                                let mode_label = match (is_stmt, stmt_pos) {
+                                    (true, Some((idx, total))) if total > 1 => {
+                                        tf!("当前语句 ({idx}/{total})", "Current ({idx}/{total})")
+                                    }
+                                    (true, _) => tr("范围：当前语句", "Scope: Current").to_string(),
+                                    (false, Some((_, total))) if total > 1 => {
+                                        tf!("全部语句 ({total})", "All ({total})")
+                                    }
+                                    (false, _) => tr("范围：全部语句", "Scope: All").to_string(),
+                                };
                                 d.child(
                                     div()
                                         .id("sql-run-mode-pill")
@@ -343,11 +457,7 @@ impl VeloDbApp {
                                             this.maybe_auto_push_sync(cx);
                                             cx.notify();
                                         }))
-                                        .child(if is_stmt {
-                                            tr("范围：当前语句", "Scope: Current")
-                                        } else {
-                                            tr("范围：全部语句", "Scope: All")
-                                        }),
+                                        .child(mode_label),
                                 )
                             })
                             .when(

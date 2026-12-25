@@ -15,7 +15,7 @@ use crate::ui::state::{
     ColResizeState, ColResizeTarget, DrawerTab, SqlPaneMaximize, SqlResultTab, SqlResultTableMeta,
     SqlTabState,
 };
-use crate::ui::theme::VeloTheme;
+use crate::ui::theme::{with_alpha, VeloTheme};
 use gpui::{
     div, prelude::*, px, AnyElement, Context, Focusable, InteractiveElement, KeyDownEvent,
     MouseButton, ParentElement, Styled,
@@ -27,8 +27,9 @@ use std::sync::Arc;
 
 pub use velodb_sql::workbench::{
     analyze_single_table_select, classify_tx_statement, compute_sql_result_row_order,
-    default_chart_columns, delete_lines, detect_dangerous_sql, duplicate_line_or_selection,
-    extract_sql_parameters, format_elapsed_live, format_markdown_table, move_lines_down,
+    cursor_statement_index, default_chart_columns, delete_lines, detect_dangerous_sql,
+    duplicate_line_or_selection, extract_dangerous_target_table, extract_sql_parameters,
+    format_elapsed_live, format_markdown_table, is_bare_term_filter, move_lines_down,
     move_lines_up, parse_chart_number, parse_sql_error_location, select_line_range,
     select_sql_to_run, split_sql_statements, split_sql_statements_with_escapes, sql_preview,
     statement_at_cursor, substitute_sql_parameters, summarize_column, toggle_block_comment,
@@ -665,6 +666,7 @@ impl VeloDbApp {
         ri: usize,
         row: crate::adapter::RowRef<'_>,
         visible: VisibleColumns<'_>,
+        sql_range_bounds: Option<&(std::collections::HashSet<usize>, usize, usize)>,
         t: &VeloTheme,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -807,7 +809,7 @@ impl VeloDbApp {
                     .truncate()
                     .text_color(t.cyan)
                     .cursor_pointer()
-                    .on_click(cx.listener(move |this, _, window, cx| {
+                    .on_click(cx.listener(move |this, ev: &gpui::ClickEvent, window, cx| {
                         cx.stop_propagation();
                         let Some(value) = this
                             .active_tab()
@@ -818,13 +820,32 @@ impl VeloDbApp {
                         else {
                             return;
                         };
+                        let sch = this
+                            .active_tab()
+                            .and_then(|tab| tab.sql_state.as_ref())
+                            .and_then(|ss| ss.active_result_meta())
+                            .map(|m| m.schema.clone())
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or_else(|| this.data.current_schema.clone());
+                        if ev.modifiers().alt {
+                            let pos = ev.position();
+                            this.trigger_fk_peek(
+                                sch,
+                                target.clone(),
+                                fk_col.clone(),
+                                value,
+                                f32::from(pos.x),
+                                f32::from(pos.y),
+                                cx,
+                            );
+                            return;
+                        }
                         let driver = this.active_driver();
                         let where_expr = format!(
                             "{} = {}",
                             driver.quote_ident(&fk_col),
                             driver.sql_literal(&Some(value.clone()))
                         );
-                        let sch = this.data.current_schema.clone();
                         this.open_table_tab(&sch, &target, Some(where_expr), window, cx);
                         this.show_toast(
                             tf!(
@@ -846,6 +867,9 @@ impl VeloDbApp {
                     t,
                 )
             };
+            let is_in_range = sql_range_bounds.as_ref().is_some_and(|(rows_set, c0, c1)| {
+                rows_set.contains(&ri) && ci >= *c0 && ci <= *c1
+            });
             cells.push(
                 div()
                     .id(("sql-cell", ri * 10_000 + ci))
@@ -858,6 +882,8 @@ impl VeloDbApp {
                     .border_color(if is_dirty { t.amber } else { t.border })
                     .bg(if is_dirty {
                         t.amber_soft
+                    } else if is_in_range {
+                        with_alpha(t.accent, 0.16)
                     } else {
                         gpui::transparent_black()
                     })
@@ -877,11 +903,21 @@ impl VeloDbApp {
                             if let Some(ss) =
                                 this.active_tab_mut().and_then(|t| t.sql_state.as_mut())
                             {
+                                if ev.modifiers().shift {
+                                    if ss.selection_anchor.is_none() {
+                                        ss.selection_anchor = Some((
+                                            ss.selected_row.unwrap_or(ri),
+                                            ss.selected_col_idx.unwrap_or(ci),
+                                        ));
+                                    }
+                                } else {
+                                    ss.selection_anchor = None;
+                                }
                                 ss.selected_row = Some(ri);
                                 ss.selected_col_idx = Some(ci);
                                 ss.refresh_col_summary();
                             }
-                            if ev.click_count() >= 2 {
+                            if ev.click_count() >= 2 && !ev.modifiers().shift {
                                 let has_table_meta = this
                                     .active_tab()
                                     .and_then(|t| t.sql_state.as_ref())
@@ -908,6 +944,7 @@ impl VeloDbApp {
                             {
                                 ss.selected_row = Some(ri);
                                 ss.selected_col_idx = Some(ci);
+                                ss.selection_anchor = None;
                                 ss.refresh_col_summary();
                             }
                             this.data.sidebar_ctx_menu.open = false;

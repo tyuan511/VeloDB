@@ -569,3 +569,37 @@ use super::layout::*;
         assert!(short_badge_max > max_badge);
         assert!(short_name_min + short_badge_max + 6.0 <= 155.0 - 20.0 + 0.01);
     }
+
+    #[test]
+    fn frozen_columns_and_selection_summary_helpers() {
+        let cols = GridColumns::new_with_frozen(
+            px(44.0),
+            [(0, px(120.0))].into_iter(),
+            [(1, px(150.0)), (2, px(150.0)), (3, px(150.0))].into_iter(),
+        );
+        assert_eq!(cols.width, px(44.0 + 120.0 + 450.0));
+        let vis = cols.visible_at(px(200.0), px(300.0));
+        assert_eq!(vis.frozen_cells.len(), 1);
+        assert_eq!(vis.frozen_cells[0].index, 0);
+        assert_eq!(vis.frozen_width, px(120.0));
+        assert_eq!(vis.scrolled_x, px(200.0));
+        assert!(!vis.cells.is_empty());
+
+        let summary = compute_selection_summary([Some("10"), Some("20.5"), None, Some("abc"), Some("30")])
+            .expect("multi-cell summary");
+        assert_eq!(summary.cell_count, 5);
+        assert_eq!(summary.non_null_count, 4);
+        assert_eq!(summary.numeric_count, 3);
+        assert!((summary.sum - 60.5).abs() < 1e-9);
+        assert!((summary.min - 10.0).abs() < 1e-9);
+        assert!((summary.max - 30.0).abs() < 1e-9);
+        assert!(summary.format_label().contains("Sum 60.5"));
+
+        assert!(compute_selection_summary([Some("42")]).is_none());
+
+        let tsv = format_cell_range_as_tsv(vec![
+            vec![Some("1"), Some("a\tb"), None],
+            vec![Some("2"), Some("x\ny"), Some("ok")],
+        ]);
+        assert_eq!(tsv, "1\ta b\tNULL\n2\tx y\tok");
+    }

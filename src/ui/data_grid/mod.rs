@@ -60,11 +60,13 @@ pub(in crate::ui) use format::{
     rebind_preserved_inserts, reveal_table_cell, sql_literal_for_col,
 };
 pub use layout::{
-    build_displayed_table_rows, compact_cell_preview, compact_type_badge_label, GridColumn,
-    GridColumns, VisibleColumns,
+    build_displayed_table_rows, compact_cell_preview, compact_type_badge_label,
+    compute_selection_summary, format_cell_range_as_tsv, reveal_grid_cell_with_sticky, GridColumn,
+    GridColumns, SelectionSummary, VisibleColumns,
 };
 pub(in crate::ui) use layout::{
-    build_mongo_doc_json, cached_grid_search_and_rows, cached_table_col_summary, column_width,
-    default_column_width_for, grid_rows, grid_viewport, header_badge_layout, reveal_grid_cell,
-    TableRowLayout, ROW_NUMBER_WIDTH,
+    all_ordered_table_visible_cols, build_mongo_doc_json, cached_grid_search_and_rows,
+    cached_table_col_summary, column_width, default_column_width_for, grid_rows, grid_viewport,
+    header_badge_layout, ordered_table_visible_cols, reveal_grid_cell, sql_selection_bounds,
+    table_selection_bounds, TableRowLayout, ROW_NUMBER_WIDTH,
 };

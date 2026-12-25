@@ -230,6 +230,17 @@ impl VeloDbApp {
                             cx,
                             Self::sql_header_cells,
                         );
+                        let sql_range_bounds = crate::ui::data_grid::sql_selection_bounds(
+                            ss,
+                            &row_order,
+                            res.columns.len(),
+                        )
+                        .filter(|&(r0, r1, c0, c1)| r1 > r0 || c1 > c0)
+                        .map(|(r0, r1, c0, c1)| {
+                            let row_set: std::collections::HashSet<usize> =
+                                (r0..=r1).map(|vr| row_order[vr]).collect();
+                            Rc::new((row_set, c0, c1))
+                        });
                         let order_for_list = Rc::clone(&row_order);
                         let list = grid_rows(
                             gpui::SharedString::from(format!(
@@ -262,6 +273,7 @@ impl VeloDbApp {
                                             ri,
                                             row,
                                             visible,
+                                            sql_range_bounds.as_deref(),
                                             &theme,
                                             cx,
                                         )

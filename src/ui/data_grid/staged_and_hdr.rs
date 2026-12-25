@@ -172,9 +172,17 @@ impl VeloDbApp {
             .active_tab()
             .and_then(|tab| tab.table_state.as_ref())
             .is_some_and(|ts| ts.sort_col.as_deref() == Some(col_name.as_str()));
+        let is_frozen = self
+            .active_tab()
+            .and_then(|tab| tab.table_state.as_ref())
+            .is_some_and(|ts| ts.frozen_cols.iter().any(|c| c == &col_name));
+        let has_any_frozen = self
+            .active_tab()
+            .and_then(|tab| tab.table_state.as_ref())
+            .is_some_and(|ts| !ts.frozen_cols.is_empty());
         let vp = window.viewport_size();
         let max_x = (f32::from(vp.width) - 208.0).max(8.0);
-        let max_y = (f32::from(vp.height) - 270.0).max(8.0);
+        let max_y = (f32::from(vp.height) - 320.0).max(8.0);
 
         let item = |id: &'static str,
                     label: &'static str,
@@ -198,6 +206,7 @@ impl VeloDbApp {
         let col_fit = col_name.clone();
         let col_reset = col_name.clone();
         let col_hide = col_name.clone();
+        let col_freeze = col_name.clone();
         let col_copy = col_name.clone();
 
         div()
@@ -298,6 +307,34 @@ impl VeloDbApp {
                 })),
             ))
             .child(item(
+                "hctx-freeze-col",
+                if is_frozen {
+                    tr("取消固定此列", "Unpin Column")
+                } else {
+                    tr("固定此列到左侧", "Freeze Column Left")
+                },
+                Box::new(cx.listener(move |this, _, _, cx| {
+                    this.data.header_ctx_menu.open = false;
+                    this.toggle_freeze_column(col_freeze.clone(), cx);
+                })),
+            ))
+            .when(has_any_frozen, |d| {
+                d.child(item(
+                    "hctx-unfreeze-all",
+                    tr("取消全部固定列", "Unpin All Columns"),
+                    Box::new(cx.listener(|this, _, _, cx| {
+                        this.data.header_ctx_menu.open = false;
+                        if let Some(ts) = this.active_tab_mut().and_then(|t| t.table_state.as_mut())
+                        {
+                            ts.frozen_cols.clear();
+                            ts.data_revision = ts.data_revision.wrapping_add(1);
+                        }
+                        this.show_toast(tr("已取消全部固定列", "Unpinned all columns"), cx);
+                        cx.notify();
+                    })),
+                ))
+            })
+            .child(item(
                 "hctx-hide-col",
                 tr("隐藏此列", "Hide Column"),
                 Box::new(cx.listener(move |this, _, _, cx| {
@@ -316,6 +353,7 @@ impl VeloDbApp {
                             return;
                         }
                         ts.hidden_cols.insert(col_hide.clone());
+                        ts.frozen_cols.retain(|f| f != &col_hide);
                         if ts
                             .columns
                             .get(ts.selected_col_idx)
@@ -352,6 +390,228 @@ impl VeloDbApp {
                     );
                 })),
             ))
+            .into_any_element()
+    }
+
+    pub fn render_fk_peek_popover(
+        &self,
+        t: &VeloTheme,
+        window: &gpui::Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let Some(peek) = self.data.fk_peek.as_ref() else {
+            return div().into_any_element();
+        };
+        let vp = window.viewport_size();
+        let card_w = 360.0f32;
+        let card_max_h = 340.0f32;
+        let left = peek.x.clamp(12.0, (f32::from(vp.width) - card_w - 12.0).max(12.0));
+        let top = (peek.y + 12.0).clamp(44.0, (f32::from(vp.height) - card_max_h - 36.0).max(44.0));
+        let open_schema = peek.schema.clone();
+        let open_table = peek.table.clone();
+        let open_col = peek.fk_col.clone();
+        let open_val = peek.fk_val.clone();
+        let fields_for_copy = peek.fields.clone();
+
+        div()
+            .id("fk-peek-popover")
+            .absolute()
+            .left(px(left))
+            .top(px(top))
+            .w(px(card_w))
+            .rounded(px(12.0))
+            .bg(t.popover_bg())
+            .border_1()
+            .border_color(t.glass_rim_strong())
+            .shadow(t.glass_shadow())
+            .flex()
+            .flex_col()
+            .overflow_hidden()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(
+                div()
+                    .px(px(12.0))
+                    .py(px(8.0))
+                    .bg(t.surface_1)
+                    .border_b_1()
+                    .border_color(t.border)
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(hgi("link-up", 13.0, t.cyan))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(t.fs_sm())
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(t.text_1)
+                                    .child(format!(
+                                        "{} ({} = {})",
+                                        peek.table, peek.fk_col, peek.fk_val
+                                    )),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(4.0))
+                            .when(!peek.fields.is_empty(), |d| {
+                                d.child(
+                                    div()
+                                        .id("fk-peek-copy-json")
+                                        .px(px(6.0))
+                                        .py(px(2.0))
+                                        .rounded(px(4.0))
+                                        .text_size(t.fs_xs())
+                                        .text_color(t.text_2)
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(t.surface_2).text_color(t.text_1))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            let mut map = serde_json::Map::new();
+                                            for (k, v) in &fields_for_copy {
+                                                let jv = match v {
+                                                    Some(s) => serde_json::Value::String(s.clone()),
+                                                    None => serde_json::Value::Null,
+                                                };
+                                                map.insert(k.clone(), jv);
+                                            }
+                                            let json = serde_json::to_string_pretty(&map)
+                                                .unwrap_or_else(|_| "{}".to_string());
+                                            cx.write_to_clipboard(gpui::ClipboardItem::new_string(
+                                                json,
+                                            ));
+                                            this.show_toast(
+                                                tr("已复制外键行 JSON", "Copied FK row JSON"),
+                                                cx,
+                                            );
+                                        }))
+                                        .child(tr("复制", "Copy")),
+                                )
+                            })
+                            .child(
+                                div()
+                                    .id("fk-peek-open-tab")
+                                    .px(px(6.0))
+                                    .py(px(2.0))
+                                    .rounded(px(4.0))
+                                    .bg(t.accent_soft)
+                                    .text_size(t.fs_xs())
+                                    .text_color(t.accent)
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(t.accent).text_color(gpui::white()))
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.data.fk_peek = None;
+                                        let driver = this.active_driver();
+                                        let where_expr = format!(
+                                            "{} = {}",
+                                            driver.quote_ident(&open_col),
+                                            driver.sql_literal(&Some(open_val.clone()))
+                                        );
+                                        this.open_table_tab(
+                                            &open_schema,
+                                            &open_table,
+                                            Some(where_expr),
+                                            window,
+                                            cx,
+                                        );
+                                    }))
+                                    .child(tr("打开表 ↗", "Open ↗")),
+                            )
+                            .child(
+                                div()
+                                    .id("fk-peek-close")
+                                    .w(px(20.0))
+                                    .h(px(20.0))
+                                    .rounded(px(4.0))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_color(t.text_3)
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(t.surface_2).text_color(t.text_1))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.data.fk_peek = None;
+                                        cx.notify();
+                                    }))
+                                    .child("×"),
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .id("fk-peek-scroll")
+                    .max_h(px(270.0))
+                    .overflow_y_scrollbar()
+                    .p(px(10.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(5.0))
+                    .when(peek.loading, |d| {
+                        d.child(
+                            div()
+                                .py(px(16.0))
+                                .text_center()
+                                .text_size(t.fs_sm())
+                                .text_color(t.text_3)
+                                .child(tr("正在查询关联记录…", "Loading related record…")),
+                        )
+                    })
+                    .when_some(peek.error.as_ref(), |d, err| {
+                        d.child(
+                            div()
+                                .py(px(10.0))
+                                .text_size(t.fs_sm())
+                                .text_color(t.red)
+                                .child(err.clone()),
+                        )
+                    })
+                    .when(!peek.loading && peek.error.is_none(), |d| {
+                        d.children(peek.fields.iter().map(|(k, v)| {
+                            div()
+                                .flex()
+                                .items_start()
+                                .gap(px(8.0))
+                                .py(px(2.0))
+                                .border_b_1()
+                                .border_color(with_alpha(t.border, 0.5))
+                                .text_size(t.fs_sm())
+                                .child(
+                                    div()
+                                        .w(px(116.0))
+                                        .flex_shrink_0()
+                                        .truncate()
+                                        .text_color(t.text_3)
+                                        .child(k.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_color(if v.is_some() { t.text_1 } else { t.text_3 })
+                                        .when(v.is_none(), |d| d.italic())
+                                        .child(
+                                            v.as_deref()
+                                                .map(|s| compact_cell_preview(s, 140))
+                                                .unwrap_or_else(|| {
+                                                    self.data.settings.null_label.clone()
+                                                }),
+                                        ),
+                                )
+                        }))
+                    }),
+            )
             .into_any_element()
     }
 

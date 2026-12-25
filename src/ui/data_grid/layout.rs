@@ -150,6 +150,8 @@ pub struct TableRowLayout {
     pub inserted_columns: HashMap<usize, HashSet<String>>,
     pub search_needle: Option<GridSearchNeedle>,
     pub active_search_cell: Option<(usize, usize)>,
+    pub selected_rows_range: Option<HashSet<usize>>,
+    pub selected_cols_range: Option<HashSet<usize>>,
 }
 
 pub struct GridColumn {
@@ -160,20 +162,41 @@ pub struct GridColumn {
 
 pub struct GridColumns {
     gutter: Pixels,
+    frozen_columns: Vec<GridColumn>,
+    frozen_width: Pixels,
     columns: Vec<GridColumn>,
     pub width: Pixels,
 }
 
 #[derive(Clone, Copy)]
 pub struct VisibleColumns<'a> {
+    pub frozen_cells: &'a [GridColumn],
+    pub frozen_width: Pixels,
+    pub scrolled_x: Pixels,
     pub cells: &'a [GridColumn],
     pub leading_space: Pixels,
 }
 
 impl GridColumns {
     pub fn new(gutter: Pixels, widths: impl Iterator<Item = (usize, Pixels)>) -> Self {
+        Self::new_with_frozen(gutter, std::iter::empty(), widths)
+    }
+
+    pub fn new_with_frozen(
+        gutter: Pixels,
+        frozen_widths: impl Iterator<Item = (usize, Pixels)>,
+        scroll_widths: impl Iterator<Item = (usize, Pixels)>,
+    ) -> Self {
         let mut left = gutter;
-        let columns = widths
+        let frozen_columns: Vec<GridColumn> = frozen_widths
+            .map(|(index, width)| {
+                let column = GridColumn { index, left, width };
+                left += width;
+                column
+            })
+            .collect();
+        let frozen_width = left - gutter;
+        let columns = scroll_widths
             .map(|(index, width)| {
                 let column = GridColumn { index, left, width };
                 left += width;
@@ -182,6 +205,8 @@ impl GridColumns {
             .collect();
         Self {
             gutter,
+            frozen_columns,
+            frozen_width,
             columns,
             width: left,
         }
@@ -189,6 +214,9 @@ impl GridColumns {
 
     pub(in crate::ui) fn all(&self) -> VisibleColumns<'_> {
         VisibleColumns {
+            frozen_cells: &self.frozen_columns,
+            frozen_width: self.frozen_width,
+            scrolled_x: px(0.0),
             cells: &self.columns,
             leading_space: px(0.0),
         }
@@ -201,24 +229,207 @@ impl GridColumns {
         }
         // A retained scroll layer can request a larger paint region than the viewport.
         let clip = window.content_mask().bounds;
-        let origin = bounds.left() + handle.offset().x;
-        self.visible_at(clip.left() - origin, clip.size.width)
+        let scroll_offset_x = handle.offset().x;
+        let scrolled_x = (-scroll_offset_x).max(px(0.0));
+        let origin = bounds.left() + scroll_offset_x;
+        let mut vis = self.visible_at(clip.left() - origin, clip.size.width);
+        vis.scrolled_x = scrolled_x;
+        vis
     }
 
     pub(crate) fn visible_at(&self, left: Pixels, width: Pixels) -> VisibleColumns<'_> {
+        let scroll_origin = self.gutter + self.frozen_width;
+        // When frozen columns are active, a sticky overlay covers `[left .. left + scroll_origin]`;
+        // without frozen columns the row-number gutter scrolls normally with the viewport.
+        let vis_left = if self.frozen_columns.is_empty() {
+            left.max(scroll_origin)
+        } else {
+            left + scroll_origin
+        };
+        let vis_right = left + width;
         // Keep one neighbor at either edge, including partially scrolled columns.
         let start = self
             .columns
-            .partition_point(|c| c.left + c.width <= left)
+            .partition_point(|c| c.left + c.width <= vis_left)
             .saturating_sub(1);
-        let end =
-            (self.columns.partition_point(|c| c.left < left + width) + 1).min(self.columns.len());
+        let end = (self.columns.partition_point(|c| c.left < vis_right) + 1)
+            .min(self.columns.len());
         let cells = &self.columns[start..end];
         VisibleColumns {
-            leading_space: cells.first().map_or(px(0.), |c| c.left - self.gutter),
+            frozen_cells: &self.frozen_columns,
+            frozen_width: self.frozen_width,
+            scrolled_x: left.max(px(0.0)),
+            leading_space: cells
+                .first()
+                .map_or(px(0.), |c| (c.left - scroll_origin).max(px(0.))),
             cells,
         }
     }
+}
+
+pub fn ordered_table_visible_cols(ts: &TableTabState) -> (Vec<usize>, Vec<usize>) {
+    let mut frozen = Vec::new();
+    let mut frozen_set = HashSet::new();
+    for name in &ts.frozen_cols {
+        if !ts.hidden_cols.contains(name) {
+            if let Some(idx) = ts.columns.iter().position(|c| &c.name == name) {
+                if frozen_set.insert(idx) {
+                    frozen.push(idx);
+                }
+            }
+        }
+    }
+    let scroll: Vec<usize> = ts
+        .columns
+        .iter()
+        .enumerate()
+        .filter(|(i, c)| !ts.hidden_cols.contains(&c.name) && !frozen_set.contains(i))
+        .map(|(i, _)| i)
+        .collect();
+    (frozen, scroll)
+}
+
+pub fn all_ordered_table_visible_cols(ts: &TableTabState) -> Vec<usize> {
+    let (mut frozen, scroll) = ordered_table_visible_cols(ts);
+    frozen.extend(scroll);
+    frozen
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct SelectionSummary {
+    pub cell_count: usize,
+    pub non_null_count: usize,
+    pub numeric_count: usize,
+    pub sum: f64,
+    pub avg: f64,
+    pub min: f64,
+    pub max: f64,
+}
+
+impl SelectionSummary {
+    pub fn format_label(&self) -> String {
+        let fmt_num = |v: f64| -> String {
+            if (v - v.round()).abs() < 1e-9 && v.abs() < 1e15 {
+                format!("{}", v.round() as i64)
+            } else {
+                let s = format!("{v:.4}");
+                s.trim_end_matches('0').trim_end_matches('.').to_string()
+            }
+        };
+        if self.numeric_count > 0 {
+            format!(
+                "{} {} · Sum {} · Avg {} · Min {} · Max {}",
+                self.cell_count,
+                tr("格", "cells"),
+                fmt_num(self.sum),
+                fmt_num(self.avg),
+                fmt_num(self.min),
+                fmt_num(self.max),
+            )
+        } else {
+            format!(
+                "{} {} · {} {}",
+                self.cell_count,
+                tr("格", "cells"),
+                self.non_null_count,
+                tr("非空", "non-null"),
+            )
+        }
+    }
+}
+
+pub fn compute_selection_summary<'a>(
+    cells: impl IntoIterator<Item = Option<&'a str>>,
+) -> Option<SelectionSummary> {
+    let mut cell_count = 0usize;
+    let mut non_null_count = 0usize;
+    let mut numeric_count = 0usize;
+    let mut sum = 0.0f64;
+    let mut min = f64::INFINITY;
+    let mut max = f64::NEG_INFINITY;
+    for val in cells {
+        cell_count += 1;
+        if let Some(s) = val {
+            non_null_count += 1;
+            let trimmed = s.trim();
+            if !trimmed.is_empty() {
+                if let Ok(n) = trimmed.parse::<f64>() {
+                    if n.is_finite() {
+                        numeric_count += 1;
+                        sum += n;
+                        if n < min {
+                            min = n;
+                        }
+                        if n > max {
+                            max = n;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if cell_count <= 1 {
+        return None;
+    }
+    Some(SelectionSummary {
+        cell_count,
+        non_null_count,
+        numeric_count,
+        sum,
+        avg: if numeric_count > 0 {
+            sum / numeric_count as f64
+        } else {
+            0.0
+        },
+        min: if numeric_count > 0 { min } else { 0.0 },
+        max: if numeric_count > 0 { max } else { 0.0 },
+    })
+}
+
+pub fn table_selection_bounds(
+    ts: &TableTabState,
+    displayed_rows: &[usize],
+    ordered_cols: &[usize],
+) -> Option<(usize, usize, usize, usize)> {
+    let (ar, ac) = ts.selection_anchor?;
+    let r0 = displayed_rows.iter().position(|&r| r == ar)?;
+    let r1 = displayed_rows.iter().position(|&r| r == ts.selected_row)?;
+    let c0 = ordered_cols.iter().position(|&c| c == ac)?;
+    let c1 = ordered_cols.iter().position(|&c| c == ts.selected_col_idx)?;
+    Some((r0.min(r1), r0.max(r1), c0.min(c1), c0.max(c1)))
+}
+
+pub fn sql_selection_bounds(
+    ss: &crate::ui::state::SqlTabState,
+    displayed_rows: &[usize],
+    col_count: usize,
+) -> Option<(usize, usize, usize, usize)> {
+    let (ar, ac) = ss.selection_anchor?;
+    let sr = ss.selected_row?;
+    let sc = ss.selected_col_idx?;
+    if ac >= col_count || sc >= col_count {
+        return None;
+    }
+    let r0 = displayed_rows.iter().position(|&r| r == ar)?;
+    let r1 = displayed_rows.iter().position(|&r| r == sr)?;
+    Some((r0.min(r1), r0.max(r1), ac.min(sc), ac.max(sc)))
+}
+
+pub fn format_cell_range_as_tsv<'a>(
+    rows: impl IntoIterator<Item = Vec<Option<&'a str>>>,
+) -> String {
+    rows.into_iter()
+        .map(|row| {
+            row.into_iter()
+                .map(|cell| {
+                    cell.map(|s| s.replace(['\t', '\r', '\n'], " "))
+                        .unwrap_or_else(|| "NULL".to_string())
+                })
+                .collect::<Vec<_>>()
+                .join("\t")
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 pub fn grid_rows(
@@ -524,14 +735,31 @@ pub fn reveal_grid_cell(
     left: f32,
     width: f32,
 ) {
+    reveal_grid_cell_with_sticky(vertical, horizontal, row, left, width, ROW_NUMBER_WIDTH, false);
+}
+
+pub fn reveal_grid_cell_with_sticky(
+    vertical: &UniformListScrollHandle,
+    horizontal: &ScrollHandle,
+    row: usize,
+    left: f32,
+    width: f32,
+    sticky_left_width: f32,
+    is_frozen_col: bool,
+) {
     vertical.scroll_to_item(row, gpui::ScrollStrategy::Nearest);
+    if is_frozen_col {
+        return;
+    }
     let viewport = f32::from(horizontal.bounds().size.width);
     if viewport <= 0.0 {
         return;
     }
     let offset = horizontal.offset();
     let visible_left = -f32::from(offset.x);
-    let target = visible_left.clamp((left + width - viewport).min(left), left);
+    let max_left = (left - sticky_left_width).max(0.0);
+    let min_left = (left + width - viewport).max(0.0).min(max_left);
+    let target = visible_left.clamp(min_left, max_left);
     if target != visible_left {
         horizontal.set_offset(gpui::point(px(-target.max(0.0)), offset.y));
     }

@@ -92,6 +92,7 @@ impl VeloDbApp {
                 query_generation: 0,
                 selected_row: None,
                 selected_col_idx: None,
+                selection_anchor: None,
                 editing_cell: None,
                 col_summary_cache: None,
                 col_widths: std::collections::HashMap::new(),

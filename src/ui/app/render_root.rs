@@ -19,15 +19,35 @@ impl Render for VeloDbApp {
             self.render_launcher(&t, window, cx)
         } else {
             let active_kind = self.active_tab().map(|tab| tab.kind);
+            let is_prod = self
+                .data
+                .active_conn
+                .as_ref()
+                .is_some_and(|c| c.env == "prod");
             let sidebar_w = self.data.settings.sidebar_width.clamp(180.0, 520.0);
             let inspector_w = self.data.settings.inspector_width.clamp(260.0, 900.0);
 
             div()
                 .flex_1()
                 .flex()
+                .flex_col()
                 .min_h_0()
-                .relative()
-                .bg(t.chrome_bg)
+                .when(is_prod, |d| {
+                    d.child(
+                        div()
+                            .h(px(3.0))
+                            .w_full()
+                            .flex_shrink_0()
+                            .bg(t.red),
+                    )
+                })
+                .child(
+                    div()
+                        .flex_1()
+                        .flex()
+                        .min_h_0()
+                        .relative()
+                        .bg(t.chrome_bg)
                 .when(self.data.sidebar_open, |d| {
                     d.child(
                         div()
@@ -65,19 +85,30 @@ impl Render for VeloDbApp {
                                         .flex_1()
                                         .min_w_0()
                                         .min_h_0()
+                                        .relative()
                                         .rounded(px(14.0))
-                                        .bg(t.workspace_card_bg())
-                                        .border_1()
-                                        .border_color(t.glass_rim())
                                         .overflow_hidden()
                                         .flex()
                                         .flex_col()
+                                        // Paint the glass card surface as a static sibling layer underneath
+                                        // the cached workspace view so corners stay cleanly clipped to 14px.
+                                        .child(
+                                            div()
+                                                .absolute()
+                                                .inset_0()
+                                                .rounded(px(14.0))
+                                                .bg(t.workspace_card_bg())
+                                                .border_1()
+                                                .border_color(t.glass_rim()),
+                                        )
                                         .child(
                                             div()
                                                 .flex_1()
                                                 .min_w_0()
                                                 .min_h_0()
+                                                .m(px(1.0))
                                                 .relative()
+                                                .overflow_hidden()
                                                 .child(
                                                     self.workspace_view.clone().cached(
                                                         gpui::StyleRefinement::default()
@@ -108,6 +139,7 @@ impl Render for VeloDbApp {
                         )
                     },
                 )
+                )
                 .into_any_element()
         };
 
@@ -134,6 +166,9 @@ impl Render for VeloDbApp {
                     }
                     if this.data.tab_ctx_menu.open {
                         this.data.tab_ctx_menu.open = false;
+                        changed = true;
+                    }
+                    if this.data.fk_peek.take().is_some() {
                         changed = true;
                     }
                     if this.data.db_dropdown_open {
@@ -276,6 +311,9 @@ impl Render for VeloDbApp {
             })
             .when(self.data.tab_ctx_menu.open, |d| {
                 d.child(self.render_tab_context_menu(&t, window, cx))
+            })
+            .when(self.data.fk_peek.is_some(), |d| {
+                d.child(self.render_fk_peek_popover(&t, window, cx))
             })
             .when(self.data.active_modal != ActiveModal::None, |d| {
                 d.child(

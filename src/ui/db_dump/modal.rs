@@ -270,6 +270,24 @@ impl VeloDbApp {
                                     }),
                                 )
                                 .text_size(t.fs_xs()),
+                            )
+                            .child(
+                                checkbox_control(
+                                    "dump-opt-vbak",
+                                    tr(
+                                        "压缩归档为 .vbak（Gzip + SHA-256 校验）",
+                                        "Archive as .vbak (Gzip + SHA-256)",
+                                    ),
+                                    st.export_vbak,
+                                    t,
+                                    cx.listener(|this, &checked, _, cx| {
+                                        if let Some(st) = this.db_dump_state.as_mut() {
+                                            st.export_vbak = checked;
+                                        }
+                                        cx.notify();
+                                    }),
+                                )
+                                .text_size(t.fs_xs()),
                             ),
                     )
                     .into_any_element()
@@ -280,7 +298,9 @@ impl VeloDbApp {
                     .as_ref()
                     .and_then(|p| p.file_name())
                     .and_then(|n| n.to_str())
-                    .unwrap_or_else(|| tr("尚未选择 .sql 脚本文件", "No .sql file selected"));
+                    .unwrap_or_else(|| {
+                        tr("尚未选择 .sql / .vbak 备份文件", "No .sql / .vbak file selected")
+                    });
                 div()
                     .flex()
                     .flex_col()
@@ -332,8 +352,8 @@ impl VeloDbApp {
                                             .text_color(t.text_3)
                                             .child(if st.script_statements.is_empty() {
                                                 tr(
-                                                    "支持包含多条 DDL / INSERT / UPDATE 语句的标准 .sql 文件",
-                                                    "Supports standard .sql files with multiple DDL / INSERT / UPDATE statements",
+                                                    "支持标准 .sql 文件与带 SHA-256 校验的 .vbak 压缩备份容器",
+                                                    "Supports standard .sql scripts and SHA-256 verified .vbak backup archives",
                                                 )
                                                 .to_string()
                                             } else {
@@ -348,7 +368,7 @@ impl VeloDbApp {
                             .child(
                                 dialog_button(
                                     "dump-pick-sql",
-                                    tr("选择 .sql 文件", "Choose .sql File"),
+                                    tr("选择 .sql / .vbak", "Choose .sql / .vbak"),
                                     false,
                                     t,
                                 )
@@ -509,8 +529,13 @@ impl VeloDbApp {
                 )
             })
             .when(!busy && mode == DbDumpMode::Export, |d| {
+                let btn_lbl = if st.export_vbak {
+                    tr("导出为 .vbak", "Export .vbak")
+                } else {
+                    tr("导出为 .sql", "Export .sql")
+                };
                 d.child(
-                    dialog_button("dump-start-export", tr("导出为 .sql", "Export .sql"), true, t)
+                    dialog_button("dump-start-export", btn_lbl, true, t)
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.start_sql_dump_export(cx);
                         })),

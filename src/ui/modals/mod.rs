@@ -1,7 +1,5 @@
 use crate::adapter::{
     category_display_name,
-    mysql::generate_mysql_staged_sql,
-    postgres::generate_staged_sql,
     SchemaObjectType, SslMode,
 };
 use crate::config::{save_settings, save_snippets, ExecutionLogSource, SqlSnippet};

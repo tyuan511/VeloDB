@@ -443,6 +443,8 @@ impl VeloDbApp {
 
         self.import_new_table_input
             .update(cx, |s, cx| s.set_value(new_table_name.clone(), window, cx));
+        let prev_skip = self.data.import_state.header_skip_rows;
+        let prev_enc = self.data.import_state.detected_encoding.clone();
         self.data.import_state = ImportModalState {
             create_new_table: create_new,
             new_table_name,
@@ -450,6 +452,8 @@ impl VeloDbApp {
             source_path,
             sheet_names,
             selected_sheet,
+            header_skip_rows: prev_skip,
+            detected_encoding: prev_enc,
             format: parsed.format,
             source_headers: parsed.headers,
             rows: parsed.rows,
@@ -466,15 +470,17 @@ impl VeloDbApp {
     pub(super) fn apply_parsed_import(
         &mut self,
         source_name: String,
+        source_path: Option<PathBuf>,
         raw: String,
         window: &mut gpui::Window,
         cx: &mut Context<Self>,
     ) {
-        match parse_import_text(&source_name, &raw) {
+        let skip = self.data.import_state.header_skip_rows;
+        match parse_import_text_with_skip(&source_name, &raw, skip) {
             Ok(parsed) => {
                 self.apply_parsed_import_data(
                     source_name,
-                    None,
+                    source_path,
                     Vec::new(),
                     0,
                     parsed,
@@ -505,6 +511,7 @@ impl VeloDbApp {
             || lower.ends_with(".xls")
             || lower.ends_with(".xlsm")
             || lower.ends_with(".ods");
+        let skip_rows = self.data.import_state.header_skip_rows;
         self.data.import_state.busy = true;
         self.data.import_state.error = None;
         cx.notify();
@@ -515,10 +522,11 @@ impl VeloDbApp {
             .spawn(async move |cx| {
                 if is_excel {
                     let res = rt
-                        .spawn_blocking(move || parse_xlsx_file(&path, sheet_idx))
+                        .spawn_blocking(move || parse_xlsx_file_with_skip(&path, sheet_idx, skip_rows))
                         .await;
                     let _ = this.update_in(cx, |app, window, cx| {
                         app.data.import_state.busy = false;
+                        app.data.import_state.detected_encoding = "XLSX".to_string();
                         match res {
                             Ok(Ok((parsed, sheets))) => app.apply_parsed_import_data(
                                 file_name,
@@ -541,18 +549,24 @@ impl VeloDbApp {
                         }
                     });
                 } else {
-                    let res = rt
-                        .spawn(async move { tokio::fs::read_to_string(&path).await })
-                        .await;
+                    let res = rt.spawn(async move { tokio::fs::read(&path).await }).await;
                     let _ = this.update_in(cx, |app, window, cx| {
                         app.data.import_state.busy = false;
                         match res {
-                            Ok(Ok(text)) => app.apply_parsed_import(file_name, text, window, cx),
+                            Ok(Ok(bytes)) => {
+                                let (text, encoding) = decode_import_text_bytes(&bytes);
+                                app.data.import_state.detected_encoding = encoding.to_string();
+                                app.apply_parsed_import(
+                                    file_name,
+                                    Some(path_for_state),
+                                    text,
+                                    window,
+                                    cx,
+                                );
+                            }
                             Ok(Err(e)) => {
-                                app.data.import_state.error = Some(tf!(
-                                    "读取文件失败（文本文件仅支持 UTF-8，Excel 请使用 .xlsx/.xls）：{e}",
-                                    "Failed to read file (UTF-8 required for text; use .xlsx/.xls for Excel): {e}"
-                                ));
+                                app.data.import_state.error =
+                                    Some(tf!("读取文件失败：{e}", "Failed to read file: {e}"));
                                 cx.notify();
                             }
                             Err(e) => {
@@ -574,8 +588,10 @@ impl VeloDbApp {
             cx.notify();
             return;
         };
+        self.data.import_state.detected_encoding = "UTF-8".to_string();
         self.apply_parsed_import(
             tr("剪贴板数据", "Clipboard Data").to_string(),
+            None,
             text,
             window,
             cx,

@@ -69,9 +69,14 @@ impl VeloDbApp {
                         let src = &st.source_name;
                         let r_cnt = st.rows.len();
                         let c_cnt = st.source_headers.len();
+                        let enc = if st.detected_encoding.is_empty() {
+                            String::new()
+                        } else {
+                            format!(" · {}", st.detected_encoding)
+                        };
                         tf!(
-                            "已载入：{src}（{r_cnt} 行 · {c_cnt} 列）",
-                            "Loaded: {src} ({r_cnt} rows · {c_cnt} cols)"
+                            "已载入：{src}（{r_cnt} 行 · {c_cnt} 列{enc}）",
+                            "Loaded: {src} ({r_cnt} rows · {c_cnt} cols{enc})"
                         )
                     }),
             )
@@ -80,10 +85,47 @@ impl VeloDbApp {
                     .text_size(t.fs_sm())
                     .text_color(t.text_3)
                     .child(tr(
-                        "支持 CSV、TSV、JSON/NDJSON 及 Excel (.xlsx/.xls)；自动推断类型并支持导入为新表",
-                        "Supports CSV, TSV, JSON/NDJSON & Excel (.xlsx/.xls) with auto type inference",
+                        "支持 CSV (UTF-8 / GB18030)、TSV、JSON/NDJSON 及 Excel (.xlsx/.xls)；支持双行表头跳过与自动建表",
+                        "Supports CSV (UTF-8 / GB18030), TSV, JSON/NDJSON & Excel (.xlsx/.xls) with header skip & auto table creation",
                     )),
             )
+            .when(st.source_path.is_some(), |d| {
+                let skip = st.header_skip_rows;
+                let reload_path = st.source_path.clone();
+                let sheet_idx = st.selected_sheet;
+                d.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .text_size(t.fs_xs())
+                        .text_color(t.text_2)
+                        .child(tr("跳过前置标题行：", "Skip leading rows:"))
+                        .children([0usize, 1, 2].into_iter().map(|n| {
+                            let p = reload_path.clone();
+                            let active = skip == n;
+                            div()
+                                .id(("import-skip-rows", n))
+                                .px(px(7.0))
+                                .py(px(2.0))
+                                .rounded(px(4.0))
+                                .bg(if active { t.accent_soft } else { t.surface_2 })
+                                .border_1()
+                                .border_color(if active { t.accent } else { t.border })
+                                .text_color(if active { t.accent } else { t.text_2 })
+                                .cursor_pointer()
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.data.import_state.header_skip_rows = n;
+                                    if let Some(path) = p.clone() {
+                                        this.load_import_from_path(path, sheet_idx, cx);
+                                    } else {
+                                        cx.notify();
+                                    }
+                                }))
+                                .child(format!("{n}"))
+                        })),
+                )
+            })
             .child(
                 div()
                     .pt(px(4.0))

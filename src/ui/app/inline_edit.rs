@@ -65,6 +65,7 @@ impl VeloDbApp {
         ts.selected_row = row_idx;
         ts.selected_col_idx = target_col;
         crate::ui::data_grid::reveal_table_cell(ts, row_idx, target_col, true);
+        self.staged_redo_stack.clear();
         self.data.staged_changes.push(StagedChange {
             tab_id,
             schema,
@@ -473,13 +474,7 @@ impl VeloDbApp {
         self.commit_inline_cell_edit_inner(false, window, cx);
         let next_col = self.active_tab().and_then(|t| match t.kind {
             TabKind::Table => t.table_state.as_ref().and_then(|ts| {
-                let visible: Vec<usize> = ts
-                    .columns
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, c)| !ts.hidden_cols.contains(&c.name))
-                    .map(|(i, _)| i)
-                    .collect();
+                let visible = crate::ui::data_grid::all_ordered_table_visible_cols(ts);
                 let cur_pos = visible.iter().position(|&i| i == col_idx)?;
                 let next_pos = cur_pos as isize + delta;
                 if next_pos < 0 || next_pos >= visible.len() as isize {
@@ -753,13 +748,7 @@ impl VeloDbApp {
             .and_then(|t| t.table_state.as_ref())
             .filter(|ts| ts.subview == TableSubview::Data)
             .map(|ts| {
-                let visible_indices: Vec<usize> = ts
-                    .columns
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, c)| !ts.hidden_cols.contains(&c.name))
-                    .map(|(i, _)| i)
-                    .collect();
+                let visible_indices = crate::ui::data_grid::all_ordered_table_visible_cols(ts);
                 (
                     ts.schema.clone(),
                     ts.table.clone(),
@@ -827,6 +816,7 @@ impl VeloDbApp {
                 crate::ui::data_grid::reveal_table_cell(ts, first_idx, target_col, true);
             }
         }
+        self.staged_redo_stack.clear();
         self.data.staged_changes.extend(new_staged);
         self.show_toast(
             tf!(

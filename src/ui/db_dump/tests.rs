@@ -75,6 +75,7 @@ async fn sqlite_dump_export_and_script_reimport_roundtrip() {
         true,
         true,
         true,
+        false,
         dump_file.clone(),
         Arc::new(AtomicBool::new(false)),
         tx,

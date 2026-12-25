@@ -54,6 +54,7 @@ impl VeloDbApp {
         ts.selected_col_idx = target_col;
         crate::ui::data_grid::reveal_table_cell(ts, new_idx, target_col, true);
         let tab_id = self.data.active_tab_id.clone();
+        self.staged_redo_stack.clear();
         self.data.staged_changes.push(StagedChange {
             tab_id,
             schema,
@@ -204,6 +205,7 @@ impl VeloDbApp {
         if !is_insert && old_val == new_val {
             return;
         }
+        self.staged_redo_stack.clear();
 
         // Until the row is inserted it has no server-assigned key. Unedited
         // columns are omitted so the database evaluates their defaults.
@@ -311,11 +313,10 @@ impl VeloDbApp {
         if changes.is_empty() {
             return;
         }
-        let sql_log = if self.active_driver().is_mysql_family() {
-            crate::adapter::mysql::generate_mysql_staged_sql(&changes)
-        } else {
-            crate::adapter::postgres::generate_staged_sql(&changes)
-        };
+        let sql_log = velodb_core::sql_dialect::generate_staged_sql_for_driver(
+            self.active_driver(),
+            &changes,
+        );
         let log_ctx = self.execution_log_context();
         let started = std::time::Instant::now();
         let session = self.session_generation;
@@ -354,6 +355,7 @@ impl VeloDbApp {
                             .map(|c| c.tab_id.clone())
                             .collect();
                         app.data.staged_changes.clear();
+                        app.staged_redo_stack.clear();
                         for tab in &mut app.data.tabs {
                             if let Some(ts) = tab.table_state.as_mut() {
                                 ts.added_rows.clear();
@@ -419,6 +421,7 @@ impl VeloDbApp {
             return;
         }
         let changes_snapshot = std::mem::take(&mut self.data.staged_changes);
+        self.staged_redo_stack.clear();
         let affected_tabs: std::collections::HashSet<String> =
             changes_snapshot.iter().map(|c| c.tab_id.clone()).collect();
         for change in &changes_snapshot {
@@ -487,6 +490,219 @@ impl VeloDbApp {
         }
         self.show_toast(tr("已丢弃暂存修改", "Discarded staged changes"), cx);
         cx.notify();
+    }
+
+    pub fn undo_last_staged_change(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.staged_commit_busy(cx) {
+            return false;
+        }
+        let active_tab_id = self.data.active_tab_id.clone();
+        if active_tab_id.is_empty() {
+            return false;
+        }
+        let Some(idx) = self
+            .data
+            .staged_changes
+            .iter()
+            .rposition(|c| c.tab_id == active_tab_id)
+        else {
+            return false;
+        };
+        let change = self.data.staged_changes.remove(idx);
+        match &change.kind {
+            StagedChangeKind::Update { col, old_val, .. } => {
+                if let Some(tab) = self.data.tabs.iter_mut().find(|t| t.id == change.tab_id) {
+                    if let Some(ts) = tab.table_state.as_mut() {
+                        if let Some(ci) = ts.columns.iter().position(|c| &c.name == col) {
+                            if change.row_idx < ts.rows.len() {
+                                ts.rows.set_cell(change.row_idx, ci, old_val.as_deref());
+                                ts.data_revision = ts.data_revision.wrapping_add(1);
+                                ts.selected_row = change.row_idx;
+                                ts.selected_col_idx = ci;
+                            }
+                        }
+                    } else if let Some(ss) = tab.sql_state.as_mut() {
+                        let r_idx = if ss.active_result_idx < ss.results.len() {
+                            ss.active_result_idx
+                        } else {
+                            0
+                        };
+                        let col_idx_opt = ss
+                            .result_metas
+                            .get(r_idx)
+                            .and_then(|m| m.as_ref())
+                            .filter(|meta| {
+                                meta.schema == change.schema && meta.table == change.table
+                            })
+                            .and_then(|meta| {
+                                meta.result_columns
+                                    .iter()
+                                    .position(|c| c.as_ref().is_some_and(|d| &d.name == col))
+                            });
+                        if let (Some(ci), Some(res)) = (col_idx_opt, ss.results.get_mut(r_idx)) {
+                            if change.row_idx < res.rows.len() {
+                                res.rows.set_cell(change.row_idx, ci, old_val.as_deref());
+                                ss.selected_row = Some(change.row_idx);
+                                ss.selected_col_idx = Some(ci);
+                            }
+                        }
+                        ss.col_summary_cache = None;
+                        ss.refresh_col_summary();
+                    }
+                }
+            }
+            StagedChangeKind::Delete => {
+                if let Some(ts) = self
+                    .data
+                    .tabs
+                    .iter_mut()
+                    .find(|t| t.id == change.tab_id)
+                    .and_then(|t| t.table_state.as_mut())
+                {
+                    ts.deleted_rows.remove(&change.row_idx);
+                    ts.data_revision = ts.data_revision.wrapping_add(1);
+                }
+            }
+            StagedChangeKind::Insert { .. } => {
+                if let Some(ts) = self
+                    .data
+                    .tabs
+                    .iter_mut()
+                    .find(|t| t.id == change.tab_id)
+                    .and_then(|t| t.table_state.as_mut())
+                {
+                    ts.added_rows.remove(&change.row_idx);
+                    ts.cancelled_added_rows.insert(change.row_idx);
+                    ts.data_revision = ts.data_revision.wrapping_add(1);
+                }
+            }
+        }
+        self.staged_redo_stack.push(change);
+        self.sync_inspector_for_active_cell(window, cx);
+        let remaining = self.data.staged_changes.len();
+        self.show_toast(
+            tf!(
+                "已撤销最近暂存修改（剩余 {remaining} 项）",
+                "Undid last staged change ({remaining} remaining)"
+            ),
+            cx,
+        );
+        cx.notify();
+        true
+    }
+
+    pub fn redo_staged_change(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.staged_commit_busy(cx) {
+            return false;
+        }
+        let active_tab_id = self.data.active_tab_id.clone();
+        if active_tab_id.is_empty() {
+            return false;
+        }
+        // Only pop redo entries belonging to the active tab, and discard stale ones whose
+        // tab was closed or whose row index no longer exists in the current page/result.
+        let Some(redo_idx) = self
+            .staged_redo_stack
+            .iter()
+            .rposition(|c| c.tab_id == active_tab_id)
+        else {
+            return false;
+        };
+        let change = self.staged_redo_stack.remove(redo_idx);
+        let mut applied = false;
+        match &change.kind {
+            StagedChangeKind::Update { col, new_val, .. } => {
+                if let Some(tab) = self.data.tabs.iter_mut().find(|t| t.id == change.tab_id) {
+                    if let Some(ts) = tab.table_state.as_mut() {
+                        if let Some(ci) = ts.columns.iter().position(|c| &c.name == col) {
+                            if change.row_idx < ts.rows.len() {
+                                ts.rows.set_cell(change.row_idx, ci, new_val.as_deref());
+                                ts.data_revision = ts.data_revision.wrapping_add(1);
+                                ts.selected_row = change.row_idx;
+                                ts.selected_col_idx = ci;
+                                applied = true;
+                            }
+                        }
+                    } else if let Some(ss) = tab.sql_state.as_mut() {
+                        let r_idx = if ss.active_result_idx < ss.results.len() {
+                            ss.active_result_idx
+                        } else {
+                            0
+                        };
+                        let col_idx_opt = ss
+                            .result_metas
+                            .get(r_idx)
+                            .and_then(|m| m.as_ref())
+                            .filter(|meta| {
+                                meta.schema == change.schema && meta.table == change.table
+                            })
+                            .and_then(|meta| {
+                                meta.result_columns
+                                    .iter()
+                                    .position(|c| c.as_ref().is_some_and(|d| &d.name == col))
+                            });
+                        if let (Some(ci), Some(res)) = (col_idx_opt, ss.results.get_mut(r_idx)) {
+                            if change.row_idx < res.rows.len() {
+                                res.rows.set_cell(change.row_idx, ci, new_val.as_deref());
+                                ss.selected_row = Some(change.row_idx);
+                                ss.selected_col_idx = Some(ci);
+                                applied = true;
+                            }
+                        }
+                        if applied {
+                            ss.col_summary_cache = None;
+                            ss.refresh_col_summary();
+                        }
+                    }
+                }
+            }
+            StagedChangeKind::Delete => {
+                if let Some(ts) = self
+                    .data
+                    .tabs
+                    .iter_mut()
+                    .find(|t| t.id == change.tab_id)
+                    .and_then(|t| t.table_state.as_mut())
+                {
+                    if change.row_idx < ts.rows.len() {
+                        ts.deleted_rows.insert(change.row_idx);
+                        ts.data_revision = ts.data_revision.wrapping_add(1);
+                        applied = true;
+                    }
+                }
+            }
+            StagedChangeKind::Insert { .. } => {
+                if let Some(ts) = self
+                    .data
+                    .tabs
+                    .iter_mut()
+                    .find(|t| t.id == change.tab_id)
+                    .and_then(|t| t.table_state.as_mut())
+                {
+                    if change.row_idx < ts.rows.len() {
+                        ts.cancelled_added_rows.remove(&change.row_idx);
+                        ts.added_rows.insert(change.row_idx);
+                        ts.data_revision = ts.data_revision.wrapping_add(1);
+                        applied = true;
+                    }
+                }
+            }
+        }
+        if !applied {
+            return false;
+        }
+        self.data.staged_changes.push(change);
+        self.sync_inspector_for_active_cell(window, cx);
+        let count = self.data.staged_changes.len();
+        self.show_toast(
+            tf!(
+                "已重做暂存修改（当前 {count} 项）",
+                "Redid staged change ({count} pending)"
+            ),
+            cx,
+        );
+        cx.notify();
+        true
     }
 
 }

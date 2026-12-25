@@ -9,51 +9,72 @@ impl VeloDbApp {
         cx: &mut Context<Self>,
     ) {
         let defaults = NewConnForm::default();
-        let (ssh_enabled, ssh_host, ssh_port, ssh_user, ssh_auth, ssh_key_path, ssh_password, ssh_passphrase) =
-            if let Some(ssh) = conn.ssh {
-                let auth = if ssh.auth_type.is_empty() {
-                    defaults.ssh_auth
-                } else {
-                    ssh.auth_type
-                };
-                (
-                    ssh.enabled,
-                    if ssh.host.is_empty() {
-                        defaults.ssh_host
-                    } else {
-                        ssh.host
-                    },
-                    if ssh.port == 0 {
-                        defaults.ssh_port
-                    } else {
-                        ssh.port.to_string()
-                    },
-                    if ssh.username.is_empty() {
-                        defaults.ssh_user
-                    } else {
-                        ssh.username
-                    },
-                    auth,
-                    if ssh.private_key_path.is_empty() {
-                        defaults.ssh_key_path
-                    } else {
-                        ssh.private_key_path
-                    },
-                    ssh.password.unwrap_or_default(),
-                    ssh.passphrase.unwrap_or_default(),
-                )
-            } else {
-                (
-                    false,
-                    defaults.ssh_host,
-                    defaults.ssh_port,
-                    defaults.ssh_user,
-                    defaults.ssh_auth,
-                    defaults.ssh_key_path,
-                    String::new(),
-                    String::new(),
-                )
+        let (
+            ssh_enabled,
+            ssh_protocol,
+            ssh_host,
+            ssh_port,
+            ssh_user,
+            ssh_auth,
+            ssh_key_path,
+            ssh_password,
+            ssh_passphrase,
+        ) = if let Some(ssh) = conn.ssh {
+            let proto = match ssh.protocol.to_ascii_lowercase().as_str() {
+                "socks5" => "socks5".to_string(),
+                "http" | "http_connect" | "https" => "http".to_string(),
+                _ => "ssh".to_string(),
             };
+            let auth = if ssh.auth_type.is_empty() {
+                defaults.ssh_auth
+            } else {
+                ssh.auth_type
+            };
+            let default_port = match proto.as_str() {
+                "socks5" => "1080".to_string(),
+                "http" => "8080".to_string(),
+                _ => defaults.ssh_port,
+            };
+            (
+                ssh.enabled,
+                proto,
+                if ssh.host.is_empty() {
+                    defaults.ssh_host
+                } else {
+                    ssh.host
+                },
+                if ssh.port == 0 {
+                    default_port
+                } else {
+                    ssh.port.to_string()
+                },
+                if ssh.username.is_empty() {
+                    defaults.ssh_user
+                } else {
+                    ssh.username
+                },
+                auth,
+                if ssh.private_key_path.is_empty() {
+                    defaults.ssh_key_path
+                } else {
+                    ssh.private_key_path
+                },
+                ssh.password.unwrap_or_default(),
+                ssh.passphrase.unwrap_or_default(),
+            )
+        } else {
+            (
+                false,
+                defaults.ssh_protocol,
+                defaults.ssh_host,
+                defaults.ssh_port,
+                defaults.ssh_user,
+                defaults.ssh_auth,
+                defaults.ssh_key_path,
+                String::new(),
+                String::new(),
+            )
+        };
 
         self.data.new_conn = NewConnForm {
             editing_id: Some(conn.id),
@@ -74,6 +95,7 @@ impl VeloDbApp {
             sqlite_path: conn.file_path.unwrap_or(defaults.sqlite_path),
             ssl_mode: conn.ssl_mode,
             ssh_enabled,
+            ssh_protocol,
             ssh_host,
             ssh_port,
             ssh_user,
@@ -237,7 +259,13 @@ impl VeloDbApp {
 
         let file_based = nc.driver.is_file_based();
         let ssh = if !file_based && nc.ssh_enabled {
-            let (passphrase, ssh_password) = if nc.ssh_auth == "password" {
+            let proto = match nc.ssh_protocol.to_ascii_lowercase().as_str() {
+                "socks5" => "socks5".to_string(),
+                "http" => "http".to_string(),
+                _ => "ssh".to_string(),
+            };
+            let is_proxy = proto != "ssh";
+            let (passphrase, ssh_password) = if is_proxy || nc.ssh_auth == "password" {
                 (
                     (!nc.ssh_passphrase.is_empty()).then(|| nc.ssh_passphrase.clone()),
                     (!ssh_secret.is_empty()).then_some(ssh_secret),
@@ -253,8 +281,14 @@ impl VeloDbApp {
                     (!nc.ssh_password.is_empty()).then(|| nc.ssh_password.clone()),
                 )
             };
+            let default_port = match proto.as_str() {
+                "socks5" => 1080u16,
+                "http" => 8080u16,
+                _ => 22u16,
+            };
             Some(SshTunnelConfig {
                 enabled: true,
+                protocol: proto,
                 host: ni.ssh_host.read(cx).value().to_string(),
                 port: ni
                     .ssh_port
@@ -262,10 +296,18 @@ impl VeloDbApp {
                     .value()
                     .trim()
                     .parse()
-                    .unwrap_or(22),
+                    .unwrap_or(default_port),
                 username: ni.ssh_user.read(cx).value().to_string(),
-                auth_type: nc.ssh_auth.clone(),
-                private_key_path: ni.ssh_key.read(cx).value().to_string(),
+                auth_type: if is_proxy {
+                    "password".to_string()
+                } else {
+                    nc.ssh_auth.clone()
+                },
+                private_key_path: if is_proxy {
+                    String::new()
+                } else {
+                    ni.ssh_key.read(cx).value().to_string()
+                },
                 passphrase,
                 password: ssh_password,
             })
@@ -278,6 +320,8 @@ impl VeloDbApp {
             "prod"
         } else if tag.contains("预发") || tag_lower == "staging" || tag_lower.contains("stage") {
             "staging"
+        } else if tag.contains("开发") || tag_lower == "dev" || tag_lower.contains("development") {
+            "dev"
         } else if tag.contains("本地") || tag_lower == "local" {
             "local"
         } else {

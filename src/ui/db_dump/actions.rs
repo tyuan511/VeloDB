@@ -67,6 +67,7 @@ impl VeloDbApp {
             include_schema: true,
             include_data: true,
             include_drop: false,
+            export_vbak: false,
             script_path: None,
             script_statements: Vec::new(),
             script_preview: String::new(),
@@ -121,8 +122,8 @@ impl VeloDbApp {
             multiple: false,
             prompt: Some(
                 tr(
-                    "选择要导入执行的 .sql 脚本文件",
-                    "Select a .sql script file to import",
+                    "选择要导入执行的 .sql 或 .vbak 备份文件",
+                    "Select a .sql or .vbak backup file to import",
                 )
                 .into(),
             ),
@@ -139,7 +140,23 @@ impl VeloDbApp {
             let read_res = rt
                 .spawn({
                     let path = path.clone();
-                    async move { tokio::fs::read_to_string(&path).await }
+                    async move {
+                        let is_vbak = path
+                            .extension()
+                            .and_then(|e| e.to_str())
+                            .is_some_and(|e| e.eq_ignore_ascii_case("vbak"));
+                        if is_vbak {
+                            tokio::task::spawn_blocking(move || {
+                                velodb_sql::vbak::extract_vbak_sql(&path, None)
+                                    .map(|(_, sql)| sql)
+                                    .map_err(std::io::Error::other)
+                            })
+                            .await
+                            .unwrap_or_else(|e| Err(std::io::Error::other(e.to_string())))
+                        } else {
+                            tokio::fs::read_to_string(&path).await
+                        }
+                    }
                 })
                 .await;
             let _ = this.update(cx, |app, cx| {
@@ -196,7 +213,7 @@ impl VeloDbApp {
         let Some(adapter) = self.data.adapter.clone() else {
             return;
         };
-        let (targets, include_schema, include_data, include_drop) = {
+        let (targets, include_schema, include_data, include_drop, export_vbak) = {
             let Some(st) = self.db_dump_state.as_mut() else {
                 return;
             };
@@ -233,7 +250,13 @@ impl VeloDbApp {
             }
             st.error = None;
             st.status_message = None;
-            (targets, st.include_schema, st.include_data, st.include_drop)
+            (
+                targets,
+                st.include_schema,
+                st.include_data,
+                st.include_drop,
+                st.export_vbak,
+            )
         };
 
         let db_name = if self.data.current_db.is_empty() {
@@ -242,7 +265,8 @@ impl VeloDbApp {
             self.data.current_db.clone()
         };
         let date_tag = chrono::Local::now().format("%Y%m%d_%H%M%S");
-        let suggested = format!("{db_name}_dump_{date_tag}.sql");
+        let ext = if export_vbak { "vbak" } else { "sql" };
+        let suggested = format!("{db_name}_dump_{date_tag}.{ext}");
         let start_dir = dirs::download_dir()
             .or_else(dirs::document_dir)
             .or_else(dirs::home_dir)
@@ -294,6 +318,7 @@ impl VeloDbApp {
                     include_schema,
                     include_data,
                     include_drop,
+                    export_vbak,
                     dest,
                     bg_cancel,
                     tx.clone(),

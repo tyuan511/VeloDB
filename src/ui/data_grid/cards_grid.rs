@@ -253,13 +253,10 @@ impl VeloDbApp {
             return div().into_any_element();
         };
 
-        let visible_col_indices: Vec<usize> = ts
-            .columns
-            .iter()
-            .enumerate()
-            .filter(|(_, col)| !ts.hidden_cols.contains(&col.name))
-            .map(|(i, _)| i)
-            .collect();
+        let (frozen_col_indices, scroll_col_indices) = ordered_table_visible_cols(ts);
+        let mut visible_col_indices = Vec::with_capacity(frozen_col_indices.len() + scroll_col_indices.len());
+        visible_col_indices.extend_from_slice(&frozen_col_indices);
+        visible_col_indices.extend_from_slice(&scroll_col_indices);
         let search_needle = if ts.grid_search_open {
             GridSearchNeedle::new(&ts.grid_search_query)
         } else {
@@ -272,6 +269,23 @@ impl VeloDbApp {
             None
         };
 
+        let (selected_rows_range, selected_cols_range) =
+            if let Some((r0, r1, c0, c1)) =
+                table_selection_bounds(ts, &displayed_rows, &visible_col_indices)
+            {
+                if r1 > r0 || c1 > c0 {
+                    let rows_set: HashSet<usize> =
+                        (r0..=r1).map(|vr| displayed_rows[vr]).collect();
+                    let cols_set: HashSet<usize> =
+                        (c0..=c1).map(|vc| visible_col_indices[vc]).collect();
+                    (Some(rows_set), Some(cols_set))
+                } else {
+                    (None, None)
+                }
+            } else {
+                (None, None)
+            };
+
         let mut layout = TableRowLayout {
             height: t.table_row_h(&self.data.settings.row_density),
             font_size: t.fs_md(),
@@ -279,6 +293,8 @@ impl VeloDbApp {
             inserted_columns: HashMap::new(),
             search_needle,
             active_search_cell,
+            selected_rows_range,
+            selected_cols_range,
         };
         for change in &self.data.staged_changes {
             if change.tab_id == self.data.active_tab_id
@@ -303,9 +319,12 @@ impl VeloDbApp {
                 }
             }
         }
-        let columns = Rc::new(GridColumns::new(
+        let columns = Rc::new(GridColumns::new_with_frozen(
             px(ROW_NUMBER_WIDTH),
-            visible_col_indices
+            frozen_col_indices
+                .iter()
+                .map(|&i| (i, px(column_width(ts, &ts.columns[i])))),
+            scroll_col_indices
                 .iter()
                 .map(|&i| (i, px(column_width(ts, &ts.columns[i])))),
         ));

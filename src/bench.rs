@@ -345,6 +345,8 @@ pub fn import_parse_and_infer_csv(
         source_path: None,
         sheet_names: Vec::new(),
         selected_sheet: 0,
+        header_skip_rows: 0,
+        detected_encoding: String::new(),
         format: ImportDataFormat::Csv,
         source_headers: parsed.headers,
         rows: parsed.rows,

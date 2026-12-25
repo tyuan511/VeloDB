@@ -19,7 +19,7 @@ impl VeloDbApp {
         let all_checked = !displayed.is_empty() && checked_in_view == displayed.len();
         let some_checked = checked_in_view > 0 && !all_checked;
         let box_size = (t.font_size + 2.0).clamp(14.0, 17.0);
-        let mut header_cells: Vec<AnyElement> = vec![div()
+        let row_num_header = div()
             .id("th-select-all")
             .w(px(ROW_NUMBER_WIDTH))
             .h(header_h)
@@ -78,17 +78,9 @@ impl VeloDbApp {
             } else {
                 div().child("#").into_any_element()
             })
-            .into_any_element()];
+            .into_any_element();
 
-        if visible.leading_space > px(0.0) {
-            header_cells.push(
-                div()
-                    .w(visible.leading_space)
-                    .flex_shrink_0()
-                    .into_any_element(),
-            );
-        }
-        for column in visible.cells {
+        let build_header_cell = |column: &GridColumn, is_frozen: bool| -> AnyElement {
             let ci = column.index;
             let col = &ts.columns[ci];
             let col_name = col.name.clone();
@@ -116,6 +108,9 @@ impl VeloDbApp {
                 }) if col_name == &col.name
             );
             let mut tip_parts = vec![format!("{} ({})", col.name, col.data_type)];
+            if is_frozen {
+                tip_parts.push(tr("已固定", "Pinned").to_string());
+            }
             if is_pk {
                 tip_parts.push("PK".to_string());
             }
@@ -134,157 +129,210 @@ impl VeloDbApp {
                 header_badge_layout(
                     col_w_val,
                     &col.name,
-                    is_pk || is_fk,
+                    is_pk || is_fk || is_frozen,
                     !arrow.is_empty(),
                     t.font_size,
                 )
             };
 
-            header_cells.push(
-                div()
-                    .id(("th", ci))
-                    .relative()
-                    .w(w)
-                    .h(header_h)
-                    .flex_shrink_0()
-                    .overflow_hidden()
-                    .px(px(10.0))
-                    .border_r_1()
-                    .border_color(t.border)
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(6.0))
-                    .cursor_pointer()
-                    .hover(|s| s.bg(t.surface_2))
-                    .tooltip_show_delay(SIDEBAR_TOOLTIP_DELAY)
-                    .tooltip(move |window, cx| {
-                        build_sidebar_tooltip(th_tip.clone(), th_tip_theme, window, cx)
-                    })
-                    .on_click(cx.listener(move |this, _, window, cx| {
+            div()
+                .id(("th", ci))
+                .relative()
+                .w(w)
+                .h(header_h)
+                .flex_shrink_0()
+                .overflow_hidden()
+                .px(px(10.0))
+                .border_r_1()
+                .border_color(t.border)
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(6.0))
+                .cursor_pointer()
+                .hover(|s| s.bg(t.surface_2))
+                .tooltip_show_delay(SIDEBAR_TOOLTIP_DELAY)
+                .tooltip(move |window, cx| {
+                    build_sidebar_tooltip(th_tip.clone(), th_tip_theme, window, cx)
+                })
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.commit_inline_cell_edit(window, cx);
+                    if let Some(ts) = this.active_tab_mut().and_then(|t| t.table_state.as_mut()) {
+                        ts.page = 0;
+                        ts.vertical_scroll
+                            .scroll_to_item(0, gpui::ScrollStrategy::Top);
+                        let (next_col, next_asc) =
+                            next_sort_state(ts.sort_col.as_deref(), ts.sort_asc, &col_name);
+                        ts.sort_col = next_col;
+                        ts.sort_asc = next_asc;
+                    }
+                    this.query_active_table(cx);
+                }))
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(move |this, ev: &gpui::MouseDownEvent, window, cx| {
+                        cx.stop_propagation();
                         this.commit_inline_cell_edit(window, cx);
-                        if let Some(ts) = this.active_tab_mut().and_then(|t| t.table_state.as_mut())
-                        {
-                            ts.page = 0;
-                            ts.vertical_scroll
-                                .scroll_to_item(0, gpui::ScrollStrategy::Top);
-                            let (next_col, next_asc) =
-                                next_sort_state(ts.sort_col.as_deref(), ts.sort_asc, &col_name);
-                            ts.sort_col = next_col;
-                            ts.sort_asc = next_asc;
-                        }
-                        this.query_active_table(cx);
-                    }))
-                    .on_mouse_down(
-                        MouseButton::Right,
-                        cx.listener(move |this, ev: &gpui::MouseDownEvent, window, cx| {
-                            cx.stop_propagation();
-                            this.commit_inline_cell_edit(window, cx);
-                            this.data.ctx_menu.open = false;
-                            this.data.sidebar_ctx_menu.open = false;
-                            this.data.tab_ctx_menu.open = false;
-                            this.data.header_ctx_menu.open = true;
-                            this.data.header_ctx_menu.x = ev.position.x.into();
-                            this.data.header_ctx_menu.y = ev.position.y.into();
-                            this.data.header_ctx_menu.col_idx = ci;
-                            this.data.header_ctx_menu.col_name = col_name_ctx.clone();
-                            cx.notify();
-                        }),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .when_some(badge_layout, |d, (min_name_w, _)| {
-                                d.min_w(px(min_name_w))
-                            })
-                            .when(badge_layout.is_none(), |d| d.min_w_0())
-                            .flex()
-                            .items_center()
-                            .gap(px(4.0))
-                            .text_size(t.fs_md())
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_color(t.text_1)
-                            .when(is_pk, |d| {
-                                d.child(div().flex_shrink_0().child(hgi("key", 12.0, t.amber)))
-                            })
-                            .when(!is_pk && is_fk, |d| {
-                                d.child(div().flex_shrink_0().child(hgi("link-up", 12.0, t.accent)))
-                            })
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .truncate()
-                                    .child(format!("{}{arrow}", col.name)),
-                            ),
-                    )
-                    .when_some(badge_layout, |d, (_, max_badge_w)| {
-                        d.child(
+                        this.data.ctx_menu.open = false;
+                        this.data.sidebar_ctx_menu.open = false;
+                        this.data.tab_ctx_menu.open = false;
+                        this.data.header_ctx_menu.open = true;
+                        this.data.header_ctx_menu.x = ev.position.x.into();
+                        this.data.header_ctx_menu.y = ev.position.y.into();
+                        this.data.header_ctx_menu.col_idx = ci;
+                        this.data.header_ctx_menu.col_name = col_name_ctx.clone();
+                        cx.notify();
+                    }),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .when_some(badge_layout, |d, (min_name_w, _)| {
+                            d.min_w(px(min_name_w))
+                        })
+                        .when(badge_layout.is_none(), |d| d.min_w_0())
+                        .flex()
+                        .items_center()
+                        .gap(px(4.0))
+                        .text_size(t.fs_md())
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .text_color(t.text_1)
+                        .when(is_frozen, |d| {
+                            d.child(div().flex_shrink_0().text_size(t.fs_xs()).text_color(t.accent).child("•"))
+                        })
+                        .when(is_pk, |d| {
+                            d.child(div().flex_shrink_0().child(hgi("key", 12.0, t.amber)))
+                        })
+                        .when(!is_pk && is_fk, |d| {
+                            d.child(div().flex_shrink_0().child(hgi("link-up", 12.0, t.accent)))
+                        })
+                        .child(
                             div()
-                                .flex_shrink(1.0)
+                                .flex_1()
                                 .min_w_0()
-                                .max_w(px(max_badge_w))
-                                .px(px(5.0))
-                                .py(px(1.0))
-                                .rounded(px(4.0))
-                                .bg(t.surface_2)
-                                .text_size(t.fs_xs())
-                                .text_color(t.text_3)
                                 .truncate()
-                                .child(badge_label),
-                        )
-                    })
-                    .child(
+                                .child(format!("{}{arrow}", col.name)),
+                        ),
+                )
+                .when_some(badge_layout, |d, (_, max_badge_w)| {
+                    d.child(
                         div()
-                            .id(("th-resize", ci))
-                            .absolute()
-                            .top_0()
-                            .bottom_0()
-                            .right(px(0.0))
-                            .w(px(7.0))
-                            .cursor_col_resize()
-                            .flex()
-                            .justify_end()
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
-                                    cx.stop_propagation();
-                                    if ev.click_count >= 2 {
-                                        this.data.col_resizing = None;
-                                        if let Some(ts) = this
-                                            .active_tab_mut()
-                                            .and_then(|t| t.table_state.as_mut())
-                                        {
-                                            ts.col_widths.remove(&reset_col_name);
-                                        }
-                                    } else {
-                                        this.data.col_resizing = Some(ColResizeState {
-                                            target: ColResizeTarget::Table {
-                                                col_name: resize_col_name.clone(),
-                                            },
-                                            start_x: f32::from(ev.position.x),
-                                            start_width: col_w_val,
-                                        });
-                                    }
-                                    this.notify_workspace(cx);
-                                }),
-                            )
-                            .child(
-                                div()
-                                    .w(px(2.0))
-                                    .h_full()
-                                    .bg(if is_resizing_col {
-                                        t.accent
-                                    } else {
-                                        gpui::transparent_black()
-                                    })
-                                    .hover(|s| s.bg(t.accent)),
-                            ),
+                            .flex_shrink(1.0)
+                            .min_w_0()
+                            .max_w(px(max_badge_w))
+                            .px(px(5.0))
+                            .py(px(1.0))
+                            .rounded(px(4.0))
+                            .bg(t.surface_2)
+                            .text_size(t.fs_xs())
+                            .text_color(t.text_3)
+                            .truncate()
+                            .child(badge_label),
                     )
-                    .into_any_element(),
-            );
+                })
+                .child(
+                    div()
+                        .id(("th-resize", ci))
+                        .absolute()
+                        .top_0()
+                        .bottom_0()
+                        .right(px(0.0))
+                        .w(px(7.0))
+                        .cursor_col_resize()
+                        .flex()
+                        .justify_end()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
+                                cx.stop_propagation();
+                                if ev.click_count >= 2 {
+                                    this.data.col_resizing = None;
+                                    if let Some(ts) = this
+                                        .active_tab_mut()
+                                        .and_then(|t| t.table_state.as_mut())
+                                    {
+                                        ts.col_widths.remove(&reset_col_name);
+                                    }
+                                } else {
+                                    this.data.col_resizing = Some(ColResizeState {
+                                        target: ColResizeTarget::Table {
+                                            col_name: resize_col_name.clone(),
+                                        },
+                                        start_x: f32::from(ev.position.x),
+                                        start_width: col_w_val,
+                                    });
+                                }
+                                this.notify_workspace(cx);
+                            }),
+                        )
+                        .child(
+                            div()
+                                .w(px(2.0))
+                                .h_full()
+                                .bg(if is_resizing_col {
+                                    t.accent
+                                } else {
+                                    gpui::transparent_black()
+                                })
+                                .hover(|s| s.bg(t.accent)),
+                        ),
+                )
+                .into_any_element()
+        };
+
+        if visible.frozen_cells.is_empty() {
+            let mut header_cells: Vec<AnyElement> = vec![row_num_header];
+            if visible.leading_space > px(0.0) {
+                header_cells.push(
+                    div()
+                        .w(visible.leading_space)
+                        .flex_shrink_0()
+                        .into_any_element(),
+                );
+            }
+            for column in visible.cells {
+                header_cells.push(build_header_cell(column, false));
+            }
+            div().flex().items_center().children(header_cells)
+        } else {
+            let mut scroll_cells: Vec<AnyElement> = vec![div()
+                .w(px(ROW_NUMBER_WIDTH) + visible.frozen_width)
+                .flex_shrink_0()
+                .into_any_element()];
+            if visible.leading_space > px(0.0) {
+                scroll_cells.push(
+                    div()
+                        .w(visible.leading_space)
+                        .flex_shrink_0()
+                        .into_any_element(),
+                );
+            }
+            for column in visible.cells {
+                scroll_cells.push(build_header_cell(column, false));
+            }
+            let mut frozen_els: Vec<AnyElement> = vec![row_num_header];
+            for column in visible.frozen_cells {
+                frozen_els.push(build_header_cell(column, true));
+            }
+            div()
+                .relative()
+                .flex()
+                .items_center()
+                .children(scroll_cells)
+                .child(
+                    div()
+                        .absolute()
+                        .left(visible.scrolled_x)
+                        .top_0()
+                        .bottom_0()
+                        .flex()
+                        .items_center()
+                        .bg(with_alpha(t.titlebar_bg, 1.0))
+                        .border_r_2()
+                        .border_color(with_alpha(t.accent, 0.55))
+                        .children(frozen_els),
+                )
         }
-        div().flex().items_center().children(header_cells)
     }
 
     pub(in crate::ui) fn render_table_row(
@@ -336,7 +384,7 @@ impl VeloDbApp {
                     .opacity(0.0)
                     .group_hover("table-data-row", |s| s.opacity(1.0))
             });
-        let mut cells: Vec<AnyElement> = vec![div()
+        let row_num_cell = div()
             .id(("rn", ri))
             .role(gpui::Role::CheckBox)
             .aria_label(if is_added {
@@ -401,17 +449,24 @@ impl VeloDbApp {
                         }),
                 )
             })
-            .into_any_element()];
+            .into_any_element();
 
-        if visible.leading_space > px(0.0) {
-            cells.push(div().w(visible.leading_space).flex_shrink_0().into_any_element());
-        }
-        for column in visible.cells {
+        let row_in_range = layout
+            .selected_rows_range
+            .as_ref()
+            .is_some_and(|rows| rows.contains(&ri));
+
+        let build_data_cell = |column: &GridColumn| -> AnyElement {
             let col_idx = column.index;
             let w = column.width;
             let col = &ts.columns[col_idx];
             let val = row.cell(col_idx);
             let is_sel_cell = ts.selected_row == ri && ts.selected_col_idx == col_idx;
+            let is_in_range = row_in_range
+                && layout
+                    .selected_cols_range
+                    .as_ref()
+                    .is_some_and(|cols| cols.contains(&col_idx));
             let is_editing = ts.editing_cell == Some((ri, col_idx));
             let is_dirty = updated_columns.is_some_and(|cols| cols.contains(&col.name));
             let is_insert_edited =
@@ -542,7 +597,7 @@ impl VeloDbApp {
                     .truncate()
                     .text_color(t.cyan)
                     .cursor_pointer()
-                    .on_click(cx.listener(move |this, _, window, cx| {
+                    .on_click(cx.listener(move |this, ev: &gpui::ClickEvent, window, cx| {
                         cx.stop_propagation();
                         let Some(value) = this
                             .active_tab()
@@ -552,9 +607,27 @@ impl VeloDbApp {
                         else {
                             return;
                         };
+                        let sch = this
+                            .active_tab()
+                            .and_then(|tab| tab.table_state.as_ref())
+                            .map(|ts| ts.schema.clone())
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or_else(|| this.data.current_schema.clone());
+                        if ev.modifiers().alt {
+                            let pos = ev.position();
+                            this.trigger_fk_peek(
+                                sch,
+                                target.clone(),
+                                fk_col.clone(),
+                                value,
+                                f32::from(pos.x),
+                                f32::from(pos.y),
+                                cx,
+                            );
+                            return;
+                        }
                         let driver = this.active_driver();
                         let where_expr = format!("{} = {}", driver.quote_ident(&fk_col), driver.sql_literal(&Some(value.clone())));
-                        let sch = this.data.current_schema.clone();
                         this.open_table_tab(&sch, &target, Some(where_expr), window, cx);
                         this.show_toast(
                             tf!(
@@ -577,112 +650,119 @@ impl VeloDbApp {
                 )
             };
 
-            cells.push(
-                div()
-                    .id(("cell", ri * 10_000 + col_idx))
-                    .relative()
-                    .w(w)
-                    .h(layout.height)
-                    .flex_shrink_0()
-                    .flex()
-                    .items_center()
-                    .px(if is_editing { px(0.0) } else { px(10.0) })
-                    .border_r_1()
-                    .border_color(if is_dirty {
-                        t.amber
-                    } else if is_insert_edited {
-                        with_alpha(t.green, 0.5)
-                    } else {
-                        t.border
-                    })
-                    .bg(if is_dirty {
-                        t.amber_soft
-                    } else if is_active_search_hit {
-                        with_alpha(t.amber, 0.30)
-                    } else if is_search_hit {
-                        with_alpha(t.amber, 0.14)
-                    } else if is_insert_edited {
-                        with_alpha(t.green, 0.12)
-                    } else {
-                        gpui::transparent_black()
-                    })
-                    .text_size(layout.font_size)
-                    .overflow_hidden()
-                    .cursor_pointer()
-                    .on_click(cx.listener(move |this, ev: &gpui::ClickEvent, window, cx| {
-                        if is_editing {
+            div()
+                .id(("cell", ri * 10_000 + col_idx))
+                .relative()
+                .w(w)
+                .h(layout.height)
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .px(if is_editing { px(0.0) } else { px(10.0) })
+                .border_r_1()
+                .border_color(if is_dirty {
+                    t.amber
+                } else if is_insert_edited {
+                    with_alpha(t.green, 0.5)
+                } else {
+                    t.border
+                })
+                .bg(if is_dirty {
+                    t.amber_soft
+                } else if is_active_search_hit {
+                    with_alpha(t.amber, 0.30)
+                } else if is_search_hit {
+                    with_alpha(t.amber, 0.14)
+                } else if is_in_range {
+                    with_alpha(t.accent, 0.16)
+                } else if is_insert_edited {
+                    with_alpha(t.green, 0.12)
+                } else {
+                    gpui::transparent_black()
+                })
+                .text_size(layout.font_size)
+                .overflow_hidden()
+                .cursor_pointer()
+                .on_click(cx.listener(move |this, ev: &gpui::ClickEvent, window, cx| {
+                    if is_editing {
+                        return;
+                    }
+                    this.commit_inline_cell_edit(window, cx);
+                    this.focus_handle.focus(window, cx);
+                    if let Some(ts) = this.active_tab_mut().and_then(|t| t.table_state.as_mut()) {
+                        if ev.modifiers().shift {
+                            if ts.selection_anchor.is_none() {
+                                ts.selection_anchor = Some((ts.selected_row, ts.selected_col_idx));
+                            }
+                        } else {
+                            ts.selection_anchor = None;
+                        }
+                        ts.selected_row = ri;
+                        ts.selected_col_idx = col_idx;
+                    }
+                    if ev.click_count() >= 2 && !ev.modifiers().shift {
+                        let is_writable_redis = matches!(
+                            this.active_driver(),
+                            crate::adapter::DbDriver::Redis | crate::adapter::DbDriver::Valkey
+                        ) && !this.data.active_conn.as_ref().is_some_and(|c| c.read_only);
+                        if is_writable_redis {
+                            if let Some((k, ty, ttl)) = this
+                                .active_tab()
+                                .and_then(|t| t.table_state.as_ref())
+                                .and_then(|ts| extract_redis_row_info(ts, ri))
+                            {
+                                this.open_redis_edit_key_modal(k, ty, ttl, window, cx);
+                                return;
+                            }
+                        }
+                        if this.is_grid_writable() {
+                            this.start_inline_cell_edit(ri, col_idx, window, cx);
                             return;
                         }
+                        this.data.drawer_open = true;
+                        this.data.drawer_tab = DrawerTab::Cell;
+                    }
+                    this.sync_inspector_for_active_cell(window, cx);
+                    cx.notify();
+                }))
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(move |this, ev: &gpui::MouseDownEvent, window, cx| {
+                        cx.stop_propagation();
                         this.commit_inline_cell_edit(window, cx);
-                        this.focus_handle.focus(window, cx);
-                        if let Some(ts) = this.active_tab_mut().and_then(|t| t.table_state.as_mut())
+                        if let Some(ts) =
+                            this.active_tab_mut().and_then(|t| t.table_state.as_mut())
                         {
                             ts.selected_row = ri;
                             ts.selected_col_idx = col_idx;
+                            ts.selection_anchor = None;
                         }
-                        if ev.click_count() >= 2 {
-                            let is_writable_redis = matches!(
-                                this.active_driver(),
-                                crate::adapter::DbDriver::Redis | crate::adapter::DbDriver::Valkey
-                            ) && !this.data.active_conn.as_ref().is_some_and(|c| c.read_only);
-                            if is_writable_redis {
-                                if let Some((k, ty, ttl)) = this
-                                    .active_tab()
-                                    .and_then(|t| t.table_state.as_ref())
-                                    .and_then(|ts| extract_redis_row_info(ts, ri))
-                                {
-                                    this.open_redis_edit_key_modal(k, ty, ttl, window, cx);
-                                    return;
-                                }
-                            }
-                            if this.is_grid_writable() {
-                                this.start_inline_cell_edit(ri, col_idx, window, cx);
-                                return;
-                            }
-                            this.data.drawer_open = true;
-                            this.data.drawer_tab = DrawerTab::Cell;
-                        }
-                        this.sync_inspector_for_active_cell(window, cx);
+                        this.data.sidebar_ctx_menu.open = false;
+                        this.data.tab_ctx_menu.open = false;
+                        this.data.header_ctx_menu.open = false;
+                        this.data.ctx_menu.open = true;
+                        this.data.ctx_menu.is_sql = false;
+                        this.data.ctx_menu.x = ev.position.x.into();
+                        this.data.ctx_menu.y = ev.position.y.into();
+                        this.data.ctx_menu.row_idx = ri;
+                        this.data.ctx_menu.col_idx = col_idx;
                         cx.notify();
-                    }))
-                    .on_mouse_down(
-                        MouseButton::Right,
-                        cx.listener(move |this, ev: &gpui::MouseDownEvent, window, cx| {
-                            cx.stop_propagation();
-                            this.commit_inline_cell_edit(window, cx);
-                            if let Some(ts) =
-                                this.active_tab_mut().and_then(|t| t.table_state.as_mut())
-                            {
-                                ts.selected_row = ri;
-                                ts.selected_col_idx = col_idx;
-                            }
-                            this.data.sidebar_ctx_menu.open = false;
-                            this.data.tab_ctx_menu.open = false;
-                            this.data.header_ctx_menu.open = false;
-                            this.data.ctx_menu.open = true;
-                            this.data.ctx_menu.is_sql = false;
-                            this.data.ctx_menu.x = ev.position.x.into();
-                            this.data.ctx_menu.y = ev.position.y.into();
-                            this.data.ctx_menu.row_idx = ri;
-                            this.data.ctx_menu.col_idx = col_idx;
-                            cx.notify();
-                        }),
+                    }),
+                )
+                .child(cell_content)
+                .when(is_sel_cell || is_editing, |d| {
+                    d.child(
+                        div()
+                            .absolute()
+                            .inset_0()
+                            .when(is_editing, |b| b.border_2().border_color(t.accent))
+                            .when(!is_editing, |b| b.border_1().border_color(t.accent)),
                     )
-                    .child(cell_content)
-                    .when(is_sel_cell || is_editing, |d| {
-                        d.child(
-                            div()
-                                .absolute()
-                                .inset_0()
-                                .when(is_editing, |b| b.border_2().border_color(t.accent))
-                                .when(!is_editing, |b| b.border_1().border_color(t.accent)),
-                        )
-                    })
-                    .into_any_element(),
-            );
-        }
+                })
+                .into_any_element()
+        };
 
-        div()
+        let row_div = div()
             .group("table-data-row")
             .h(layout.height)
             .flex_shrink_0()
@@ -697,9 +777,56 @@ impl VeloDbApp {
             })
             .when(!is_checked && !is_sel_row && !is_added && !is_deleted, |d| {
                 d.hover(|s| s.bg(t.row_hover))
-            })
-            .children(cells)
-            .into_any_element()
+            });
+
+        if visible.frozen_cells.is_empty() {
+            let mut cells: Vec<AnyElement> = vec![row_num_cell];
+            if visible.leading_space > px(0.0) {
+                cells.push(div().w(visible.leading_space).flex_shrink_0().into_any_element());
+            }
+            for column in visible.cells {
+                cells.push(build_data_cell(column));
+            }
+            row_div.children(cells).into_any_element()
+        } else {
+            let mut scroll_cells: Vec<AnyElement> = vec![div()
+                .w(px(ROW_NUMBER_WIDTH) + visible.frozen_width)
+                .flex_shrink_0()
+                .into_any_element()];
+            if visible.leading_space > px(0.0) {
+                scroll_cells.push(div().w(visible.leading_space).flex_shrink_0().into_any_element());
+            }
+            for column in visible.cells {
+                scroll_cells.push(build_data_cell(column));
+            }
+            let mut frozen_els: Vec<AnyElement> = vec![row_num_cell];
+            for column in visible.frozen_cells {
+                frozen_els.push(build_data_cell(column));
+            }
+            let sticky_base = with_alpha(t.panel_bg, 1.0);
+            row_div
+                .relative()
+                .children(scroll_cells)
+                .child(
+                    div()
+                        .absolute()
+                        .left(visible.scrolled_x)
+                        .top_0()
+                        .bottom_0()
+                        .bg(sticky_base)
+                        .border_r_2()
+                        .border_color(with_alpha(t.accent, 0.55))
+                        .child(
+                            div()
+                                .h_full()
+                                .flex()
+                                .items_center()
+                                .bg(row_bg)
+                                .children(frozen_els),
+                        ),
+                )
+                .into_any_element()
+        }
     }
 
 }

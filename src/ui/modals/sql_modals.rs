@@ -153,7 +153,10 @@ impl VeloDbApp {
                     })
                     .children(filtered.into_iter().enumerate().map(|(i, c)| {
                         let visible = !ts.hidden_cols.contains(&c.name);
+                        let is_frozen = ts.frozen_cols.iter().any(|f| f == &c.name);
                         let col_name = c.name.clone();
+                        let col_freeze = c.name.clone();
+                        let col_jump = c.name.clone();
                         checkbox_row(
                             ("col-vis-row", i),
                             format!("{} ({})", c.name, c.data_type),
@@ -168,6 +171,7 @@ impl VeloDbApp {
                                         ts.hidden_cols.remove(&col_name);
                                     } else {
                                         ts.hidden_cols.insert(col_name.clone());
+                                        ts.frozen_cols.retain(|f| f != &col_name);
                                     }
                                 }
                                 cx.notify();
@@ -189,7 +193,7 @@ impl VeloDbApp {
                             div()
                                 .flex_shrink(1.0)
                                 .min_w_0()
-                                .max_w(px(130.0))
+                                .max_w(px(110.0))
                                 .px(px(5.0))
                                 .py(px(1.0))
                                 .rounded(px(4.0))
@@ -198,6 +202,48 @@ impl VeloDbApp {
                                 .text_color(t.text_3)
                                 .truncate()
                                 .child(crate::ui::data_grid::compact_type_badge_label(&c.data_type)),
+                        )
+                        .child(
+                            div()
+                                .id(("col-vis-freeze", i))
+                                .px(px(6.0))
+                                .py(px(1.0))
+                                .rounded(px(4.0))
+                                .bg(if is_frozen { t.accent_soft } else { t.surface_1 })
+                                .border_1()
+                                .border_color(if is_frozen { t.accent } else { t.border })
+                                .text_size(t.fs_xs())
+                                .text_color(if is_frozen { t.accent } else { t.text_3 })
+                                .cursor_pointer()
+                                .hover(|s| s.bg(t.accent_soft).text_color(t.accent))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.toggle_freeze_column(col_freeze.clone(), cx);
+                                }))
+                                .child(if is_frozen {
+                                    tr("已固定", "Pinned")
+                                } else {
+                                    tr("固定", "Pin")
+                                }),
+                        )
+                        .child(
+                            div()
+                                .id(("col-vis-jump", i))
+                                .px(px(6.0))
+                                .py(px(1.0))
+                                .rounded(px(4.0))
+                                .bg(t.surface_1)
+                                .border_1()
+                                .border_color(t.border)
+                                .text_size(t.fs_xs())
+                                .text_color(t.text_2)
+                                .cursor_pointer()
+                                .hover(|s| s.bg(t.surface_2).text_color(t.text_1))
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    cx.stop_propagation();
+                                    this.jump_to_table_column(&col_jump, window, cx);
+                                }))
+                                .child(tr("定位", "Go")),
                         )
                     })),
             )
@@ -224,6 +270,17 @@ impl VeloDbApp {
             tr("高危 SQL 执行确认", "Confirm Dangerous SQL")
         };
         let sql_preview = pending.statements.join(";\n");
+        let confirm_ready = if pending.is_prod {
+            pending
+                .confirm_input
+                .as_ref()
+                .is_some_and(|inp| inp.read(cx).value().trim() == pending.confirm_target)
+        } else {
+            true
+        };
+        let confirm_target = pending.confirm_target.clone();
+        let estimated_rows = pending.estimated_rows.clone();
+        let confirm_input = pending.confirm_input.clone();
 
         let body = div()
             .p(px(16.0))
@@ -267,7 +324,23 @@ impl VeloDbApp {
                             .text_size(t.fs_sm())
                             .text_color(t.text_1)
                             .child(format!("• {reason}"))
-                    })),
+                    }))
+                    .when_some(estimated_rows, |d, est| {
+                        d.child(
+                            div()
+                                .mt(px(4.0))
+                                .px(px(8.0))
+                                .py(px(4.0))
+                                .rounded(px(5.0))
+                                .bg(t.panel_bg)
+                                .border_1()
+                                .border_color(with_alpha(t.red, 0.35))
+                                .text_size(t.fs_xs())
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(t.amber)
+                                .child(est),
+                        )
+                    }),
             )
             .child(
                 div()
@@ -299,6 +372,45 @@ impl VeloDbApp {
                             )),
                     ),
             )
+            .when_some(confirm_input, |d, inp| {
+                d.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(5.0))
+                        .child(
+                            div()
+                                .text_size(t.fs_xs())
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(t.red)
+                                .child(tf!(
+                                    "生产保护：请输入「{confirm_target}」以解锁执行按钮",
+                                    "Production guard: type \"{confirm_target}\" to unlock execution"
+                                )),
+                        )
+                        .child(
+                            div()
+                                .h(t.control_h())
+                                .px(px(10.0))
+                                .rounded(px(6.0))
+                                .bg(t.surface_1)
+                                .border_1()
+                                .border_color(if confirm_ready { t.green } else { t.red })
+                                .flex()
+                                .items_center()
+                                .child(
+                                    div().flex_1().min_w_0().child(
+                                        Input::new(&inp)
+                                            .appearance(false)
+                                            .px_0()
+                                            .py_0()
+                                            .h(px(24.0))
+                                            .text_size(t.fs_sm()),
+                                    ),
+                                ),
+                        ),
+                )
+            })
             .child(
                 div()
                     .text_size(t.fs_xs())
@@ -328,9 +440,12 @@ impl VeloDbApp {
             .child(
                 danger_solid_btn("danger-sql-confirm", tr("仍要执行", "Execute Anyway"), t)
                     .min_w(px(96.0))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.confirm_dangerous_sql(cx);
-                    })),
+                    .when(!confirm_ready, |d| d.opacity(0.4).cursor_default())
+                    .when(confirm_ready, |d| {
+                        d.on_click(cx.listener(|this, _, _, cx| {
+                            this.confirm_dangerous_sql(cx);
+                        }))
+                    }),
             )
             .into_any_element();
 
@@ -648,17 +763,172 @@ impl VeloDbApp {
     }
 
     pub(super) fn modal_preview_sql(&self, t: &VeloTheme, cx: &mut Context<Self>) -> AnyElement {
-        let sql_text = if self.active_driver().is_mysql_family() {
-            generate_mysql_staged_sql(&self.data.staged_changes)
-        } else {
-            generate_staged_sql(&self.data.staged_changes)
-        };
+        let sql_text = velodb_core::sql_dialect::generate_staged_sql_for_driver(
+            self.active_driver(),
+            &self.data.staged_changes,
+        );
         let is_prod = self
             .data
             .active_conn
             .as_ref()
             .map(|c| c.env == "prod")
             .unwrap_or(false);
+
+        let change_count = self.data.staged_changes.len();
+        let diff_rows: Vec<AnyElement> = self
+            .data
+            .staged_changes
+            .iter()
+            .take(50)
+            .map(|ch| {
+                let target_label = if ch.schema.is_empty() {
+                    ch.table.clone()
+                } else {
+                    format!("{}.{}", ch.schema, ch.table)
+                };
+                match &ch.kind {
+                    crate::adapter::StagedChangeKind::Update {
+                        col,
+                        old_val,
+                        new_val,
+                    } => {
+                        let pk_desc = format!(
+                            "{}={}",
+                            ch.pk_col,
+                            ch.pk_val.as_deref().unwrap_or("NULL")
+                        );
+                        let old_str = old_val
+                            .as_deref()
+                            .map(|s| crate::ui::data_grid::compact_cell_preview(s, 32))
+                            .unwrap_or_else(|| "NULL".to_string());
+                        let new_str = new_val
+                            .as_deref()
+                            .map(|s| crate::ui::data_grid::compact_cell_preview(s, 32))
+                            .unwrap_or_else(|| "NULL".to_string());
+                        div()
+                            .px(px(8.0))
+                            .py(px(5.0))
+                            .rounded(px(5.0))
+                            .bg(t.surface_1)
+                            .border_1()
+                            .border_color(t.border)
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .text_size(t.fs_xs())
+                            .child(
+                                div()
+                                    .px(px(5.0))
+                                    .py(px(1.0))
+                                    .rounded(px(4.0))
+                                    .bg(t.amber_soft)
+                                    .text_color(t.amber)
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .child("UPD"),
+                            )
+                            .child(
+                                div()
+                                    .text_color(t.text_2)
+                                    .truncate()
+                                    .child(format!("{target_label}.{col} ({pk_desc})")),
+                            )
+                            .child(
+                                div()
+                                    .px(px(5.0))
+                                    .py(px(1.0))
+                                    .rounded(px(4.0))
+                                    .bg(t.red_soft)
+                                    .text_color(t.red)
+                                    .line_through()
+                                    .truncate()
+                                    .max_w(px(140.0))
+                                    .child(old_str),
+                            )
+                            .child(div().text_color(t.text_3).child("→"))
+                            .child(
+                                div()
+                                    .px(px(5.0))
+                                    .py(px(1.0))
+                                    .rounded(px(4.0))
+                                    .bg(t.green_soft)
+                                    .text_color(t.green)
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .truncate()
+                                    .max_w(px(140.0))
+                                    .child(new_str),
+                            )
+                            .into_any_element()
+                    }
+                    crate::adapter::StagedChangeKind::Insert { values } => {
+                        let col_cnt = values.len();
+                        div()
+                            .px(px(8.0))
+                            .py(px(5.0))
+                            .rounded(px(5.0))
+                            .bg(t.surface_1)
+                            .border_1()
+                            .border_color(with_alpha(t.green, 0.35))
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .text_size(t.fs_xs())
+                            .child(
+                                div()
+                                    .px(px(5.0))
+                                    .py(px(1.0))
+                                    .rounded(px(4.0))
+                                    .bg(t.green_soft)
+                                    .text_color(t.green)
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .child("INS"),
+                            )
+                            .child(
+                                div()
+                                    .text_color(t.text_1)
+                                    .child(tf!(
+                                        "{target_label} 新增 1 行（已填 {col_cnt} 列）",
+                                        "Insert 1 row into {target_label} ({col_cnt} cols set)"
+                                    )),
+                            )
+                            .into_any_element()
+                    }
+                    crate::adapter::StagedChangeKind::Delete => {
+                        let pk_desc = format!(
+                            "{}={}",
+                            ch.pk_col,
+                            ch.pk_val.as_deref().unwrap_or("NULL")
+                        );
+                        div()
+                            .px(px(8.0))
+                            .py(px(5.0))
+                            .rounded(px(5.0))
+                            .bg(t.surface_1)
+                            .border_1()
+                            .border_color(with_alpha(t.red, 0.35))
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .text_size(t.fs_xs())
+                            .child(
+                                div()
+                                    .px(px(5.0))
+                                    .py(px(1.0))
+                                    .rounded(px(4.0))
+                                    .bg(t.red_soft)
+                                    .text_color(t.red)
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .child("DEL"),
+                            )
+                            .child(
+                                div()
+                                    .text_color(t.red)
+                                    .child(format!("{target_label} ({pk_desc})")),
+                            )
+                            .into_any_element()
+                    }
+                }
+            })
+            .collect();
 
         let body = div()
             .p(px(16.0))
@@ -669,29 +939,70 @@ impl VeloDbApp {
                 d.child(alert_banner(
                     true,
                     tr(
-                        "安全模式：当前连接为生产环境，请仔细核对事务 SQL。",
-                        "Safe Mode: Connected to production. Please review the transaction SQL carefully.",
+                        "安全模式：当前连接为生产环境，请仔细核对变更明细与事务 SQL。",
+                        "Safe Mode: Connected to production. Please review the change diff and transaction SQL carefully.",
                     ),
                     t,
                 ))
             })
+            .when(!diff_rows.is_empty(), |d| {
+                d.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(5.0))
+                        .child(
+                            div()
+                                .text_size(t.fs_xs())
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .text_color(t.text_2)
+                                .child(tf!(
+                                    "变更明细 Diff（共 {change_count} 项）",
+                                    "Changes Diff ({change_count} items)"
+                                )),
+                        )
+                        .child(
+                            div()
+                                .id("preview-diff-list")
+                                .max_h(px(160.0))
+                                .overflow_y_scrollbar()
+                                .flex()
+                                .flex_col()
+                                .gap(px(4.0))
+                                .children(diff_rows),
+                        ),
+                )
+            })
             .child(
                 div()
-                    .id("preview-sql-code")
-                    .max_h(px(280.0))
-                    .overflow_y_scrollbar()
-                    .p(px(12.0))
-                    .rounded(px(6.0))
-                    .bg(t.surface_1)
-                    .border_1()
-                    .border_color(t.border)
-                    .font_family(cx.theme().mono_font_family.clone())
-                    .text_size(t.fs_sm())
-                    .text_color(t.text_1)
-                    .child(highlight_sql_styled_text(
-                        sql_text,
-                        cx.theme().highlight_theme.as_ref(),
-                    )),
+                    .flex()
+                    .flex_col()
+                    .gap(px(5.0))
+                    .child(
+                        div()
+                            .text_size(t.fs_xs())
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(t.text_2)
+                            .child(tr("事务 SQL", "Transaction SQL")),
+                    )
+                    .child(
+                        div()
+                            .id("preview-sql-code")
+                            .max_h(px(220.0))
+                            .overflow_y_scrollbar()
+                            .p(px(12.0))
+                            .rounded(px(6.0))
+                            .bg(t.surface_1)
+                            .border_1()
+                            .border_color(t.border)
+                            .font_family(cx.theme().mono_font_family.clone())
+                            .text_size(t.fs_sm())
+                            .text_color(t.text_1)
+                            .child(highlight_sql_styled_text(
+                                sql_text,
+                                cx.theme().highlight_theme.as_ref(),
+                            )),
+                    ),
             )
             .into_any_element();
 
@@ -1050,8 +1361,8 @@ impl VeloDbApp {
                     true,
                     t,
                 )
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.confirm_sql_parameters(cx);
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.confirm_sql_parameters(window, cx);
                 })),
             )
             .into_any_element();

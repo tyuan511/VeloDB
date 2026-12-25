@@ -71,6 +71,63 @@ impl VeloDbApp {
             None
         });
 
+        let selection_summary = self.active_tab().and_then(|tab| {
+            use crate::ui::data_grid::{
+                all_ordered_table_visible_cols, compute_displayed_table_rows,
+                compute_selection_summary, sql_selection_bounds, table_selection_bounds,
+            };
+            if let Some(ts) = tab.table_state.as_ref() {
+                if ts.subview == TableSubview::Data
+                    && !ts.rows.is_empty()
+                    && (ts.selection_anchor.is_some() || ts.checked_rows.len() > 1)
+                {
+                    let displayed = compute_displayed_table_rows(ts);
+                    let cols = all_ordered_table_visible_cols(ts);
+                    if let Some((r0, r1, c0, c1)) = table_selection_bounds(ts, &displayed, &cols) {
+                        if r1 > r0 || c1 > c0 {
+                            let cols_slice = &cols[c0..=c1];
+                            let iter = (r0..=r1).flat_map(|vr| {
+                                let ri = displayed[vr];
+                                cols_slice.iter().map(move |&ci| ts.rows.cell(ri, ci))
+                            });
+                            return compute_selection_summary(iter).map(|s| s.format_label());
+                        }
+                    }
+                    if ts.checked_rows.len() > 1 {
+                        let col_idx = ts.selected_col_idx;
+                        let iter = displayed
+                            .iter()
+                            .filter(|r| ts.checked_rows.contains(r))
+                            .map(|&ri| ts.rows.cell(ri, col_idx));
+                        return compute_selection_summary(iter).map(|s| s.format_label());
+                    }
+                }
+            } else if let Some(ss) = tab.sql_state.as_ref() {
+                if ss.result_tab == SqlResultTab::Result && ss.selection_anchor.is_some() {
+                    if let Some(res) = ss.active_result() {
+                        let displayed = crate::ui::sql_workbench::compute_sql_result_row_order(
+                            &res.rows,
+                            ss.sort_col_idx,
+                            ss.sort_asc,
+                            &ss.result_search_query,
+                        );
+                        if let Some((r0, r1, c0, c1)) =
+                            sql_selection_bounds(ss, &displayed, res.columns.len())
+                        {
+                            if r1 > r0 || c1 > c0 {
+                                let iter = (r0..=r1).flat_map(|vr| {
+                                    let ri = displayed[vr];
+                                    (c0..=c1).map(move |ci| res.rows.cell(ri, ci))
+                                });
+                                return compute_selection_summary(iter).map(|s| s.format_label());
+                            }
+                        }
+                    }
+                }
+            }
+            None
+        });
+
         div()
             .h(px(28.0))
             .flex_shrink_0()
@@ -129,6 +186,20 @@ impl VeloDbApp {
                     .when_some(selection_info, |d, info| {
                         d.child(div().w(px(1.0)).h(px(11.0)).bg(t.hairline_strong()))
                             .child(div().text_color(t.text_2).child(info))
+                    })
+                    .when_some(selection_summary, |d, summary| {
+                        d.child(div().w(px(1.0)).h(px(11.0)).bg(t.hairline_strong()))
+                            .child(
+                                div()
+                                    .px(px(6.0))
+                                    .py(px(1.0))
+                                    .rounded(px(4.0))
+                                    .bg(t.accent_soft)
+                                    .text_color(t.accent)
+                                    .text_size(t.fs_xs())
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .child(summary),
+                            )
                     })
                     .when_some(
                         self.data

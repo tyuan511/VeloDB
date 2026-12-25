@@ -164,7 +164,7 @@ impl VeloDbApp {
             .update(cx, |s, cx| s.set_value(nc.ssh_user.clone(), window, cx));
         ni.ssh_key
             .update(cx, |s, cx| s.set_value(nc.ssh_key_path.clone(), window, cx));
-        let active_secret = if nc.ssh_auth == "password" {
+        let active_secret = if nc.ssh_protocol != "ssh" || nc.ssh_auth == "password" {
             nc.ssh_password.clone()
         } else {
             nc.ssh_passphrase.clone()

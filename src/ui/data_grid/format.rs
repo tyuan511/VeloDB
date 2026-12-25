@@ -150,13 +150,20 @@ pub fn reveal_table_cell(
         };
         ts.vertical_scroll.scroll_to_item(vis_row, strategy);
     }
-    let mut left = ROW_NUMBER_WIDTH;
+    let (frozen_cols, scroll_cols) = ordered_table_visible_cols(ts);
+    if frozen_cols.contains(&col_idx) {
+        // Frozen columns are always pinned in view at the left edge.
+        return;
+    }
+    let frozen_width: f32 = frozen_cols
+        .iter()
+        .map(|&i| column_width(ts, &ts.columns[i]))
+        .sum();
+    let sticky_w = ROW_NUMBER_WIDTH + frozen_width;
+    let mut left = sticky_w;
     let mut width = 0.0;
-    for (i, col) in ts.columns.iter().enumerate() {
-        if ts.hidden_cols.contains(&col.name) {
-            continue;
-        }
-        let w = column_width(ts, col);
+    for &i in &scroll_cols {
+        let w = column_width(ts, &ts.columns[i]);
         if i == col_idx {
             width = w;
             break;
@@ -168,7 +175,9 @@ pub fn reveal_table_cell(
         if viewport > 0.0 {
             let offset = ts.horizontal_scroll.offset();
             let visible_left = -f32::from(offset.x);
-            let target = visible_left.clamp((left + width - viewport).min(left), left);
+            let max_left = (left - sticky_w).max(0.0);
+            let min_left = (left + width - viewport).max(0.0).min(max_left);
+            let target = visible_left.clamp(min_left, max_left);
             if target != visible_left {
                 ts.horizontal_scroll
                     .set_offset(gpui::point(px(-target.max(0.0)), offset.y));

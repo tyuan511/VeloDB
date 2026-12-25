@@ -49,7 +49,7 @@ impl VeloDbApp {
             }
         }
 
-        self.run_or_confirm_sql_statements(tab_id, statements, uses_json, cx);
+        self.run_or_confirm_sql_statements(tab_id, statements, uses_json, window, cx);
     }
 
     pub(in crate::ui) fn open_sql_params_modal(
@@ -77,11 +77,11 @@ impl VeloDbApp {
                     ))
                     .default_value(prev)
             });
-            cx.subscribe_in(&input, window, |this, _, ev: &InputEvent, _, cx| {
+            cx.subscribe_in(&input, window, |this, _, ev: &InputEvent, window, cx| {
                 match ev {
                     InputEvent::Change => cx.notify(),
                     InputEvent::PressEnter { .. } => {
-                        this.confirm_sql_parameters(cx);
+                        this.confirm_sql_parameters(window, cx);
                     }
                     _ => {}
                 }
@@ -107,7 +107,7 @@ impl VeloDbApp {
         cx.notify();
     }
 
-    pub fn confirm_sql_parameters(&mut self, cx: &mut Context<Self>) {
+    pub fn confirm_sql_parameters(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(state) = self.sql_param_state.take() else {
             self.data.active_modal = ActiveModal::None;
             cx.notify();
@@ -136,7 +136,7 @@ impl VeloDbApp {
             }
             return;
         }
-        self.run_or_confirm_sql_statements(state.tab_id, substituted, uses_json, cx);
+        self.run_or_confirm_sql_statements(state.tab_id, substituted, uses_json, window, cx);
     }
 
     pub(in crate::ui) fn run_or_confirm_sql_statements(
@@ -144,6 +144,7 @@ impl VeloDbApp {
         tab_id: String,
         statements: Vec<String>,
         uses_json: bool,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let read_only = self.data.active_conn.as_ref().map(|c| c.read_only).unwrap_or(false);
@@ -161,16 +162,112 @@ impl VeloDbApp {
                     .as_ref()
                     .map(|c| c.name.clone())
                     .unwrap_or_else(|| tr("当前连接", "Current Connection").to_string());
+                let confirm_target = if !self.data.current_db.trim().is_empty() {
+                    self.data.current_db.clone()
+                } else {
+                    "CONFIRM".to_string()
+                };
+                let confirm_input = if is_prod {
+                    let target_ph = confirm_target.clone();
+                    let inp = cx.new(|cx| {
+                        InputState::new(window, cx).placeholder(tf!(
+                            "输入 {target_ph} 确认执行…",
+                            "Type {target_ph} to confirm…"
+                        ))
+                    });
+                    cx.subscribe(&inp, |_, _, ev: &InputEvent, cx| {
+                        if matches!(ev, InputEvent::Change) {
+                            cx.notify();
+                        }
+                    })
+                    .detach();
+                    inp.focus_handle(cx).focus(window, cx);
+                    Some(inp)
+                } else {
+                    None
+                };
+                let target_table = if !uses_json {
+                    statements.iter().find_map(|s| {
+                        let single = std::slice::from_ref(s);
+                        if crate::ui::sql_workbench::detect_dangerous_sql(single, false).is_empty()
+                        {
+                            return None;
+                        }
+                        crate::ui::sql_workbench::extract_dangerous_target_table(s)
+                    })
+                } else {
+                    None
+                };
+                static NEXT_DANGEROUS_REQ_ID: std::sync::atomic::AtomicU64 =
+                    std::sync::atomic::AtomicU64::new(1);
+                let request_id =
+                    NEXT_DANGEROUS_REQ_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 self.data.pending_dangerous_sql = Some(crate::ui::state::PendingDangerousSql {
+                    request_id,
                     tab_id,
                     statements,
                     reasons,
                     is_prod,
                     conn_name,
                     database: self.data.current_db.clone(),
+                    confirm_target,
+                    confirm_input,
+                    estimated_rows: target_table.as_ref().map(|_| {
+                        tr("正在估算受影响行数…", "Estimating affected rows…").to_string()
+                    }),
                 });
                 self.data.active_modal = ActiveModal::ConfirmDangerousSql;
                 cx.notify();
+
+                if let (Some(tbl), Some(adapter)) = (target_table, self.data.adapter.clone()) {
+                    let count_sql = format!("SELECT COUNT(*) FROM {tbl}");
+                    let rt = self.rt.clone();
+                    let session = self.session_generation;
+                    cx.spawn(async move |this, cx| {
+                        let res = rt
+                            .spawn(async move {
+                                match tokio::time::timeout(
+                                    std::time::Duration::from_secs(2),
+                                    adapter.execute_sql(&count_sql, true),
+                                )
+                                .await
+                                {
+                                    Ok(r) => r,
+                                    Err(_) => {
+                                        let _ = adapter.cancel_active_queries().await;
+                                        Err(crate::adapter::AdapterError::Query(
+                                            "estimate timeout".into(),
+                                        ))
+                                    }
+                                }
+                            })
+                            .await;
+                        let _ = this.update(cx, |app, cx| {
+                            if app.session_generation != session {
+                                return;
+                            }
+                            if let Some(pending) = app.data.pending_dangerous_sql.as_mut() {
+                                if pending.request_id != request_id {
+                                    return;
+                                }
+                                pending.estimated_rows = match res {
+                                    Ok(Ok(qr)) => qr
+                                        .rows
+                                        .cell(0, 0)
+                                        .map(|cnt| {
+                                            tf!(
+                                                "目标表 {tbl} 当前约 {cnt} 行",
+                                                "Target table {tbl} currently has {cnt} rows"
+                                            )
+                                        }),
+                                    _ => None,
+                                };
+                                cx.notify();
+                            }
+                        });
+                    })
+                    .detach();
+                }
                 return;
             }
         }
@@ -179,6 +276,26 @@ impl VeloDbApp {
     }
 
     pub fn confirm_dangerous_sql(&mut self, cx: &mut Context<Self>) {
+        if let Some(pending) = self.data.pending_dangerous_sql.as_ref() {
+            if pending.is_prod {
+                let typed = pending
+                    .confirm_input
+                    .as_ref()
+                    .map(|inp| inp.read(cx).value().trim().to_string())
+                    .unwrap_or_default();
+                if typed != pending.confirm_target {
+                    self.show_toast(
+                        tf!(
+                            "生产环境确认不匹配，请输入 {}",
+                            "Production confirmation mismatch; type {}",
+                            pending.confirm_target
+                        ),
+                        cx,
+                    );
+                    return;
+                }
+            }
+        }
         let Some(pending) = self.data.pending_dangerous_sql.take() else {
             self.data.active_modal = ActiveModal::None;
             cx.notify();
@@ -228,6 +345,12 @@ impl VeloDbApp {
             ss.is_loading = true;
             ss.loading_started_at = Some(std::time::Instant::now());
             ss.last_error = None;
+            let editor = ss.editor.clone();
+            editor.update(cx, |ed, _| {
+                if let Some(diags) = ed.diagnostics_mut() {
+                    diags.clear();
+                }
+            });
             (
                 history_sql,
                 run_gen,
@@ -525,13 +648,51 @@ impl VeloDbApp {
                                         ss.col_summary_cache = None;
                                         ss.refresh_col_summary();
                                     }
+                                    let editor_full_text = ss.editor.read(cx).text().to_string();
+                                    let stmt_start_line = if !failed_sql.trim().is_empty() {
+                                        editor_full_text
+                                            .find(failed_sql.trim())
+                                            .map(|byte_idx| {
+                                                editor_full_text[..byte_idx]
+                                                    .bytes()
+                                                    .filter(|&b| b == b'\n')
+                                                    .count()
+                                            })
+                                            .unwrap_or(0)
+                                    } else {
+                                        0
+                                    };
+                                    let full_sql: String = failed_sql.chars().take(8000).collect();
                                     ss.last_error = Some(crate::ui::state::SqlQueryError {
                                         message: err_msg.clone(),
                                         sql_snippet,
+                                        full_sql,
                                         stmt_index,
                                         total_stmts,
                                         line_col,
+                                        stmt_start_line,
                                         elapsed_ms,
+                                    });
+                                    let editor = ss.editor.clone();
+                                    let diag_msg = err_msg.clone();
+                                    editor.update(cx, |ed, _| {
+                                        if let Some(diags) = ed.diagnostics_mut() {
+                                            diags.clear();
+                                            if let Some((ln, col_opt)) = line_col {
+                                                let l0 = stmt_start_line.saturating_add(ln.saturating_sub(1)) as u32;
+                                                let c0 = col_opt.unwrap_or(1).saturating_sub(1) as u32;
+                                                diags.push(lsp_types::Diagnostic {
+                                                    range: lsp_types::Range::new(
+                                                        lsp_types::Position::new(l0, c0),
+                                                        lsp_types::Position::new(l0, c0.saturating_add(8)),
+                                                    ),
+                                                    severity: Some(lsp_types::DiagnosticSeverity::ERROR),
+                                                    source: Some("sql".to_owned()),
+                                                    message: diag_msg,
+                                                    ..Default::default()
+                                                });
+                                            }
+                                        }
                                     });
                                     if ss.results.is_empty() {
                                         ss.result_tab = SqlResultTab::Messages;
@@ -565,6 +726,7 @@ impl VeloDbApp {
                                 None,
                             );
                             app.data.staged_changes.retain(|c| c.tab_id != tab_id);
+                            app.staged_redo_stack.retain(|c| c.tab_id != tab_id);
 
                             let default_idx = results
                                 .iter()
@@ -586,6 +748,7 @@ impl VeloDbApp {
                                     ss.result_metas = result_metas;
                                     ss.active_result_idx = default_idx;
                                     ss.active_pinned_idx = None;
+                                    ss.selection_anchor = None;
                                     ss.chart_config.x_col = None;
                                     ss.chart_config.y_col = None;
                                     ss.editing_cell = None;

@@ -179,8 +179,10 @@ impl VeloDbApp {
                 limit: self.data.settings.default_limit.max(1),
                 page: 0,
                 hidden_cols: HashSet::new(),
+                frozen_cols: Vec::new(),
                 selected_row: 0,
                 selected_col_idx: 0,
+                selection_anchor: None,
                 checked_rows: HashSet::new(),
                 added_rows: HashSet::new(),
                 cancelled_added_rows: HashSet::new(),
@@ -298,16 +300,35 @@ impl VeloDbApp {
                 offset: ts.page.saturating_mul(ts.limit),
             };
             let columns = Arc::clone(&ts.columns);
+            let timeout_secs = self.data.settings.query_timeout_secs;
             let ctx_preview = match &query.where_clause {
                 Some(w) => format!("BROWSE {}.{} WHERE {}", query.schema, query.table, w),
                 None => format!("BROWSE {}.{}", query.schema, query.table),
             };
             crate::crash::record_sql(Some(adapter.driver()), &ctx_preview);
             self.rt.spawn(async move {
-                adapter
-                    .query_table_page(&query, &columns)
+                if timeout_secs > 0 {
+                    match tokio::time::timeout(
+                        std::time::Duration::from_secs(timeout_secs),
+                        adapter.query_table_page(&query, &columns),
+                    )
                     .await
-                    .map(TableContent::Page)
+                    {
+                        Ok(res) => res.map(TableContent::Page),
+                        Err(_) => {
+                            let _ = adapter.cancel_active_queries().await;
+                            Err(crate::adapter::AdapterError::Query(tf!(
+                                "查询超时（超过 {timeout_secs} 秒，已取消）",
+                                "Query timed out (exceeded {timeout_secs}s, cancelled)"
+                            )))
+                        }
+                    }
+                } else {
+                    adapter
+                        .query_table_page(&query, &columns)
+                        .await
+                        .map(TableContent::Page)
+                }
             })
         } else {
             cx.notify();
@@ -407,7 +428,9 @@ impl VeloDbApp {
                             ts.added_rows.clear();
                             ts.cancelled_added_rows.clear();
                             ts.deleted_rows.clear();
+                            ts.selection_anchor = None;
                             ts.editing_cell = None;
+                            app.staged_redo_stack.retain(|c| c.tab_id != tab_id);
                             ts.total_estimate = page.total_estimate;
                             ts.elapsed_ms = page.elapsed_ms;
                             ts.page_loaded = true;
@@ -484,14 +507,57 @@ impl VeloDbApp {
             })
             .collect();
         save_sql_drafts_for(conn_id, &drafts);
+        let current_db = self.data.current_db.clone();
+        let saved_tables: Vec<crate::config::SavedTableTab> = self
+            .data
+            .tabs
+            .iter()
+            .filter_map(|tab| {
+                let ts = tab.table_state.as_ref()?;
+                Some(crate::config::SavedTableTab {
+                    database: current_db.clone(),
+                    schema: ts.schema.clone(),
+                    table: ts.table.clone(),
+                    where_clause: ts.applied_where_clause.clone(),
+                    sort_col: ts.sort_col.clone(),
+                    sort_asc: ts.sort_asc,
+                    frozen_cols: ts.frozen_cols.clone(),
+                })
+            })
+            .collect();
+        crate::config::save_workspace_tabs_for(conn_id, &saved_tables);
     }
 
     pub(in crate::ui) fn restore_sql_drafts(&mut self, conn_id: &str, window: &mut Window, cx: &mut Context<Self>) {
-        let drafts = load_sql_drafts_for(conn_id);
-        if drafts.is_empty() {
-            return;
-        }
+        let saved_tables = crate::config::load_workspace_tabs_for(conn_id);
+        let active_db = self.data.current_db.clone();
         let mut first_id = None;
+        let mut seen_tables = std::collections::HashSet::new();
+        for saved in saved_tables {
+            if !saved.database.is_empty() && !active_db.is_empty() && saved.database != active_db {
+                continue;
+            }
+            if !seen_tables.insert((saved.schema.clone(), saved.table.clone())) {
+                continue;
+            }
+            let where_opt = (!saved.where_clause.trim().is_empty()).then_some(saved.where_clause);
+            self.open_table_tab(&saved.schema, &saved.table, where_opt, window, cx);
+            if let Some(tab) = self.data.tabs.iter_mut().find(|t| {
+                t.table_state
+                    .as_ref()
+                    .is_some_and(|ts| ts.schema == saved.schema && ts.table == saved.table)
+            }) {
+                if first_id.is_none() {
+                    first_id = Some(tab.id.clone());
+                }
+                if let Some(ts) = tab.table_state.as_mut() {
+                    ts.sort_col = saved.sort_col;
+                    ts.sort_asc = saved.sort_asc;
+                    ts.frozen_cols = saved.frozen_cols;
+                }
+            }
+        }
+        let drafts = load_sql_drafts_for(conn_id);
         for draft in drafts {
             let path = draft.file_path.map(std::path::PathBuf::from);
             let id = self.add_sql_tab_inner(Some(draft.title), draft.sql, path, window, cx);

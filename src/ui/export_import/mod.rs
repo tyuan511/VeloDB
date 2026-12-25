@@ -24,8 +24,9 @@ use std::path::PathBuf;
 use std::sync::Arc;
 pub(crate) use velodb_sql::transfer::{
     auto_map_columns, build_create_table_sql_for_import, csv_escape_cell,
-    derive_table_name_from_source, infer_columns_from_rows, inferred_type_for_driver,
-    parse_import_text, parse_xlsx_file, push_csv_escaped, push_json_escaped, write_xlsx_file,
+    decode_import_text_bytes, derive_table_name_from_source, infer_columns_from_rows,
+    inferred_type_for_driver, parse_import_text, parse_import_text_with_skip, parse_xlsx_file,
+    parse_xlsx_file_with_skip, push_csv_escaped, push_json_escaped, write_xlsx_file,
 };
 pub(crate) use velodb_sql::ParsedImportData;
 

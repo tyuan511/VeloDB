@@ -118,8 +118,10 @@ pub struct TableTabState {
     pub limit: usize,
     pub page: usize,
     pub hidden_cols: HashSet<String>,
+    pub frozen_cols: Vec<String>,
     pub selected_row: usize,
     pub selected_col_idx: usize,
+    pub selection_anchor: Option<(usize, usize)>,
     pub checked_rows: HashSet<usize>,
     pub added_rows: HashSet<usize>,
     pub cancelled_added_rows: HashSet<usize>,
@@ -235,9 +237,11 @@ impl SqlResultTableMeta {
 pub struct SqlQueryError {
     pub message: String,
     pub sql_snippet: String,
+    pub full_sql: String,
     pub stmt_index: Option<usize>,
     pub total_stmts: usize,
     pub line_col: Option<(usize, Option<usize>)>,
+    pub stmt_start_line: usize,
     pub elapsed_ms: f64,
 }
 
@@ -303,6 +307,7 @@ pub struct SqlTabState {
     pub(in crate::ui) query_generation: u64,
     pub selected_row: Option<usize>,
     pub selected_col_idx: Option<usize>,
+    pub selection_anchor: Option<(usize, usize)>,
     pub editing_cell: Option<(usize, usize)>,
     pub col_summary_cache: Option<(usize, usize, Option<String>)>,
     pub col_widths: HashMap<String, f32>,
@@ -436,6 +441,7 @@ pub struct NewConnForm {
     pub sqlite_path: String,
     pub ssl_mode: SslMode,
     pub ssh_enabled: bool,
+    pub ssh_protocol: String,
     pub ssh_host: String,
     pub ssh_port: String,
     pub ssh_user: String,
@@ -471,6 +477,7 @@ impl Default for NewConnForm {
             sqlite_path: String::new(),
             ssl_mode: SslMode::Prefer,
             ssh_enabled: false,
+            ssh_protocol: "ssh".to_string(),
             ssh_host: "bastion.internal".to_string(),
             ssh_port: "22".to_string(),
             ssh_user: "ops".to_string(),
@@ -552,6 +559,20 @@ pub struct TabContextMenu {
     pub tab_id: String,
 }
 
+#[derive(Clone, Debug)]
+pub struct FkPeekState {
+    pub request_id: u64,
+    pub x: f32,
+    pub y: f32,
+    pub schema: String,
+    pub table: String,
+    pub fk_col: String,
+    pub fk_val: String,
+    pub loading: bool,
+    pub error: Option<String>,
+    pub fields: Vec<(String, Option<String>)>,
+}
+
 pub struct AppData {
     pub is_connected: bool,
     pub connections: Vec<ConnectionConfig>,
@@ -629,6 +650,7 @@ pub struct AppData {
     pub header_ctx_menu: HeaderContextMenu,
     pub sidebar_ctx_menu: SidebarContextMenu,
     pub tab_ctx_menu: TabContextMenu,
+    pub fk_peek: Option<FkPeekState>,
     pub toast: Option<String>,
 }
 

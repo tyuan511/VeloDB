@@ -9,30 +9,43 @@ pub(super) async fn run_dump_export_task(
     include_schema: bool,
     include_data: bool,
     include_drop: bool,
+    export_vbak: bool,
     dest: PathBuf,
     cancel: Arc<AtomicBool>,
     tx: tokio::sync::mpsc::UnboundedSender<DumpProgressEvent>,
 ) -> Result<(), String> {
-    let file = tokio::fs::File::create(&dest)
-        .await
-        .map_err(|e| tf!("无法创建导出文件：{e}", "Failed to create export file: {e}"))?;
-    let mut writer = tokio::io::BufWriter::with_capacity(128 * 1024, file);
+    let as_vbak = export_vbak
+        || dest
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("vbak"));
 
-    let header = format!(
-        "-- VeloDB SQL Dump\n-- Driver: {}\n-- Database: {db_name}\n-- Generated: {}\n\n",
-        driver.display_name(),
-        chrono::Local::now().format("%Y-%m-%d %H:%M:%S")
-    );
-    writer
-        .write_all(header.as_bytes())
-        .await
-        .map_err(|e| tf!("写入失败：{e}", "Write failed: {e}"))?;
+    let mut writer = if !as_vbak {
+        let file = tokio::fs::File::create(&dest)
+            .await
+            .map_err(|e| tf!("无法创建导出文件：{e}", "Failed to create export file: {e}"))?;
+        let mut w = tokio::io::BufWriter::with_capacity(128 * 1024, file);
+        let header = format!(
+            "-- VeloDB SQL Dump\n-- Driver: {}\n-- Database: {db_name}\n-- Generated: {}\n\n",
+            driver.display_name(),
+            chrono::Local::now().format("%Y-%m-%d %H:%M:%S")
+        );
+        w.write_all(header.as_bytes())
+            .await
+            .map_err(|e| tf!("写入失败：{e}", "Write failed: {e}"))?;
+        Some(w)
+    } else {
+        None
+    };
 
+    let mut vbak_payloads: Vec<velodb_sql::vbak::VbakTablePayload> = Vec::new();
     let mut total_rows = 0usize;
     for (idx, (sch, tbl)) in targets.iter().enumerate() {
         if cancel.load(Ordering::Relaxed) {
             drop(writer);
-            let _ = tokio::fs::remove_file(&dest).await;
+            if !as_vbak {
+                let _ = tokio::fs::remove_file(&dest).await;
+            }
             return Ok(());
         }
         let _ = tx.send(DumpProgressEvent::ExportStep {
@@ -41,8 +54,6 @@ pub(super) async fn run_dump_export_task(
             label: tbl.clone(),
         });
 
-        // Fetch table structure at most once per table (reuse its columns across all
-        // data pages instead of re-querying catalog metadata every 2000 rows).
         let structure = if include_data {
             Some(
                 adapter
@@ -61,6 +72,9 @@ pub(super) async fn run_dump_export_task(
             None
         };
 
+        let mut table_sql_buf = String::new();
+        let mut table_rows = 0usize;
+
         if include_schema || include_drop {
             let ddl = if include_schema {
                 structure.as_ref().map(|s| s.ddl.clone()).unwrap_or_default()
@@ -68,10 +82,13 @@ pub(super) async fn run_dump_export_task(
                 String::new()
             };
             let block = format_dump_ddl(driver, sch, tbl, &ddl, include_drop);
-            writer
-                .write_all(block.as_bytes())
-                .await
-                .map_err(|e| tf!("写入 DDL 失败：{e}", "Failed to write DDL: {e}"))?;
+            if let Some(w) = writer.as_mut() {
+                w.write_all(block.as_bytes())
+                    .await
+                    .map_err(|e| tf!("写入 DDL 失败：{e}", "Failed to write DDL: {e}"))?;
+            } else {
+                table_sql_buf.push_str(&block);
+            }
         }
 
         if include_data {
@@ -83,7 +100,9 @@ pub(super) async fn run_dump_export_task(
             loop {
                 if cancel.load(Ordering::Relaxed) {
                     drop(writer);
-                    let _ = tokio::fs::remove_file(&dest).await;
+                    if !as_vbak {
+                        let _ = tokio::fs::remove_file(&dest).await;
+                    }
                     return Ok(());
                 }
                 let page = adapter
@@ -111,10 +130,14 @@ pub(super) async fn run_dump_export_task(
                     break;
                 }
                 let inserts = format_dump_inserts(driver, sch, tbl, &cols, &page.rows);
-                writer
-                    .write_all(inserts.as_bytes())
-                    .await
-                    .map_err(|e| tf!("写入数据失败：{e}", "Failed to write data: {e}"))?;
+                if let Some(w) = writer.as_mut() {
+                    w.write_all(inserts.as_bytes())
+                        .await
+                        .map_err(|e| tf!("写入数据失败：{e}", "Failed to write data: {e}"))?;
+                } else {
+                    table_sql_buf.push_str(&inserts);
+                }
+                table_rows += page.rows.len();
                 total_rows += page.rows.len();
                 offset += page.rows.len();
                 if !page.has_more || page.rows.len() < DUMP_PAGE_SIZE {
@@ -123,16 +146,34 @@ pub(super) async fn run_dump_export_task(
             }
         }
 
-        writer
-            .write_all(b"\n")
-            .await
-            .map_err(|e| tf!("写入失败：{e}", "Write failed: {e}"))?;
+        if let Some(w) = writer.as_mut() {
+            w.write_all(b"\n")
+                .await
+                .map_err(|e| tf!("写入失败：{e}", "Write failed: {e}"))?;
+        } else {
+            vbak_payloads.push(velodb_sql::vbak::VbakTablePayload {
+                schema: sch.clone(),
+                table: tbl.clone(),
+                row_count: table_rows,
+                sql: table_sql_buf,
+            });
+        }
     }
 
-    writer
-        .flush()
+    if let Some(mut w) = writer {
+        w.flush()
+            .await
+            .map_err(|e| tf!("刷新导出文件失败：{e}", "Failed to flush export file: {e}"))?;
+    } else {
+        let dest_clone = dest.clone();
+        let drv_name = driver.display_name().to_string();
+        let db_owned = db_name.to_string();
+        tokio::task::spawn_blocking(move || {
+            velodb_sql::vbak::write_vbak_archive(&dest_clone, &drv_name, &db_owned, &vbak_payloads)
+        })
         .await
-        .map_err(|e| tf!("刷新导出文件失败：{e}", "Failed to flush export file: {e}"))?;
+        .map_err(|e| e.to_string())??;
+    }
 
     let _ = tx.send(DumpProgressEvent::ExportDone {
         tables: targets.len(),

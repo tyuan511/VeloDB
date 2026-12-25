@@ -27,6 +27,9 @@ impl VeloDbApp {
                         .child(input_el),
                 )
         };
+            let is_proxy_proto = nc.ssh_protocol != "ssh";
+            let is_socks5_proto = nc.ssh_protocol == "socks5";
+            let is_http_proto = nc.ssh_protocol == "http";
             let is_pwd_auth = nc.ssh_auth == "password";
             let is_agent_auth = nc.ssh_auth == "agent";
             let is_key_auth = !is_pwd_auth && !is_agent_auth;
@@ -53,15 +56,15 @@ impl VeloDbApp {
                                 div()
                                     .text_size(t.fs_md())
                                     .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .child(tr("SSH 跳板机转发 (SSH Tunnel)", "SSH Tunnel")),
+                                    .child(tr("SSH / 代理隧道 (Tunnel & Proxy)", "SSH / Proxy Tunnel")),
                             )
                             .child(
                                 div()
                                     .text_size(t.fs_sm())
                                     .text_color(t.text_3)
                                     .child(tr(
-                                        "通过 Bastion 跳板机加密转发内网数据库端口",
-                                        "Forward private database ports securely through a bastion host",
+                                        "通过 SSH 跳板机、SOCKS5 或 HTTP CONNECT 代理转发内网数据库端口",
+                                        "Forward private database ports via SSH bastion, SOCKS5, or HTTP CONNECT proxy",
                                     )),
                             ),
                     )
@@ -88,7 +91,84 @@ impl VeloDbApp {
                         .flex()
                         .flex_col()
                         .gap(px(10.0))
-                        .when(!ssh_cfg_hosts.is_empty(), |box_d| {
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    div()
+                                        .text_size(t.fs_sm())
+                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                        .text_color(t.text_2)
+                                        .child(tr("隧道协议", "Tunnel Protocol")),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .p(px(2.0))
+                                        .rounded(px(6.0))
+                                        .bg(t.surface_2)
+                                        .border_1()
+                                        .border_color(t.border)
+                                        .children([
+                                            ("ssh", "SSH", !is_proxy_proto),
+                                            ("socks5", "SOCKS5", is_socks5_proto),
+                                            ("http", "HTTP", is_http_proto),
+                                        ].into_iter().enumerate().map(|(proto_i, (proto_val, label, active))| {
+                                            div()
+                                                .id(("tunnel-proto", proto_i))
+                                                .px(px(10.0))
+                                                .py(px(3.0))
+                                                .rounded(px(4.0))
+                                                .text_size(t.fs_sm())
+                                                .cursor_pointer()
+                                                .bg(if active {
+                                                    t.panel_bg
+                                                } else {
+                                                    gpui::transparent_black()
+                                                })
+                                                .text_color(if active { t.text_1 } else { t.text_3 })
+                                                .on_click(cx.listener(move |this, _, window, cx| {
+                                                    if this.data.new_conn.ssh_protocol == proto_val {
+                                                        return;
+                                                    }
+                                                    let prev_was_proxy = this.data.new_conn.ssh_protocol != "ssh";
+                                                    if let Some(ni) = this.nc_inputs.as_ref() {
+                                                        let cur_secret = ni.ssh_secret.read(cx).value().to_string();
+                                                        if prev_was_proxy || this.data.new_conn.ssh_auth == "password" {
+                                                            this.data.new_conn.ssh_password = cur_secret;
+                                                        } else if this.data.new_conn.ssh_auth == "key" {
+                                                            this.data.new_conn.ssh_passphrase = cur_secret;
+                                                        }
+                                                        let cur_port = ni.ssh_port.read(cx).value().trim().to_string();
+                                                        if cur_port.is_empty() || matches!(cur_port.as_str(), "22" | "1080" | "8080") {
+                                                            let next_port = match proto_val {
+                                                                "socks5" => "1080",
+                                                                "http" => "8080",
+                                                                _ => "22",
+                                                            };
+                                                            ni.ssh_port.update(cx, |s, cx| {
+                                                                s.set_value(next_port.to_string(), window, cx);
+                                                            });
+                                                        }
+                                                        let next_secret = if proto_val != "ssh" || this.data.new_conn.ssh_auth == "password" {
+                                                            this.data.new_conn.ssh_password.clone()
+                                                        } else {
+                                                            this.data.new_conn.ssh_passphrase.clone()
+                                                        };
+                                                        ni.ssh_secret.update(cx, |s, cx| {
+                                                            s.set_value(next_secret, window, cx);
+                                                        });
+                                                    }
+                                                    this.data.new_conn.ssh_protocol = proto_val.to_string();
+                                                    cx.notify();
+                                                }))
+                                                .child(label)
+                                        })),
+                                ),
+                        )
+                        .when(!is_proxy_proto && !ssh_cfg_hosts.is_empty(), |box_d| {
                             let host_count = ssh_cfg_hosts.len();
                             box_d.child(
                                 div()
@@ -254,169 +334,175 @@ impl VeloDbApp {
                                     }),
                             )
                         })
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .child(
-                                    div()
-                                        .text_size(t.fs_sm())
-                                        .font_weight(gpui::FontWeight::MEDIUM)
-                                        .text_color(t.text_2)
-                                        .child(tr("认证方式", "Auth Method")),
-                                )
-                                .child(
-                                    div()
-                                        .flex()
-                                        .p(px(2.0))
-                                        .rounded(px(6.0))
-                                        .bg(t.surface_2)
-                                        .border_1()
-                                        .border_color(t.border)
-                                        .child(
-                                            div()
-                                                .id("ssh-auth-key")
-                                                .px(px(10.0))
-                                                .py(px(3.0))
-                                                .rounded(px(4.0))
-                                                .text_size(t.fs_sm())
-                                                .cursor_pointer()
-                                                .bg(if is_key_auth {
-                                                    t.panel_bg
-                                                } else {
-                                                    gpui::transparent_black()
-                                                })
-                                                .text_color(if is_key_auth {
-                                                    t.text_1
-                                                } else {
-                                                    t.text_3
-                                                })
-                                                .on_click(cx.listener(|this, _, window, cx| {
-                                                    if this.data.new_conn.ssh_auth != "key" {
-                                                        if this.data.new_conn.ssh_auth == "password" {
-                                                            if let Some(ni) = this.nc_inputs.as_ref() {
-                                                                this.data.new_conn.ssh_password = ni
-                                                                    .ssh_secret
-                                                                    .read(cx)
-                                                                    .value()
-                                                                    .to_string();
-                                                            }
-                                                        }
-                                                        this.data.new_conn.ssh_auth =
-                                                            "key".to_string();
-                                                        let next_val = this
-                                                            .data
-                                                            .new_conn
-                                                            .ssh_passphrase
-                                                            .clone();
-                                                        if let Some(ni) = this.nc_inputs.as_ref() {
-                                                            ni.ssh_secret.update(cx, |s, cx| {
-                                                                s.set_value(next_val, window, cx)
-                                                            });
-                                                        }
-                                                        cx.notify();
-                                                    }
-                                                }))
-                                                .child(tr("私钥认证", "Private Key")),
-                                        )
-                                        .child(
-                                            div()
-                                                .id("ssh-auth-agent")
-                                                .px(px(10.0))
-                                                .py(px(3.0))
-                                                .rounded(px(4.0))
-                                                .text_size(t.fs_sm())
-                                                .cursor_pointer()
-                                                .bg(if is_agent_auth {
-                                                    t.panel_bg
-                                                } else {
-                                                    gpui::transparent_black()
-                                                })
-                                                .text_color(if is_agent_auth {
-                                                    t.text_1
-                                                } else {
-                                                    t.text_3
-                                                })
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    if this.data.new_conn.ssh_auth != "agent" {
-                                                        if let Some(ni) = this.nc_inputs.as_ref() {
+                        .when(!is_proxy_proto, |d| {
+                            d.child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .child(
+                                        div()
+                                            .text_size(t.fs_sm())
+                                            .font_weight(gpui::FontWeight::MEDIUM)
+                                            .text_color(t.text_2)
+                                            .child(tr("认证方式", "Auth Method")),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .p(px(2.0))
+                                            .rounded(px(6.0))
+                                            .bg(t.surface_2)
+                                            .border_1()
+                                            .border_color(t.border)
+                                            .child(
+                                                div()
+                                                    .id("ssh-auth-key")
+                                                    .px(px(10.0))
+                                                    .py(px(3.0))
+                                                    .rounded(px(4.0))
+                                                    .text_size(t.fs_sm())
+                                                    .cursor_pointer()
+                                                    .bg(if is_key_auth {
+                                                        t.panel_bg
+                                                    } else {
+                                                        gpui::transparent_black()
+                                                    })
+                                                    .text_color(if is_key_auth {
+                                                        t.text_1
+                                                    } else {
+                                                        t.text_3
+                                                    })
+                                                    .on_click(cx.listener(|this, _, window, cx| {
+                                                        if this.data.new_conn.ssh_auth != "key" {
                                                             if this.data.new_conn.ssh_auth == "password" {
-                                                                this.data.new_conn.ssh_password = ni
-                                                                    .ssh_secret
-                                                                    .read(cx)
-                                                                    .value()
-                                                                    .to_string();
-                                                            } else {
-                                                                this.data.new_conn.ssh_passphrase = ni
-                                                                    .ssh_secret
-                                                                    .read(cx)
-                                                                    .value()
-                                                                    .to_string();
+                                                                if let Some(ni) = this.nc_inputs.as_ref() {
+                                                                    this.data.new_conn.ssh_password = ni
+                                                                        .ssh_secret
+                                                                        .read(cx)
+                                                                        .value()
+                                                                        .to_string();
+                                                                }
                                                             }
-                                                        }
-                                                        this.data.new_conn.ssh_auth =
-                                                            "agent".to_string();
-                                                        cx.notify();
-                                                    }
-                                                }))
-                                                .child("SSH Agent"),
-                                        )
-                                        .child(
-                                            div()
-                                                .id("ssh-auth-password")
-                                                .px(px(10.0))
-                                                .py(px(3.0))
-                                                .rounded(px(4.0))
-                                                .text_size(t.fs_sm())
-                                                .cursor_pointer()
-                                                .bg(if is_pwd_auth {
-                                                    t.panel_bg
-                                                } else {
-                                                    gpui::transparent_black()
-                                                })
-                                                .text_color(if is_pwd_auth {
-                                                    t.text_1
-                                                } else {
-                                                    t.text_3
-                                                })
-                                                .on_click(cx.listener(|this, _, window, cx| {
-                                                    if this.data.new_conn.ssh_auth != "password" {
-                                                        if this.data.new_conn.ssh_auth == "key" {
+                                                            this.data.new_conn.ssh_auth =
+                                                                "key".to_string();
+                                                            let next_val = this
+                                                                .data
+                                                                .new_conn
+                                                                .ssh_passphrase
+                                                                .clone();
                                                             if let Some(ni) = this.nc_inputs.as_ref() {
-                                                                this.data.new_conn.ssh_passphrase = ni
-                                                                    .ssh_secret
-                                                                    .read(cx)
-                                                                    .value()
-                                                                    .to_string();
+                                                                ni.ssh_secret.update(cx, |s, cx| {
+                                                                    s.set_value(next_val, window, cx)
+                                                                });
                                                             }
+                                                            cx.notify();
                                                         }
-                                                        this.data.new_conn.ssh_auth =
-                                                            "password".to_string();
-                                                        let next_val = this
-                                                            .data
-                                                            .new_conn
-                                                            .ssh_password
-                                                            .clone();
-                                                        if let Some(ni) = this.nc_inputs.as_ref() {
-                                                            ni.ssh_secret.update(cx, |s, cx| {
-                                                                s.set_value(next_val, window, cx)
-                                                            });
+                                                    }))
+                                                    .child(tr("私钥认证", "Private Key")),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id("ssh-auth-agent")
+                                                    .px(px(10.0))
+                                                    .py(px(3.0))
+                                                    .rounded(px(4.0))
+                                                    .text_size(t.fs_sm())
+                                                    .cursor_pointer()
+                                                    .bg(if is_agent_auth {
+                                                        t.panel_bg
+                                                    } else {
+                                                        gpui::transparent_black()
+                                                    })
+                                                    .text_color(if is_agent_auth {
+                                                        t.text_1
+                                                    } else {
+                                                        t.text_3
+                                                    })
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        if this.data.new_conn.ssh_auth != "agent" {
+                                                            if let Some(ni) = this.nc_inputs.as_ref() {
+                                                                if this.data.new_conn.ssh_auth == "password" {
+                                                                    this.data.new_conn.ssh_password = ni
+                                                                        .ssh_secret
+                                                                        .read(cx)
+                                                                        .value()
+                                                                        .to_string();
+                                                                } else {
+                                                                    this.data.new_conn.ssh_passphrase = ni
+                                                                        .ssh_secret
+                                                                        .read(cx)
+                                                                        .value()
+                                                                        .to_string();
+                                                                }
+                                                            }
+                                                            this.data.new_conn.ssh_auth =
+                                                                "agent".to_string();
+                                                            cx.notify();
                                                         }
-                                                        cx.notify();
-                                                    }
-                                                }))
-                                                .child(tr("密码认证", "Password")),
-                                        ),
-                                ),
-                        )
+                                                    }))
+                                                    .child("SSH Agent"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id("ssh-auth-password")
+                                                    .px(px(10.0))
+                                                    .py(px(3.0))
+                                                    .rounded(px(4.0))
+                                                    .text_size(t.fs_sm())
+                                                    .cursor_pointer()
+                                                    .bg(if is_pwd_auth {
+                                                        t.panel_bg
+                                                    } else {
+                                                        gpui::transparent_black()
+                                                    })
+                                                    .text_color(if is_pwd_auth {
+                                                        t.text_1
+                                                    } else {
+                                                        t.text_3
+                                                    })
+                                                    .on_click(cx.listener(|this, _, window, cx| {
+                                                        if this.data.new_conn.ssh_auth != "password" {
+                                                            if this.data.new_conn.ssh_auth == "key" {
+                                                                if let Some(ni) = this.nc_inputs.as_ref() {
+                                                                    this.data.new_conn.ssh_passphrase = ni
+                                                                        .ssh_secret
+                                                                        .read(cx)
+                                                                        .value()
+                                                                        .to_string();
+                                                                }
+                                                            }
+                                                            this.data.new_conn.ssh_auth =
+                                                                "password".to_string();
+                                                            let next_val = this
+                                                                .data
+                                                                .new_conn
+                                                                .ssh_password
+                                                                .clone();
+                                                            if let Some(ni) = this.nc_inputs.as_ref() {
+                                                                ni.ssh_secret.update(cx, |s, cx| {
+                                                                    s.set_value(next_val, window, cx)
+                                                                });
+                                                            }
+                                                            cx.notify();
+                                                        }
+                                                    }))
+                                                    .child(tr("密码认证", "Password")),
+                                            ),
+                                    ),
+                            )
+                        })
                         .child(
                             div()
                                 .grid()
                                 .grid_cols(2)
                                 .gap(px(10.0))
                                 .child(field_box(
-                                    tr("跳板机地址 (SSH Host)", "SSH Host"),
+                                    if is_proxy_proto {
+                                        tr("代理主机 (Proxy Host)", "Proxy Host")
+                                    } else {
+                                        tr("跳板机地址 (SSH Host)", "SSH Host")
+                                    },
                                     Input::new(&ni.ssh_host)
                                         .appearance(false)
                                         .px_0()
@@ -426,7 +512,11 @@ impl VeloDbApp {
                                         .into_any_element(),
                                 ))
                                 .child(field_box(
-                                    tr("SSH 端口", "SSH Port"),
+                                    if is_proxy_proto {
+                                        tr("代理端口 (Proxy Port)", "Proxy Port")
+                                    } else {
+                                        tr("SSH 端口", "SSH Port")
+                                    },
                                     Input::new(&ni.ssh_port)
                                         .appearance(false)
                                         .px_0()
@@ -436,7 +526,11 @@ impl VeloDbApp {
                                         .into_any_element(),
                                 ))
                                 .child(field_box(
-                                    tr("SSH 用户名", "SSH Username"),
+                                    if is_proxy_proto {
+                                        tr("代理用户名（可选）", "Proxy Username (Optional)")
+                                    } else {
+                                        tr("SSH 用户名", "SSH Username")
+                                    },
                                     Input::new(&ni.ssh_user)
                                         .appearance(false)
                                         .px_0()
@@ -445,7 +539,7 @@ impl VeloDbApp {
                                         .text_size(t.fs_md())
                                         .into_any_element(),
                                 ))
-                                .when(is_key_auth, |g| {
+                                .when(!is_proxy_proto && is_key_auth, |g| {
                                     g.child(field_box(
                                         tr("私钥路径", "Private Key Path"),
                                         div()
@@ -497,9 +591,11 @@ impl VeloDbApp {
                                             .into_any_element(),
                                     ))
                                 })
-                                .when(!is_agent_auth, |g| {
+                                .when(is_proxy_proto || !is_agent_auth, |g| {
                                     g.child(field_box(
-                                        if is_pwd_auth {
+                                        if is_proxy_proto {
+                                            tr("代理密码（可选）", "Proxy Password (Optional)")
+                                        } else if is_pwd_auth {
                                             tr("SSH 密码", "SSH Password")
                                         } else {
                                             tr("私钥口令（可选）", "Key Passphrase (Optional)")
@@ -514,7 +610,7 @@ impl VeloDbApp {
                                     ))
                                 }),
                         )
-                        .when(is_agent_auth, |d| {
+                        .when(!is_proxy_proto && is_agent_auth, |d| {
                             let (dot_color, msg) = match agent_sock {
                                 Some(p) => (
                                     t.green,

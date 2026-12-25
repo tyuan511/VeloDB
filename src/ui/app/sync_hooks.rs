@@ -527,6 +527,36 @@ impl VeloDbApp {
         }
 
         if ks.modifiers.platform
+            && ks.key == "c"
+            && !ks.modifiers.control
+            && !ks.modifiers.shift
+            && !ks.modifiers.alt
+            && self.data.is_connected
+            && self.data.active_modal == ActiveModal::None
+            && !self.is_any_text_input_focused(window, cx)
+            && self.copy_active_grid_selection(cx)
+        {
+            return;
+        }
+
+        if ks.modifiers.platform
+            && ks.key == "z"
+            && !ks.modifiers.control
+            && !ks.modifiers.alt
+            && self.data.is_connected
+            && self.data.active_modal == ActiveModal::None
+            && !self.is_any_text_input_focused(window, cx)
+        {
+            if ks.modifiers.shift {
+                if self.redo_staged_change(window, cx) {
+                    return;
+                }
+            } else if self.undo_last_staged_change(window, cx) {
+                return;
+            }
+        }
+
+        if ks.modifiers.platform
             && ks.key == "v"
             && !ks.modifiers.control
             && !ks.modifiers.shift
@@ -586,6 +616,10 @@ impl VeloDbApp {
         }
 
         if ks.key == "escape" {
+            if self.data.fk_peek.take().is_some() {
+                cx.notify();
+                return;
+            }
             if self.data.active_modal != ActiveModal::None {
                 if self.data.open_dropdown.is_some() {
                     self.data.open_dropdown = None;
@@ -701,10 +735,13 @@ impl VeloDbApp {
             && !self.is_any_text_input_focused(window, cx)
         {
             match ks.key.as_str() {
-                "up" => self.move_grid_selection(-1, 0, window, cx),
-                "down" => self.move_grid_selection(1, 0, window, cx),
-                "left" => self.move_grid_selection(0, -1, window, cx),
-                "right" => self.move_grid_selection(0, 1, window, cx),
+                "up" => self.move_grid_selection(-1, 0, ks.modifiers.shift, window, cx),
+                "down" => self.move_grid_selection(1, 0, ks.modifiers.shift, window, cx),
+                "left" => self.move_grid_selection(0, -1, ks.modifiers.shift, window, cx),
+                "right" => self.move_grid_selection(0, 1, ks.modifiers.shift, window, cx),
+                "backspace" | "delete" => {
+                    let _ = self.set_active_grid_selection_null(window, cx);
+                }
                 "enter" | "f2" => {
                     match self.active_tab().map(|t| t.kind) {
                         Some(TabKind::Table) => {

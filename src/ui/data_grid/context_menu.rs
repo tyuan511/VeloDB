@@ -60,6 +60,29 @@ impl VeloDbApp {
                     )
                 })
         };
+        let active_fk_peek: Option<(String, String, String)> = if !is_sql {
+            self.active_tab()
+                .and_then(|t| t.table_state.as_ref())
+                .and_then(|ts| {
+                    let col = ts.columns.get(col_idx)?;
+                    let target = col.fk_table.clone()?;
+                    let fk_col = col.fk_column.clone().unwrap_or_else(|| "id".to_string());
+                    let val = ts.rows.cell(row_idx, col_idx)?.to_string();
+                    Some((target, fk_col, val))
+                })
+        } else {
+            self.active_tab()
+                .and_then(|t| t.sql_state.as_ref())
+                .and_then(|ss| {
+                    let col = ss.active_result_col_def(col_idx)?;
+                    let target = col.fk_table.clone()?;
+                    let fk_col = col.fk_column.clone().unwrap_or_else(|| "id".to_string());
+                    let val = ss.active_result()?.rows.cell(row_idx, col_idx)?.to_string();
+                    Some((target, fk_col, val))
+                })
+        };
+        let cm_x = cm.x;
+        let cm_y = cm.y;
         let incoming_fks: Vec<crate::ui::app::IncomingForeignKey> = if is_sql_driver {
             if !is_sql {
                 self.active_tab()
@@ -145,6 +168,44 @@ impl VeloDbApp {
                     cx.notify();
                 })),
             ))
+            .when_some(active_fk_peek, |d, (fk_target, fk_col, fk_val)| {
+                let label = tf!(
+                    "快速预览外键行 ({fk_target}) [⌥点击]",
+                    "Peek FK Row ({fk_target}) [⌥Click]"
+                );
+                d.child(item(
+                    "ctx-fk-peek",
+                    label,
+                    false,
+                    Box::new(cx.listener(move |this, _, _, cx| {
+                        this.data.ctx_menu.open = false;
+                        let sch = this
+                            .active_tab()
+                            .and_then(|tab| {
+                                tab.table_state
+                                    .as_ref()
+                                    .map(|ts| ts.schema.clone())
+                                    .or_else(|| {
+                                        tab.sql_state
+                                            .as_ref()
+                                            .and_then(|ss| ss.active_result_meta())
+                                            .map(|m| m.schema.clone())
+                                    })
+                            })
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or_else(|| this.data.current_schema.clone());
+                        this.trigger_fk_peek(
+                            sch,
+                            fk_target.clone(),
+                            fk_col.clone(),
+                            fk_val.clone(),
+                            cm_x,
+                            cm_y,
+                            cx,
+                        );
+                    })),
+                ))
+            })
             .child(div().h(px(1.0)).bg(t.border).my(px(4.0)))
             .child(item(
                 "ctx-copy",
@@ -745,6 +806,7 @@ impl VeloDbApp {
                                                     ts.selected_row = first_vis;
                                                 }
                                             }
+                                            this.staged_redo_stack.clear();
                                             this.data.staged_changes.retain(|c| {
                                                 !(c.tab_id == tab_id
                                                     && c.schema == schema
@@ -785,6 +847,7 @@ impl VeloDbApp {
                                             return;
                                         };
                                         ts.deleted_rows.insert(row_idx);
+                                        this.staged_redo_stack.clear();
                                         this.data.staged_changes.push(StagedChange {
                                             tab_id,
                                             schema,

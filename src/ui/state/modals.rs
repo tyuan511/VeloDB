@@ -36,6 +36,8 @@ pub struct ImportModalState {
     pub source_path: Option<std::path::PathBuf>,
     pub sheet_names: Vec<String>,
     pub selected_sheet: usize,
+    pub header_skip_rows: usize,
+    pub detected_encoding: String,
     pub format: ImportDataFormat,
     pub source_headers: Vec<String>,
     pub rows: Vec<Vec<Option<String>>>,
@@ -56,6 +58,8 @@ impl Default for ImportModalState {
             source_path: None,
             sheet_names: Vec::new(),
             selected_sheet: 0,
+            header_skip_rows: 0,
+            detected_encoding: String::new(),
             format: ImportDataFormat::Csv,
             source_headers: Vec::new(),
             rows: Vec::new(),
@@ -95,6 +99,11 @@ pub enum AlterStructureMode {
     DropColumn { column_name: String },
     CreateIndex,
     DropIndex { index_name: String },
+    AlterTableComment,
+    AlterColumnComment { column_name: String },
+    AddCheckConstraint,
+    CreateTrigger,
+    AddPartition,
 }
 
 #[derive(Clone, Debug)]
@@ -416,6 +425,7 @@ pub struct DbDumpState {
     pub include_schema: bool,
     pub include_data: bool,
     pub include_drop: bool,
+    pub export_vbak: bool,
     pub script_path: Option<std::path::PathBuf>,
     pub script_statements: Vec<String>,
     pub script_preview: String,
@@ -433,12 +443,16 @@ pub struct DbDumpState {
 
 #[derive(Clone, Debug)]
 pub struct PendingDangerousSql {
+    pub request_id: u64,
     pub tab_id: String,
     pub statements: Vec<String>,
     pub reasons: Vec<String>,
     pub is_prod: bool,
     pub conn_name: String,
     pub database: String,
+    pub confirm_target: String,
+    pub confirm_input: Option<gpui::Entity<gpui_component::input::InputState>>,
+    pub estimated_rows: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -486,6 +500,8 @@ pub enum ActiveModal {
     RedisKeyEditor,
     MongoDocEditor,
     SchemaDiff,
+    DataDiff,
+    PrivilegeManager,
     GlobalSearch,
     CreateDatabase,
     CreateMongoCollection,

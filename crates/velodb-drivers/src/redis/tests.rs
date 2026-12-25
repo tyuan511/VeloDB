@@ -59,3 +59,31 @@ use super::*;
             r#"{"command":["GET","k"]}"#
         );
     }
+
+    #[test]
+    fn parses_redis_sentinel_cluster_topologies_and_moved_redirects() {
+        let sent = parse_redis_topology("redis+sentinel://:secret@10.0.0.1:26379,10.0.0.2:26379/prod-master", "2")
+            .expect("sentinel uri");
+        assert!(matches!(
+            sent,
+            RedisTopology::Sentinel { ref seeds, ref master_name, .. }
+                if seeds.len() == 2 && master_name == "prod-master"
+        ));
+
+        let clus = parse_redis_topology("redis://10.0.0.1:7001,10.0.0.2:7002,10.0.0.3:7003", "")
+            .expect("cluster uri");
+        assert!(matches!(
+            clus,
+            RedisTopology::Cluster { ref seeds, .. } if seeds.len() == 3
+        ));
+
+        assert_eq!(
+            parse_redis_redirect("MOVED 12182 10.0.0.2:7002"),
+            Some((false, "10.0.0.2:7002".to_string()))
+        );
+        assert_eq!(
+            parse_redis_redirect("ASK 3999 10.0.0.3:7003"),
+            Some((true, "10.0.0.3:7003".to_string()))
+        );
+        assert_eq!(parse_redis_redirect("WRONGTYPE Operation"), None);
+    }

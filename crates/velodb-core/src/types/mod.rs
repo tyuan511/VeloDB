@@ -59,10 +59,13 @@ impl SslMode {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct SshTunnelConfig {
     pub enabled: bool,
+    /// Tunnel protocol: "" or "ssh" (SSH bastion), "socks5" (SOCKS5 proxy), "http" (HTTP CONNECT).
+    #[serde(default)]
+    pub protocol: String,
     pub host: String,
     pub port: u16,
     pub username: String,
-    pub auth_type: String, // "key" | "password"
+    pub auth_type: String, // "key" | "password" | "agent"
     pub private_key_path: String,
     pub passphrase: Option<String>,
     pub password: Option<String>,
@@ -279,8 +282,16 @@ impl ConnectionConfig {
         let driver = match scheme.as_str() {
             "postgres" | "postgresql" => DbDriver::Postgres,
             "mongodb+srv" => DbDriver::Mongodb,
-            "rediss" => DbDriver::Redis,
-            "valkeys" => DbDriver::Valkey,
+            "rediss"
+            | "redis+sentinel"
+            | "rediss+sentinel"
+            | "redis+cluster"
+            | "rediss+cluster" => DbDriver::Redis,
+            "valkeys"
+            | "valkey+sentinel"
+            | "valkeys+sentinel"
+            | "valkey+cluster"
+            | "valkeys+cluster" => DbDriver::Valkey,
             "bolt" | "bolt+s" | "neo4j+s" => DbDriver::Neo4j,
             "sqlserver" => DbDriver::Sqlserver,
             _ => DbDriver::ALL
@@ -305,16 +316,23 @@ impl ConnectionConfig {
         };
         check_driver(driver)?;
         let mut display_uri = raw.to_string();
-        if driver == DbDriver::Mongodb {
+        if matches!(driver, DbDriver::Mongodb | DbDriver::Redis | DbDriver::Valkey) {
             let (_, rest) = raw
                 .split_once("://")
-                .ok_or_else(|| AdapterError::InvalidConfig("MongoDB URI requires ://".into()))?;
-            let end = rest.find(['/', '?']).unwrap_or(rest.len());
+                .ok_or_else(|| AdapterError::InvalidConfig("URI requires ://".into()))?;
+            let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
             let (auth, seeds) = rest[..end]
                 .rsplit_once('@')
                 .map_or(("", &rest[..end]), |(a, s)| (&rest[..a.len() + 1], s));
+            let parse_scheme = if driver == DbDriver::Mongodb {
+                scheme.as_str()
+            } else if scheme.contains("rediss") || scheme.contains("valkeys") {
+                "rediss"
+            } else {
+                "redis"
+            };
             display_uri = format!(
-                "{scheme}://{auth}{}{}",
+                "{parse_scheme}://{auth}{}{}",
                 seeds.split(',').next().unwrap_or(""),
                 &rest[end..]
             );

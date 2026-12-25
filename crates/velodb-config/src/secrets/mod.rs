@@ -486,20 +486,57 @@ fn secret_key(scope: &str, conn_id: &str, field: &str) -> String {
 }
 
 fn uri_has_password(raw_uri: &str) -> bool {
-    Url::parse(raw_uri)
+    if let Some(has) = Url::parse(raw_uri)
         .ok()
         .and_then(|u| u.password().map(|p| !p.is_empty()))
+    {
+        return has;
+    }
+    // Fallback for multi-host URIs (e.g. `redis+sentinel://:secret@h1:26379,h2:26379/master`,
+    // `redis+cluster://user:secret@h1:7001,h2:7002`, or multi-seed MongoDB URIs) that fail `Url::parse`.
+    split_multihost_uri_userinfo(raw_uri)
+        .map(|(_, userinfo, _)| {
+            userinfo
+                .split_once(':')
+                .is_some_and(|(_, pass)| !pass.is_empty())
+        })
         .unwrap_or(false)
 }
 
 fn redact_uri_password(raw_uri: &str) -> Option<String> {
-    let mut parsed = Url::parse(raw_uri).ok()?;
-    if parsed.password().is_some() {
-        let _ = parsed.set_password(None);
-        Some(parsed.to_string())
-    } else {
-        None
+    if let Ok(mut parsed) = Url::parse(raw_uri) {
+        if parsed.password().is_some() {
+            let _ = parsed.set_password(None);
+            return Some(parsed.to_string());
+        }
+        return None;
     }
+    let (prefix, userinfo, suffix) = split_multihost_uri_userinfo(raw_uri)?;
+    let (user, pass) = userinfo.split_once(':')?;
+    if pass.is_empty() {
+        return None;
+    }
+    if user.is_empty() {
+        Some(format!("{prefix}{suffix}"))
+    } else {
+        Some(format!("{prefix}{user}@{suffix}"))
+    }
+}
+
+/// Splits `<scheme>://<userinfo>@<rest>` for URIs containing comma-separated multi-host
+/// authorities that `url::Url` cannot parse.
+fn split_multihost_uri_userinfo(raw_uri: &str) -> Option<(&str, &str, &str)> {
+    let scheme_end = raw_uri.find("://")? + 3;
+    let after_scheme = &raw_uri[scheme_end..];
+    let authority_end = after_scheme
+        .find(['/', '?', '#'])
+        .unwrap_or(after_scheme.len());
+    let authority = &after_scheme[..authority_end];
+    let at_pos = authority.rfind('@')?;
+    let prefix = &raw_uri[..scheme_end];
+    let userinfo = &authority[..at_pos];
+    let suffix = &raw_uri[scheme_end + at_pos + 1..];
+    Some((prefix, userinfo, suffix))
 }
 
 pub fn store_secret_or_keep(

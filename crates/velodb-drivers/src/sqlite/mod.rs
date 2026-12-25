@@ -60,17 +60,18 @@ impl SqliteAdapter {
     ) -> AdapterResult<T> {
         let path = self.path.clone();
         let read_only = self.config.read_only;
+        let password = self.config.password.clone();
         let connection = self.connection.clone();
         tokio::task::spawn_blocking(move || {
             if read_only_override && !read_only {
-                return work(&mut open(&path, true)?);
+                return work(&mut open(&path, true, &password)?);
             }
             let mut guard = connection
                 .lock()
                 .map_err(|_| AdapterError::Connection("SQLite connection interrupted".into()))?;
             let db = match guard.as_mut() {
                 Some(db) => db,
-                None => guard.insert(open(&path, read_only)?),
+                None => guard.insert(open(&path, read_only, &password)?),
             };
             work(db)
         })
@@ -79,7 +80,7 @@ impl SqliteAdapter {
     }
 }
 
-fn open(path: &Path, read_only: bool) -> AdapterResult<Connection> {
+fn open(path: &Path, read_only: bool, password: &str) -> AdapterResult<Connection> {
     let flags = if read_only {
         OpenFlags::SQLITE_OPEN_READ_ONLY
     } else {
@@ -88,6 +89,15 @@ fn open(path: &Path, read_only: bool) -> AdapterResult<Connection> {
     // Rusqlite connections are Send, not Sync. `run` locks the shared handle
     // for the entire operation; read-only overrides own a separate handle.
     // Use rusqlite's default threading mode to avoid locking again per column.
+    if !password.is_empty() {
+        return Err(AdapterError::InvalidConfig(
+            tr(
+                "当前安装包未内置 SQLCipher 加密扩展，无法打开带密码的 SQLite/SQLCipher 文件（避免静默忽略密码）",
+                "This build does not bundle SQLCipher encryption, so password-protected SQLite/SQLCipher files cannot be opened",
+            )
+            .into(),
+        ));
+    }
     let mut db = Connection::open_with_flags(path, flags | OpenFlags::SQLITE_OPEN_NO_MUTEX)
         .map_err(|e| AdapterError::Connection(e.to_string()))?;
     db.pragma_update(None, "foreign_keys", true).sq()?;
@@ -478,23 +488,37 @@ impl DatabaseAdapter for SqliteAdapter {
         self.run(read_only_override, move |db| {
             let started = Instant::now();
             let before = db.total_changes();
-            let mut batch = Batch::new(db, &sql);
-            let mut output = None;
-            while let Some(mut stmt) = batch.next().sq()? {
-                if read_only && !stmt.readonly() {
-                    return Err(AdapterError::ReadOnlyViolation);
+            let was_autocommit = db.is_autocommit();
+            let exec_res: AdapterResult<(Vec<String>, Vec<String>, RowStore)> = (|| {
+                let mut batch = Batch::new(db, &sql);
+                let mut output = None;
+                while let Some(mut stmt) = batch.next().sq()? {
+                    if read_only && !stmt.readonly() {
+                        return Err(AdapterError::ReadOnlyViolation);
+                    }
+                    let columns: Vec<_> = stmt.column_names().map(str::to_owned).collect();
+                    let column_types = stmt
+                        .columns()
+                        .map(|c| c.decl_type().unwrap_or("").to_owned())
+                        .collect();
+                    let rows = read_rows(&mut stmt).sq()?;
+                    output = Some((columns, column_types, rows));
                 }
-                let columns: Vec<_> = stmt.column_names().map(str::to_owned).collect();
-                let column_types = stmt
-                    .columns()
-                    .map(|c| c.decl_type().unwrap_or("").to_owned())
-                    .collect();
-                let rows = read_rows(&mut stmt).sq()?;
-                output = Some((columns, column_types, rows));
-            }
-            let (columns, column_types, rows) = output.ok_or_else(|| {
-                AdapterError::Query(tr("请输入 SQL", "Please enter a SQL statement").into())
-            })?;
+                output.ok_or_else(|| {
+                    AdapterError::Query(tr("请输入 SQL", "Please enter a SQL statement").into())
+                })
+            })();
+            let (columns, column_types, rows) = match exec_res {
+                Ok(v) => v,
+                Err(e) => {
+                    // If this batch opened a transaction and failed before COMMIT, roll back so
+                    // the shared SQLite handle is never left stuck in an open write transaction.
+                    if was_autocommit && !db.is_autocommit() {
+                        let _ = db.execute_batch("ROLLBACK;");
+                    }
+                    return Err(e);
+                }
+            };
             let affected_rows = db.total_changes() - before;
             let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
             let message = if columns.is_empty() {

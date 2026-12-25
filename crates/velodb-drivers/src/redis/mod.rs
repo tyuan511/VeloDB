@@ -10,10 +10,195 @@ use serde_json::{json, Map, Value};
 use std::time::Instant;
 use tokio::sync::Mutex;
 
-/// Native async adapter for Redis and Valkey.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RedisTopology {
+    Standalone {
+        url: String,
+        scheme: String,
+        auth_prefix: String,
+        fragment: String,
+    },
+    Sentinel {
+        seeds: Vec<String>,
+        unauth_seeds: Vec<String>,
+        master_name: String,
+        scheme: String,
+        auth_prefix: String,
+        db_index: String,
+        fragment: String,
+    },
+    Cluster {
+        seeds: Vec<String>,
+        scheme: String,
+        auth_prefix: String,
+        fragment: String,
+    },
+}
+
+fn format_host_port(host: &str, port: &str) -> String {
+    let trimmed = host.trim();
+    if trimmed.contains(':') && !trimmed.starts_with('[') {
+        format!("[{trimmed}]:{port}")
+    } else {
+        format!("{trimmed}:{port}")
+    }
+}
+
+/// Parses a Redis/Valkey URI into Standalone, Sentinel, or Cluster topology.
+/// - Sentinel: `redis+sentinel://[user:pass@]host1:26379,host2:26379/mymaster` or `?sentinel_master=mymaster`
+/// - Cluster: `redis+cluster://[user:pass@]host1:6379,host2:6379` or comma-separated seed hosts
+pub fn parse_redis_topology(raw_uri: &str, db_override: &str) -> AdapterResult<RedisTopology> {
+    let (raw_scheme, rest_with_frag) = raw_uri.split_once("://").ok_or_else(|| {
+        AdapterError::InvalidConfig(tr("Redis URI 缺少 ://", "Redis URI is missing ://").into())
+    })?;
+    let (rest, fragment) = match rest_with_frag.split_once('#') {
+        Some((before, frag)) => (before, format!("#{frag}")),
+        None => (rest_with_frag, String::new()),
+    };
+    let scheme_lower = raw_scheme.to_ascii_lowercase();
+    let is_tls = scheme_lower.contains("rediss") || scheme_lower.contains("valkeys");
+    let conn_scheme = if is_tls { "rediss" } else { "redis" }.to_string();
+    let is_sentinel_scheme = scheme_lower.contains("sentinel");
+    let is_cluster_scheme = scheme_lower.contains("cluster");
+
+    let (authority_and_path, query_part) = rest.split_once('?').unwrap_or((rest, ""));
+    let (authority, path_part) = authority_and_path
+        .split_once('/')
+        .unwrap_or((authority_and_path, ""));
+    let (auth_prefix, hosts_part) = match authority.rsplit_once('@') {
+        Some((creds, hosts)) => (format!("{creds}@"), hosts),
+        None => (String::new(), authority),
+    };
+
+    let mut sentinel_master: Option<String> = None;
+    let mut sentinel_password: Option<String> = None;
+    let mut mode_cluster = is_cluster_scheme;
+    for pair in query_part.split('&').filter(|s| !s.is_empty()) {
+        if let Some((k, v)) = pair.split_once('=') {
+            match k.to_ascii_lowercase().as_str() {
+                "sentinel_master" | "master" | "service" if !v.trim().is_empty() => {
+                    sentinel_master = Some(v.trim().to_string());
+                }
+                "sentinel_password" if !v.trim().is_empty() => {
+                    sentinel_password = Some(v.trim().to_string());
+                }
+                "mode" if v.eq_ignore_ascii_case("cluster") => {
+                    mode_cluster = true;
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let seed_hosts: Vec<String> = hosts_part
+        .split(',')
+        .map(str::trim)
+        .filter(|h| !h.is_empty())
+        .map(str::to_string)
+        .collect();
+    if seed_hosts.is_empty() {
+        return Err(AdapterError::InvalidConfig(
+            tr("Redis URI 缺少主机地址", "Redis URI is missing a host").into(),
+        ));
+    }
+
+    if is_sentinel_scheme || sentinel_master.is_some() {
+        let master_name = sentinel_master
+            .or_else(|| {
+                let p = path_part.trim().trim_matches('/');
+                (!p.is_empty()).then(|| p.to_string())
+            })
+            .unwrap_or_else(|| "mymaster".to_string());
+        let sentinel_auth = match sentinel_password {
+            Some(sp) => format!(":{sp}@"),
+            None => auth_prefix.clone(),
+        };
+        let seeds: Vec<String> = seed_hosts
+            .iter()
+            .map(|h| format!("{conn_scheme}://{sentinel_auth}{h}{fragment}"))
+            .collect();
+        let unauth_seeds: Vec<String> = seed_hosts
+            .iter()
+            .map(|h| format!("{conn_scheme}://{h}{fragment}"))
+            .collect();
+        return Ok(RedisTopology::Sentinel {
+            seeds,
+            unauth_seeds,
+            master_name,
+            scheme: conn_scheme,
+            auth_prefix,
+            db_index: db_override.to_string(),
+            fragment,
+        });
+    }
+
+    if mode_cluster || seed_hosts.len() > 1 {
+        let seeds: Vec<String> = seed_hosts
+            .iter()
+            .map(|h| format!("{conn_scheme}://{auth_prefix}{h}{fragment}"))
+            .collect();
+        return Ok(RedisTopology::Cluster {
+            seeds,
+            scheme: conn_scheme,
+            auth_prefix,
+            fragment,
+        });
+    }
+
+    let mut redis_url = format!("{conn_scheme}://{rest}{fragment}");
+    if let Ok(mut u) = url::Url::parse(&redis_url) {
+        if !db_override.is_empty() {
+            u.set_path(&format!("/{db_override}"));
+        }
+        redis_url = u.to_string();
+    } else {
+        return Err(AdapterError::InvalidConfig(
+            tr("无效 Redis URI", "Invalid Redis URI").into(),
+        ));
+    }
+    Ok(RedisTopology::Standalone {
+        url: redis_url,
+        scheme: conn_scheme,
+        auth_prefix,
+        fragment,
+    })
+}
+
+/// Extracts `(is_ask, host:port)` from a Redis Cluster `MOVED <slot> <host:port>` or `ASK <slot> <host:port>` error.
+/// Validates the slot (`0..=16383`) and endpoint syntax to prevent URL injection / SSRF.
+pub fn parse_redis_redirect(err_msg: &str) -> Option<(bool, String)> {
+    let trimmed = err_msg.trim();
+    for marker in ["MOVED ", "ASK "] {
+        if let Some(pos) = trimmed.find(marker) {
+            let is_ask = marker.starts_with("ASK");
+            let after = &trimmed[pos + marker.len()..];
+            let mut parts = after.split_whitespace();
+            let slot: u16 = parts.next()?.parse().ok()?;
+            if slot > 16383 {
+                return None;
+            }
+            let raw_endpoint = parts.next()?.trim_end_matches([')', ',', ';']);
+            if raw_endpoint.bytes().any(|b| {
+                b <= 0x20 || matches!(b, b'@' | b'/' | b'?' | b'#' | b'\\')
+            }) {
+                return None;
+            }
+            let (host, port_str) = raw_endpoint.rsplit_once(':')?;
+            let _port: u16 = port_str.parse().ok()?;
+            if host.is_empty() {
+                return None;
+            }
+            let clean = format_host_port(host.trim_matches(|c| c == '[' || c == ']'), port_str);
+            return Some((is_ask, clean));
+        }
+    }
+    None
+}
+
+/// Native async adapter for Redis and Valkey (Standalone, Sentinel, and Cluster).
 pub struct RedisAdapter {
     config: ConnectionConfig,
-    redis_url: String,
+    topology: RedisTopology,
     conn: Mutex<Option<MultiplexedConnection>>,
     client_id_map: std::sync::Mutex<std::collections::HashMap<i32, u64>>,
 }
@@ -21,49 +206,23 @@ pub struct RedisAdapter {
 impl RedisAdapter {
     pub fn new(config: ConnectionConfig) -> AdapterResult<Self> {
         let raw_uri = require_driver_uri(&config)?;
-        let parsed = url::Url::parse(raw_uri).map_err(|e| {
-            AdapterError::InvalidConfig(tf!("无效 Redis URI: {e}", "Invalid Redis URI: {e}"))
-        })?;
-        let scheme = match parsed.scheme().to_ascii_lowercase().as_str() {
-            "rediss" | "valkeys" => "rediss",
-            _ => "redis",
-        };
-        let rest = raw_uri
-            .split_once("://")
-            .map(|(_, r)| r)
-            .ok_or_else(|| {
-                AdapterError::InvalidConfig(
-                    tr("Redis URI 缺少 ://", "Redis URI is missing ://").into(),
-                )
-            })?;
-        let mut redis_url = format!("{scheme}://{rest}");
-        // Ensure active database index from config is reflected when switched.
-        if let Ok(mut u) = url::Url::parse(&redis_url) {
-            if !config.database.is_empty() {
-                u.set_path(&format!("/{}", config.database));
-            }
-            redis_url = u.to_string();
-        }
+        let topology = parse_redis_topology(raw_uri, &config.database)?;
         Ok(Self {
             config,
-            redis_url,
+            topology,
             conn: Mutex::new(None),
             client_id_map: std::sync::Mutex::new(std::collections::HashMap::new()),
         })
     }
 
-    async fn get_conn(&self) -> AdapterResult<MultiplexedConnection> {
-        let mut guard = self.conn.lock().await;
-        if let Some(c) = guard.as_ref() {
-            return Ok(c.clone());
-        }
-        let client = redis_rs::Client::open(self.redis_url.as_str()).map_err(|e| {
+    async fn connect_url(url: &str) -> AdapterResult<MultiplexedConnection> {
+        let client = redis_rs::Client::open(url).map_err(|e| {
             AdapterError::Connection(tf!(
                 "Redis 客户端配置错误: {e}",
                 "Invalid Redis client configuration: {e}"
             ))
         })?;
-        let conn = client
+        client
             .get_multiplexed_async_connection()
             .await
             .map_err(|e| {
@@ -71,9 +230,181 @@ impl RedisAdapter {
                     "连接 Redis 失败: {e}",
                     "Failed to connect to Redis: {e}"
                 ))
-            })?;
+            })
+    }
+
+    async fn get_conn(&self) -> AdapterResult<MultiplexedConnection> {
+        let mut guard = self.conn.lock().await;
+        if let Some(c) = guard.as_ref() {
+            return Ok(c.clone());
+        }
+        let conn = match &self.topology {
+            RedisTopology::Standalone { url, .. } => Self::connect_url(url).await?,
+            RedisTopology::Sentinel {
+                seeds,
+                unauth_seeds,
+                master_name,
+                scheme,
+                auth_prefix,
+                db_index,
+                fragment,
+            } => {
+                let mut resolved_master: Option<(String, String)> = None;
+                let mut last_err = None;
+                for (seed, unauth_seed) in seeds.iter().zip(unauth_seeds.iter()) {
+                    let conn_attempt = match Self::connect_url(seed).await {
+                        Ok(c) => Ok(c),
+                        Err(e)
+                            if seed != unauth_seed
+                                && e.to_string()
+                                    .to_ascii_lowercase()
+                                    .contains("no password is set") =>
+                        {
+                            Self::connect_url(unauth_seed).await
+                        }
+                        Err(e) => Err(e),
+                    };
+                    match conn_attempt {
+                        Ok(mut sconn) => {
+                            let res: redis_rs::RedisResult<Vec<String>> = redis_rs::cmd("SENTINEL")
+                                .arg("get-master-addr-by-name")
+                                .arg(master_name)
+                                .query_async(&mut sconn)
+                                .await;
+                            match res {
+                                Ok(pair) if pair.len() >= 2 => {
+                                    resolved_master = Some((pair[0].clone(), pair[1].clone()));
+                                    break;
+                                }
+                                Ok(_) => {
+                                    last_err = Some(AdapterError::Connection(tf!(
+                                        "Sentinel 未找到主节点 {master_name}",
+                                        "Sentinel did not return master for {master_name}"
+                                    )));
+                                }
+                                Err(e) => {
+                                    last_err = Some(AdapterError::Connection(e.to_string()));
+                                }
+                            }
+                        }
+                        Err(e) => last_err = Some(e),
+                    }
+                }
+                let (m_host, m_port) = resolved_master.ok_or_else(|| {
+                    last_err.unwrap_or_else(|| {
+                        AdapterError::Connection("Sentinel master discovery failed".into())
+                    })
+                })?;
+                let db_suffix = if db_index.is_empty() {
+                    String::new()
+                } else {
+                    format!("/{db_index}")
+                };
+                let master_hp = format_host_port(&m_host, &m_port);
+                let master_url =
+                    format!("{scheme}://{auth_prefix}{master_hp}{db_suffix}{fragment}");
+                Self::connect_url(&master_url).await?
+            }
+            RedisTopology::Cluster { seeds, .. } => {
+                let mut connected = None;
+                let mut last_err = None;
+                for seed in seeds {
+                    match Self::connect_url(seed).await {
+                        Ok(c) => {
+                            connected = Some(c);
+                            break;
+                        }
+                        Err(e) => last_err = Some(e),
+                    }
+                }
+                connected.ok_or_else(|| {
+                    last_err.unwrap_or_else(|| {
+                        AdapterError::Connection("Failed to connect to Redis Cluster seed".into())
+                    })
+                })?
+            }
+        };
         *guard = Some(conn.clone());
         Ok(conn)
+    }
+
+    fn redirect_url_parts(&self) -> (&str, &str, &str) {
+        match &self.topology {
+            RedisTopology::Cluster {
+                scheme,
+                auth_prefix,
+                fragment,
+                ..
+            }
+            | RedisTopology::Standalone {
+                scheme,
+                auth_prefix,
+                fragment,
+                ..
+            }
+            | RedisTopology::Sentinel {
+                scheme,
+                auth_prefix,
+                fragment,
+                ..
+            } => (scheme.as_str(), auth_prefix.as_str(), fragment.as_str()),
+        }
+    }
+
+    async fn query_with_cluster_redirect(
+        &self,
+        name: &str,
+        args: &[String],
+    ) -> AdapterResult<redis_rs::Value> {
+        let mut conn = self.get_conn().await?;
+        let mut ask_next = false;
+        for _hop in 0..5 {
+            if std::mem::take(&mut ask_next) {
+                let _: redis_rs::RedisResult<redis_rs::Value> =
+                    redis_rs::cmd("ASKING").query_async(&mut conn).await;
+            }
+            let mut cmd = redis_rs::cmd(name);
+            for arg in args {
+                cmd.arg(arg);
+            }
+            match cmd.query_async(&mut conn).await {
+                Ok(val) => return Ok(val),
+                Err(e) => {
+                    let code = e.code();
+                    let err_str = e.to_string();
+                    if matches!(code, Some("MOVED" | "ASK")) {
+                        if let Some((is_ask, endpoint)) = parse_redis_redirect(&err_str) {
+                            let (scheme, auth_prefix, fragment) = self.redirect_url_parts();
+                            let target_url =
+                                format!("{scheme}://{auth_prefix}{endpoint}{fragment}");
+                            conn = Self::connect_url(&target_url).await?;
+                            ask_next = is_ask;
+                            continue;
+                        }
+                    }
+                    // On Sentinel failover (`READONLY` / dropped connection), clear cached master
+                    // so the next command re-discovers the new master from Sentinel.
+                    if matches!(self.topology, RedisTopology::Sentinel { .. })
+                        && (code == Some("READONLY")
+                            || e.is_connection_dropped()
+                            || e.is_io_error())
+                    {
+                        *self.conn.lock().await = None;
+                    }
+                    return Err(AdapterError::Query(tf!(
+                        "命令执行失败: {err_str}",
+                        "Command execution failed: {err_str}"
+                    )));
+                }
+            }
+        }
+        Err(AdapterError::Query(
+            tr(
+                "Redis 集群重定向次数过多（>5 次）",
+                "Too many Redis Cluster redirects (>5 hops)",
+            )
+            .into(),
+        ))
     }
 
     async fn scan_key_entries(
@@ -289,17 +620,7 @@ impl RedisAdapter {
         start: Instant,
     ) -> AdapterResult<QueryResult> {
         let (name, args) = self.validate_and_parse_command(argv, read_only_override)?;
-        let mut conn = self.get_conn().await?;
-        let mut cmd = redis_rs::cmd(&name);
-        for arg in &args[1..] {
-            cmd.arg(arg);
-        }
-        let val: redis_rs::Value = cmd.query_async(&mut conn).await.map_err(|e| {
-            AdapterError::Query(tf!(
-                "命令执行失败: {e}",
-                "Command execution failed: {e}"
-            ))
-        })?;
+        let val = self.query_with_cluster_redirect(&name, &args[1..]).await?;
         let rendered = redis_value_to_json(&val).to_string();
         let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
         let mut rows = RowStore::new();
@@ -623,12 +944,13 @@ impl DatabaseAdapter for RedisAdapter {
             if cli_cmds.len() == 1 {
                 return self.run_command(&cli_cmds[0], read_only_override, start).await;
             }
-            let mut conn = self.get_conn().await?;
             let mut rows = RowStore::with_capacity(validated.len(), 2, validated.len() * 64);
+            let is_cluster = matches!(self.topology, RedisTopology::Cluster { .. });
             let all_read_only = validated
                 .iter()
                 .all(|(name, _)| is_read_only_redis_cmd(name));
-            if all_read_only {
+            if all_read_only && !is_cluster {
+                let mut conn = self.get_conn().await?;
                 let mut pipe = redis_rs::pipe();
                 for (name, args) in &validated {
                     let mut cmd = redis_rs::cmd(name);
@@ -650,19 +972,12 @@ impl DatabaseAdapter for RedisAdapter {
                     rows.push_row_iter([Some(cmd_str), Some(res_str)]);
                 }
             } else {
-                // Execute write batches sequentially so a failure stops immediately
-                // instead of silently mutating subsequent keys.
+                // Execute sequentially (and with cluster redirect handling) so writes stop on
+                // first error and Cluster multi-slot commands follow MOVED/ASK redirects.
                 for (name, args) in &validated {
-                    let mut cmd = redis_rs::cmd(name);
-                    for arg in &args[1..] {
-                        cmd.arg(arg);
-                    }
-                    let val: redis_rs::Value = cmd.query_async(&mut conn).await.map_err(|e| {
-                        AdapterError::Query(tf!(
-                            "命令 {name} 执行失败: {e}",
-                            "Command {name} failed: {e}"
-                        ))
-                    })?;
+                    let val = self
+                        .query_with_cluster_redirect(name, &args[1..])
+                        .await?;
                     let cmd_str = args.join(" ");
                     let res_str = redis_value_to_json(&val).to_string();
                     rows.push_row_iter([Some(cmd_str), Some(res_str)]);

@@ -140,6 +140,7 @@ use super::*;
             ConnectionConfig::from_uri("postgresql://admin:s3cr3t@db.internal:5432/app").unwrap();
         conn.ssh = Some(SshTunnelConfig {
             enabled: true,
+            protocol: "ssh".into(),
             host: "bastion.internal".into(),
             port: 22,
             username: "ops".into(),
@@ -228,6 +229,27 @@ use super::*;
     }
 
     #[test]
+    fn multihost_redis_sentinel_and_cluster_uri_passwords_are_redacted() {
+        let sentinel = "redis+sentinel://:topsecret@10.0.0.1:26379,10.0.0.2:26379/prod-master";
+        assert!(uri_has_password(sentinel));
+        let redacted = redact_uri_password(sentinel).unwrap();
+        assert!(!redacted.contains("topsecret"));
+        assert_eq!(
+            redacted,
+            "redis+sentinel://10.0.0.1:26379,10.0.0.2:26379/prod-master"
+        );
+
+        let cluster = "rediss+cluster://ops:my-pass@10.0.0.1:7001,10.0.0.2:7002/0";
+        assert!(uri_has_password(cluster));
+        let redacted_cluster = redact_uri_password(cluster).unwrap();
+        assert!(!redacted_cluster.contains("my-pass"));
+        assert_eq!(
+            redacted_cluster,
+            "rediss+cluster://ops@10.0.0.1:7001,10.0.0.2:7002/0"
+        );
+    }
+
+    #[test]
     fn planning_and_hydrating_many_connections_are_single_batches() {
         let backend = MemoryBackend::default();
         let mut conns = Vec::new();
@@ -238,6 +260,7 @@ use super::*;
             if i == 1 {
                 conn.ssh = Some(SshTunnelConfig {
                     enabled: true,
+                    protocol: "ssh".into(),
                     host: "bastion".into(),
                     port: 22,
                     username: "ops".into(),

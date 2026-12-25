@@ -132,7 +132,7 @@ impl DbDriver {
     }
     /// Drivers that support staged row mutations (UPDATE/INSERT/DELETE) in the data grid.
     pub fn supports_grid_edit(self) -> bool {
-        self.is_postgres() || self.is_mysql_family() || self == Self::Sqlite
+        self.is_postgres() || self.is_mysql_family() || matches!(self, Self::Sqlite | Self::Sqlserver)
     }
     pub fn uses_json(self) -> bool {
         matches!(
@@ -150,7 +150,7 @@ impl DbDriver {
         self.supports_grid_edit() || matches!(self, Self::Clickhouse | Self::Sqlserver)
     }
     pub fn supports_explain(self) -> bool {
-        !self.uses_json() && self != Self::Sqlserver
+        !self.uses_json()
     }
     /// Drivers that support dedicated pinned SQL sessions with manual transactions.
     pub fn supports_manual_tx(self) -> bool {
@@ -176,6 +176,7 @@ impl DbDriver {
                 | Self::Supabase
                 | Self::Mysql
                 | Self::Mariadb
+                | Self::Sqlserver
                 | Self::Clickhouse
                 | Self::Redis
                 | Self::Valkey

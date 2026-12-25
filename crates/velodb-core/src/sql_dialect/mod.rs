@@ -49,7 +49,7 @@ pub fn format_qualified_table(driver: DbDriver, schema: &str, table: &str) -> St
 fn pk_where_clause_for_driver(driver: DbDriver, ch: &StagedChange) -> String {
     let pairs = ch.pk_pairs();
     if pairs.is_empty() || pairs.iter().any(|(_, v)| v.is_none()) {
-        return "FALSE /* missing PK */".to_string();
+        return "1 = 0 /* missing PK */".to_string();
     }
     pairs
         .into_iter()
@@ -64,13 +64,9 @@ fn pk_where_clause_for_driver(driver: DbDriver, ch: &StagedChange) -> String {
         .join(" AND ")
 }
 
-/// Format a single staged row mutation for `driver` (`Postgres`/`Sqlite` or `Mysql`/`Mariadb`).
+/// Format a single staged row mutation for `driver` (`Postgres`/`Sqlite`/`Sqlserver`/`Mysql`/`Mariadb`).
 pub fn staged_statement_for_driver(driver: DbDriver, ch: &StagedChange) -> String {
-    let fq = format!(
-        "{}.{}",
-        driver.quote_ident(&ch.schema),
-        driver.quote_ident(&ch.table)
-    );
+    let fq = format_qualified_table(driver, &ch.schema, &ch.table);
     match &ch.kind {
         StagedChangeKind::Update { col, new_val, .. } => {
             let pk_cond = pk_where_clause_for_driver(driver, ch);
@@ -105,10 +101,12 @@ pub fn staged_statement_for_driver(driver: DbDriver, ch: &StagedChange) -> Strin
 }
 
 pub fn generate_staged_sql_for_driver(driver: DbDriver, changes: &[StagedChange]) -> String {
-    let begin = if driver.is_mysql_family() {
-        "START TRANSACTION;"
+    let (begin, commit) = if driver.is_mysql_family() {
+        ("START TRANSACTION;", "COMMIT;")
+    } else if driver == DbDriver::Sqlserver {
+        ("BEGIN TRANSACTION;", "COMMIT TRANSACTION;")
     } else {
-        "BEGIN;"
+        ("BEGIN;", "COMMIT;")
     };
     let mut lines = Vec::with_capacity(changes.len() + 2);
     lines.push(begin.to_string());
@@ -117,7 +115,7 @@ pub fn generate_staged_sql_for_driver(driver: DbDriver, changes: &[StagedChange]
             .iter()
             .map(|ch| staged_statement_for_driver(driver, ch)),
     );
-    lines.push("COMMIT;".to_string());
+    lines.push(commit.to_string());
     lines.join("\n")
 }
 

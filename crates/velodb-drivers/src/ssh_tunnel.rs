@@ -236,7 +236,7 @@ impl client::Handler for TunnelHandler {
 pub struct SshTunnelGuard {
     local_port: u16,
     accept_task: AbortHandle,
-    _session: Arc<Mutex<Arc<Handle<TunnelHandler>>>>,
+    _session: Option<Arc<Mutex<Arc<Handle<TunnelHandler>>>>>,
 }
 
 impl SshTunnelGuard {
@@ -618,6 +618,10 @@ pub async fn open_tunnel_for_config(
     let Some(ssh) = config.ssh.as_ref().filter(|s| s.enabled) else {
         return Ok(None);
     };
+    let proto = ssh.protocol.trim().to_ascii_lowercase();
+    if proto == "socks5" || proto == "http" || proto == "http_connect" {
+        return open_proxy_tunnel_for_config(config, ssh, proto == "socks5").await;
+    }
     let (target_host, target_port) = resolve_target_endpoint(config)?;
     let initial_session = Arc::new(establish_ssh_session(ssh).await?);
     let session_slot = Arc::new(Mutex::new(initial_session));
@@ -702,9 +706,386 @@ pub async fn open_tunnel_for_config(
     let guard = SshTunnelGuard {
         local_port,
         accept_task: accept_join.abort_handle(),
-        _session: session_slot,
+        _session: Some(session_slot),
     };
     Ok(Some((rewritten, guard)))
+}
+
+fn base64_encode_std(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = *chunk.get(1).unwrap_or(&0) as u32;
+        let b2 = *chunk.get(2).unwrap_or(&0) as u32;
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((n >> 18) & 63) as usize] as char);
+        out.push(TABLE[((n >> 12) & 63) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            TABLE[((n >> 6) & 63) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            TABLE[(n & 63) as usize] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+const PROXY_DIAL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+
+fn validate_proxy_target_host(target_host: &str) -> AdapterResult<&str> {
+    let trimmed = target_host.trim();
+    if trimmed.is_empty()
+        || trimmed.bytes().any(|b| {
+            b <= 0x20 || b == 0x7f || matches!(b, b'/' | b'?' | b'#' | b'\\' | b'@')
+        })
+    {
+        return Err(AdapterError::InvalidConfig(
+            tr("代理目标主机名无效", "Invalid proxy target host").into(),
+        ));
+    }
+    Ok(trimmed)
+}
+
+/// Opens a TCP connection to `target_host:target_port` via a SOCKS5 proxy (RFC 1928 / RFC 1929).
+pub async fn dial_socks5_proxy(
+    proxy_host: &str,
+    proxy_port: u16,
+    username: &str,
+    password: Option<&str>,
+    target_host: &str,
+    target_port: u16,
+) -> AdapterResult<tokio::net::TcpStream> {
+    tokio::time::timeout(
+        PROXY_DIAL_TIMEOUT,
+        dial_socks5_proxy_inner(
+            proxy_host,
+            proxy_port,
+            username,
+            password,
+            target_host,
+            target_port,
+        ),
+    )
+    .await
+    .map_err(|_| {
+        AdapterError::Connection(
+            tr("SOCKS5 代理连接超时（15 秒）", "SOCKS5 proxy connection timed out (15s)").into(),
+        )
+    })?
+}
+
+async fn dial_socks5_proxy_inner(
+    proxy_host: &str,
+    proxy_port: u16,
+    username: &str,
+    password: Option<&str>,
+    target_host: &str,
+    target_port: u16,
+) -> AdapterResult<tokio::net::TcpStream> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let clean_target = validate_proxy_target_host(target_host)?;
+    let mut stream = tokio::net::TcpStream::connect((proxy_host, proxy_port))
+        .await
+        .map_err(|e| AdapterError::Connection(tf!("连接 SOCKS5 代理失败: {e}", "Failed to connect SOCKS5 proxy: {e}")))?;
+    let _ = stream.set_nodelay(true);
+
+    let use_auth = !username.is_empty();
+    if use_auth {
+        stream.write_all(&[0x05, 0x02, 0x00, 0x02]).await
+    } else {
+        stream.write_all(&[0x05, 0x01, 0x00]).await
+    }
+    .map_err(|e| AdapterError::Connection(e.to_string()))?;
+
+    let mut greeting = [0u8; 2];
+    stream
+        .read_exact(&mut greeting)
+        .await
+        .map_err(|e| AdapterError::Connection(e.to_string()))?;
+    if greeting[0] != 0x05 {
+        return Err(AdapterError::Connection("Invalid SOCKS5 proxy greeting".into()));
+    }
+    match greeting[1] {
+        0x00 => {}
+        0x02 if use_auth => {
+            let u = username.as_bytes();
+            let p = password.unwrap_or("").as_bytes();
+            if u.len() > 255 || p.len() > 255 {
+                return Err(AdapterError::InvalidConfig("SOCKS5 credentials too long".into()));
+            }
+            let mut auth_buf = Vec::with_capacity(3 + u.len() + p.len());
+            auth_buf.push(0x01);
+            auth_buf.push(u.len() as u8);
+            auth_buf.extend_from_slice(u);
+            auth_buf.push(p.len() as u8);
+            auth_buf.extend_from_slice(p);
+            stream
+                .write_all(&auth_buf)
+                .await
+                .map_err(|e| AdapterError::Connection(e.to_string()))?;
+            let mut auth_resp = [0u8; 2];
+            stream
+                .read_exact(&mut auth_resp)
+                .await
+                .map_err(|e| AdapterError::Connection(e.to_string()))?;
+            if auth_resp[0] != 0x01 || auth_resp[1] != 0x00 {
+                return Err(AdapterError::Connection("SOCKS5 proxy authentication failed".into()));
+            }
+        }
+        _ => {
+            return Err(AdapterError::Connection(
+                "SOCKS5 proxy rejected authentication methods".into(),
+            ));
+        }
+    }
+
+    let bare_host = clean_target
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(clean_target);
+    let mut req = Vec::with_capacity(24);
+    req.extend_from_slice(&[0x05, 0x01, 0x00]);
+    if let Ok(v4) = bare_host.parse::<std::net::Ipv4Addr>() {
+        req.push(0x01);
+        req.extend_from_slice(&v4.octets());
+    } else if let Ok(v6) = bare_host.parse::<std::net::Ipv6Addr>() {
+        req.push(0x04);
+        req.extend_from_slice(&v6.octets());
+    } else {
+        let host_bytes = bare_host.as_bytes();
+        if host_bytes.len() > 255 {
+            return Err(AdapterError::InvalidConfig("Target host name too long".into()));
+        }
+        req.push(0x03);
+        req.push(host_bytes.len() as u8);
+        req.extend_from_slice(host_bytes);
+    }
+    req.extend_from_slice(&target_port.to_be_bytes());
+    stream
+        .write_all(&req)
+        .await
+        .map_err(|e| AdapterError::Connection(e.to_string()))?;
+
+    let mut hdr = [0u8; 4];
+    stream
+        .read_exact(&mut hdr)
+        .await
+        .map_err(|e| AdapterError::Connection(e.to_string()))?;
+    if hdr[0] != 0x05 || hdr[1] != 0x00 {
+        return Err(AdapterError::Connection(format!(
+            "SOCKS5 CONNECT failed with code 0x{:02x}",
+            hdr[1]
+        )));
+    }
+    let addr_len = match hdr[3] {
+        0x01 => 4usize,
+        0x04 => 16usize,
+        0x03 => {
+            let mut l = [0u8; 1];
+            stream
+                .read_exact(&mut l)
+                .await
+                .map_err(|e| AdapterError::Connection(e.to_string()))?;
+            l[0] as usize
+        }
+        _ => return Err(AdapterError::Connection("Invalid SOCKS5 address type".into())),
+    };
+    let mut discard = vec![0u8; addr_len + 2];
+    stream
+        .read_exact(&mut discard)
+        .await
+        .map_err(|e| AdapterError::Connection(e.to_string()))?;
+    Ok(stream)
+}
+
+/// Opens a TCP connection to `target_host:target_port` via an HTTP CONNECT proxy.
+pub async fn dial_http_connect_proxy(
+    proxy_host: &str,
+    proxy_port: u16,
+    username: &str,
+    password: Option<&str>,
+    target_host: &str,
+    target_port: u16,
+) -> AdapterResult<tokio::net::TcpStream> {
+    tokio::time::timeout(
+        PROXY_DIAL_TIMEOUT,
+        dial_http_connect_proxy_inner(
+            proxy_host,
+            proxy_port,
+            username,
+            password,
+            target_host,
+            target_port,
+        ),
+    )
+    .await
+    .map_err(|_| {
+        AdapterError::Connection(
+            tr("HTTP 代理连接超时（15 秒）", "HTTP proxy connection timed out (15s)").into(),
+        )
+    })?
+}
+
+async fn dial_http_connect_proxy_inner(
+    proxy_host: &str,
+    proxy_port: u16,
+    username: &str,
+    password: Option<&str>,
+    target_host: &str,
+    target_port: u16,
+) -> AdapterResult<tokio::net::TcpStream> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let clean_target = validate_proxy_target_host(target_host)?;
+    let bare_host = clean_target
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(clean_target);
+    let authority = if bare_host.contains(':') {
+        format!("[{bare_host}]:{target_port}")
+    } else {
+        format!("{bare_host}:{target_port}")
+    };
+
+    let mut stream = tokio::net::TcpStream::connect((proxy_host, proxy_port))
+        .await
+        .map_err(|e| AdapterError::Connection(tf!("连接 HTTP 代理失败: {e}", "Failed to connect HTTP proxy: {e}")))?;
+    let _ = stream.set_nodelay(true);
+
+    let mut req = format!(
+        "CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\nProxy-Connection: Keep-Alive\r\n"
+    );
+    if !username.is_empty() {
+        let creds = format!("{username}:{}", password.unwrap_or(""));
+        req.push_str(&format!(
+            "Proxy-Authorization: Basic {}\r\n",
+            base64_encode_std(creds.as_bytes())
+        ));
+    }
+    req.push_str("\r\n");
+    stream
+        .write_all(req.as_bytes())
+        .await
+        .map_err(|e| AdapterError::Connection(e.to_string()))?;
+
+    let mut resp = Vec::with_capacity(256);
+    let mut byte = [0u8; 1];
+    while resp.len() < 8192 {
+        stream
+            .read_exact(&mut byte)
+            .await
+            .map_err(|e| AdapterError::Connection(e.to_string()))?;
+        resp.push(byte[0]);
+        if resp.ends_with(b"\r\n\r\n") {
+            break;
+        }
+    }
+    if !resp.ends_with(b"\r\n\r\n") {
+        return Err(AdapterError::Connection(
+            "HTTP CONNECT proxy response headers exceeded 8 KiB limit".into(),
+        ));
+    }
+    let header_str = String::from_utf8_lossy(&resp);
+    let status_line = header_str.lines().next().unwrap_or("");
+    let mut parts = status_line.split_whitespace();
+    let proto_ok = parts.next().is_some_and(|p| p.starts_with("HTTP/1."));
+    let code_ok = parts
+        .next()
+        .is_some_and(|code| code.len() == 3 && code.starts_with('2') && code.bytes().all(|b| b.is_ascii_digit()));
+    if !proto_ok || !code_ok {
+        return Err(AdapterError::Connection(format!(
+            "HTTP CONNECT proxy rejected tunnel: {status_line}"
+        )));
+    }
+    Ok(stream)
+}
+
+async fn open_proxy_tunnel_for_config(
+    config: &ConnectionConfig,
+    proxy: &SshTunnelConfig,
+    is_socks5: bool,
+) -> AdapterResult<Option<(ConnectionConfig, SshTunnelGuard)>> {
+    let (target_host, target_port) = resolve_target_endpoint(config)?;
+    let proxy_host = proxy.host.trim().to_string();
+    let proxy_port = if proxy.port == 0 {
+        if is_socks5 { 1080 } else { 8080 }
+    } else {
+        proxy.port
+    };
+    if proxy_host.is_empty() {
+        return Err(AdapterError::InvalidConfig(
+            tr("代理主机地址不能为空", "Proxy host cannot be empty").into(),
+        ));
+    }
+    // Validate proxy connectivity upfront so users get immediate feedback.
+    let probe = if is_socks5 {
+        dial_socks5_proxy(
+            &proxy_host,
+            proxy_port,
+            &proxy.username,
+            proxy.password.as_deref(),
+            &target_host,
+            target_port,
+        )
+        .await?
+    } else {
+        dial_http_connect_proxy(
+            &proxy_host,
+            proxy_port,
+            &proxy.username,
+            proxy.password.as_deref(),
+            &target_host,
+            target_port,
+        )
+        .await?
+    };
+    drop(probe);
+
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.map_err(|e| {
+        AdapterError::Connection(tf!(
+            "绑定本地代理隧道端口失败: {e}",
+            "Failed to bind local proxy tunnel port: {e}"
+        ))
+    })?;
+    let local_port = listener
+        .local_addr()
+        .map_err(|e| AdapterError::Connection(e.to_string()))?
+        .port();
+    let username = proxy.username.clone();
+    let password = proxy.password.clone();
+    let accept_join = tokio::spawn(async move {
+        while let Ok((mut client_stream, _)) = listener.accept().await {
+            let _ = client_stream.set_nodelay(true);
+            let ph = proxy_host.clone();
+            let u = username.clone();
+            let p = password.clone();
+            let th = target_host.clone();
+            tokio::spawn(async move {
+                let upstream = if is_socks5 {
+                    dial_socks5_proxy(&ph, proxy_port, &u, p.as_deref(), &th, target_port).await
+                } else {
+                    dial_http_connect_proxy(&ph, proxy_port, &u, p.as_deref(), &th, target_port).await
+                };
+                if let Ok(mut remote) = upstream {
+                    let _ = tokio::io::copy_bidirectional(&mut client_stream, &mut remote).await;
+                }
+            });
+        }
+    });
+
+    let rewritten = rewrite_config_for_tunnel(config, local_port)?;
+    Ok(Some((
+        rewritten,
+        SshTunnelGuard {
+            local_port,
+            accept_task: accept_join.abort_handle(),
+            _session: None,
+        },
+    )))
 }
 
 #[cfg(test)]
@@ -750,6 +1131,60 @@ mod tests {
             ..Default::default()
         });
         assert!(resolve_target_endpoint(&srv).is_err());
+    }
+
+    #[tokio::test]
+    async fn dials_socks5_and_http_connect_proxies_over_loopback() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        // Mock SOCKS5 server (no-auth -> echo "PONG")
+        let socks_listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let socks_port = socks_listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            if let Ok((mut s, _)) = socks_listener.accept().await {
+                let mut g = [0u8; 3];
+                let _ = s.read_exact(&mut g).await;
+                let _ = s.write_all(&[0x05, 0x00]).await;
+                let mut hdr = [0u8; 5];
+                let _ = s.read_exact(&mut hdr).await;
+                let mut rest = vec![0u8; hdr[4] as usize + 2];
+                let _ = s.read_exact(&mut rest).await;
+                let _ = s.write_all(&[0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0, 80]).await;
+                let _ = s.write_all(b"PONG").await;
+            }
+        });
+        let mut s_stream = dial_socks5_proxy("127.0.0.1", socks_port, "", None, "db.local", 5432)
+            .await
+            .expect("socks5 connect");
+        let mut buf = [0u8; 4];
+        s_stream.read_exact(&mut buf).await.unwrap();
+        assert_eq!(&buf, b"PONG");
+
+        // Mock HTTP CONNECT proxy -> echo "OKAY"
+        let http_listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let http_port = http_listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            if let Ok((mut s, _)) = http_listener.accept().await {
+                let mut req = Vec::new();
+                let mut b = [0u8; 1];
+                while !req.ends_with(b"\r\n\r\n") {
+                    if s.read_exact(&mut b).await.is_err() {
+                        break;
+                    }
+                    req.push(b[0]);
+                }
+                let _ = s
+                    .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\nOKAY")
+                    .await;
+            }
+        });
+        let mut h_stream =
+            dial_http_connect_proxy("127.0.0.1", http_port, "u", Some("p"), "db.local", 3306)
+                .await
+                .expect("http connect");
+        let mut hbuf = [0u8; 4];
+        h_stream.read_exact(&mut hbuf).await.unwrap();
+        assert_eq!(&hbuf, b"OKAY");
     }
 
     #[test]

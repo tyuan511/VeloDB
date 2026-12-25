@@ -179,6 +179,35 @@ impl VeloDbApp {
                                     cx,
                                 ))
                                 .child(self.render_titlebar_tool_item(
+                                    "tools-menu-data-diff",
+                                    "layers",
+                                    tr("数据比对与同步 (Data Diff)", "Data Diff & Sync"),
+                                    None,
+                                    t,
+                                    |this, window, cx| {
+                                        this.open_data_diff_modal(None, window, cx)
+                                    },
+                                    cx,
+                                ))
+                                .when(
+                                    velodb_sql::privileges::supports_privilege_manager(
+                                        self.active_driver(),
+                                    ),
+                                    |m| {
+                                        m.child(self.render_titlebar_tool_item(
+                                            "tools-menu-privileges",
+                                            "key",
+                                            tr("账号与权限管理", "Users & Privileges"),
+                                            None,
+                                            t,
+                                            |this, window, cx| {
+                                                this.open_privilege_manager_modal(window, cx)
+                                            },
+                                            cx,
+                                        ))
+                                    },
+                                )
+                                .child(self.render_titlebar_tool_item(
                                     "tools-menu-er-diagram",
                                     "layers",
                                     tr("表关系 ER 图", "ER Diagram"),

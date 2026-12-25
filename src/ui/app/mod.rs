@@ -751,6 +751,8 @@ pub struct VeloDbApp {
     pub(super) redis_key_state: Option<super::state::RedisKeyModalState>,
     pub(super) mongo_doc_state: Option<super::state::MongoDocModalState>,
     pub(super) schema_diff_state: Option<super::state::SchemaDiffState>,
+    pub(super) data_diff_state: Option<super::data_diff::DataDiffModalState>,
+    pub(super) privilege_state: Option<super::privileges::PrivilegeModalState>,
     pub(super) global_search_state: Option<super::state::GlobalSearchState>,
     pub(super) db_dump_state: Option<super::state::DbDumpState>,
     pub(super) er_diagram_state: Option<super::state::ErDiagramState>,
@@ -776,6 +778,7 @@ pub struct VeloDbApp {
     /// A staged-change commit is running; staging is frozen until it finishes.
     pub(in crate::ui) staged_commit_in_flight: bool,
     pub(in crate::ui) staged_commit_spinner: Option<Entity<LoadingSpinner>>,
+    pub(in crate::ui) staged_redo_stack: Vec<StagedChange>,
     monitor_req_id: u64,
     pub(super) session_generation: u64,
     pub(super) main_window: Option<gpui::AnyWindowHandle>,

@@ -43,6 +43,8 @@ impl VeloDbApp {
             ActiveModal::RedisKeyEditor => self.modal_redis_key_editor(t, cx),
             ActiveModal::MongoDocEditor => self.modal_mongo_doc_editor(t, cx),
             ActiveModal::SchemaDiff => self.modal_schema_diff(t, cx),
+            ActiveModal::DataDiff => self.modal_data_diff(t, cx),
+            ActiveModal::PrivilegeManager => self.modal_privilege_manager(t, cx),
             ActiveModal::GlobalSearch => self.modal_global_search(t, cx),
             ActiveModal::CreateDatabase => self.modal_create_database(t, cx),
             ActiveModal::CreateMongoCollection => self.modal_create_mongo_collection(t, cx),
@@ -403,6 +405,18 @@ impl VeloDbApp {
                     tr("表结构差异对比 (Schema Diff)…", "Schema Diff…").into(),
                     tr("对比", "Diff"),
                     Box::new(|app, window, cx| app.open_schema_diff_modal(None, window, cx)),
+                ));
+                cmd_items.push((
+                    tr("表数据比对与行级同步 (Data Diff)…", "Data Diff & Row Sync…").into(),
+                    tr("对比", "Diff"),
+                    Box::new(|app, window, cx| app.open_data_diff_modal(None, window, cx)),
+                ));
+            }
+            if velodb_sql::privileges::supports_privilege_manager(self.active_driver()) {
+                cmd_items.push((
+                    tr("账号与权限管理 (Users & Privileges)…", "Users & Privileges…").into(),
+                    tr("权限", "Admin"),
+                    Box::new(|app, window, cx| app.open_privilege_manager_modal(window, cx)),
                 ));
             }
             if self.active_driver().supports_monitor() {

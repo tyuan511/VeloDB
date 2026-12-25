@@ -182,13 +182,37 @@ impl VeloDbApp {
         } else {
             None
         };
-        VeloTheme::from_settings_mode(
-            is_dark,
-            self.data.settings.vibrancy,
-            self.data.settings.window_opacity,
-            conn_color,
-            self.data.settings.effective_font_size(),
-        )
+        let vibrancy = self.data.settings.vibrancy;
+        let opacity = self.data.settings.window_opacity;
+        let font_size = self.data.settings.effective_font_size();
+        let font_bits = font_size.to_bits();
+        let color_str = conn_color.unwrap_or("");
+        thread_local! {
+            static THEME_CACHE: std::cell::RefCell<Option<((bool, bool, u8, String, u32), VeloTheme)>> =
+                const { std::cell::RefCell::new(None) };
+        }
+        THEME_CACHE.with(|cache| {
+            let mut slot = cache.borrow_mut();
+            if let Some(((c_dark, c_vib, c_opa, c_col, c_fs), cached_theme)) = slot.as_ref() {
+                if *c_dark == is_dark
+                    && *c_vib == vibrancy
+                    && *c_opa == opacity
+                    && *c_fs == font_bits
+                    && c_col.as_str() == color_str
+                {
+                    return *cached_theme;
+                }
+            }
+            let computed = VeloTheme::from_settings_mode(
+                is_dark,
+                vibrancy,
+                opacity,
+                conn_color,
+                font_size,
+            );
+            *slot = Some(((is_dark, vibrancy, opacity, color_str.to_string(), font_bits), computed));
+            computed
+        })
     }
 
     pub fn show_toast(&mut self, msg: impl Into<String>, cx: &mut Context<Self>) {
@@ -294,6 +318,22 @@ impl VeloDbApp {
             || self.sync_inputs.as_ref().is_some_and(|si| si.any_focused(window, cx))
             || self.active_tab().and_then(|t| t.table_state.as_ref()).is_some_and(|ts| ts.filter_conditions.iter().any(|c| focused(&c.value_input)))
             || self.sql_param_state.as_ref().is_some_and(|st| st.fields.iter().any(|f| focused(&f.input)))
+            || self
+                .data_diff_state
+                .as_ref()
+                .is_some_and(|st| focused(&st.source_table_input) || focused(&st.target_table_input))
+            || self.privilege_state.as_ref().is_some_and(|st| {
+                focused(&st.new_user_input)
+                    || focused(&st.new_host_input)
+                    || focused(&st.new_pass_input)
+                    || focused(&st.grant_table_input)
+            })
+            || self
+                .data
+                .pending_dangerous_sql
+                .as_ref()
+                .and_then(|p| p.confirm_input.as_ref())
+                .is_some_and(&focused)
             || self.create_table_state.as_ref().is_some_and(|st| {
                 focused(&st.table_input) || st.columns.iter().any(|c| focused(&c.name_input) || focused(&c.type_input) || focused(&c.default_input))
             })

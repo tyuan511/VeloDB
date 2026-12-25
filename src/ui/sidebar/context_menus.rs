@@ -198,6 +198,20 @@ impl VeloDbApp {
                             );
                         })),
                     ))
+                    .child(menu_item(
+                        "sb-ctx-data-diff",
+                        "layers",
+                        t.accent,
+                        tr("比对表数据 (Data Diff)…", "Data Diff…"),
+                        false,
+                        false,
+                        Box::new(cx.listener(move |this, _, window, cx| {
+                            this.data.sidebar_ctx_menu.open = false;
+                            let sch = this.data.sidebar_ctx_menu.schema.clone();
+                            let tbl = this.data.sidebar_ctx_menu.name.clone();
+                            this.open_data_diff_modal(Some((sch, tbl)), window, cx);
+                        })),
+                    ))
                 })
             })
             .child(menu_item(
@@ -325,18 +339,78 @@ impl VeloDbApp {
                 })),
             ))
             .when(can_open, |d| {
-                d.when(self.active_driver().supports_ddl(), |d| d.child(menu_item(
-                    "sb-ctx-copy-ddl",
-                    "code",
-                    t.text_2,
-                    tr("复制 DDL", "Copy DDL"),
-                    false,
-                    false,
-                    Box::new(cx.listener(move |this, _, _, cx| {
-                        this.data.sidebar_ctx_menu.open = false;
-                        this.copy_table_ddl(&s_copy_ddl, &n_copy_ddl, cx);
-                    })),
-                )))
+                let s_ai = s_copy_ddl.clone();
+                let n_ai = n_copy_ddl.clone();
+                d.when(self.active_driver().supports_ddl(), |d| {
+                    d.child(menu_item(
+                        "sb-ctx-copy-ddl",
+                        "code",
+                        t.text_2,
+                        tr("复制 DDL", "Copy DDL"),
+                        false,
+                        false,
+                        Box::new(cx.listener(move |this, _, _, cx| {
+                            this.data.sidebar_ctx_menu.open = false;
+                            this.copy_table_ddl(&s_copy_ddl, &n_copy_ddl, cx);
+                        })),
+                    ))
+                    .child(menu_item(
+                        "sb-ctx-copy-ai-ctx",
+                        "plug",
+                        t.cyan,
+                        tr("复制表上下文给 AI Agent", "Copy Table Context for AI"),
+                        false,
+                        false,
+                        Box::new(cx.listener(move |this, _, _, cx| {
+                            this.data.sidebar_ctx_menu.open = false;
+                            let Some(adapter) = this.data.adapter.clone() else {
+                                return;
+                            };
+                            let driver_name = this.active_driver().display_name().to_string();
+                            let db = this.data.current_db.clone();
+                            let conn_id = this
+                                .data
+                                .active_conn
+                                .as_ref()
+                                .map(|c| c.id.clone())
+                                .unwrap_or_default();
+                            let sch = s_ai.clone();
+                            let tbl = n_ai.clone();
+                            let rt = this.rt.clone();
+                            cx.spawn(async move |this, cx| {
+                                let st = rt
+                                    .spawn(async move {
+                                        adapter.get_table_structure(&sch, &tbl).await
+                                    })
+                                    .await;
+                                let _ = this.update(cx, |app, cx| match st {
+                                    Ok(Ok(structure)) => {
+                                        let prompt = format!(
+                                            "Database: {driver_name} ({db})\nMCP Resource: db://{conn_id}/{}/{}\n\n```sql\n{}\n```",
+                                            structure.schema, structure.table, structure.ddl
+                                        );
+                                        cx.write_to_clipboard(gpui::ClipboardItem::new_string(
+                                            prompt,
+                                        ));
+                                        app.show_toast(
+                                            tr(
+                                                "已复制表结构与 MCP Resource 上下文（可直接发给 AI）",
+                                                "Copied table schema & MCP resource context for AI",
+                                            ),
+                                            cx,
+                                        );
+                                    }
+                                    Ok(Err(e)) => app.show_toast(
+                                        tf!("获取表结构失败: {e}", "Failed to inspect table: {e}"),
+                                        cx,
+                                    ),
+                                    Err(e) => app.show_toast(e.to_string(), cx),
+                                });
+                            })
+                            .detach();
+                        })),
+                    ))
+                })
                 .child(menu_item(
                     "sb-ctx-export",
                     "download",

@@ -45,6 +45,31 @@ pub enum AlterStructureSpec {
     DropIndex {
         index_name: String,
     },
+    AlterTableComment {
+        comment: String,
+    },
+    AlterColumnComment {
+        column_name: String,
+        data_type: String,
+        nullable: bool,
+        default_expr: String,
+        is_auto_increment: bool,
+        comment: String,
+    },
+    AddCheckConstraint {
+        constraint_name: String,
+        expression: String,
+    },
+    CreateTrigger {
+        trigger_name: String,
+        timing: String,
+        event: String,
+        body: String,
+    },
+    AddPartition {
+        partition_name: String,
+        bound_expr: String,
+    },
 }
 
 fn clickhouse_nullable_type(ty: &str, nullable: bool) -> String {
@@ -286,7 +311,7 @@ pub fn build_alter_structure_statements(
                 return Err(tr("索引名不能为空", "Index name cannot be empty").into());
             }
             let idx_q = driver.quote_ident(idx);
-            if driver.is_mysql_family() {
+            if driver.is_mysql_family() || driver == DbDriver::Clickhouse {
                 Ok(vec![format!("ALTER TABLE {fq} DROP INDEX {idx_q};")])
             } else if driver == DbDriver::Sqlserver {
                 Ok(vec![format!("DROP INDEX {idx_q} ON {fq};")])
@@ -298,6 +323,134 @@ pub fn build_alter_structure_statements(
                     driver.quote_ident(schema.trim()),
                     idx_q
                 )])
+            }
+        }
+        AlterStructureSpec::AlterTableComment { comment } => {
+            let escaped = comment.replace('\'', "''");
+            if driver == DbDriver::Clickhouse {
+                Ok(vec![format!("ALTER TABLE {fq} MODIFY COMMENT '{escaped}';")])
+            } else if driver.is_mysql_family() {
+                Ok(vec![format!("ALTER TABLE {fq} COMMENT = '{escaped}';")])
+            } else if driver.is_postgres() {
+                Ok(vec![format!("COMMENT ON TABLE {fq} IS '{escaped}';")])
+            } else if driver == DbDriver::Sqlserver {
+                let sch = if schema.trim().is_empty() { "dbo" } else { schema.trim() };
+                Ok(vec![format!(
+                    "EXEC sp_addextendedproperty @name = N'MS_Description', @value = N'{escaped}', @level0type = N'SCHEMA', @level0name = N'{}', @level1type = N'TABLE', @level1name = N'{}';",
+                    sch.replace('\'', "''"),
+                    table.trim().replace('\'', "''"),
+                )])
+            } else {
+                Err(tr("当前数据库不支持表注释 DDL", "Table comment DDL is not supported for this driver").into())
+            }
+        }
+        AlterStructureSpec::AlterColumnComment {
+            column_name,
+            data_type,
+            nullable,
+            default_expr,
+            is_auto_increment,
+            comment,
+        } => {
+            let col = column_name.trim();
+            if col.is_empty() {
+                return Err(tr("请输入字段名", "Enter a column name").into());
+            }
+            let col_q = driver.quote_ident(col);
+            let escaped = if driver.is_mysql_family() {
+                comment.replace('\\', "\\\\").replace('\'', "''")
+            } else {
+                comment.replace('\'', "''")
+            };
+            if driver == DbDriver::Clickhouse {
+                Ok(vec![format!("ALTER TABLE {fq} COMMENT COLUMN {col_q} '{escaped}';")])
+            } else if driver.is_postgres() {
+                Ok(vec![format!("COMMENT ON COLUMN {fq}.{col_q} IS '{escaped}';")])
+            } else if driver.is_mysql_family() {
+                let ty = data_type.trim();
+                let null_sql = if *nullable { "NULL" } else { "NOT NULL" };
+                let def_trim = default_expr.trim();
+                let def_sql = if def_trim.is_empty() {
+                    String::new()
+                } else {
+                    format!(" DEFAULT {def_trim}")
+                };
+                let auto_sql = if *is_auto_increment {
+                    " AUTO_INCREMENT"
+                } else {
+                    ""
+                };
+                Ok(vec![format!(
+                    "ALTER TABLE {fq} MODIFY COLUMN {col_q} {ty} {null_sql}{def_sql}{auto_sql} COMMENT '{escaped}';"
+                )])
+            } else {
+                Err(tr("当前数据库不支持列注释 DDL", "Column comment DDL is not supported for this driver").into())
+            }
+        }
+        AlterStructureSpec::AddCheckConstraint {
+            constraint_name,
+            expression,
+        } => {
+            let cname = constraint_name.trim();
+            let expr = expression.trim();
+            if cname.is_empty() || expr.is_empty() {
+                return Err(tr("请输入约束名与检查表达式", "Enter constraint name and check expression").into());
+            }
+            let cq = driver.quote_ident(cname);
+            if driver == DbDriver::Sqlite {
+                Err(tr("SQLite 需重建表以添加 CHECK 约束", "SQLite requires recreating the table to add a CHECK constraint").into())
+            } else {
+                Ok(vec![format!("ALTER TABLE {fq} ADD CONSTRAINT {cq} CHECK ({expr});")])
+            }
+        }
+        AlterStructureSpec::CreateTrigger {
+            trigger_name,
+            timing,
+            event,
+            body,
+        } => {
+            let tname = trigger_name.trim();
+            let tbody = body.trim();
+            if tname.is_empty() || tbody.is_empty() {
+                return Err(tr("请输入触发器名称与触发逻辑", "Enter trigger name and body").into());
+            }
+            let tq = driver.quote_ident(tname);
+            let tm = if timing.trim().is_empty() { "AFTER" } else { timing.trim() };
+            let ev = if event.trim().is_empty() { "INSERT" } else { event.trim() };
+            if driver.is_postgres() {
+                Ok(vec![format!(
+                    "CREATE TRIGGER {tq} {tm} {ev} ON {fq} FOR EACH ROW EXECUTE FUNCTION {tbody};"
+                )])
+            } else if driver.is_mysql_family() || driver == DbDriver::Sqlite {
+                Ok(vec![format!(
+                    "CREATE TRIGGER {tq} {tm} {ev} ON {fq} FOR EACH ROW BEGIN {tbody}; END;"
+                )])
+            } else if driver == DbDriver::Sqlserver {
+                Ok(vec![format!(
+                    "CREATE TRIGGER {tq} ON {fq} {tm} {ev} AS BEGIN {tbody}; END;"
+                )])
+            } else {
+                Err(tr("当前数据库不支持触发器", "Triggers are not supported for this driver").into())
+            }
+        }
+        AlterStructureSpec::AddPartition {
+            partition_name,
+            bound_expr,
+        } => {
+            let pname = partition_name.trim();
+            let bound = bound_expr.trim();
+            if pname.is_empty() || bound.is_empty() {
+                return Err(tr("请输入分区名与边界表达式", "Enter partition name and bound expression").into());
+            }
+            let pq = driver.quote_ident(pname);
+            if driver.is_postgres() {
+                Ok(vec![format!("CREATE TABLE {pq} PARTITION OF {fq} {bound};")])
+            } else if driver.is_mysql_family() {
+                Ok(vec![format!(
+                    "ALTER TABLE {fq} ADD PARTITION (PARTITION {pq} {bound});"
+                )])
+            } else {
+                Err(tr("当前数据库不支持在线添加分区", "Online ADD PARTITION is not supported for this driver").into())
             }
         }
     }
@@ -355,28 +508,67 @@ impl VeloDbApp {
         let orig_default = c_def.clone();
         let col_name_input = cx.new(|cx| InputState::new(window, cx).default_value(c_name));
         let col_type_input = cx.new(|cx| InputState::new(window, cx).default_value(c_type));
+        let (def_ph, idx_name_init, idx_cols_init, idx_cols_ph) = match &mode {
+            AlterStructureMode::AlterTableComment | AlterStructureMode::AlterColumnComment { .. } => (
+                tr("输入注释内容…", "Enter comment…"),
+                String::new(),
+                String::new(),
+                "",
+            ),
+            AlterStructureMode::AddCheckConstraint => (
+                "",
+                format!("chk_{table}_rule"),
+                String::new(),
+                tr("检查表达式，如 amount > 0", "Check expression, e.g. amount > 0"),
+            ),
+            AlterStructureMode::CreateTrigger => (
+                "",
+                format!("trg_{table}_after_insert"),
+                String::new(),
+                tr(
+                    "触发逻辑，如 audit_fn() 或 INSERT INTO ...",
+                    "Trigger body, e.g. audit_fn() or INSERT INTO ...",
+                ),
+            ),
+            AlterStructureMode::AddPartition => (
+                "",
+                format!("{table}_p1"),
+                String::new(),
+                tr(
+                    "边界表达式，如 FOR VALUES FROM (...) TO (...) 或 VALUES LESS THAN (...)",
+                    "Partition bound, e.g. FOR VALUES FROM (...) TO (...) or VALUES LESS THAN (...)",
+                ),
+            ),
+            _ => (
+                tr("可选，如 'pending' 或 0", "Optional, e.g. 'pending' or 0"),
+                format!("idx_{}_{}", table, first_col),
+                first_col,
+                tr("多个字段用逗号分隔", "Comma-separated column names"),
+            ),
+        };
         let col_default_input = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder(tr(
-                    "可选，如 'pending' 或 0",
-                    "Optional, e.g. 'pending' or 0",
-                ))
+                .placeholder(def_ph)
                 .default_value(c_def)
         });
-        let idx_name_input = cx.new(|cx| {
-            InputState::new(window, cx).default_value(format!("idx_{}_{}", table, first_col))
-        });
+        let idx_name_input = cx.new(|cx| InputState::new(window, cx).default_value(idx_name_init));
         let idx_cols_input = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder(tr("多个字段用逗号分隔", "Comma-separated column names"))
-                .default_value(first_col)
+                .placeholder(idx_cols_ph)
+                .default_value(idx_cols_init)
         });
 
         let focus_target = match &mode {
             AlterStructureMode::AddColumn | AlterStructureMode::ModifyColumn { .. } => {
                 Some(col_name_input.clone())
             }
-            AlterStructureMode::CreateIndex => Some(idx_name_input.clone()),
+            AlterStructureMode::CreateIndex
+            | AlterStructureMode::AddCheckConstraint
+            | AlterStructureMode::CreateTrigger
+            | AlterStructureMode::AddPartition => Some(idx_name_input.clone()),
+            AlterStructureMode::AlterTableComment | AlterStructureMode::AlterColumnComment { .. } => {
+                Some(col_default_input.clone())
+            }
             _ => None,
         };
 
@@ -441,6 +633,39 @@ impl VeloDbApp {
             },
             AlterStructureMode::DropIndex { index_name } => AlterStructureSpec::DropIndex {
                 index_name: index_name.clone(),
+            },
+            AlterStructureMode::AlterTableComment => AlterStructureSpec::AlterTableComment {
+                comment: st.col_default_input.read(cx).value().to_string(),
+            },
+            AlterStructureMode::AlterColumnComment { column_name } => {
+                let col_def = self
+                    .active_tab()
+                    .and_then(|t| t.table_state.as_ref())
+                    .and_then(|ts| ts.columns.iter().find(|c| &c.name == column_name));
+                AlterStructureSpec::AlterColumnComment {
+                    column_name: column_name.clone(),
+                    data_type: st.orig_type.clone(),
+                    nullable: st.orig_nullable,
+                    default_expr: col_def
+                        .and_then(|c| c.default_expr.clone())
+                        .unwrap_or_default(),
+                    is_auto_increment: col_def.is_some_and(|c| c.is_auto_increment),
+                    comment: st.col_default_input.read(cx).value().to_string(),
+                }
+            }
+            AlterStructureMode::AddCheckConstraint => AlterStructureSpec::AddCheckConstraint {
+                constraint_name: st.idx_name_input.read(cx).value().to_string(),
+                expression: st.idx_cols_input.read(cx).value().to_string(),
+            },
+            AlterStructureMode::CreateTrigger => AlterStructureSpec::CreateTrigger {
+                trigger_name: st.idx_name_input.read(cx).value().to_string(),
+                timing: st.col_type_input.read(cx).value().to_string(),
+                event: st.col_name_input.read(cx).value().to_string(),
+                body: st.idx_cols_input.read(cx).value().to_string(),
+            },
+            AlterStructureMode::AddPartition => AlterStructureSpec::AddPartition {
+                partition_name: st.idx_name_input.read(cx).value().to_string(),
+                bound_expr: st.idx_cols_input.read(cx).value().to_string(),
             },
         };
         build_alter_structure_statements(self.active_driver(), &st.schema, &st.table, &spec)
@@ -570,6 +795,24 @@ impl VeloDbApp {
                     "Drop Index {index_name} · {tbl}"
                 )
             }
+            AlterStructureMode::AlterTableComment => {
+                tf!("编辑表注释 · {tbl}", "Edit Table Comment · {tbl}")
+            }
+            AlterStructureMode::AlterColumnComment { column_name } => {
+                tf!(
+                    "编辑列注释 {column_name} · {tbl}",
+                    "Edit Column Comment {column_name} · {tbl}"
+                )
+            }
+            AlterStructureMode::AddCheckConstraint => {
+                tf!("添加 CHECK 约束 · {tbl}", "Add CHECK Constraint · {tbl}")
+            }
+            AlterStructureMode::CreateTrigger => {
+                tf!("新建触发器 · {tbl}", "Create Trigger · {tbl}")
+            }
+            AlterStructureMode::AddPartition => {
+                tf!("添加分区 · {tbl}", "Add Partition · {tbl}")
+            }
         };
 
         let stmts_res = self.current_alter_structure_statements(cx);
@@ -663,6 +906,48 @@ impl VeloDbApp {
                     tf!("确认要删除索引「{index_name}」吗？", "Drop index \"{index_name}\"?"),
                     t,
                 ));
+            }
+            AlterStructureMode::AlterTableComment | AlterStructureMode::AlterColumnComment { .. } => {
+                form = form.child(labeled_input(
+                    tr("注释内容", "Comment"),
+                    &st.col_default_input,
+                    t,
+                ));
+            }
+            AlterStructureMode::AddCheckConstraint => {
+                form = form
+                    .child(labeled_input(tr("约束名", "Constraint Name"), &st.idx_name_input, t))
+                    .child(labeled_input(
+                        tr("CHECK 表达式（如 amount > 0）", "CHECK Expression (e.g. amount > 0)"),
+                        &st.idx_cols_input,
+                        t,
+                    ));
+            }
+            AlterStructureMode::CreateTrigger => {
+                form = form
+                    .child(labeled_input(tr("触发器名", "Trigger Name"), &st.idx_name_input, t))
+                    .child(
+                        div()
+                            .grid()
+                            .grid_cols(2)
+                            .gap(px(10.0))
+                            .child(labeled_input(tr("时机（BEFORE / AFTER）", "Timing (BEFORE / AFTER)"), &st.col_type_input, t))
+                            .child(labeled_input(tr("事件（INSERT / UPDATE / DELETE）", "Event (INSERT / UPDATE / DELETE)"), &st.col_name_input, t)),
+                    )
+                    .child(labeled_input(
+                        tr("触发函数或 SQL 逻辑", "Function / SQL Body"),
+                        &st.idx_cols_input,
+                        t,
+                    ));
+            }
+            AlterStructureMode::AddPartition => {
+                form = form
+                    .child(labeled_input(tr("分区名", "Partition Name"), &st.idx_name_input, t))
+                    .child(labeled_input(
+                        tr("分区边界表达式（如 FOR VALUES FROM (...) TO (...)）", "Partition Bound Expression"),
+                        &st.idx_cols_input,
+                        t,
+                    ));
             }
         }
 
@@ -842,5 +1127,98 @@ mod tests {
             my_drop_idx[0],
             "ALTER TABLE `shop`.`orders` DROP INDEX `idx_user_status`;"
         );
+
+        let ch_comment = build_alter_structure_statements(
+            DbDriver::Clickhouse,
+            "analytics",
+            "events",
+            &AlterStructureSpec::AlterTableComment {
+                comment: "event stream".into(),
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            ch_comment[0],
+            "ALTER TABLE `analytics`.`events` MODIFY COMMENT 'event stream';"
+        );
+
+        let ch_col_comment = build_alter_structure_statements(
+            DbDriver::Clickhouse,
+            "analytics",
+            "events",
+            &AlterStructureSpec::AlterColumnComment {
+                column_name: "tag".into(),
+                data_type: "String".into(),
+                nullable: false,
+                default_expr: String::new(),
+                is_auto_increment: false,
+                comment: "event tag".into(),
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            ch_col_comment[0],
+            "ALTER TABLE `analytics`.`events` COMMENT COLUMN `tag` 'event tag';"
+        );
+
+        let my_col_comment = build_alter_structure_statements(
+            DbDriver::Mysql,
+            "shop",
+            "users",
+            &AlterStructureSpec::AlterColumnComment {
+                column_name: "id".into(),
+                data_type: "BIGINT".into(),
+                nullable: false,
+                default_expr: String::new(),
+                is_auto_increment: true,
+                comment: "primary id".into(),
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            my_col_comment[0],
+            "ALTER TABLE `shop`.`users` MODIFY COLUMN `id` BIGINT NOT NULL AUTO_INCREMENT COMMENT 'primary id';"
+        );
+
+        let pg_check = build_alter_structure_statements(
+            DbDriver::Postgres,
+            "public",
+            "orders",
+            &AlterStructureSpec::AddCheckConstraint {
+                constraint_name: "chk_amount_pos".into(),
+                expression: "amount > 0".into(),
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            pg_check[0],
+            "ALTER TABLE \"public\".\"orders\" ADD CONSTRAINT \"chk_amount_pos\" CHECK (amount > 0);"
+        );
+
+        let pg_part = build_alter_structure_statements(
+            DbDriver::Postgres,
+            "public",
+            "events",
+            &AlterStructureSpec::AddPartition {
+                partition_name: "events_2026".into(),
+                bound_expr: "FOR VALUES FROM ('2026-01-01') TO ('2027-01-01')".into(),
+            },
+        )
+        .unwrap();
+        assert!(pg_part[0].contains("PARTITION OF \"public\".\"events\""));
+
+        let pg_trig = build_alter_structure_statements(
+            DbDriver::Postgres,
+            "public",
+            "orders",
+            &AlterStructureSpec::CreateTrigger {
+                trigger_name: "trg_orders_audit".into(),
+                timing: "AFTER".into(),
+                event: "INSERT".into(),
+                body: "log_order_insert()".into(),
+            },
+        )
+        .unwrap();
+        assert!(pg_trig[0].contains("CREATE TRIGGER \"trg_orders_audit\" AFTER INSERT ON \"public\".\"orders\""));
     }
 }

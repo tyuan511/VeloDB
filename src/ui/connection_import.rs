@@ -195,6 +195,12 @@ impl VeloDbApp {
         if self.data.active_modal == ActiveModal::SchemaDiff {
             self.schema_diff_state = None;
         }
+        if self.data.active_modal == ActiveModal::DataDiff {
+            self.data_diff_state = None;
+        }
+        if self.data.active_modal == ActiveModal::PrivilegeManager {
+            self.privilege_state = None;
+        }
         if self.data.active_modal == ActiveModal::ConfirmDangerousSql {
             self.data.pending_dangerous_sql = None;
         }

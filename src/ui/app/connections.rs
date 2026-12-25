@@ -260,6 +260,10 @@ impl VeloDbApp {
                     app.sql_param_state = None;
                     app.er_diagram_state = None;
                     app.schema_diff_state = None;
+                    app.data_diff_state = None;
+                    app.privilege_state = None;
+                    app.data.fk_peek = None;
+                    app.staged_redo_stack.clear();
                     app.global_search_state = None;
                     app.db_dump_state = None;
                     app.create_table_state = None;
@@ -475,6 +479,10 @@ impl VeloDbApp {
         self.data.tabs.clear();
         self.data.active_tab_id.clear();
         self.data.staged_changes.clear();
+        self.staged_redo_stack.clear();
+        self.data.fk_peek = None;
+        self.data_diff_state = None;
+        self.privilege_state = None;
         self.recently_closed_tabs.clear();
         self.sql_param_state = None;
         self.last_sql_param_values.clear();

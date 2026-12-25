@@ -509,6 +509,7 @@ impl VeloDbApp {
             header_ctx_menu: HeaderContextMenu::default(),
             sidebar_ctx_menu: SidebarContextMenu::default(),
             tab_ctx_menu: TabContextMenu::default(),
+            fk_peek: None,
             toast: None,
         };
 
@@ -536,6 +537,8 @@ impl VeloDbApp {
             redis_key_state: None,
             mongo_doc_state: None,
             schema_diff_state: None,
+            data_diff_state: None,
+            privilege_state: None,
             global_search_state: None,
             db_dump_state: None,
             er_diagram_state: None,
@@ -565,6 +568,7 @@ impl VeloDbApp {
             monitor_refresh_in_flight: false,
             staged_commit_in_flight: false,
             staged_commit_spinner: None,
+            staged_redo_stack: Vec::new(),
             monitor_req_id: 0,
             session_generation: 0,
             main_window: Some(window.window_handle()),

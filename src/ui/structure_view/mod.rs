@@ -1,4 +1,5 @@
 use crate::adapter::postgres::format_sql;
+use crate::adapter::DbDriver;
 use crate::i18n::tr;
 use crate::tf;
 use crate::ui::app::VeloDbApp;
@@ -129,7 +130,7 @@ impl VeloDbApp {
                         .child(div().w(px(80.0)).flex_shrink_0().child(tr("可空", "Nullable")))
                         .child(div().w(px(180.0)).flex_shrink_0().child(tr("默认值", "Default")))
                         .child(div().flex_1().min_w_0().child(tr("备注", "Comment")))
-                        .when(can_alter, |d| d.child(div().w(px(88.0)).flex_shrink_0())),
+                        .when(can_alter, |d| d.child(div().w(px(116.0)).flex_shrink_0())),
                 )
                 .child(
                     div()
@@ -228,14 +229,51 @@ impl VeloDbApp {
                                         .child(c.comment.clone().unwrap_or_default()),
                                 )
                                 .when(can_alter, |row| {
+                                    let drv = self.active_driver();
+                                    let supports_col_comment = drv == DbDriver::Clickhouse
+                                        || drv.is_postgres()
+                                        || drv.is_mysql_family();
+                                    let comment_col_name = col_name.clone();
+                                    let comment_col_type = col_type.clone();
+                                    let comment_init = c.comment.clone().unwrap_or_default();
                                     row.child(
                                         div()
-                                            .w(px(88.0))
+                                            .w(px(116.0))
                                             .flex_shrink_0()
                                             .flex()
                                             .items_center()
                                             .justify_end()
                                             .gap(px(4.0))
+                                            .when(supports_col_comment, |btns| {
+                                                btns.child(
+                                                    div()
+                                                        .id(("struct-comment-col", ci))
+                                                        .px(px(5.0))
+                                                        .py(px(2.0))
+                                                        .rounded(px(4.0))
+                                                        .bg(t.surface_2)
+                                                        .text_size(t.fs_xs())
+                                                        .text_color(t.text_2)
+                                                        .cursor_pointer()
+                                                        .hover(|s| s.bg(t.surface_3).text_color(t.text_1))
+                                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                                            this.open_alter_structure_modal(
+                                                                crate::ui::state::AlterStructureMode::AlterColumnComment {
+                                                                    column_name: comment_col_name.clone(),
+                                                                },
+                                                                Some((
+                                                                    comment_col_name.clone(),
+                                                                    comment_col_type.clone(),
+                                                                    col_nullable,
+                                                                    comment_init.clone(),
+                                                                )),
+                                                                window,
+                                                                cx,
+                                                            );
+                                                        }))
+                                                        .child(tr("注", "Note")),
+                                                )
+                                            })
                                             .child(
                                                 div()
                                                     .id(("struct-edit-col", ci))
@@ -673,6 +711,84 @@ impl VeloDbApp {
                                         .child(hgi("plus", 13.0, gpui::white()))
                                         .child(tr("新建索引", "New Index")),
                                 )
+                            })
+                            .when(
+                                can_alter
+                                    && s_tab == StructTab::Columns
+                                    && (self.active_driver() == DbDriver::Clickhouse
+                                        || self.active_driver().is_postgres()
+                                        || self.active_driver().is_mysql_family()
+                                        || self.active_driver() == DbDriver::Sqlserver),
+                                |d| {
+                                    d.child(self.toolbar_btn(
+                                        "alter-table-comment-btn",
+                                        tr("表注释", "Comment"),
+                                        t,
+                                        cx.listener(|this, _, window, cx| {
+                                            this.open_alter_structure_modal(
+                                                crate::ui::state::AlterStructureMode::AlterTableComment,
+                                                None,
+                                                window,
+                                                cx,
+                                            );
+                                        }),
+                                    ))
+                                },
+                            )
+                            .when(can_alter && s_tab == StructTab::Constraints, |d| {
+                                let drv = self.active_driver();
+                                let supports_check = drv != DbDriver::Sqlite;
+                                let supports_trigger = drv.is_postgres()
+                                    || drv.is_mysql_family()
+                                    || drv == DbDriver::Sqlite
+                                    || drv == DbDriver::Sqlserver;
+                                let supports_partition =
+                                    drv.is_postgres() || drv.is_mysql_family();
+                                d.when(supports_check, |b| {
+                                    b.child(self.toolbar_btn(
+                                        "add-check-constraint-btn",
+                                        tr("+ CHECK", "+ CHECK"),
+                                        t,
+                                        cx.listener(|this, _, window, cx| {
+                                            this.open_alter_structure_modal(
+                                                crate::ui::state::AlterStructureMode::AddCheckConstraint,
+                                                None,
+                                                window,
+                                                cx,
+                                            );
+                                        }),
+                                    ))
+                                })
+                                .when(supports_trigger, |b| {
+                                    b.child(self.toolbar_btn(
+                                        "create-trigger-btn",
+                                        tr("+ 触发器", "+ Trigger"),
+                                        t,
+                                        cx.listener(|this, _, window, cx| {
+                                            this.open_alter_structure_modal(
+                                                crate::ui::state::AlterStructureMode::CreateTrigger,
+                                                Some(("INSERT".into(), "AFTER".into(), true, String::new())),
+                                                window,
+                                                cx,
+                                            );
+                                        }),
+                                    ))
+                                })
+                                .when(supports_partition, |b| {
+                                    b.child(self.toolbar_btn(
+                                        "add-partition-btn",
+                                        tr("+ 分区", "+ Partition"),
+                                        t,
+                                        cx.listener(|this, _, window, cx| {
+                                            this.open_alter_structure_modal(
+                                                crate::ui::state::AlterStructureMode::AddPartition,
+                                                None,
+                                                window,
+                                                cx,
+                                            );
+                                        }),
+                                    ))
+                                })
                             })
                             .when(s_tab != StructTab::Indexes, |d| {
                                 d.child(

@@ -11,18 +11,30 @@ impl VeloDbApp {
             && self.data.connection_groups.is_empty()
             && self.data.recent_quick_connections.is_empty()
         {
-            return self.render_empty_launcher(t, cx);
+            return self.render_empty_launcher(t, window, cx);
         }
         self.render_launcher_workspace(t, window, cx)
     }
 
-    pub(super) fn render_empty_launcher(&self, t: &VeloTheme, cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn render_empty_launcher(
+        &self,
+        t: &VeloTheme,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         div()
             .flex_1()
             .min_h_0()
             .bg(t.content_bg)
-            .overflow_y_scrollbar()
+            .flex()
+            .flex_col()
+            .child(self.render_titlebar(t, false, window.is_fullscreen(), cx))
             .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scrollbar()
+                    .child(
                 div()
                     .min_h_full()
                     .w_full()
@@ -243,6 +255,7 @@ impl VeloDbApp {
                             ),
                     ),
             )
+            )
             .into_any_element()
     }
 
@@ -394,18 +407,28 @@ impl VeloDbApp {
                 recent_quick_count,
                 ungrouped_count,
                 t,
+                window,
                 cx,
             ))
-            .child(self.render_launcher_main(
-                &sections,
-                &recent_quick_indices,
-                scope_total,
-                matched_count,
-                &distinct_drivers,
-                grid_cols,
-                t,
-                cx,
-            ))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .min_h_0()
+                    .flex()
+                    .flex_col()
+                    .child(self.render_titlebar(t, true, window.is_fullscreen(), cx))
+                    .child(self.render_launcher_main(
+                        &sections,
+                        &recent_quick_indices,
+                        scope_total,
+                        matched_count,
+                        &distinct_drivers,
+                        grid_cols,
+                        t,
+                        cx,
+                    )),
+            )
             .into_any_element()
     }
 
@@ -417,6 +440,7 @@ impl VeloDbApp {
         recent_quick_count: usize,
         ungrouped_count: usize,
         t: &VeloTheme,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let active_filter = &self.data.launcher_filter;
@@ -645,11 +669,13 @@ impl VeloDbApp {
             })
             .collect();
 
+        let has_macos_traffic_lights = cfg!(target_os = "macos") && !window.is_fullscreen();
+
         div()
             .w(px(236.0))
             .flex_shrink_0()
             .h_full()
-            .pt(px(4.0))
+            .pt(px(8.0))
             .pl(px(8.0))
             .pb(px(8.0))
             .flex()
@@ -664,29 +690,50 @@ impl VeloDbApp {
                     .overflow_hidden()
                     .flex()
                     .flex_col()
+                    // Draggable safe area fusing macOS traffic lights into the top of the sidebar
+                    .when(has_macos_traffic_lights, |d| {
+                        d.child(
+                            div()
+                                .id("launcher-sidebar-drag")
+                                .h(px(36.0))
+                                .w_full()
+                                .flex_shrink_0()
+                                .on_mouse_down(MouseButton::Left, |_, window, _| {
+                                    window.start_window_move();
+                                })
+                                .on_double_click(|_, window, _| {
+                                    window.titlebar_double_click();
+                                }),
+                        )
+                    })
                     // Brand header
                     .child(
                         div()
+                            .id("launcher-sidebar-brand")
                             .px(px(14.0))
-                            .pt(px(14.0))
+                            .pt(if has_macos_traffic_lights {
+                                px(2.0)
+                            } else {
+                                px(14.0)
+                            })
                             .pb(px(10.0))
                             .flex()
                             .items_center()
                             .justify_between()
+                            .on_mouse_down(MouseButton::Left, |_, window, _| {
+                                window.start_window_move();
+                            })
+                            .when(cfg!(target_os = "macos"), |d| {
+                                d.on_double_click(|_, window, _| {
+                                    window.titlebar_double_click();
+                                })
+                            })
                             .child(
                                 div()
                                     .flex()
                                     .items_center()
-                                    .gap(px(9.0))
-                                    .child(
-                                        div()
-                                            .w(px(24.0))
-                                            .h(px(24.0))
-                                            .rounded(px(6.5))
-                                            .overflow_hidden()
-                                            .shadow_sm()
-                                            .child(img(app_icon()).w(px(24.0)).h(px(24.0))),
-                                    )
+                                    .gap(px(8.0))
+                                    .child(img(app_icon()).size(px(26.0)).flex_shrink_0())
                                     .child(
                                         div()
                                             .text_size(t.fs_lg())

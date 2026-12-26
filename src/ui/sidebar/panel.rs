@@ -1,7 +1,14 @@
 use super::*;
 
+pub(super) const SIDEBAR_HEADER_H: f32 = 38.0;
+
 impl VeloDbApp {
-    pub fn render_sidebar(&mut self, t: &VeloTheme, cx: &mut Context<Self>) -> AnyElement {
+    pub fn render_sidebar(
+        &mut self,
+        t: &VeloTheme,
+        _window: &Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let has_schema_picker = self.active_driver().is_postgres() || (self.active_driver().uses_uri_form() && !self.active_driver().uses_json());
         let has_selected_db = !self.data.current_db.trim().is_empty();
 
@@ -46,6 +53,7 @@ impl VeloDbApp {
 
         let sidebar_w = self.data.settings.sidebar_width.clamp(180.0, 520.0);
         let resizing = self.data.sidebar_resizing;
+        let sidebar_tip_theme = *t;
 
         let sidebar_island = div()
             .size_full()
@@ -59,10 +67,63 @@ impl VeloDbApp {
             .flex_col()
             .min_h_0()
             .relative()
+            // Top fused titlebar row: clears macOS traffic lights on the left, holds collapse button on the right
+            .child(
+                div()
+                    .id("sidebar-titlebar-drag")
+                    .w_full()
+                    .h(px(SIDEBAR_HEADER_H))
+                    .flex_shrink_0()
+                    .px(px(10.0))
+                    .flex()
+                    .items_center()
+                    .justify_end()
+                    .on_mouse_down(MouseButton::Left, |_, window, _| {
+                        if !window.default_prevented() {
+                            window.start_window_move();
+                        }
+                    })
+                    .when(cfg!(target_os = "macos"), |d| {
+                        d.on_double_click(|_, window, _| {
+                            window.titlebar_double_click();
+                        })
+                    })
+                    .child(
+                        div()
+                            .id("toggle-sidebar-btn")
+                            .size(px(24.0))
+                            .rounded_full()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .hover(|s| s.bg(t.glass_hover_pill()))
+                            .tooltip_show_delay(SIDEBAR_TOOLTIP_DELAY)
+                            .tooltip(move |window, cx| {
+                                build_sidebar_tooltip(
+                                    tr("切换左侧栏 (⌘B)", "Toggle Sidebar (⌘B)").to_string(),
+                                    sidebar_tip_theme,
+                                    window,
+                                    cx,
+                                )
+                            })
+                            .on_mouse_down(MouseButton::Left, |_, window, _| {
+                                window.prevent_default();
+                            })
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.data.open_dropdown = None;
+                                this.toggle_sidebar(cx);
+                            }))
+                            .child(hgi("sidebar-left", 14.0, t.text_2)),
+                    ),
+            )
             // Sidebar top: database switcher + (PG schema switcher) + refresh + filter
             .child(
                 div()
-                    .p(px(10.0))
+                    .pt(px(2.0))
+                    .px(px(10.0))
+                    .pb(px(10.0))
                     .flex()
                     .flex_col()
                     .gap(px(8.0))
@@ -757,7 +818,7 @@ impl VeloDbApp {
             .w(px(sidebar_w))
             .h_full()
             .flex_shrink_0()
-            .pt(px(4.0))
+            .pt(px(8.0))
             .pl(px(8.0))
             .pb(px(8.0))
             .relative()
@@ -775,7 +836,7 @@ impl VeloDbApp {
                 div()
                     .id("sidebar-resize-handle")
                     .absolute()
-                    .top(px(8.0))
+                    .top(px(12.0))
                     .bottom(px(12.0))
                     .right(px(-3.0))
                     .w(px(6.0))

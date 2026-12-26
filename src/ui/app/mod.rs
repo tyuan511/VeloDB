@@ -295,7 +295,8 @@ pub fn open_workspace_window(
         titlebar: Some(gpui::TitlebarOptions {
             title: Some(title.into()),
             appears_transparent: true,
-            traffic_light_position: Some(gpui::point(px(13.0), px(14.0))),
+            traffic_light_position: cfg!(target_os = "macos")
+                .then(|| gpui::point(px(20.0), px(20.0))),
         }),
         app_owns_titlebar_drag: true,
         window_background: crate::ui::platform::window_background_appearance(
@@ -671,7 +672,7 @@ impl Render for SidebarView {
                 div()
                     .size_full()
                     .flex()
-                    .child(app.render_sidebar(&t, app_cx))
+                    .child(app.render_sidebar(&t, window, app_cx))
                     .into_any_element()
             })
             .unwrap_or_else(|_| div().into_any_element())

@@ -11,12 +11,13 @@ use crate::ui::state::{LauncherGroupFilter, LauncherViewMode, SettingsCategory};
 use crate::ui::theme::{parse_hex, with_alpha, VeloTheme};
 use gpui::{
     div, img, prelude::*, px, Anchor, AnyElement, Context, ElementId, Hsla, InteractiveElement,
-    ParentElement, SharedString, Styled, Window,
+    MouseButton, ParentElement, SharedString, Styled, Window,
 };
 use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::input::Input;
 use gpui_component::menu::{DropdownMenu, PopupMenu, PopupMenuItem};
 use gpui_component::scroll::ScrollableElement;
+use gpui_component::InteractiveElementExt;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct LauncherSection {

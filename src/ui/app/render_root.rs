@@ -15,6 +15,7 @@ impl Render for VeloDbApp {
         }
         let t = self.theme(window);
 
+        let is_fullscreen = window.is_fullscreen();
         let main_content = if !self.data.is_connected {
             self.render_launcher(&t, window, cx)
         } else {
@@ -30,24 +31,9 @@ impl Render for VeloDbApp {
             div()
                 .flex_1()
                 .flex()
-                .flex_col()
                 .min_h_0()
-                .when(is_prod, |d| {
-                    d.child(
-                        div()
-                            .h(px(3.0))
-                            .w_full()
-                            .flex_shrink_0()
-                            .bg(t.red),
-                    )
-                })
-                .child(
-                    div()
-                        .flex_1()
-                        .flex()
-                        .min_h_0()
-                        .relative()
-                        .bg(t.chrome_bg)
+                .relative()
+                .bg(t.chrome_bg)
                 .when(self.data.sidebar_open, |d| {
                     d.child(
                         div()
@@ -70,75 +56,92 @@ impl Render for VeloDbApp {
                         .min_w_0()
                         .min_h_0()
                         .relative()
-                        .child(self.render_tabbar(&t, cx))
+                        .when(is_prod, |d| {
+                            d.child(div().h(px(3.0)).w_full().flex_shrink_0().bg(t.red))
+                        })
+                        .child(self.render_titlebar(
+                            &t,
+                            self.data.sidebar_open,
+                            is_fullscreen,
+                            cx,
+                        ))
                         .child(
                             div()
                                 .flex_1()
-                                .min_w_0()
-                                .min_h_0()
-                                .px(px(8.0))
-                                .pb(px(8.0))
                                 .flex()
                                 .flex_col()
+                                .min_w_0()
+                                .min_h_0()
+                                .relative()
+                                .child(self.render_tabbar(&t, cx))
                                 .child(
                                     div()
                                         .flex_1()
                                         .min_w_0()
                                         .min_h_0()
-                                        .relative()
-                                        .rounded(px(14.0))
-                                        .overflow_hidden()
+                                        .px(px(8.0))
+                                        .pb(px(8.0))
                                         .flex()
                                         .flex_col()
-                                        // Paint the glass card surface as a static sibling layer underneath
-                                        // the cached workspace view so corners stay cleanly clipped to 14px.
-                                        .child(
-                                            div()
-                                                .absolute()
-                                                .inset_0()
-                                                .rounded(px(14.0))
-                                                .bg(t.workspace_card_bg())
-                                                .border_1()
-                                                .border_color(t.glass_rim()),
-                                        )
                                         .child(
                                             div()
                                                 .flex_1()
                                                 .min_w_0()
                                                 .min_h_0()
-                                                .m(px(1.0))
                                                 .relative()
+                                                .rounded(px(14.0))
                                                 .overflow_hidden()
+                                                .flex()
+                                                .flex_col()
+                                                // Paint the glass card surface as a static sibling layer underneath
+                                                // the cached workspace view so corners stay cleanly clipped to 14px.
                                                 .child(
-                                                    self.workspace_view.clone().cached(
-                                                        gpui::StyleRefinement::default()
-                                                            .absolute()
-                                                            .size_full(),
-                                                    ),
-                                                ),
+                                                    div()
+                                                        .absolute()
+                                                        .inset_0()
+                                                        .rounded(px(14.0))
+                                                        .bg(t.workspace_card_bg())
+                                                        .border_1()
+                                                        .border_color(t.glass_rim()),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .flex_1()
+                                                        .min_w_0()
+                                                        .min_h_0()
+                                                        .m(px(1.0))
+                                                        .relative()
+                                                        .overflow_hidden()
+                                                        .child(
+                                                            self.workspace_view.clone().cached(
+                                                                gpui::StyleRefinement::default()
+                                                                    .absolute()
+                                                                    .size_full(),
+                                                            ),
+                                                        ),
+                                                )
+                                                .when(!self.data.staged_changes.is_empty(), |d| {
+                                                    d.child(self.render_staged_bar(&t, cx))
+                                                }),
+                                        ),
+                                )
+                                .when(
+                                    self.data.drawer_open
+                                        && matches!(active_kind, Some(TabKind::Table | TabKind::Sql)),
+                                    |d| {
+                                        d.child(
+                                            self.inspector_view.clone().cached(
+                                                gpui::StyleRefinement::default()
+                                                    .absolute()
+                                                    .top(px(6.0))
+                                                    .right(px(8.0))
+                                                    .bottom(px(8.0))
+                                                    .w(px(inspector_w)),
+                                            ),
                                         )
-                                        .when(!self.data.staged_changes.is_empty(), |d| {
-                                            d.child(self.render_staged_bar(&t, cx))
-                                        }),
+                                    },
                                 ),
                         ),
-                )
-                .when(
-                    self.data.drawer_open
-                        && matches!(active_kind, Some(TabKind::Table | TabKind::Sql)),
-                    |d| {
-                        d.child(
-                            self.inspector_view.clone().cached(
-                                gpui::StyleRefinement::default()
-                                    .absolute()
-                                    .top(px(6.0))
-                                    .right(px(8.0))
-                                    .bottom(px(8.0))
-                                    .w(px(inspector_w)),
-                            ),
-                        )
-                    },
-                )
                 )
                 .into_any_element()
         };
@@ -297,7 +300,6 @@ impl Render for VeloDbApp {
             .bg(t.root_bg())
             .text_color(t.text_1)
             .text_size(t.fs_md())
-            .child(self.render_titlebar(&t, cx))
             .child(main_content)
             .child(self.render_statusbar(&t, cx))
             .when(self.data.ctx_menu.open, |d| {

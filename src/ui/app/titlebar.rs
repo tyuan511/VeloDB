@@ -236,7 +236,13 @@ impl VeloDbApp {
             .into_any_element()
     }
 
-    pub fn render_titlebar(&self, t: &VeloTheme, cx: &mut Context<Self>) -> AnyElement {
+    pub fn render_titlebar(
+        &self,
+        t: &VeloTheme,
+        fused_sidebar: bool,
+        is_fullscreen: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let conn = self.data.active_conn.as_ref();
         let conn_label = conn.map_or(Some("DB"), ConnectionConfig::display_label);
         let conn_color = conn
@@ -249,16 +255,21 @@ impl VeloDbApp {
             .map(|c| format!("{} · {}", c.name, c.display_host()))
             .unwrap_or_else(|| tr("切换或管理连接", "Switch or Manage Connections").to_string());
 
-        let bar_bg = if self.data.is_connected {
-            t.chrome_bg
+        let left_pad = if !fused_sidebar && cfg!(target_os = "macos") && !is_fullscreen {
+            px(86.0)
         } else {
-            t.content_bg
+            px(12.0)
         };
+        // Transparent background & no corner radii: the parent container already paints
+        // the single translucent `content_bg` / `chrome_bg` backdrop, so painting it
+        // again here would double-composite alpha and create a visible seam.
         TitleBar::new()
-            .h(px(42.0))
-            .bg(bar_bg)
+            .h(px(46.0))
+            .pt(px(8.0))
+            .bg(gpui::transparent_black())
+            .rounded_none()
             .border_b_0()
-            .pl(px(78.0)) // Space for macOS native traffic lights
+            .pl(left_pad)
             .pr(px(10.0))
             .child(
                 div()
@@ -282,53 +293,65 @@ impl VeloDbApp {
                                 };
                                 let sidebar_tip_theme = *t;
                                 let conn_tip_theme = *t;
-                                d.child(
-                                    div()
-                                        .flex_shrink_0()
-                                        .h(px(28.0))
-                                        .px(px(2.0))
-                                        .rounded_full()
-                                        .bg(t.glass_capsule_bg())
-                                        .border_1()
-                                        .border_color(t.glass_rim())
-                                        .flex()
-                                        .items_center()
-                                        .child(
-                                            div()
-                                                .id("toggle-sidebar-btn")
-                                                .size(px(24.0))
-                                                .rounded_full()
-                                                .flex()
-                                                .items_center()
-                                                .justify_center()
-                                                .cursor_pointer()
-                                                .bg(if self.data.sidebar_open {
-                                                    t.glass_active_pill()
-                                                } else {
-                                                    gpui::transparent_black()
-                                                })
-                                                .hover(|s| s.bg(t.glass_hover_pill()))
-                                                .tooltip_show_delay(SIDEBAR_TOOLTIP_DELAY)
-                                                .tooltip(move |window, cx| {
-                                                    build_sidebar_tooltip(
-                                                        tr("切换左侧栏 (⌘B)", "Toggle Sidebar (⌘B)")
+                                d.when(!fused_sidebar, |d| {
+                                    d.child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .h(px(28.0))
+                                            .px(px(2.0))
+                                            .rounded_full()
+                                            .bg(t.glass_capsule_bg())
+                                            .border_1()
+                                            .border_color(t.glass_rim())
+                                            .flex()
+                                            .items_center()
+                                            .child(
+                                                div()
+                                                    .id("toggle-sidebar-btn")
+                                                    .size(px(24.0))
+                                                    .rounded_full()
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .cursor_pointer()
+                                                    .bg(if self.data.sidebar_open {
+                                                        t.glass_active_pill()
+                                                    } else {
+                                                        gpui::transparent_black()
+                                                    })
+                                                    .hover(|s| s.bg(t.glass_hover_pill()))
+                                                    .tooltip_show_delay(SIDEBAR_TOOLTIP_DELAY)
+                                                    .tooltip(move |window, cx| {
+                                                        build_sidebar_tooltip(
+                                                            tr(
+                                                                "切换左侧栏 (⌘B)",
+                                                                "Toggle Sidebar (⌘B)",
+                                                            )
                                                             .to_string(),
-                                                        sidebar_tip_theme,
-                                                        window,
-                                                        cx,
+                                                            sidebar_tip_theme,
+                                                            window,
+                                                            cx,
+                                                        )
+                                                    })
+                                                    .on_mouse_down(
+                                                        MouseButton::Left,
+                                                        |_, window, _| {
+                                                            window.prevent_default();
+                                                        },
                                                     )
-                                                })
-                                                .on_mouse_down(MouseButton::Left, |_, window, _| {
-                                                    window.prevent_default();
-                                                })
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    cx.stop_propagation();
-                                                    this.data.open_dropdown = None;
-                                                    this.toggle_sidebar(cx);
-                                                }))
-                                                .child(hgi("sidebar-left", 14.0, sidebar_icon_color)),
-                                        ),
-                                )
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        cx.stop_propagation();
+                                                        this.data.open_dropdown = None;
+                                                        this.toggle_sidebar(cx);
+                                                    }))
+                                                    .child(hgi(
+                                                        "sidebar-left",
+                                                        14.0,
+                                                        sidebar_icon_color,
+                                                    )),
+                                            ),
+                                    )
+                                })
                                 .child(
                                     div()
                                         .id("conn-pill-btn")
